@@ -1,0 +1,704 @@
+namespace freemix_studio_main
+
+// The keyframe page without AppKit: what is open, what the pointer does and
+// what each button means. `freemix.animation.KeySession` owns the edits.
+// Pictures measure in points from their top left corner.
+
+priv const KF_FIRST: i64 = 1201
+priv const KF_SAVE: i64 = 1201
+priv const KF_RELOAD: i64 = 1202
+priv const KF_KEEP: i64 = 1203
+priv const KF_UNDO: i64 = 1204
+priv const KF_REDO: i64 = 1205
+priv const KF_WIDER: i64 = 1206
+priv const KF_CLOSER: i64 = 1207
+priv const KF_ADD: i64 = 1208
+priv const KF_REMOVE: i64 = 1209
+priv const KF_COPY: i64 = 1210
+priv const KF_PASTE: i64 = 1211
+priv const KF_PREVIOUS: i64 = 1212
+priv const KF_NEXT: i64 = 1213
+priv const KF_TRACK: i64 = 1214
+priv const KF_EVERY: i64 = 1215
+priv const KF_SET: i64 = 1216
+priv const KF_PRESET: i64 = 1217
+priv const KF_RETIME: i64 = 1218
+priv const KF_TIMES: i64 = 1219
+priv const KF_BACK: i64 = 1220
+priv const KF_AHEAD: i64 = 1221
+priv const KF_LAST: i64 = 1249
+
+priv const KF_TIME_W: f64 = 490.0
+priv const KF_RULER: f64 = 24.0
+priv const KF_ROW_H: f64 = 16.0
+priv const KF_ROWS: u64 = 8
+priv const KF_GRAPH_W: f64 = 400.0
+priv const KF_GRAPH_H: f64 = 180.0
+priv const KF_STAGE_W: f64 = 226.0
+priv const KF_STAGE_H: f64 = 127.0
+priv const KF_EDGE: f64 = 8.0
+// How near a press must be, and how near a drag snaps, in points.
+priv const KF_REACH: f64 = 7.0
+priv const KF_SNAP: f64 = 5.0
+priv const KF_ZOOM_MAX: u32 = 256
+priv const KF_CUSTOM: u64 = 24
+priv const KF_MIXED: u64 = 99
+
+@derive(Eq, Show)
+priv struct KeyframesChoice { kind: freemix.animation.KeyKind, owner: u64, name: str }
+
+/// One consistent picture of the session. `source` may still be the one that
+/// was open before.
+priv struct KeyframesData {
+    online: bool = false
+    // Why this operator may not edit, or "".
+    refusal: str = ""
+    choices: Vec<KeyframesChoice> = []
+    source: Option<freemix.animation.KeySource> = .None
+    // Why there is no connection, or "".
+    problem: str = ""
+}
+
+/// What the page asks its host to do. A save is answered once through
+/// `KeySession.answer`, unless the session goes offline.
+@derive(Eq, Show)
+priv enum KeyframesRequest {
+    Open { kind: freemix.animation.KeyKind, owner: u64 }
+    Save(freemix.animation.KeySave)
+}
+
+/// The unsaved animation at the playhead, for a host that can render it.
+@derive(Eq, Show)
+priv struct KeyframesPreview { owner: u64, time: u32, saved: freemix.animation.SavedKeys }
+
+// A place in a picture, in 256ths of a point.
+@derive(Copy, Eq, Show)
+priv struct KfPoint { x: i64, y: i64 }
+
+priv fn kf_point(x: f64, y: f64) -> KfPoint { KfPoint { x: std.f64.round(x * 256.0).to_i64(), y: std.f64.round(y * 256.0).to_i64() } }
+
+priv fn kf_points_of(n: i64) -> f64 { n.to_f64() / 256.0 }
+
+@derive(Copy, Eq, Show)
+priv enum KfDrag {
+    Scrub
+    Slide { from: KfPoint, time: u32 }
+    Lift { from: KfPoint, time: u32 }
+    Stretch { from_end: bool, first: u32, last: u32 }
+    Handle { second: bool }
+    Around { from: KfPoint, to: KfPoint }
+}
+
+priv struct KeyframesState {
+    edit: freemix.animation.KeySession
+    kind: freemix.animation.KeyKind = .Scene
+    owner: u64 = 0
+    asked: bool = false
+    target: u64 = 0
+    channel: freemix.animation.KeyChannel = .X
+    // The playhead, in frames or milliseconds.
+    head: u32 = 0
+    zoom: u32 = 1
+    // The time and values on screen. They hold still during a drag.
+    first: u32 = 0
+    across: u32 = 30
+    low: i64 = 0
+    high: i64 = 100
+    drag: Option<KfDrag> = .None
+}
+
+/// What the fields read when a button was pressed.
+@derive(Eq, Show)
+priv struct KeyframesForm {
+    time: str = ""
+    value: str = ""
+    points: str = ""
+    preset: freemix.animation.AnimationPreset = .Fade
+    leaving: bool = false
+    duration: str = ""
+    span: str = ""
+    length: str = ""
+    leave: str = ""
+    stagger: str = ""
+}
+
+/// `token` starts the save tokens and must be a fresh random number.
+priv fn new_keyframes_state(token: u64) -> KeyframesState { KeyframesState { edit: freemix.animation.KeySession.open(token) } }
+
+// ---- Following the host ---------------------------------------------------
+
+/// Opens another scene or title, unless that would lose work.
+priv fn keyframes_open(mut s: KeyframesState, kind: freemix.animation.KeyKind, owner: u64) -> bool {
+    if s.owner == owner && s.kind == kind { return true }
+    if s.owner != 0 && !s.edit.can_leave() {
+        s.edit.note = "Save or reload before opening another animation."
+        return false
+    }
+    s.kind = kind
+    s.owner = owner
+    s.asked = false
+    s.drag = .None
+    s.head = 0
+    s.zoom = 1
+    s.target = 0
+    true
+}
+
+/// Whether the open animation is the chosen one.
+priv fn keyframes_ready(s: KeyframesState) -> bool { s.owner != 0 && s.edit.loaded && s.edit.owner == s.owner && s.edit.kind == s.kind }
+
+/// Takes the newest data. Call once per pass, before anything else.
+priv fn keyframes_sync(mut s: KeyframesState, data: KeyframesData) {
+    if !data.online {
+        s.edit.offline()
+        s.asked = false
+        s.drag = .None
+        return
+    }
+    if s.owner == 0 && !data.choices.is_empty() { let _ = keyframes_open(mut s, data.choices[0].kind, data.choices[0].owner) }
+    if data.source is .Some(source) && source.owner == s.owner && source.saved.kind() == s.kind { s.edit.sync(source, data.refusal) }
+    if !keyframes_ready(s) { return }
+    if s.drag is .Some(d) && d != .Scrub && !(d is .Around { .. }) && !s.edit.is_moving() { s.drag = .None }
+    if s.edit.target(s.target).is_none() {
+        s.target = if s.edit.doc.tracks.is_empty() { if s.edit.targets.is_empty() { 0 } else { s.edit.targets[0].id } } else { s.edit.doc.tracks[0].target }
+        if !s.edit.doc.tracks.is_empty() { s.channel = s.edit.doc.tracks[0].channel }
+    }
+    if s.channel.saved_name(s.kind).is_none() { s.channel = .X }
+    kf_fit(mut s)
+}
+
+/// The connection broke, or a save's outcome is unknown. Drafts stay and merge
+/// with what is read next; nothing is sent again by itself.
+priv fn keyframes_restarted(mut s: KeyframesState) {
+    s.drag = .None
+    s.asked = false
+    s.edit.restarted()
+}
+
+/// The next request to send. Call after `keyframes_sync`.
+priv fn keyframes_next(mut s: KeyframesState, data: KeyframesData) -> Option<KeyframesRequest> {
+    if !data.online || s.owner == 0 { return .None }
+    if !s.asked {
+        s.asked = true
+        return .Some(.Open { kind: s.kind, owner: s.owner })
+    }
+    if !keyframes_ready(s) { return .None }
+    let .Some(save) = s.edit.next_save() else { return .None }
+    .Some(.Save(save))
+}
+
+priv fn keyframes_preview(s: KeyframesState) -> Option<KeyframesPreview> {
+    if !keyframes_ready(s) { return .None }
+    match (try s.edit.doc.write()) {
+        .Ok(saved) => .Some(KeyframesPreview { owner: s.owner, time: s.head, saved })
+        .Err(_) => .None
+    }
+}
+
+// ---- What is on screen ----------------------------------------------------
+
+priv fn kf_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn kf_track(s: KeyframesState) -> Option<freemix.animation.KeyTrack> { s.edit.doc.track_of(s.target, s.channel) }
+
+/// The chosen property's value at the playhead.
+priv fn kf_value(s: KeyframesState, time: f64) -> i64 {
+    if kf_track(s) is .Some(t) { return std.f64.round(t.at(time)).to_i64() }
+    let .Some(target) = s.edit.target(s.target) else { return 0 }
+    target.rest(s.kind, s.channel, s.edit.canvas)
+}
+
+// Fits the time and values shown, except while they are being dragged.
+priv fn kf_fit(mut s: KeyframesState) {
+    if s.drag.is_some() { return }
+    let end = s.edit.doc.last_time()
+    if s.head > end { s.head = end }
+    let whole = std.num.max(std.num.max(s.edit.doc.span(), s.head), s.kind.second())
+    whole = whole + whole / 16
+    s.across = std.num.max(whole / s.zoom, 10)
+    s.first = std.num.min(s.head.saturating_sub(s.across / 2), whole.saturating_sub(s.across))
+    if s.zoom == 1 { s.first = 0 }
+    let now = kf_value(s, s.head.to_f64())
+    let low = now
+    let high = now
+    if kf_track(s) is .Some(t) {
+        for i in 0..=100u64 {
+            let v = std.f64.round(t.at(s.first.to_f64() + s.across.to_f64() * i.to_f64() / 100.0)).to_i64()
+            low = std.num.min(low, v)
+            high = std.num.max(high, v)
+        }
+        for k in t.keys {
+            low = std.num.min(low, k.value)
+            high = std.num.max(high, k.value)
+        }
+    }
+    // A flat line still needs room to drag a key up or down.
+    let room = std.num.max((high - low) / 6, if s.channel == .Scale { 1_000 } else if s.channel == .Rotation || s.channel == .Tilt { 10_000 } else { 20 })
+    s.low = low - room
+    s.high = high + room
+}
+
+priv fn kf_x(s: KeyframesState, time: f64, width: f64) -> f64 {
+    KF_EDGE + (time - s.first.to_f64()) / s.across.to_f64() * (width - 2.0 * KF_EDGE)
+}
+
+priv fn kf_time(s: KeyframesState, x: f64, width: f64) -> f64 {
+    s.first.to_f64() + (x - KF_EDGE) / (width - 2.0 * KF_EDGE) * s.across.to_f64()
+}
+
+priv fn kf_tick(s: KeyframesState, x: f64, width: f64) -> u32 {
+    std.f64.round(std.f64.clamp(kf_time(s, x, width), 0.0, s.edit.doc.last_time().to_f64())).to_u32()
+}
+
+priv fn kf_y(s: KeyframesState, value: f64) -> f64 {
+    KF_GRAPH_H - KF_EDGE - (value - s.low.to_f64()) / (s.high - s.low).to_f64() * (KF_GRAPH_H - 2.0 * KF_EDGE)
+}
+
+priv fn kf_level(s: KeyframesState, y: f64) -> f64 {
+    s.low.to_f64() + (KF_GRAPH_H - KF_EDGE - y) / (KF_GRAPH_H - 2.0 * KF_EDGE) * (s.high - s.low).to_f64()
+}
+
+/// The tracks on the timeline, around the chosen one. It is there without
+/// keys too, so that the first can be added.
+priv fn kf_rows(s: KeyframesState) -> Vec<(u64, freemix.animation.KeyChannel)> {
+    let all: Vec<(u64, freemix.animation.KeyChannel)> = []
+    for t in s.edit.doc.tracks { all.push((t.target, t.channel)) }
+    let at = s.edit.doc.track_index(s.target, s.channel) ?? all.len()
+    if at == all.len() && s.target != 0 { all.push((s.target, s.channel)) }
+    let first = std.num.min(at.saturating_sub(KF_ROWS / 2), all.len().saturating_sub(KF_ROWS))
+    let out: Vec<(u64, freemix.animation.KeyChannel)> = []
+    for i in first..std.num.min(all.len(), first + KF_ROWS) { out.push(all[i]) }
+    out
+}
+
+/// The one marked key of the chosen track, with the key after it.
+priv fn kf_segment(s: KeyframesState) -> Option<(freemix.animation.KeyPoint, Option<freemix.animation.KeyPoint>)> {
+    if s.edit.marks.len() != 1 { return .None }
+    let m = s.edit.marks[0]
+    if m.target != s.target || m.channel != s.channel { return .None }
+    let .Some(t) = kf_track(s) else { return .None }
+    for i in 0..t.keys.len() {
+        if t.keys[i].time == m.time { return .Some((t.keys[i], t.keys.get_cloned(i + 1))) }
+    }
+    .None
+}
+
+/// Where the handles of a custom curve are on the graph.
+priv fn kf_handles(s: KeyframesState) -> Option<((f64, f64), (f64, f64))> {
+    let .Some(part) = kf_segment(s) else { return .None }
+    let (a, next) = part
+    let .Some(b) = next else { return .None }
+    let .Custom(bezier) = a.curve else { return .None }
+    let (x1, y1, x2, y2) = bezier.fractions()
+    let span = (b.time - a.time).to_f64()
+    let rise = (b.value - a.value).to_f64()
+    .Some(((kf_x(s, a.time.to_f64() + x1 * span, KF_GRAPH_W), kf_y(s, a.value.to_f64() + y1 * rise)),
+        (kf_x(s, a.time.to_f64() + x2 * span, KF_GRAPH_W), kf_y(s, a.value.to_f64() + y2 * rise))))
+}
+
+/// The curve all marked keys share: its place in the list, or KF_MIXED.
+priv fn kf_curve(s: KeyframesState) -> u64 {
+    let out = KF_MIXED
+    for i in 0..s.edit.marks.len() {
+        let .Some(k) = s.edit.doc.point(s.edit.marks[i]) else { return KF_MIXED }
+        let own = KF_CUSTOM
+        for j in 0..KF_CUSTOM { if freemix.animation.KEY_CURVES[j] == k.curve { own = j } }
+        if i > 0 && own != out { return KF_MIXED }
+        out = own
+    }
+    out
+}
+
+/// Gives the marked keys the curve chosen from the list.
+priv fn keyframes_curve(mut s: KeyframesState, chosen: u64) {
+    if !keyframes_ready(s) || chosen > KF_CUSTOM || chosen == kf_curve(s) || s.edit.marks.is_empty() { return }
+    if chosen < KF_CUSTOM {
+        let _ = s.edit.set_curve(freemix.animation.KEY_CURVES[chosen])
+        return
+    }
+    // Start from a shape near the old one.
+    let old = s.edit.doc.point(s.edit.marks[0])
+    let _ = s.edit.set_curve(.Custom(if old is .Some(k) { k.curve.handles() } else { freemix.animation.key_bezier(0.25, 0.1, 0.25, 1.0) }))
+}
+
+priv fn keyframes_choose(mut s: KeyframesState, target: u64, channel: freemix.animation.KeyChannel) {
+    if s.target == target && s.channel == channel { return }
+    s.target = target
+    s.channel = channel
+    kf_fit(mut s)
+}
+
+// ---- Pointer --------------------------------------------------------------
+
+priv fn kf_near(a: f64, b: f64, reach: f64) -> bool { a - b <= reach && b - a <= reach }
+
+priv fn kf_mark_at(s: KeyframesState, target: u64, channel: freemix.animation.KeyChannel, x: f64, y: Option<f64>, width: f64) -> Option<freemix.animation.KeyMark> {
+    let .Some(t) = s.edit.doc.track_of(target, channel) else { return .None }
+    let best: Option<freemix.animation.KeyMark> = .None
+    let reach = KF_REACH + 0.01
+    for k in t.keys {
+        if y is .Some(at) && !kf_near(kf_y(s, k.value.to_f64()), at, KF_REACH) { continue }
+        let far = (kf_x(s, k.time.to_f64(), width) - x).abs()
+        if far < reach {
+            reach = far
+            best = .Some(freemix.animation.KeyMark { target, channel, time: k.time })
+        }
+    }
+    best
+}
+
+// The nearest landmark to `time`: the playhead, keys that stay, the ends and whole seconds.
+priv fn kf_snap(s: KeyframesState, time: u32, width: f64) -> u32 {
+    let near = std.f64.round(KF_SNAP / (width - 2.0 * KF_EDGE) * s.across.to_f64()).to_u32()
+    let marks = freemix.animation.SnapTargets.new()
+    marks.push(s.head, .Playhead)
+    marks.push(0, .PhaseBound)
+    if s.kind == .Title { marks.push(s.edit.doc.length, .PhaseBound) }
+    let second = s.kind.second()
+    marks.push((time + second / 2) / second * second, .WholeSecond)
+    for t in s.edit.doc.tracks {
+        for k in t.keys {
+            // Only those that a snap could reach.
+            if k.time > time + near || time > k.time + near { continue }
+            let own = freemix.animation.KeyMark { target: t.target, channel: t.channel, time: k.time }
+            if !s.edit.marks.contains(own) { marks.push(k.time, .Key) }
+        }
+    }
+    marks.snap_frame(time, near)
+}
+
+priv fn kf_press_key(mut s: KeyframesState, mark: freemix.animation.KeyMark, how: KfDrag) {
+    keyframes_choose(mut s, mark.target, mark.channel)
+    // A press on one of several chosen keys drags them all.
+    if !s.edit.marks.contains(mark) { s.edit.select([mark]) }
+    if s.edit.begin_gesture() { s.drag = .Some(how) }
+}
+
+/// A press on the timeline.
+priv fn keyframes_time_down(mut s: KeyframesState, x: f64, y: f64) {
+    if !keyframes_ready(s) || s.drag.is_some() { return }
+    let from = kf_point(x, y)
+    if y < KF_RULER {
+        let (first, last) = freemix.animation.key_reach(s.edit.marks)
+        if first != last {
+            let end = kf_near(kf_x(s, last.to_f64(), KF_TIME_W), x, KF_REACH)
+            let start = kf_near(kf_x(s, first.to_f64(), KF_TIME_W), x, KF_REACH)
+            if (end || start) && s.edit.begin_gesture() {
+                s.drag = .Some(.Stretch { from_end: !end, first, last })
+                return
+            }
+        }
+        s.head = kf_tick(s, x, KF_TIME_W)
+        s.drag = .Some(.Scrub)
+        return
+    }
+    let rows = kf_rows(s)
+    let row = ((y - KF_RULER) / KF_ROW_H).to_u64()
+    if row >= rows.len() { return }
+    let (target, channel) = rows[row]
+    if kf_mark_at(s, target, channel, x, .None, KF_TIME_W) is .Some(mark) {
+        kf_press_key(mut s, mark, .Slide { from, time: mark.time })
+        return
+    }
+    keyframes_choose(mut s, target, channel)
+    s.edit.select([])
+    s.drag = .Some(.Around { from, to: from })
+}
+
+/// A press on the curve.
+priv fn keyframes_graph_down(mut s: KeyframesState, x: f64, y: f64) {
+    if !keyframes_ready(s) || s.drag.is_some() { return }
+    if kf_handles(s) is .Some(pair) {
+        let (one, two) = pair
+        let first = kf_near(one.0, x, KF_REACH) && kf_near(one.1, y, KF_REACH)
+        let second = kf_near(two.0, x, KF_REACH) && kf_near(two.1, y, KF_REACH)
+        if (first || second) && s.edit.begin_gesture() {
+            s.drag = .Some(.Handle { second: !first })
+            return
+        }
+    }
+    if kf_mark_at(s, s.target, s.channel, x, .Some(y), KF_GRAPH_W) is .Some(mark) {
+        kf_press_key(mut s, mark, .Lift { from: kf_point(x, y), time: mark.time })
+        return
+    }
+    s.head = kf_tick(s, x, KF_GRAPH_W)
+}
+
+/// The pointer moved with the button down. `x` and `y` are in the picture
+/// where it was pressed, and may leave it.
+priv fn keyframes_drag(mut s: KeyframesState, x: f64, y: f64) {
+    let .Some(drag) = s.drag else { return }
+    match drag {
+        .Scrub => { s.head = kf_tick(s, std.f64.clamp(x, 0.0, KF_TIME_W), KF_TIME_W) }
+        .Slide { from, time } => {
+            let by = kf_time(s, x, KF_TIME_W) - kf_time(s, kf_points_of(from.x), KF_TIME_W)
+            // A click that shakes a little is still a click.
+            if kf_near(x, kf_points_of(from.x), 2.0) { by = 0.0 }
+            let _ = s.edit.show_gesture(.Move { by: kf_slide(s, time, by, KF_TIME_W), lift: 0 })
+        }
+        .Lift { from, time } => {
+            let by = kf_time(s, x, KF_GRAPH_W) - kf_time(s, kf_points_of(from.x), KF_GRAPH_W)
+            let lift = kf_level(s, y) - kf_level(s, kf_points_of(from.y))
+            // Straight up and straight across are easy to hold.
+            if kf_near(x, kf_points_of(from.x), 4.0) { by = 0.0 }
+            if kf_near(y, kf_points_of(from.y), 4.0) { lift = 0.0 }
+            let _ = s.edit.show_gesture(.Move { by: kf_slide(s, time, by, KF_GRAPH_W), lift: std.f64.round(lift).to_i64() })
+        }
+        .Stretch { from_end, first, last } => {
+            let at = kf_snap(s, kf_tick(s, x, KF_TIME_W), KF_TIME_W)
+            // The moving end cannot pass the one that stays.
+            let span = if from_end { last.saturating_sub(at) } else { at.saturating_sub(first) }
+            let _ = s.edit.show_gesture(.Retime { span: std.num.max(span, 1), from_end })
+        }
+        .Handle { second } => {
+            let .Some(part) = kf_segment(s) else { return }
+            let (a, next) = part
+            let .Some(b) = next else { return }
+            let .Custom(bezier) = a.curve else { return }
+            let (x1, y1, x2, y2) = bezier.fractions()
+            let across = (kf_time(s, x, KF_GRAPH_W) - a.time.to_f64()) / (b.time - a.time).to_f64()
+            let rise = (b.value - a.value).to_f64()
+            // Between equal values height means nothing, so it is kept.
+            let up = if rise == 0.0 { if second { y2 } else { y1 } } else { (kf_level(s, y) - a.value.to_f64()) / rise }
+            let made = if second { freemix.animation.key_bezier(x1, y1, across, up) } else { freemix.animation.key_bezier(across, up, x2, y2) }
+            let _ = s.edit.show_gesture(.Curve(.Custom(made)))
+        }
+        .Around { from, .. } => {
+            let to = kf_point(x, y)
+            s.drag = .Some(.Around { from, to })
+            let marks: Vec<freemix.animation.KeyMark> = []
+            let rows = kf_rows(s)
+            for i in 0..rows.len() {
+                let middle = KF_RULER + (i.to_f64() + 0.5) * KF_ROW_H
+                if middle < kf_points_of(std.num.min(from.y, to.y)) || middle > kf_points_of(std.num.max(from.y, to.y)) { continue }
+                let .Some(t) = s.edit.doc.track_of(rows[i].0, rows[i].1) else { continue }
+                for k in t.keys {
+                    let at = kf_x(s, k.time.to_f64(), KF_TIME_W)
+                    if at < kf_points_of(std.num.min(from.x, to.x)) || at > kf_points_of(std.num.max(from.x, to.x)) { continue }
+                    marks.push(freemix.animation.KeyMark { target: t.target, channel: t.channel, time: k.time })
+                }
+            }
+            s.edit.select(marks)
+        }
+    }
+}
+
+// How far the keys go, so that the one under the pointer lands on a landmark.
+priv fn kf_slide(s: KeyframesState, time: u32, by: f64, width: f64) -> i64 {
+    if by == 0.0 { return 0 }
+    let want = std.f64.round(std.f64.clamp(time.to_f64() + by, 0.0, s.edit.doc.last_time().to_f64())).to_u32()
+    kf_snap(s, want, width).to_i64() - time.to_i64()
+}
+
+/// The button was released, or its release was lost.
+priv fn keyframes_let_go(mut s: KeyframesState) {
+    s.edit.end_gesture()
+    s.drag = .None
+}
+
+/// Throws away all unsaved work.
+priv fn discard_keyframes(mut s: KeyframesState) {
+    s.drag = .None
+    s.edit.cancel_gesture()
+    s.edit.reload()
+}
+
+// ---- Buttons --------------------------------------------------------------
+
+/// Decimals of the values an operator reads and types.
+priv fn kf_places(channel: freemix.animation.KeyChannel) -> u64 {
+    match channel { .Scale => 2, .Rotation | .Tilt => 3, _ => 0 }
+}
+
+priv fn kf_channel_title(channel: freemix.animation.KeyChannel) -> str {
+    match channel {
+        .X => "Left px", .Y => "Top px", .Width => "Width px", .Height => "Height px", .Scale => "Scale %", .Rotation => "Rotation °",
+        .Tilt => "Tilt °", .Opacity => "Opacity 0–255", .CropX => "Crop left", .CropY => "Crop top", .CropWidth => "Crop width", .CropHeight => "Crop height",
+    }
+}
+
+priv fn kf_whole(text: str) -> Option<u32> {
+    let .Some(n) = designer_parse(text.trim(), 0) else { return .None }
+    if n < 0 || n > 4_000_000 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Handle positions as one line of four numbers.
+priv fn kf_points_text(s: KeyframesState) -> str {
+    let .Some(part) = kf_segment(s) else { return "" }
+    let .Custom(bezier) = part.0.curve else { return "" }
+    let (x1, y1, x2, y2) = bezier.fractions()
+    let out = ""
+    for v in [x1, y1, x2, y2] {
+        if !out.is_empty() { out.push(", ") }
+        out.push(designer_decimal(std.f64.round(v * 1_000.0).to_i64(), 3))
+    }
+    out
+}
+
+priv fn kf_points(text: str) -> Option<freemix.animation.KeyCurve> {
+    let read: Vec<f64> = []
+    for part in text.split(",") {
+        let .Some(n) = designer_parse(part.trim(), 3) else { return .None }
+        read.push(n.to_f64() / 1_000.0)
+    }
+    if read.len() != 4 || read[0] < 0.0 || read[0] > 1.0 || read[2] < 0.0 || read[2] > 1.0 { return .None }
+    if read[1] < -1.0 || read[1] > 2.0 || read[3] < -1.0 || read[3] > 2.0 { return .None }
+    .Some(.Custom(freemix.animation.key_bezier(read[0], read[1], read[2], read[3])))
+}
+
+priv fn kf_set(mut s: KeyframesState, form: KeyframesForm) {
+    let .Some(part) = kf_segment(s) else { return }
+    let old = part.0
+    let .Some(time) = kf_whole(form.time) else {
+        s.edit.note = "The time is a whole number from 0."
+        return
+    }
+    let .Some(value) = designer_parse(form.value.trim(), kf_places(s.channel)) else {
+        s.edit.note = "The value is not a number this property takes."
+        return
+    }
+    let curve = old.curve
+    if curve is .Custom(_) && form.points != kf_points_text(s) {
+        let .Some(typed) = kf_points(form.points) else {
+            s.edit.note = "Curve points are x, y, x, y. x is 0 to 1 and y is -1 to 2."
+            return
+        }
+        curve = typed
+    }
+    let _ = s.edit.replace_key(s.edit.marks[0], freemix.animation.KeyPoint { time, value, curve })
+}
+
+/// Whether a button would do something now.
+priv fn keyframes_enabled(s: KeyframesState, tag: i64) -> bool {
+    if !keyframes_ready(s) { return false }
+    let open = s.edit.can_edit() && !s.edit.is_moving()
+    let chosen = !s.edit.marks.is_empty()
+    match tag {
+        KF_WIDER => s.zoom > 1
+        KF_CLOSER => s.zoom < KF_ZOOM_MAX
+        KF_PREVIOUS | KF_NEXT | KF_TRACK => kf_track(s).is_some()
+        KF_EVERY => !s.edit.doc.tracks.is_empty()
+        KF_BACK => s.head > 0
+        KF_AHEAD => s.head < s.edit.doc.last_time()
+        KF_SAVE => open && s.edit.is_dirty() && !s.edit.is_saving() && !s.edit.conflict
+        KF_RELOAD => (s.edit.is_dirty() || s.edit.conflict) && !s.edit.is_saving()
+        KF_KEEP => open && s.edit.conflict
+        KF_UNDO => s.edit.can_undo()
+        KF_REDO => s.edit.can_redo()
+        KF_COPY => chosen
+        KF_REMOVE => open && chosen
+        KF_PASTE => s.edit.can_paste() && s.target != 0
+        KF_ADD | KF_PRESET => open && s.target != 0
+        KF_SET => open && kf_segment(s).is_some()
+        KF_RETIME => open && s.edit.doc.span() > 0
+        KF_TIMES => open && s.kind == .Title
+        _ => false
+    }
+}
+
+/// Handles the tag of a pressed control or menu item from KF_FIRST to KF_LAST.
+priv fn keyframes_press(mut s: KeyframesState, form: KeyframesForm, tag: i64) {
+    if !keyframes_enabled(s, tag) { return }
+    match tag {
+        KF_WIDER => s.zoom = s.zoom / 2
+        KF_CLOSER => s.zoom = s.zoom * 2
+        KF_PREVIOUS | KF_NEXT => kf_step(mut s, tag == KF_NEXT)
+        KF_TRACK => {
+            let marks = [m for m in s.edit.doc.marks() if m.target == s.target && m.channel == s.channel]
+            s.edit.select(marks)
+        }
+        KF_EVERY => {
+            let marks = s.edit.doc.marks()
+            s.edit.select(marks)
+        }
+        KF_BACK => s.head -= 1
+        KF_AHEAD => s.head += 1
+        KF_SAVE => s.edit.save()
+        KF_RELOAD => s.edit.reload()
+        KF_KEEP => s.edit.keep_mine()
+        KF_UNDO => { let _ = s.edit.step_back() }
+        KF_REDO => { let _ = s.edit.step_forward() }
+        KF_COPY => { let _ = s.edit.copy_keys() }
+        KF_REMOVE => { let _ = s.edit.remove_marked() }
+        KF_PASTE => { let _ = s.edit.paste(s.target, s.head) }
+        KF_ADD => {
+            // Keeps the motion where it is, as far as one value can.
+            let value = s.channel.clamp(kf_value(s, s.head.to_f64()))
+            let mark = freemix.animation.KeyMark { target: s.target, channel: s.channel, time: s.head }
+            if s.edit.doc.point(mark).is_some() { s.edit.select([mark]) }
+            else { let _ = s.edit.set_key(s.target, s.channel, freemix.animation.KeyPoint { time: s.head, value }) }
+        }
+        KF_SET => kf_set(mut s, form)
+        KF_PRESET => {
+            if kf_whole(form.duration) is .Some(duration) {
+                if s.edit.apply_preset(s.target, form.preset, if form.leaving { .Out } else { .In }, s.head, duration) && !s.edit.marks.is_empty() {
+                    s.channel = s.edit.marks[0].channel
+                }
+            } else { s.edit.note = "The preset length is a whole number above 0." }
+        }
+        KF_RETIME => {
+            if kf_whole(form.span) is .Some(span) { let _ = s.edit.retime(span) }
+            else { s.edit.note = "The new length is a whole number above 0." }
+        }
+        KF_TIMES => {
+            if kf_whole(form.length) is .Some(length) && kf_whole(form.leave) is .Some(leave) && kf_whole(form.stagger) is .Some(stagger) { let _ = s.edit.set_times(length, leave, stagger) }
+            else { s.edit.note = "Title times are whole milliseconds." }
+        }
+        _ => {}
+    }
+    kf_fit(mut s)
+}
+
+// Chooses the key before or after the chosen one, or after the playhead.
+priv fn kf_step(mut s: KeyframesState, ahead: bool) {
+    let .Some(t) = kf_track(s) else { return }
+    let at = if kf_segment(s) is .Some(part) { part.0.time } else { s.head }
+    let found: Option<u32> = .None
+    for k in t.keys {
+        if ahead && k.time > at && found.is_none() { found = .Some(k.time) }
+        if !ahead && k.time < at { found = .Some(k.time) }
+    }
+    let .Some(time) = found else { return }
+    s.edit.select([freemix.animation.KeyMark { target: s.target, channel: s.channel, time }])
+    s.head = time
+}
+
+// ---- Words ----------------------------------------------------------------
+
+priv fn kf_unit(kind: freemix.animation.KeyKind) -> str { if kind == .Scene { "frame" } else { "ms" } }
+
+priv fn keyframes_header(s: KeyframesState) -> str {
+    if !keyframes_ready(s) { return "Keyframes / Fotogramas clave" }
+    let doc = s.edit.doc
+    "${if s.edit.is_dirty() { "• Unsaved. " } else { "" }}${doc.tracks.len()} tracks, ${doc.key_total()} keys, ${doc.span()} ${if s.kind == .Scene { "frames at 30 a second" } else { "ms" }}"
+}
+
+priv fn keyframes_detail(s: KeyframesState) -> str {
+    if !keyframes_ready(s) { return "" }
+    let shown = designer_decimal(kf_value(s, s.head.to_f64()), kf_places(s.channel))
+    let count = s.edit.marks.len()
+    "At ${kf_unit(s.kind)} ${s.head}: ${shown}. ${if count == 0 { "No key chosen" } else { "${count} chosen" }}"
+}
+
+priv fn keyframes_hint(s: KeyframesState, data: KeyframesData) -> str {
+    if !data.online { return if data.problem.is_empty() { "Waiting for the daemon. / Esperando al servidor." } else { data.problem.clone() } }
+    if data.source.is_none() && !data.refusal.is_empty() { return data.refusal.clone() }
+    if s.owner == 0 { return "There is no scene or title to animate. / No hay nada que animar." }
+    if !s.edit.note.is_empty() { return s.edit.note.clone() }
+    if !s.edit.lock.is_empty() { return s.edit.lock.clone() }
+    if !keyframes_ready(s) { return "Loading the animation. / Cargando la animación." }
+    for t in s.edit.doc.tracks {
+        for k in t.keys {
+            if !k.curve.is_saved(s.kind) { return "Curves this file cannot name are saved as short straight lines. / Las curvas se guardan como líneas cortas." }
+        }
+    }
+    "Drag keys to move them, the ends of the bar to retime, the ruler to preview. / Arrastra las claves, la barra o la regla."
+}
+
+priv fn keyframes_menu() -> Vec<MenuRow> {
+    [menu_row("Save Animation", KF_SAVE), menu_row("Reload Animation", KF_RELOAD), menu_row("Undo Key Edit", KF_UNDO), menu_row("Redo Key Edit", KF_REDO),
+        menu_row("Add Key at Playhead", KF_ADD), menu_row("Remove Chosen Keys", KF_REMOVE), menu_row("Copy Keys", KF_COPY), menu_row("Paste Keys at Playhead", KF_PASTE),
+        menu_row("Previous Key", KF_PREVIOUS), menu_row("Next Key", KF_NEXT), menu_row("Choose Track Keys", KF_TRACK), menu_row("Choose All Keys", KF_EVERY),
+        menu_row("Playhead Back", KF_BACK), menu_row("Playhead Ahead", KF_AHEAD), menu_row("Zoom Timeline In", KF_CLOSER), menu_row("Zoom Timeline Out", KF_WIDER)].to_vec()
+}

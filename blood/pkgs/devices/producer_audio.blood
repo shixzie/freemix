@@ -1,0 +1,97 @@
+namespace freemix.devices
+
+// The producer's own microphone and headphones, for talkback in Studio
+// (AU-008). Sound only passes through: nothing here stores or records it.
+//
+// A device is opened only by the key the operator chose. The system's default
+// device is never used, and none takes the place of one that is gone. Nothing
+// but `ask_access` can make macOS ask for the microphone.
+
+/// 10 ms at 48 kHz, the unit in which the devices take and give sound.
+pub const PRODUCER_BLOCK: u64 = 480
+
+@derive(Copy, Eq, Show)
+pub enum ProducerSide { Microphone, Monitor }
+
+/// Whether macOS lets this application use a microphone.
+@derive(Copy, Eq, Show)
+pub enum ProducerAccess {
+    Unsupported
+    /// The operator was never asked.
+    NotAsked
+    /// Refused, or not allowed on this Mac. Only System Settings changes it.
+    Denied
+    Granted
+    /// The application does not say what it needs the microphone for. macOS
+    /// would end it if it asked.
+    NoPurpose
+}
+
+/// Keys and names are local. Show them only to the operator of this Mac.
+@derive(Eq, Show)
+pub struct ProducerDevice {
+    /// `coreaudio:` and the device's UID.
+    pub key: str
+    pub name: str
+    pub microphone: bool
+    pub monitor: bool
+    /// macOS says that headphones are plugged in here. For any other device
+    /// it is unknown, so it may be a loudspeaker.
+    pub headphones: bool
+}
+
+pub service ProducerAudio default ProducerAudio.Off {
+    fn access() -> ProducerAccess
+    /// Shows the system's question, once. Call it only when the operator
+    /// pressed a button for it, and read `access` later.
+    fn ask_access() fails { DeviceError }
+    /// Opens nothing and needs no permission.
+    fn devices() -> Vec<ProducerDevice> fails { DeviceError }
+    /// At most one device for each side. May take seconds. Fails `Denied`
+    /// without permission, `Lost` or `Ambiguous` when the key does not name
+    /// exactly one device.
+    fn open(side: ProducerSide, key: str) fails { DeviceError }
+    /// All mono sound at 48 kHz since the last call, at most 120 ms.
+    fn hear() -> Vec<f32> fails { DeviceError }
+    /// Frames the monitor takes now, a multiple of `PRODUCER_BLOCK`.
+    fn room() -> u64 fails { DeviceError }
+    /// Mono sound for both ears. What there is no room for is dropped.
+    fn play(samples: [f32]) fails { DeviceError }
+    /// Nothing is captured or played once this returns.
+    fn close(side: ProducerSide)
+}
+
+/// Finds, opens and plays nothing.
+pub layer ProducerAudio.Off: ProducerAudio {
+    fn access() -> ProducerAccess { .Unsupported }
+    fn ask_access() fails { DeviceError } { fail DeviceError.Unsupported }
+    fn devices() -> Vec<ProducerDevice> fails { DeviceError } { fail DeviceError.Unsupported }
+    fn open(_side: ProducerSide, _key: str) fails { DeviceError } { fail DeviceError.Unsupported }
+    fn hear() -> Vec<f32> fails { DeviceError } { fail DeviceError.Unsupported }
+    fn room() -> u64 fails { DeviceError } { fail DeviceError.Unsupported }
+    fn play(_samples: [f32]) fails { DeviceError } { fail DeviceError.Unsupported }
+    fn close(_side: ProducerSide) {}
+}
+
+/// None for a UID that could not be told from another one.
+priv fn producer_key(uid: str) -> Option<str> { if valid_text(uid) { .Some("coreaudio:${uid}") } else { .None } }
+
+/// The one device with this key that has this side.
+pub fn producer_find(devices: [ProducerDevice], side: ProducerSide, key: str) -> ProducerDevice fails { DeviceError } {
+    if !key.starts_with("coreaudio:") || key.len() <= 10 { fail DeviceError.InvalidSelection }
+    let found: Option<ProducerDevice> = .None
+    for d in devices {
+        if d.key != key { continue }
+        if found.is_some() { fail DeviceError.Ambiguous }
+        found = .Some(d.clone())
+    }
+    let .Some(d) = found else { fail DeviceError.Lost }
+    let fits = if side == .Microphone { d.microphone } else { d.monitor }
+    if !fits { fail DeviceError.InvalidSelection }
+    d
+}
+
+/// AVAuthorizationStatus. `purpose` is whether the application says why.
+priv fn producer_access(status: i64, purpose: bool) -> ProducerAccess {
+    match status { 3 => .Granted, 0 => if purpose { .NotAsked } else { .NoPurpose }, _ => .Denied }
+}

@@ -1,0 +1,352 @@
+namespace freemix_studio_main
+
+// The explanations of the Keyframes, Guests and Replay Angles pages: what each
+// control is, why it is off, and its Spanish label.
+
+priv const GUIDE_KEYFRAME_FIELDS: [str; 14] = ["anim.choice", "anim.target", "anim.property", "anim.curve", "anim.preset", "anim.direction", "anim.time",
+    "anim.value", "anim.points", "anim.length", "anim.span", "anim.in", "anim.out", "anim.stagger"]
+priv const GUIDE_GUEST_FIELDS: [str; 9] = ["guest.picture", "guest.sound", "guest.label", "guest.place", "guest.lifetime", "guest.language", "guest.site",
+    "guest.to", "guest.draft"]
+
+priv const GUIDE_PRODUCER_FIELDS: [str; 5] = ["guest.voice.mics", "guest.voice.ears", "guest.voice.line", "guest.voice.input", "guest.voice.db"]
+
+// ---- Entries -------------------------------------------------------------
+
+priv fn guide_keyframe_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "anim.save", KF_SAVE, 1, .Edit, "Save animation", "Guardar animación", "Sends every changed track to the show at once.", "Envía al proyecto todas las pistas cambiadas de una vez.")
+    guide_add(mut o, "anim.reload", KF_RELOAD, 1, .Open, "Reload animation", "Recargar animación", "Drops every unsaved change.", "Descarta todos los cambios sin guardar.")
+    guide_add(mut o, "anim.keep", KF_KEEP, 1, .Edit, "Keep my keys", "Conservar mis claves", "Keeps your keys over another operator's. Then save.", "Conserva tus claves frente a las de otro operador. Luego guarda.")
+    guide_add(mut o, "anim.undo", KF_UNDO, 1, .Edit, "Undo key edit", "Deshacer edición de claves", "Takes back the last key edit here, not in the show.", "Revierte la última edición de claves aquí, no en el proyecto.")
+    guide_add(mut o, "anim.redo", KF_REDO, 1, .Edit, "Redo key edit", "Rehacer edición de claves", "Makes the key edit that was undone again.", "Repite la edición de claves deshecha.")
+    guide_add(mut o, "anim.wider", KF_WIDER, 1, .Open, "Show more time", "Mostrar más tiempo", "Zooms the timeline out.", "Aleja la línea de tiempo.")
+    guide_add(mut o, "anim.closer", KF_CLOSER, 1, .Open, "Show less time", "Mostrar menos tiempo", "Zooms the timeline in around the playhead.", "Acerca la línea de tiempo alrededor del cursor.")
+    guide_add(mut o, "anim.add", KF_ADD, 1, .Edit, "Add key", "Añadir clave", "Adds a key at the playhead that keeps the motion.", "Añade una clave en el cursor sin cambiar el movimiento.")
+    guide_add(mut o, "anim.remove", KF_REMOVE, 1, .Edit, "Remove chosen keys", "Quitar las claves elegidas", "Removes the chosen keys. Save sends it.", "Quita las claves elegidas. Guardar lo envía.")
+    guide_add(mut o, "anim.copy", KF_COPY, 1, .Open, "Copy chosen keys", "Copiar las claves elegidas", "Keeps a copy to paste on any layer here.", "Guarda una copia para pegarla en cualquier capa de aquí.")
+    guide_add(mut o, "anim.paste", KF_PASTE, 1, .Edit, "Paste keys", "Pegar claves", "Pastes at the playhead, on the chosen layer.", "Pega en el cursor, sobre la capa elegida.")
+    guide_add(mut o, "anim.previous", KF_PREVIOUS, 1, .Open, "Previous key", "Clave anterior", "Chooses the key before and moves the playhead there.", "Elige la clave anterior y lleva allí el cursor.")
+    guide_add(mut o, "anim.next", KF_NEXT, 1, .Open, "Next key", "Clave siguiente", "Chooses the key after and moves the playhead there.", "Elige la clave siguiente y lleva allí el cursor.")
+    guide_add(mut o, "anim.track", KF_TRACK, 1, .Open, "Choose track keys", "Elegir las claves de la pista", "Chooses every key of this property.", "Elige todas las claves de esta propiedad.")
+    guide_add(mut o, "anim.every", KF_EVERY, 1, .Open, "Choose all keys", "Elegir todas las claves", "Chooses every key of this animation.", "Elige todas las claves de esta animación.")
+    guide_add(mut o, "anim.set", KF_SET, 1, .Edit, "Set key", "Fijar clave", "Gives the chosen key the typed time, value and curve.", "Da a la clave elegida el tiempo, el valor y la curva escritos.")
+    guide_add(mut o, "anim.apply", KF_PRESET, 1, .Edit, "Apply preset", "Aplicar animación preparada", "Writes the keys of the preset from the playhead.", "Escribe las claves de la animación preparada desde el cursor.")
+    guide_add(mut o, "anim.retime", KF_RETIME, 1, .Edit, "Retime keys", "Cambiar la duración de las claves", "Scales the time between keys in proportion.", "Escala el tiempo entre claves en proporción.")
+    guide_add(mut o, "anim.times", KF_TIMES, 1, .Edit, "Set title times", "Fijar los tiempos del título", "Changes the entrance, exit and delay without moving keys.", "Cambia la entrada, la salida y el retraso sin mover claves.")
+    guide_add(mut o, "anim.back", KF_BACK, 1, .Open, "Playhead back", "Retroceder el cursor", "Moves the playhead one step back. Nothing on air changes.", "Retrocede un paso el cursor. Nada cambia al aire.")
+    guide_add(mut o, "anim.ahead", KF_AHEAD, 1, .Open, "Playhead ahead", "Avanzar el cursor", "Moves the playhead one step ahead. Nothing on air changes.", "Avanza un paso el cursor. Nada cambia al aire.")
+}
+
+priv fn guide_guest_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "guest.open", GD_OPEN, 1, .HostAdmin, "Open guest lobby", "Abrir la sala de invitados", "Lets guests with a link wait here.", "Permite que los invitados con enlace esperen aquí.")
+    guide_add(mut o, "guest.close", GD_CLOSE, 1, .HostAdmin, "Close guest lobby", "Cerrar la sala de invitados", "Press twice. Ends every guest's session and every link.", "Pulsa dos veces. Termina todas las sesiones y anula todos los enlaces.")
+    guide_add(mut o, "guest.refresh", GD_REFRESH, 1, .Host, "Refresh guests", "Actualizar invitados", "Reads the lobby again.", "Vuelve a leer la sala.")
+    guide_add(mut o, "guest.people", GD_PEOPLE, 1, .Open, "Show guests", "Mostrar invitados", "Shows who waits and who is admitted.", "Muestra quién espera y quién está admitido.")
+    guide_add(mut o, "guest.invites", GD_INVITES, 1, .Open, "Show invitations", "Mostrar invitaciones", "Shows where links are made and revoked.", "Muestra dónde se crean y anulan los enlaces.")
+    guide_add(mut o, "guest.chat", GD_CHAT, 1, .Open, "Show guest chat", "Mostrar el chat", "Shows the messages of the lobby.", "Muestra los mensajes de la sala.")
+    guide_add(mut o, "guest.voice", GD_VOICE, 1, .Open, "Show producer voice", "Mostrar tu voz", "Shows your microphone, headphones and the guests' lines.", "Muestra tu micrófono, tus auriculares y las líneas de los invitados.")
+    guide_add(mut o, "guest.back", GD_PEOPLE_BACK, 1, .Open, "Previous guests", "Invitados anteriores", "Shows the guests before.", "Muestra los invitados anteriores.")
+    guide_add(mut o, "guest.next", GD_PEOPLE_NEXT, 1, .Open, "Next guests", "Invitados siguientes", "Shows the next guests.", "Muestra los invitados siguientes.")
+    guide_add(mut o, "guest.admit", GD_ADMIT, 1, .Host, "Admit guest", "Admitir invitado", "Lets the chosen guest in, with the switches as shown.", "Admite al invitado elegido con los permisos que se ven.")
+    guide_add(mut o, "guest.remove", GD_REMOVE, 1, .Host, "Remove guest", "Quitar invitado", "Press twice. Ends the chosen guest's session.", "Pulsa dos veces. Termina la sesión del invitado elegido.")
+    guide_add(mut o, "guest.mic", GD_MIC, 1, .Host, "Guest microphone", "Micrófono del invitado", "Whether the studio may use this guest's sound.", "Permite que el estudio use el sonido del invitado.")
+    guide_add(mut o, "guest.camera", GD_CAMERA, 1, .Host, "Guest camera", "Cámara del invitado", "Whether the studio may use this guest's picture.", "Permite que el estudio use la imagen del invitado.")
+    guide_add(mut o, "guest.writes", GD_MAY_CHAT, 1, .Host, "Guest may chat", "El invitado puede escribir", "Whether this guest may write messages.", "Permite que el invitado escriba mensajes.")
+    guide_add(mut o, "guest.talk", GD_TALK, 1, .Host, "Talk to guest", "Hablar con el invitado", "Talks to this guest off air with your microphone. Press again to stop.", "Habla con el invitado fuera del aire con tu micrófono. Pulsa otra vez para parar.")
+    guide_add(mut o, "guest.return", GD_RETURN, 1, .Host, "Apply return", "Aplicar retorno", "Sends the chosen picture and sound to this guest.", "Envía al invitado la imagen y el sonido elegidos.")
+    guide_add(mut o, "guest.mark", GD_MARK, 1, .Open, "Add guest to group", "Añadir al grupo", "Collects guests for a chat group, or takes one out.", "Reúne invitados para un grupo de chat, o quita uno.")
+    guide_add(mut o, "guest.group", GD_GROUP, 1, .Host, "Make group", "Crear grupo", "Makes a chat group of the collected guests.", "Crea un grupo de chat con los invitados reunidos.")
+    guide_add(mut o, "guest.create", GD_CREATE, 1, .HostAdmin, "Create invitation", "Crear invitación", "Makes a link that works once.", "Crea un enlace de un solo uso.")
+    guide_add(mut o, "guest.pin", GD_PIN, 1, .Open, "Ask for a PIN", "Pedir un PIN", "Whether the next invitation also needs a PIN.", "Si la próxima invitación necesita también un PIN.")
+    guide_add(mut o, "guest.revoke", GD_REVOKE, 1, .HostAdmin, "Revoke invitation", "Anular invitación", "Press twice. Makes the chosen link useless.", "Pulsa dos veces. Anula el enlace elegido.")
+    guide_add(mut o, "guest.reveal", GD_REVEAL, 1, .Open, "Reveal link and PIN", "Mostrar enlace y PIN", "Shows them for a moment. Check who can see this screen.", "Los muestra un momento. Mira antes quién ve esta pantalla.")
+    guide_add(mut o, "guest.copy.link", GD_COPY_LINK, 1, .Open, "Copy link", "Copiar enlace", "Copies the link. The clipboard is cleared in a minute.", "Copia el enlace. El portapapeles se borra en un minuto.")
+    guide_add(mut o, "guest.copy.pin", GD_COPY_PIN, 1, .Open, "Copy PIN", "Copiar PIN", "Copies the PIN. Send it another way than the link.", "Copia el PIN. Envíalo por otra vía que el enlace.")
+    guide_add(mut o, "guest.forget", GD_FORGET, 1, .Open, "Forget link", "Olvidar enlace", "Drops the link from this page. The invitation stays.", "Borra el enlace de esta página. La invitación sigue.")
+    guide_add(mut o, "guest.invites.back", GD_INVITES_BACK, 1, .Open, "Previous invitations", "Invitaciones anteriores", "Shows the invitations before.", "Muestra las invitaciones anteriores.")
+    guide_add(mut o, "guest.invites.next", GD_INVITES_NEXT, 1, .Open, "Next invitations", "Invitaciones siguientes", "Shows the next invitations.", "Muestra las invitaciones siguientes.")
+    guide_add(mut o, "guest.send", GD_SEND, 1, .Host, "Send message", "Enviar mensaje", "Sends to the chosen guest or group only.", "Envía solo al invitado o grupo elegido.")
+    guide_add(mut o, "guest.withdraw", GD_WITHDRAW, 1, .Host, "Withdraw message", "Retirar mensaje", "Press twice. Takes the chosen message back for everyone.", "Pulsa dos veces. Retira el mensaje elegido para todos.")
+    guide_add(mut o, "guest.private", GD_PRIVATE, 1, .Open, "Show private messages", "Mostrar mensajes privados", "Shows them until you leave this page.", "Los muestra hasta que salgas de esta página.")
+    guide_add(mut o, "guest.older", GD_OLDER, 1, .Open, "Older messages", "Mensajes anteriores", "Shows the messages before.", "Muestra los mensajes anteriores.")
+    guide_add(mut o, "guest.newer", GD_NEWER, 1, .Open, "Newer messages", "Mensajes más nuevos", "Shows the messages after.", "Muestra los mensajes posteriores.")
+    guide_add(mut o, "guest.ungroup", GD_UNGROUP, 1, .Host, "Drop chat group", "Quitar grupo de chat", "Press twice. Removes the chosen group.", "Pulsa dos veces. Quita el grupo elegido.")
+    guide_add(mut o, "guest.row", GD_PERSON_ROW, GD_PERSON_ROWS.to_i64(), .Open, "Guest line {n}", "Línea de invitado {n}", "Chooses this guest.", "Elige este invitado.")
+    guide_add(mut o, "guest.invite.row", GD_INVITE_ROW, GD_INVITE_ROWS.to_i64(), .Open, "Invitation line {n}", "Línea de invitación {n}", "Chooses this invitation.", "Elige esta invitación.")
+    guide_add(mut o, "guest.chat.row", GD_CHAT_ROW, GD_CHAT_ROWS.to_i64(), .Open, "Message line {n}", "Línea de mensaje {n}", "Chooses this message.", "Elige este mensaje.")
+}
+
+priv fn guide_producer_entries(mut o: Vec<GuideEntry>) {
+    let lines = PP_LINES.to_i64()
+    guide_add(mut o, "guest.voice.allow", PP_ALLOW, 1, .Host, "Allow microphone", "Permitir el micrófono", "macOS asks whether Studio may use the microphone.", "macOS pregunta si Studio puede usar el micrófono.")
+    guide_add(mut o, "guest.voice.mic", PP_MIC, 1, .Host, "Turn microphone on or off", "Encender o apagar el micrófono", "Captures your sound, but nobody hears it until you talk.", "Capta tu sonido, pero nadie lo oye hasta que hables.")
+    guide_add(mut o, "guest.voice.monitor", PP_EAR, 1, .Host, "Turn monitor on or off", "Encender o apagar la escucha", "Plays the guests you listen to in the chosen headphones.", "Reproduce en los auriculares elegidos los invitados que escuchas.")
+    guide_add(mut o, "guest.voice.sure", PP_SURE, 1, .Host, "Not a loudspeaker", "No es un altavoz", "Confirms that no microphone can hear this device.", "Confirma que ningún micrófono puede oír este dispositivo.")
+    guide_add(mut o, "guest.voice.stop", PP_STOP, 1, .Open, "Switch microphone off", "Apagar el micrófono", "Stops talking and closes the microphone at once.", "Deja de hablar y cierra el micrófono al instante.")
+    guide_add(mut o, "guest.voice.talk", PP_TALK, lines, .Host, "Talk on line {n}", "Hablar por la línea {n}", "Press to talk off air. Press again to stop.", "Pulsa para hablar fuera del aire. Pulsa otra vez para parar.")
+    guide_add(mut o, "guest.voice.listen", PP_LISTEN, lines, .Host, "Listen to line {n}", "Escuchar la línea {n}", "Press to hear this guest in your headphones. Press again to stop.", "Pulsa para oír al invitado en tus auriculares. Pulsa otra vez para parar.")
+    guide_add(mut o, "guest.voice.assign", PP_BIND, 1, .Host, "Assign voice to input", "Asignar la voz a una entrada", "Press twice. The voice is on air wherever that input is.", "Pulsa dos veces. La voz sale al aire donde lo esté esa entrada.")
+    guide_add(mut o, "guest.voice.gain", PP_GAIN, 1, .Host, "Set voice gain", "Fijar el nivel de la voz", "Changes this guest's level on the input.", "Cambia el nivel del invitado en la entrada.")
+    guide_add(mut o, "guest.voice.mute", PP_MUTE, 1, .Host, "Mute or unmute voice", "Silenciar o activar la voz", "Silences this guest on the input, or lets them sound again.", "Silencia al invitado en la entrada o lo vuelve a activar.")
+    guide_add(mut o, "guest.voice.dim", PP_DIM, 1, .Host, "Dim return while talking", "Atenuar el retorno al hablar", "Lowers what this guest hears while you talk to them.", "Baja lo que oye el invitado mientras le hablas.")
+}
+
+priv fn guide_quad_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "quad.a", QV_DECK_A, 1, .Angles, "Replay A", "Repetición A", "Watches the angles of deck A.", "Muestra los ángulos del reproductor A.")
+    guide_add(mut o, "quad.b", QV_DECK_B, 1, .Angles, "Replay B", "Repetición B", "Watches the angles of deck B.", "Muestra los ángulos del reproductor B.")
+    guide_add(mut o, "quad.follow", QV_FOLLOW, 1, .Angles, "Follow deck", "Seguir el reproductor", "Shows what the deck shows, live or recorded, to all who watch it.", "Muestra lo mismo que el reproductor, en directo o grabado, a quienes lo miran.")
+    guide_add(mut o, "quad.live", QV_LIVE, 1, .Angles, "Live angles", "Ángulos en directo", "Shows the newest moment of every camera.", "Muestra el momento más reciente de cada cámara.")
+    guide_add(mut o, "quad.recorded", QV_RECORDED, 1, .Angles, "Recorded angles", "Ángulos grabados", "Shows the cued event.", "Muestra la jugada preparada.")
+    guide_add(mut o, "quad.detail", QV_DETAIL, 1, .Angles, "Change detail", "Cambiar el detalle", "Changes the width of the picture that is loaded here.", "Cambia el ancho de la imagen que se carga aquí.")
+    guide_add(mut o, "quad.show", QV_APPLY, 1, .Angles, "Show angles", "Mostrar ángulos", "Shows the numbered angles to everyone who watches this deck.", "Muestra los ángulos numerados a quienes miran este reproductor.")
+    guide_add(mut o, "quad.auto", QV_AUTO, 1, .Angles, "Automatic angles", "Ángulos automáticos", "Shows the first angles, and always the one on the deck.", "Muestra los primeros ángulos y siempre el del reproductor.")
+    guide_add(mut o, "quad.revert", QV_REVERT, 1, .Open, "Discard angle draft", "Descartar la selección", "Drops the angles that are not shown yet.", "Descarta los ángulos que aún no se muestran.")
+    guide_add(mut o, "quad.retry", QV_RETRY, 1, .Open, "Try again", "Volver a intentarlo", "Asks the daemon again.", "Vuelve a preguntar al servidor.")
+    guide_add(mut o, "quad.more", QV_MORE, 1, .Open, "More cameras", "Más cámaras", "Shows the next cameras to choose from.", "Muestra las siguientes cámaras para elegir.")
+    guide_add(mut o, "quad.angle", QV_ANGLE, QV_ANGLES.to_i64(), .Angles, "Angle button {n}", "Botón de ángulo {n}", "Adds or removes this camera. Show angles applies it.", "Añade o quita esta cámara. Mostrar ángulos lo aplica.")
+}
+
+priv fn guide_media_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "anim.choice", .Open, "Animation", "Animación", "The scene or title to animate.", "La escena o el título que se anima.")
+    guide_field(mut o, "anim.target", .Open, "Layer or element", "Capa o elemento", "What the keys below move.", "Lo que mueven las claves de abajo.")
+    guide_field(mut o, "anim.property", .Open, "Property", "Propiedad", "The property to animate. A dot marks those with keys.", "La propiedad que se anima. Un punto marca las que tienen claves.")
+    guide_field(mut o, "anim.curve", .Edit, "Curve", "Curva", "How the value gets to the next key.", "Cómo llega el valor a la clave siguiente.")
+    guide_field(mut o, "anim.preset", .Edit, "Preset", "Animación preparada", "A ready-made entrance or exit.", "Una entrada o salida ya hecha.")
+    guide_field(mut o, "anim.direction", .Edit, "Preset direction", "Sentido de la animación", "In arrives at rest. Out leaves it.", "La entrada llega al reposo. La salida lo deja.")
+    guide_field(mut o, "anim.time", .Edit, "Key time", "Momento de la clave", "Frames for a scene, milliseconds for a title. Set applies it.", "Fotogramas en una escena, milisegundos en un título. Aplicar lo fija.")
+    guide_field(mut o, "anim.value", .Edit, "Key value", "Valor de la clave", "In the unit of its property. Set applies it.", "En la unidad de su propiedad. Aplicar lo fija.")
+    guide_field(mut o, "anim.points", .Edit, "Curve points", "Puntos de la curva", "Two handles as x, y, x, y. Choose the Custom curve first.", "Dos tiradores como x, y, x, y. Elige antes la curva Custom.")
+    guide_field(mut o, "anim.length", .Edit, "Preset length", "Duración de la animación preparada", "Frames for a scene, milliseconds for a title.", "Fotogramas en una escena, milisegundos en un título.")
+    guide_field(mut o, "anim.span", .Edit, "New length", "Nueva duración", "For the chosen keys, or for all with fewer than two chosen.", "De las claves elegidas, o de todas si eliges menos de dos.")
+    guide_field(mut o, "anim.in", .Edit, "Title entrance, milliseconds", "Entrada del título, milisegundos", "How long the title takes to arrive.", "Lo que tarda el título en llegar.")
+    guide_field(mut o, "anim.out", .Edit, "Title exit, milliseconds", "Salida del título, milisegundos", "The entrance plays backwards in this time.", "La entrada se reproduce al revés en este tiempo.")
+    guide_field(mut o, "anim.stagger", .Edit, "Delay between elements, milliseconds", "Retraso entre elementos, milisegundos", "Each element starts this much later.", "Cada elemento empieza este tiempo después.")
+    guide_field(mut o, "guest.picture", .Host, "Picture the guest sees", "Imagen que ve el invitado", "Apply return sends it.", "Aplicar retorno la envía.")
+    guide_field(mut o, "guest.sound", .Host, "Sound the guest hears", "Sonido que oye el invitado", "The guest's own voice is left out.", "Sin la propia voz del invitado.")
+    guide_field(mut o, "guest.label", .HostAdmin, "Who the invitation is for", "Para quién es la invitación", "Only for your list. The guest does not see it.", "Solo para tu lista. El invitado no lo ve.")
+    guide_field(mut o, "guest.place", .HostAdmin, "Guest place", "Lugar del invitado", "The place the guest gets when admitted.", "El lugar que recibe el invitado al admitirlo.")
+    guide_field(mut o, "guest.lifetime", .HostAdmin, "How long the link works", "Cuánto dura el enlace", "After this time the link is useless.", "Pasado este tiempo, el enlace no sirve.")
+    guide_field(mut o, "guest.language", .HostAdmin, "Language of the guest's page", "Idioma de la página del invitado", "Only for the guest's page, not for this window.", "Solo para la página del invitado, no para esta ventana.")
+    guide_field(mut o, "guest.site", .HostAdmin, "Address guests open", "Dirección para invitados", "An https address that guests can reach.", "Una dirección https a la que lleguen los invitados.")
+    guide_field(mut o, "guest.to", .Host, "Who gets the message", "Destinatario del mensaje", "Only they and the producers read it.", "Solo lo leen ellos y los productores.")
+    guide_field(mut o, "guest.voice.mics", .Host, "Your microphone", "Tu micrófono", "Choosing one switches the last one off, and none on.", "Elegir uno apaga el anterior y no enciende ninguno.")
+    guide_field(mut o, "guest.voice.ears", .Host, "Your headphones", "Tus auriculares", "Never a loudspeaker near a microphone.", "Nunca un altavoz cerca de un micrófono.")
+    guide_field(mut o, "guest.voice.line", .Host, "Guest to set up", "Invitado que ajustar", "The settings below are for this guest.", "Los ajustes de abajo son de este invitado.")
+    guide_field(mut o, "guest.voice.input", .Host, "Input that carries the voice", "Entrada que lleva la voz", "Only inputs granted at launch. Assign applies it.", "Solo entradas autorizadas al iniciar. Asignar lo aplica.")
+    guide_field(mut o, "guest.voice.db", .Host, "Voice gain in dB", "Nivel de la voz en dB", "A whole number from -96 to 12. Set gain applies it.", "Un entero de -96 a 12. Fijar nivel lo aplica.")
+    guide_field(mut o, "guest.draft", .Host, "Message", "Mensaje", "Up to 2000 bytes. An accented letter takes two.", "Hasta 2000 bytes. Una letra con tilde ocupa dos.")
+}
+
+// ---- Reasons -------------------------------------------------------------
+
+/// Why a control of the Keyframes page is off. `id` names a field.
+priv fn guide_keyframes_reason(s: KeyframesState, data: KeyframesData, tag: i64, id: str) -> str {
+    if !data.online { return if data.problem.is_empty() { "Waiting for the daemon." } else { data.problem.clone() } }
+    if data.source.is_none() && !data.refusal.is_empty() { return data.refusal.clone() }
+    if s.owner == 0 { return "There is no scene or title to animate. / No hay ninguna escena ni título que animar." }
+    let locked = s.edit.lock.clone()
+    if !keyframes_ready(s) { return if locked.is_empty() || locked == "Waiting for the daemon." { "Loading the animation. / Cargando la animación." } else { locked } }
+    match tag {
+        KF_WIDER | KF_CLOSER | KF_BACK | KF_AHEAD => return GUIDE_LAST.clone(),
+        KF_PREVIOUS | KF_NEXT | KF_TRACK => return "This property has no keys yet. / Esta propiedad aún no tiene claves.",
+        KF_EVERY => return "This animation has no keys yet. / Esta animación aún no tiene claves.",
+        KF_COPY => return "Choose a key first. / Elige antes una clave.",
+        KF_RELOAD => return if s.edit.is_saving() { "Waiting for the last change." } else { GUIDE_SAVED.clone() },
+        _ => {}
+    }
+    if id == "anim.target" || id == "anim.property" { return "There is no layer or element here. / Aquí no hay ninguna capa ni elemento." }
+    if !locked.is_empty() { return locked }
+    if s.edit.is_moving() { return "Finish the drag first. / Termina antes de arrastrar." }
+    match tag {
+        KF_SAVE => {
+            if s.edit.is_saving() { return "Waiting for the last change." }
+            return if s.edit.conflict { "Another operator changed the same keys. Keep yours or reload. / Otro operador cambió las mismas claves. Conserva las tuyas o recarga." } else { GUIDE_SAVED.clone() }
+        }
+        KF_KEEP => return "No other operator changed this.",
+        KF_UNDO | KF_REDO => return GUIDE_LAST.clone(),
+        KF_PASTE => return if s.edit.can_paste() { "There is no layer or element here. / Aquí no hay ninguna capa ni elemento." } else { "Copy some keys first. / Copia antes algunas claves." },
+        KF_ADD | KF_PRESET => return "There is no layer or element here. / Aquí no hay ninguna capa ni elemento.",
+        KF_RETIME => return "Add keys at two times first. / Añade antes claves en dos momentos.",
+        KF_TIMES => return "Only titles have these times. / Solo los títulos tienen estos tiempos.",
+        _ => {}
+    }
+    if id == "anim.direction" { return "A title leaves by playing its entrance backwards. / Un título sale repitiendo la entrada al revés." }
+    if id == "anim.points" && kf_segment(s).is_some() { return "Choose the Custom curve first. / Elige antes la curva Custom." }
+    if tag == KF_REMOVE || id == "anim.curve" { return "Choose a key first. / Elige antes una clave." }
+    if tag == KF_SET || id == "anim.time" || id == "anim.value" || id == "anim.points" { return "Choose a single key of this property. / Elige una sola clave de esta propiedad." }
+    GUIDE_NOT_NOW.clone()
+}
+
+// "Not ready: no device check yet / sin comprobar" is not two whole sentences.
+priv fn guide_guest_sentence(why: str) -> str {
+    if why.starts_with("Not ready: ") && freemix.ui.guide_split(why) is .Some(both) { return "${both.en}. / No está listo: ${both.es}." }
+    why.clone()
+}
+
+/// Why a control of the Guests page is off. `id` names a field.
+priv fn guide_guest_reason(s: GuestDeskState, data: GuestDeskData, tag: i64, id: str) -> str {
+    match tag {
+        GD_PEOPLE_BACK | GD_PEOPLE_NEXT | GD_INVITES_BACK | GD_INVITES_NEXT | GD_OLDER | GD_NEWER => return GUIDE_LAST.clone(),
+        GD_REVEAL | GD_FORGET => return "There is no new link on this page. / No hay ningún enlace nuevo en esta página.",
+        GD_COPY_LINK => return if guest_desk_link(s) is .Err(why) && s.secret.is_some() { why } else { "There is no new link on this page. / No hay ningún enlace nuevo en esta página." },
+        GD_COPY_PIN => return if s.secret.is_some() { "This invitation has no PIN. / Esta invitación no tiene PIN." } else { "There is no new link on this page. / No hay ningún enlace nuevo en esta página." },
+        _ => {}
+    }
+    let blocked = guest_desk_blocked(s, data)
+    if tag == GD_MARK || id == "guest.picture" || id == "guest.sound" {
+        return if blocked.is_empty() { "Choose an admitted guest first. / Elige antes un invitado admitido." } else { blocked }
+    }
+    if id == "guest.to" { return if blocked.is_empty() { "The lobby is closed. / La sala está cerrada." } else { blocked } }
+    if tag == 0 { return if s.role.is_none() && !blocked.is_empty() { blocked } else { "Only an administrator can do this. / Solo un administrador puede hacerlo." } }
+    if tag == GD_REFRESH { return if blocked.is_empty() { GUIDE_NOT_NOW.clone() } else { blocked } }
+    if guest_desk_plan(s, data, tag) is .Err(why) && !why.is_empty() { return guide_guest_sentence(why) }
+    GUIDE_NOT_NOW.clone()
+}
+
+/// Why a control of the Voice section is off. `id` names a field.
+priv fn guide_producer_reason(d: ProducerDesk, person: u64, tag: i64, id: str) -> str {
+    if tag == 0 {
+        let f = d.port.frame
+        if id == "guest.voice.mics" || id == "guest.voice.ears" {
+            if !f.online && !f.problem.is_empty() { return f.problem.clone() }
+            return if f.online { "No audio device was found. / No se encontró ningún dispositivo de audio." } else { PP_WAITING.clone() }
+        }
+        return if f.online { PP_NO_GUEST.clone() } else if f.problem.is_empty() { PP_WAITING.clone() } else { f.problem.clone() }
+    }
+    let why = producer_panel_off(d, tag, person)
+    if why.is_empty() { GUIDE_NOT_NOW.clone() } else { why }
+}
+
+/// Why a control of the Replay Angles page is off.
+priv fn guide_quad_reason(v: QuadView, tag: i64) -> str {
+    if tag == QV_RETRY { return "Studio keeps asking by itself. / Studio sigue preguntando por sí solo." }
+    if tag == QV_MORE { return "There are no more cameras. / No hay más cámaras." }
+    if v.denied || quad_deck_status(v).is_none() { return if v.why.is_empty() { "Waiting for the daemon." } else { v.why.clone() } }
+    if v.sent.is_some() { return "Waiting for the last change." }
+    match tag {
+        QV_FOLLOW | QV_LIVE | QV_RECORDED => "This is chosen already. / Ya está elegido.",
+        QV_APPLY => if v.draft.is_some() { "Choose at least one angle. / Elige al menos un ángulo." } else { "Choose other angles first. / Elige antes otros ángulos." },
+        QV_AUTO => "The angles are automatic already. / Los ángulos ya son automáticos.",
+        QV_REVERT => GUIDE_SAVED.clone(),
+        _ => GUIDE_NOT_NOW.clone(),
+    }
+}
+
+/// None: the page is not one of these three.
+priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) -> Option<str> {
+    match page {
+        .Keyframes => .Some(guide_keyframes_reason(n.keys.state, n.keys.data, c.tag, c.entry.id)),
+        .Guests => .Some(if producer_panel_tag(c.tag) || c.entry.id.starts_with("guest.voice.") { guide_producer_reason(n.voice, n.guests.desk.guest, c.tag, c.entry.id) }
+            else { guide_guest_reason(n.guests.desk, n.guests.data, c.tag, c.entry.id) }),
+        .Quad => .Some(guide_quad_reason(n.quad, c.tag)),
+        _ => .None,
+    }
+}
+
+/// English sentences that the animation session and its worker own.
+priv fn guide_media_phrases() -> Vec<(str, str)> {
+    [("The daemon's answer cannot be read.", "No se puede leer la respuesta del servidor."),
+        ("This scene or title is no longer there.", "Esta escena o este título ya no existe."),
+        ("This animation cannot be edited here. Update Studio.", "Esta animación no se puede editar aquí. Actualiza Studio."),
+        ("This animation cannot be edited here. {why}", "Esta animación no se puede editar aquí. {why}"),
+        ("It uses a property or curve this Studio does not know.", "Usa una propiedad o curva que este Studio no conoce."),
+        ("It animates one property twice.", "Anima dos veces la misma propiedad."),
+        ("It has two keys at one time, or keys out of order.", "Tiene dos claves en el mismo momento o claves desordenadas."),
+        ("That is later than an animation may last.", "Supera la duración máxima de una animación."),
+        ("That value is outside what this property allows.", "El valor está fuera de lo que admite esta propiedad."),
+        ("That needs more keys than an animation may hold.", "Necesita más claves de las que admite una animación.")].to_vec()
+}
+
+// ---- Labels --------------------------------------------------------------
+
+/// Spanish for the short labels of these pages, or "". `guide_short` asks here
+/// for what it does not know.
+priv fn guide_media_short(english: str) -> str {
+    match english {
+        // Keyframes
+        "Undo" => "Deshac.", "Redo" => "Rehac.", "Add key" => "Añadir", "Paste" => "Pegar", "Track" => "Pista", "Apply preset" => "Aplicar modelo", "All keys" => "Todas",
+        "Retime" => "Escalar", "Set times" => "Fijar tiempos", "In" => "Entrada", "Out" => "Salida",
+        "Slide, left" => "Desde izquierda", "Slide, right" => "Desde derecha", "Slide, top" => "Desde arriba", "Slide, bottom" => "Desde abajo", "Pop" => "Salto", "Drop" => "Caída",
+        // Guests
+        "Admit" => "Admitir", "Decline" => "Rechazar", "Mic: on" => "Micro: sí", "Mic: off" => "Micro: no", "Camera: on" => "Cámara: sí", "Camera: off" => "Cámara: no",
+        "Chat: on" => "Chat: sí", "Chat: off" => "Chat: no", "Talk: on" => "Hablar: sí", "Talk: off" => "Hablar: no", "Apply return" => "Aplicar retorno",
+        "Add to group" => "Añadir al grupo", "Take from group" => "Quitar del grupo", "PIN: on" => "PIN: sí", "PIN: off" => "PIN: no", "Create invitation" => "Crear invitación",
+        "Copy link" => "Copiar enlace", "Copy PIN" => "Copiar PIN", "Reveal" => "Revelar", "Forget" => "Olvidar", "Revoke" => "Anular", "Show private" => "Ver privados",
+        "Hide private" => "Ocultar privados", "Older" => "Antiguos", "Newer" => "Nuevos", "Withdraw" => "Retirar", "Drop group" => "Quitar grupo", "Send" => "Enviar",
+        "Guests" => "Invitados", "Invitations" => "Invitaciones", "Chat" => "Chat", "Refresh" => "Leer", "Open" => "Abrir", "Close lobby" => "Cerrar sala", "Press again" => "Otra vez",
+        "Any place" => "Cualquiera", "Place #" => "Lugar #", "15 minutes" => "15 minutos", "1 hour" => "1 hora", "4 hours" => "4 horas", "24 hours" => "24 horas",
+        "No picture" => "Sin imagen", "Master" => "Máster", "Headphones" => "Auriculares", "Output #" => "Salida #",
+        // Producer voice
+        "Voice" => "Voz", "Allow microphone" => "Permitir micro", "Turn mic on" => "Activar micro", "Turn mic off" => "Apagar micro", "Mic off" => "Apagar micro",
+        "Not a loudspeaker" => "No es un altavoz", "Turn monitor on" => "Activar escucha", "Turn monitor off" => "Apagar escucha", "Talk" => "Hablar", "Stop talking" => "Dejar de hablar",
+        "Listen" => "Escuchar", "Stop listening" => "No escuchar", "Assign" => "Asignar", "Set gain" => "Fijar nivel", "Mute voice" => "Silenciar voz", "Unmute voice" => "Activar voz",
+        "Dim: on" => "Atenuar: sí", "Dim: off" => "Atenuar: no",
+        // Replay Angles
+        "Replay A" => "Repetición A", "Replay B" => "Repetición B", "Follow" => "Seguir", "Live" => "Directo", "Recorded" => "Grabado", "Detail" => "Detalle",
+        "Show angles" => "Mostrar", "Automatic" => "Automático", "Cameras" => "Cámaras", "Try again" => "Reintentar",
+        _ => "",
+    }
+}
+
+/// First tag, how many, and the English title, like `guide_buttons`. The
+/// Guests page writes its own titles; see `media_guest_title`.
+priv fn guide_media_buttons() -> Vec<(i64, i64, str)> {
+    [(KF_SAVE, 1i64, "Save"), (KF_RELOAD, 1, "Reload"), (KF_KEEP, 1, "Keep mine"), (KF_UNDO, 1, "Undo"), (KF_REDO, 1, "Redo"), (KF_ADD, 1, "Add key"), (KF_REMOVE, 1, "Remove"),
+        (KF_COPY, 1, "Copy"), (KF_PASTE, 1, "Paste"), (KF_TRACK, 1, "Track"), (KF_EVERY, 1, "All keys"), (KF_SET, 1, "Set"), (KF_PRESET, 1, "Apply preset"), (KF_RETIME, 1, "Retime"),
+        (KF_TIMES, 1, "Set times"),
+        (QV_DECK_A, 1, "Replay A"), (QV_DECK_B, 1, "Replay B"), (QV_FOLLOW, 1, "Follow"), (QV_LIVE, 1, "Live"), (QV_RECORDED, 1, "Recorded"), (QV_DETAIL, 1, "Detail"),
+        (QV_APPLY, 1, "Show angles"), (QV_AUTO, 1, "Automatic"), (QV_REVERT, 1, "Revert"), (QV_MORE, 1, "Cameras"), (QV_RETRY, 1, "Try again")].to_vec()
+}
+
+/// A title of the Guests page, which can carry a mark and a number.
+priv fn media_guest_title(title: str, language: freemix.ui.GuideLanguage) -> str {
+    if language == .En { return title.clone() }
+    let mark = "▸ "
+    if title.starts_with(mark) { return "${mark}${media_guest_title(title[mark.len()..title.len()].clone(), language)}" }
+    for row in [("Guests ({n} waiting)", "Invitados ({n})"), ("Chat ({n} new)", "Chat ({n})"), ("Make group ({n})", "Crear grupo ({n})")] {
+        if freemix.ui.guide_match(row.0, title) is .Some(found) { return row.1.replace("{n}", found[0].1) }
+    }
+    guide_label(title, language)
+}
+
+// ---- Controls ------------------------------------------------------------
+
+priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Keyframes)
+    let k = p.keys
+    guide_pair(mut g, l, page, GUIDE_KEYFRAME_FIELDS, [k.choices.view, k.targets.view, k.channels.view, k.curves.view, k.presets.view, k.phases.view, k.time.view,
+        k.value.view, k.points.view, k.duration.view, k.span.view, k.length.view, k.leave.view, k.stagger.view])
+    for row in k.buttons { guide_bind(mut g, l, page, [row.1]) }
+
+    page = .Some(.Guests)
+    let d = p.guests
+    guide_pair(mut g, l, page, GUIDE_GUEST_FIELDS, [d.picture.view, d.sound.view, d.label, d.slot.view, d.lifetime.view, d.language.view, d.site, d.to.view, d.draft])
+    let v = p.voice
+    guide_pair(mut g, l, page, GUIDE_PRODUCER_FIELDS, [v.mics.view, v.ears.view, v.lines.view, v.inputs.view, v.gain])
+    // Those of the Voice section too.
+    for row in d.buttons { guide_bind(mut g, l, page, [row.view]) }
+    for row in d.people { guide_bind(mut g, l, page, [row.button]) }
+    for row in d.invites { guide_bind(mut g, l, page, [row.button]) }
+    for row in d.chat { guide_bind(mut g, l, page, [row.button]) }
+
+    page = .Some(.Quad)
+    for row in p.quad.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit } {
+    p.lang = l
+    p.titled.clear()
+    guest_titles(mut p)
+    for i in 0..p.quad.buttons.len() {
+        let tag = p.quad.buttons[i].tag
+        if tag >= QV_ANGLE { continue }
+        // The page adds its mark or number to this, and paints it again.
+        p.quad.buttons[i].plain = guide_button_title(buttons, tag, l)
+        p.quad.buttons[i].title = ""
+    }
+    guide_relist(mut p.keys.presets, l)
+    guide_relist(mut p.keys.phases, l)
+    guide_relist(mut p.guests.picture, l)
+    guide_relist(mut p.guests.sound, l)
+    guide_relist(mut p.guests.slot, l)
+    guide_relist(mut p.guests.lifetime, l)
+}

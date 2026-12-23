@@ -1,0 +1,239 @@
+/// In-memory tests of the keyframe editor's document, formats and session.
+namespace freemix.animation
+
+priv fn dt_key(time: u32, value: i64, curve: KeyCurve = KeyCurve.Linear) -> KeyPoint { KeyPoint { time, value, curve } }
+
+priv fn dt_scene_track(layer: u64, property: str, keys: [(u64, i32)]) -> SavedSceneTrack {
+    let keyframes: Vec<SavedSceneKey> = []
+    for k in keys { keyframes.push(SavedSceneKey { frame: k.0, value: k.1 }) }
+    SavedSceneTrack { layer: SavedKeyId { value: layer }, property: property.clone(), keyframes }
+}
+
+priv fn dt_scene() -> SavedKeys {
+    .Scene(SavedSceneKeys { tracks: [dt_scene_track(2, "opacity", [(0, 0), (30, 255)]), dt_scene_track(1, "x", [(0, 0), (10, 100), (20, 200)])].to_vec() })
+}
+
+priv fn dt_target(id: u64) -> KeyTarget { KeyTarget { id, name: "Layer ${id}", x: 100, y: 50, width: 400, height: 200 } }
+
+priv fn dt_source(revision: u64, saved: SavedKeys) -> KeySource {
+    KeySource { epoch: "a", owner: 7, revision, canvas: (1920, 1080), targets: [dt_target(1), dt_target(2)].to_vec(), saved: saved.clone() }
+}
+
+priv fn dt_open() -> KeySession {
+    let s = KeySession.open(100)
+    s.sync(dt_source(5, dt_scene()), "")
+    s
+}
+
+priv fn dt_mark(target: u64, channel: KeyChannel, time: u32) -> KeyMark { KeyMark { target, channel, time } }
+
+test "keyframe editor: scene and title files keep their exact shape" {
+    let doc = KeyDoc.read(dt_scene())?
+    assert doc.tracks.len() == 2 && doc.tracks[0].target == 1 && doc.last_key() == 30
+    let .Scene(rows) = doc.write()? else { assert false; return }
+    // The project model itself reads what the editor writes.
+    let scene = std.json.decode<freemix.model.SceneAnimation>(std.json.encode(rows))?
+    assert scene.tracks.len() == 2 && scene.tracks[0].layer.value == 1 && scene.tracks[0].property == "x"
+    assert scene.tracks[0].keyframes[1].frame == 10 && scene.tracks[0].keyframes[1].value == 100
+    for i in 0..12u64 { assert freemix.model.animation_property_is_known(KEY_CHANNELS[i].saved_name(.Scene) ?? "") }
+
+    let title = freemix.titles.TitleAnimation { in_duration_ms: 500, out_duration_ms: 300, stagger_ms: 40, tracks: [
+        freemix.titles.AnimationTrack.slide_x(freemix.titles.ElementId.new(4), -300, 0, 500, .ElasticOut),
+        freemix.titles.AnimationTrack.scale(freemix.titles.ElementId.new(3), 0, 10_000, 400, .Smoothstep)].to_vec() }
+    let saved = std.json.decode<SavedTitleKeys>(std.json.encode(title))?
+    let read = KeyDoc.read(.Title(saved))?
+    assert read.length == 500 && read.leave == 300 && read.stagger == 40
+    let .Title(back) = read.write()? else { assert false; return }
+    let again = std.json.decode<freemix.titles.TitleAnimation>(std.json.encode(back))?
+    assert again.track_for(freemix.titles.ElementId.new(4), .OffsetX) == .Some(title.tracks[0].clone())
+    assert again.track_for(freemix.titles.ElementId.new(3), .Scale) == .Some(title.tracks[1].clone()) && again.stagger_ms == 40
+}
+
+test "keyframe editor: title curves move as the title renderer does" {
+    for i in 0..KEY_CURVES_SAVED {
+        let curve = KEY_CURVES[i]
+        let own = std.json.decode<freemix.titles.Easing>("\"${curve.name()}\"")?
+        for step in 0..=50u64 {
+            let u = step.to_f64() / 50.0
+            assert (curve.at(u) - freemix.titles.ease(own, u)).abs() < 1.0e-9
+        }
+        assert key_curve_saved(curve.name()) == .Some(curve) && curve.is_saved(.Title)
+    }
+    assert key_curve_saved("Hold").is_none() && !KeyCurve.Hold.is_saved(.Title) && !KeyCurve.CubicIn.is_saved(.Scene)
+}
+
+priv fn dt_refused(saved: SavedKeys) -> bool { (try KeyDoc.read(saved)).is_err() }
+
+test "keyframe editor: files that would lose something are refused" {
+    let one = [dt_scene_track(1, "x", [(0, 0)]), dt_scene_track(1, "x", [(5, 0)])].to_vec()
+    assert dt_refused(.Scene(SavedSceneKeys { tracks: one }))
+    assert dt_refused(.Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "blur", [(0, 0)])].to_vec() }))
+    assert dt_refused(.Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "x", [(5, 0), (5, 1)])].to_vec() }))
+    assert dt_refused(.Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "x", [(9_000_000_000, 0)])].to_vec() }))
+    assert !dt_refused(dt_scene())
+}
+
+test "keyframe editor: other curves become few lines close to the curve" {
+    let curves = [KeyCurve.CubicInOut, .BackOut, .BounceOut, .Hold, .Custom(key_bezier(0.1, 1.6, 0.4, -0.5))]
+    for curve in curves {
+        let track = KeyTrack { target: 1, channel: .X, keys: [dt_key(0, -300, curve), dt_key(60, 900)].to_vec() }
+        let flat = track.plain(.Scene)
+        assert flat.keys.len() > 2 && flat.keys.len() <= 61
+        for k in flat.keys { assert k.curve == .Linear }
+        for t in 0..=60u64 { assert (flat.at(t.to_f64()) - track.at(t.to_f64())).abs() <= 1.51 }
+        // Flat tracks are what the file already holds.
+        assert flat.plain(.Scene) == flat
+    }
+    // A long title segment stays bounded too.
+    let long = KeyTrack { target: 1, channel: .Y, keys: [dt_key(0, 0, .BounceOut), dt_key(3_000_000, 30_000)].to_vec() }
+    assert long.plain(.Title).keys.len() <= 258
+}
+
+test "keyframe editor: moving and retiming keep order, proportion and every key" {
+    let doc = KeyDoc.read(dt_scene())?
+    let marks = [dt_mark(1, .X, 0), dt_mark(1, .X, 10), dt_mark(1, .X, 20)]
+    let wide = doc.clone()
+    let made = wide.retime(marks, 60)?
+    assert made.contains(dt_mark(1, .X, 30)) && wide.point(dt_mark(1, .X, 60)) == .Some(dt_key(60, 200))
+    // From the end, the last key stays.
+    let tail = doc.clone()
+    let _ = tail.shift(marks, 40, 0)?
+    let _ = tail.retime([dt_mark(1, .X, 40), dt_mark(1, .X, 50), dt_mark(1, .X, 60)], 10, true)?
+    assert tail.point(dt_mark(1, .X, 50)).is_some() && tail.point(dt_mark(1, .X, 55)).is_some() && tail.point(dt_mark(1, .X, 60)).is_some()
+    // Everything at once.
+    let all = doc.clone()
+    all.stretch(60)?
+    assert all.point(dt_mark(1, .X, 20)).is_some() && all.point(dt_mark(2, .Opacity, 60)).is_some()
+    let tight = doc.clone()
+    assert (try tight.retime(marks, 1)).is_err()
+    // A group stops at zero instead of folding up.
+    let left = doc.clone()
+    let _ = left.shift([dt_mark(1, .X, 10), dt_mark(1, .X, 20)], 5, 0)?
+    let _ = left.shift([dt_mark(1, .X, 15), dt_mark(1, .X, 25)], -14, 0)?
+    assert left.point(dt_mark(1, .X, 11)).is_some()
+    assert (try left.shift([dt_mark(1, .X, 1), dt_mark(1, .X, 11)], -500, 0)) == .Err(KeyDeskError.Collision { time: 0 })
+    let missing = doc.clone()
+    assert (try missing.drop_keys([dt_mark(1, .X, 11)])) is .Err(.Missing)
+}
+
+test "keyframe editor: presets fit the layer and leave other keys alone" {
+    let s = dt_open()
+    assert s.apply_preset(1, .SlideFromLeft, .In, 100, 15)
+    // Off canvas is 500 to the left of where the layer rests, at 100.
+    assert s.doc.point(dt_mark(1, .X, 100)) == .Some(dt_key(100, -400, .CubicOut))
+    assert s.doc.point(dt_mark(1, .X, 115)) == .Some(dt_key(115, 100)) && s.doc.point(dt_mark(1, .X, 10)).is_some()
+    assert s.apply_preset(2, .Wipe, .Out, 40, 10)
+    assert s.doc.point(dt_mark(2, .Width, 50)) == .Some(dt_key(50, 0)) && s.doc.point(dt_mark(2, .CropWidth, 40)) == .Some(dt_key(40, 1_920, .CubicInOut))
+    assert s.apply_preset(2, .Pop, .In, 0, 10) && s.doc.point(dt_mark(2, .Scale, 10)) == .Some(dt_key(10, 10_000))
+    let title = KeyDoc { kind: .Title }
+    assert (try title.preset(dt_target(1), (1920, 1080), .Fade, .Out, 0, 300)) == .Err(KeyDeskError.LeavesBackwards)
+    let _ = title.preset(dt_target(1), (1920, 1080), .SlideFromLeft, .In, 0, 300)?
+    // Titles add to the resting place.
+    assert title.point(dt_mark(1, .X, 0)) == .Some(dt_key(0, -500, .CubicOut)) && title.point(dt_mark(1, .X, 300)) == .Some(dt_key(300, 0))
+}
+
+test "keyframe editor: a drag is one undo step and undo is bounded" {
+    let s = dt_open()
+    s.select([dt_mark(1, .X, 10), dt_mark(1, .X, 99)])
+    assert s.marks.len() == 1 && s.begin_gesture()
+    for by in 1..=5i64 { assert s.show_gesture(.Move { by, lift: 10 }) }
+    // On top of the next key: the last good place stays.
+    assert !s.show_gesture(.Move { by: 10, lift: 0 }) && s.marks[0].time == 15
+    s.end_gesture()
+    assert s.undo_depth() == 1 && s.doc.point(dt_mark(1, .X, 15)) == .Some(dt_key(15, 110))
+    assert s.step_back() && s.marks[0].time == 10 && !s.is_dirty()
+    assert s.step_forward() && s.is_dirty()
+    for v in 0..200i64 { assert s.set_key(1, .Y, dt_key(3, v)) }
+    assert s.undo_depth() == KEY_UNDO_STEPS
+    s.select([dt_mark(1, .X, 15)])
+    assert s.begin_gesture() && s.show_gesture(.Move { by: 2, lift: 0 })
+    s.cancel_gesture()
+    assert s.marks[0].time == 15 && s.undo_depth() == KEY_UNDO_STEPS
+}
+
+test "keyframe editor: a save waits for its state and keeps the curve that was drawn" {
+    let s = dt_open()
+    s.select([dt_mark(1, .X, 0)])
+    assert s.set_curve(.CubicInOut)
+    s.save()
+    let .Some(out) = s.next_save() else { assert false; return }
+    assert out.revision == 5 && out.owner == 7 && s.next_save().is_none()
+    s.answer(.Accepted { token: out.token + 1, revision: 6 })
+    s.answer(.Accepted { token: out.token, revision: 6 })
+    assert s.is_saving()
+    s.sync(dt_source(6, out.saved), "")
+    assert !s.is_saving() && !s.is_dirty() && !s.conflict
+    // The file holds lines, this session still the curve.
+    assert s.doc.point(dt_mark(1, .X, 0)) == .Some(dt_key(0, 0, .CubicInOut))
+    // Another session reads only the lines.
+    let other = KeyDoc.read(out.saved)?
+    assert other.tracks[0].keys.len() > 3
+    // An older state cannot bring back the old keys.
+    s.sync(dt_source(5, dt_scene()), "")
+    assert !s.is_dirty() && s.revision == 6
+}
+
+test "keyframe editor: another operator's tracks merge and the same track asks first" {
+    let s = dt_open()
+    assert s.set_key(1, .X, dt_key(10, 150))
+    s.save()
+    let .Some(first) = s.next_save() else { assert false; return }
+    // Refused as stale: nothing goes out until the newer state is read.
+    s.answer(.Stale { token: first.token })
+    assert s.next_save().is_none()
+    let theirs = SavedKeys.Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "x", [(0, 0), (10, 100), (20, 200)]), dt_scene_track(2, "opacity", [(0, 9)])].to_vec() })
+    s.sync(dt_source(6, theirs), "")
+    let .Some(second) = s.next_save() else { assert false; return }
+    assert second.revision == 6 && !s.conflict
+    let sent = KeyDoc.read(second.saved)?
+    assert sent.point(dt_mark(1, .X, 10)) == .Some(dt_key(10, 150)) && sent.point(dt_mark(2, .Opacity, 0)) == .Some(dt_key(0, 9))
+    s.answer(.Refused { token: second.token, reason: "Locked." })
+    assert s.note.contains("Locked.") && s.is_dirty()
+    // Undo goes back to the merged state, not over the other operator.
+    assert s.step_back() && s.doc.point(dt_mark(2, .Opacity, 0)) == .Some(dt_key(0, 9)) && !s.is_dirty()
+    assert s.step_forward()
+    let clash = SavedKeys.Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "x", [(0, 7)])].to_vec() })
+    s.sync(dt_source(7, clash), "")
+    assert s.conflict && s.doc.point(dt_mark(1, .X, 10)).is_some() && s.doc.track_of(2, .Opacity).is_none()
+    // The step left goes to their keys, and coming back still asks first.
+    assert s.undo_depth() == 1 && s.step_back() && s.doc.point(dt_mark(1, .X, 0)) == .Some(dt_key(0, 7)) && !s.is_dirty()
+    assert s.step_forward() && s.conflict && s.doc.point(dt_mark(1, .X, 10)) == .Some(dt_key(10, 150))
+    s.save()
+    assert s.next_save().is_none()
+    s.keep_mine()
+    s.save()
+    assert s.next_save().is_some()
+}
+
+test "keyframe editor: removed layers, lost links and other projects never save stray keys" {
+    let s = dt_open()
+    assert s.set_key(2, .X, dt_key(4, 1))
+    let gone = dt_source(6, .Scene(SavedSceneKeys { tracks: [dt_scene_track(1, "x", [(0, 0)])].to_vec() }))
+    let _ = gone.targets.try_remove(1)
+    s.sync(gone, "")
+    assert s.doc.track_of(2, .X).is_none() && s.doc.track_of(2, .Opacity).is_none()
+    while s.step_back() { assert s.doc.track_of(2, .X).is_none() }
+    assert s.set_key(1, .Y, dt_key(4, 1)) && !s.set_key(2, .Y, dt_key(4, 1))
+    s.offline()
+    assert !s.set_key(1, .Y, dt_key(5, 1)) && s.is_dirty()
+    s.sync(gone, "Read-only.")
+    assert s.is_dirty() && !s.can_edit()
+    gone.epoch = "b"
+    s.sync(gone, "")
+    assert !s.is_dirty() && s.undo_depth() == 0 && !s.note.is_empty()
+}
+
+test "keyframe editor: copies land on the chosen target and poses follow the playhead" {
+    let s = dt_open()
+    s.select([dt_mark(1, .X, 10), dt_mark(1, .X, 20)])
+    assert s.copy_keys() && s.paste(2, 40)
+    assert s.doc.point(dt_mark(2, .X, 50)) == .Some(dt_key(50, 200)) && s.marks.len() == 2
+    let t = dt_target(1)
+    let pose = s.doc.pose(t, s.canvas, 5.0)
+    assert (pose.x - 250.0).abs() < 1.0e-9 && (pose.y - 150.0).abs() < 1.0e-9 && pose.opacity == 255.0
+    let title = KeyDoc { kind: .Title }
+    title.set(1, .Scale, dt_key(0, 5_000))?
+    title.set(1, .X, dt_key(0, 30))?
+    let shown = title.pose(t, s.canvas, 0.0)
+    assert (shown.width - 200.0).abs() < 1.0e-9 && (shown.x - 330.0).abs() < 1.0e-9
+}

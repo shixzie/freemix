@@ -1,0 +1,521 @@
+namespace freemix_studio_main
+
+// The worker behind `ProducerPort`: a control session of its own, the two
+// audio devices, and the `TalkLink` between them. Sound is never kept, logged
+// or passed to another thread.
+//
+// Microphone sound is sent only while all of this holds: the page is on
+// screen with the keyboard and keeps saying so, the microphone delivers, and
+// the daemon confirmed exactly the guests that were chosen. A device call
+// that hangs also stops the exchanges, and the daemon then ends the lease.
+
+priv const PRODUCER_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const PRODUCER_SILENCE_MS: u64 = 16_000
+priv const PRODUCER_ANSWER_MS: u64 = 3_000
+/// Connecting stops after this many failures, until the page is opened again.
+priv const PRODUCER_ATTEMPTS: u64 = 8
+priv const PRODUCER_LINES: u64 = 256
+/// Between two statuses.
+priv const PRODUCER_POLL_MS: u64 = 1_000
+priv const PRODUCER_REST_MS: u64 = 500
+/// Between two looks at the devices and the permission.
+priv const PRODUCER_LOOK_MS: u64 = 3_000
+/// A window that said nothing for this long wants nothing any more.
+priv const PRODUCER_GONE_MS: u64 = 5_000
+/// A Bluetooth device can take seconds before its first sound.
+priv const PRODUCER_OPEN_MS: u64 = 8_000
+priv const PRODUCER_STALL_MS: u64 = 1_500
+/// After a pause this long, what the microphone holds is old.
+priv const PRODUCER_STALE_MS: u64 = 100
+
+@derive(Copy, Eq, Show)
+priv enum ProducerPhase { Idle, Greeting, Live }
+
+/// One device as the worker has it.
+priv struct ProducerUnit {
+    stage: ProducerStage = .Off
+    serial: u64 = 0
+    opened_ms: u64 = 0
+    moved_ms: u64 = 0
+    /// The last pick that ended. It is never opened again.
+    ended: u64 = 0
+    why: str = ""
+}
+
+priv struct ProducerSession {
+    phase: ProducerPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    problem: str = ""
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: Option<u64> = .None
+
+    wish: ProducerWish = ProducerWish {}
+    wished_ms: u64 = 0
+    link: freemix.routing.TalkLink
+    status: Option<freemix.protocol.TalkDeskStatus> = .None
+    status_at: u64 = 0
+    // The one request that is out, besides exchanges.
+    out: Option<(str, u64)> = .None
+    act: Option<freemix.protocol.TalkbackAction> = .None
+    rest_until: u64 = 0
+    note: str = ""
+
+    access: freemix.devices.ProducerAccess = freemix.devices.ProducerAccess.Unsupported
+    devices: Vec<freemix.devices.ProducerDevice> = []
+    look_at: u64 = 0
+    mic: ProducerUnit = ProducerUnit {}
+    ear: ProducerUnit = ProducerUnit {}
+    stepped_ms: u64 = 0
+    live: bool = false
+    level: u8 = 0
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process.
+priv fn new_producer_session(nonce: str) -> ProducerSession {
+    ProducerSession { link: freemix.routing.TalkLink.new("${nonce}-talk", 20) }
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn producer_write(s: ProducerSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn producer_offline(mut s: ProducerSession, problem: str, now_ms: u64, stop: bool = false)
+    needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.server = .None
+    s.revision = .None
+    s.link.disconnected()
+    s.status = .None
+    s.out = .None
+    s.act = .None
+    s.live = false
+    producer_shut(mut s.mic, .Microphone, "The connection was lost, so the microphone is off. / Sin conexión; el micrófono está apagado.")
+    producer_shut(mut s.ear, .Monitor, "The connection was lost, so the headphones are off. / Sin conexión; los auriculares están apagados.")
+    s.problem = problem.clone()
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PRODUCER_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    if s.stopped && !stop { s.problem.push(" Open this page again to retry. / Vuelve a abrir esta página para reintentar.") }
+}
+
+priv fn producer_lost(mut s: ProducerSession, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    producer_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+}
+
+priv fn producer_greet(mut s: ProducerSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.revision = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return producer_offline(mut s, "Talkback works only over local control. / Solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return producer_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Operator, resume_cursor: .None,
+    })) catch { _ => return producer_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !producer_write(s, "Bearer ${target.token}\n") || !producer_write(s, hello) { producer_lost(mut s, now_ms) }
+}
+
+/// Takes what the daemon sent and keeps the connection.
+priv fn producer_connect(mut s: ProducerSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    let wanted = s.wish.shown || s.wish.monitor.is_some()
+    if s.phase == .Idle {
+        if !wanted || s.stopped || now_ms < s.retry_at { return }
+        producer_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PRODUCER_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return producer_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            producer_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return producer_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return producer_offline(mut s, "The server closed the talkback session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    let unanswered = s.out is .Some(out) && now_ms >= out.1
+    if unanswered || now_ms.saturating_sub(s.heard_at) >= PRODUCER_SILENCE_MS ||
+        (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PRODUCER_GREET_MS) {
+        return producer_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+    // Closing the session also ends the lease.
+    if !wanted {
+        producer_offline(mut s, "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        s.retry_at = now_ms
+    }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn producer_accept(mut s: ProducerSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return producer_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms)
+    }
+    let .Server(message) = move frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } {
+                return producer_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+            }
+            if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                return producer_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+            }
+            if response.granted_role != .Operator && response.granted_role != .Admin { return producer_offline(mut s, producer_fault_text(.Forbidden), now_ms, true) }
+            s.server = .Some(response.server.clone())
+            s.revision = .Some(response.current_revision)
+        }
+        .Snapshot(snapshot) => {
+            // The show itself is the other session's business.
+            if s.phase == .Live { return }
+            let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+            if !known || s.revision != .Some(snapshot.revision) {
+                return producer_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms)
+            }
+            s.phase = .Live
+            s.problem = ""
+            s.note = ""
+            s.rest_until = 0
+        }
+        .Heartbeat(beat) => {
+            if s.server != .Some(beat.server.clone()) { return producer_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+            // A connection that lasted this long starts counting again.
+            if s.phase == .Live { s.attempts = 0 }
+            let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+            if !producer_write(s, answer) { producer_lost(mut s, now_ms) }
+        }
+        .Talkback(answer) => {
+            if s.phase != .Live { return }
+            if s.server != .Some(answer.server.clone()) { return producer_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+            producer_answer(mut s, answer, now_ms)
+        }
+        .Error(error) => {
+            if s.phase == .Greeting {
+                return producer_offline(mut s, "The server refused the talkback session. / El servidor rechazó la sesión.", now_ms, true)
+            }
+            let .Some(id) = error.request_id else { return }
+            let .Some(server) = s.server.clone() else { return }
+            // Refused before the talkback desk was asked.
+            let why: freemix.protocol.TalkFault = match error.error.code {
+                "permission_denied" => .Forbidden,
+                "unavailable" => .Unavailable,
+                "resource_exhausted" => .Lapsed,
+                _ => .Invalid,
+            }
+            producer_answer(mut s, freemix.protocol.TalkbackMessage { request_id: id, server, answer: .Refused(why) }, now_ms)
+        }
+        _ => {}
+    }
+}
+
+priv fn producer_answer(mut s: ProducerSession, message: freemix.protocol.TalkbackMessage, now_ms: u64) {
+    let mine = s.out is .Some(out) && out.0 == message.request_id
+    if !s.link.answer(message) { return }
+    if mine { s.out = .None }
+    match message.answer {
+        .Status(status) => {
+            s.status = .Some(status.clone())
+            s.status_at = now_ms
+        }
+        .Sound(_) => {}
+        .Refused(why) => {
+            // Look again before the next attempt.
+            s.status_at = 0
+            s.rest_until = now_ms.saturating_add(if why == .Unavailable { PRODUCER_LOOK_MS } else { PRODUCER_REST_MS })
+            // A lost exchange repairs itself.
+            if mine && why != .Lapsed { s.note = producer_fault_text(why) }
+        }
+    }
+}
+
+// ---- Devices -------------------------------------------------------------
+
+/// Closes a device. Its pick is spent.
+priv fn producer_shut(mut u: ProducerUnit, side: freemix.devices.ProducerSide, why: str) needs { freemix.devices.ProducerAudio } {
+    if u.stage == .Off { return }
+    freemix.devices.ProducerAudio.close(side)
+    u.stage = .Off
+    u.ended = u.serial
+    u.why = why.clone()
+}
+
+/// Opens the device of a new pick, and closes one that is no longer picked.
+priv fn producer_follow(mut u: ProducerUnit, side: freemix.devices.ProducerSide, pick: Option<ProducerPick>, now_ms: u64)
+    needs { freemix.devices.ProducerAudio } {
+    let same = pick is .Some(p) && p.serial == u.serial
+    if u.stage != .Off && !same { producer_shut(mut u, side, "") }
+    let .Some(chosen) = pick else { return }
+    if u.stage != .Off || chosen.serial <= u.ended { return }
+    u.serial = chosen.serial
+    u.opened_ms = now_ms
+    u.moved_ms = now_ms
+    u.stage = .Opening
+    if (try freemix.devices.ProducerAudio.open(side, chosen.key)) is .Err(error) { producer_shut(mut u, side, producer_device_text(error)) }
+}
+
+/// The device moved, or it has been still for too long.
+priv fn producer_watch(mut u: ProducerUnit, side: freemix.devices.ProducerSide, moved: bool, now_ms: u64) needs { freemix.devices.ProducerAudio } {
+    if moved {
+        u.moved_ms = now_ms
+        u.stage = .On
+        return
+    }
+    let limit = if u.stage == .Opening { PRODUCER_OPEN_MS } else { PRODUCER_STALL_MS }
+    if now_ms.saturating_sub(u.moved_ms) >= limit { producer_shut(mut u, side, producer_device_text(.TimedOut)) }
+}
+
+priv fn producer_look(mut s: ProducerSession, now_ms: u64) needs { freemix.devices.ProducerAudio } {
+    if !s.wish.shown && s.wish.monitor.is_none() || now_ms < s.look_at { return }
+    s.look_at = now_ms.saturating_add(PRODUCER_LOOK_MS)
+    s.access = freemix.devices.ProducerAudio.access()
+    s.devices = match (try freemix.devices.ProducerAudio.devices()) { .Ok(list) => list, .Err(_) => [] }
+    // Taken away in System Settings.
+    let access = s.access
+    if access != .Granted { producer_shut(mut s.mic, .Microphone, producer_access_text(access)) }
+}
+
+// ---- Requests ------------------------------------------------------------
+
+/// Whom the operator is talking to now. Nobody without focus, without fresh
+/// word from the window, or without a microphone.
+priv fn producer_targets(s: ProducerSession, now_ms: u64) -> Vec<freemix.protocol.TalkGuest> {
+    let holds = s.wish.shown && s.wish.focused && s.mic.stage == .On && now_ms.saturating_sub(s.wished_ms) < PRODUCER_PULSE_MS
+    if holds { s.wish.talk.clone() } else { [] }
+}
+
+priv fn producer_talking(status: freemix.protocol.TalkDeskStatus, guest: freemix.protocol.TalkGuest, listen: bool) -> bool {
+    status.lines.any { l => l.guest == guest && (if listen { l.listening } else { l.talking }) }
+}
+
+/// The next request, if one is due. Keys that go up come first.
+priv fn producer_due(mut s: ProducerSession, now_ms: u64) -> Option<freemix.protocol.TalkbackAction> {
+    let .Some(status) = s.status.clone() else { return .Some(.Status) }
+    let talk = producer_targets(s, now_ms)
+    let listen: Vec<freemix.protocol.TalkGuest> = if s.ear.stage == .On { s.wish.listen.clone() } else { [] }
+    let seat = s.mic.stage != .Off || s.ear.stage != .Off
+    if s.link.lease() is .Some(lease) {
+        for l in status.lines { if l.talking && !talk.contains(l.guest) { return .Some(.Talk { lease, guest: l.guest, on: false }) } }
+        for l in status.lines { if l.listening && !listen.contains(l.guest) { return .Some(.Listen { lease, guest: l.guest, on: false }) } }
+        if !seat { return .Some(.Release { lease }) }
+        // After a refusal, first a new status.
+        if s.status_at == 0 { return .Some(.Status) }
+        for g in talk { if status.lines.any({ l => l.guest == g }) && !producer_talking(status, g, false) { return .Some(.Talk { lease, guest: g, on: true }) } }
+        for g in listen { if status.lines.any({ l => l.guest == g }) && !producer_talking(status, g, true) { return .Some(.Listen { lease, guest: g, on: true }) } }
+    } else {
+        if s.status_at == 0 { return .Some(.Status) }
+        if seat && (!status.held || status.lease.is_some()) { return .Some(.Claim { run: status.run }) }
+    }
+    // It waits here while requests rest.
+    if now_ms >= s.rest_until && s.act.take() is .Some(action) { return .Some(action) }
+    if now_ms.saturating_sub(s.status_at) >= PRODUCER_POLL_MS { .Some(.Status) } else { .None }
+}
+
+priv fn producer_send(mut s: ProducerSession, request: freemix.protocol.TalkbackRequest, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    let line = freemix.protocol.encode_client_line(.Talkback(request.clone())) catch { _ => return false }
+    if producer_write(s, line) { return true }
+    producer_lost(mut s, now_ms)
+    false
+}
+
+priv fn producer_ask(mut s: ProducerSession, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    if s.out.is_some() { return }
+    let .Some(action) = producer_due(mut s, now_ms) else { return }
+    // A key that goes up does not wait.
+    let up = action is .Talk { on: false, .. } || action is .Release { .. }
+    if now_ms < s.rest_until && !up { return }
+    let .Some(request) = s.link.ask(action) else { return }
+    s.out = .Some((request.request_id.clone(), now_ms.saturating_add(PRODUCER_ANSWER_MS)))
+    let _ = producer_send(mut s, request, now_ms)
+}
+
+// ---- Sound ---------------------------------------------------------------
+
+/// The microphone is open to exactly those who were chosen.
+priv fn producer_may_speak(s: ProducerSession, now_ms: u64) -> bool {
+    let talk = producer_targets(s, now_ms)
+    let .Some(status) = s.status else { return false }
+    !talk.is_empty() && !(status.lines.any { l => l.talking && !talk.contains(l.guest) })
+}
+
+priv fn producer_level(samples: [f32]) -> u8 {
+    let peak: f32 = 0.0
+    for v in samples { if std.f32.is_finite(v) && std.f32.abs(v) > peak { peak = std.f32.abs(v) } }
+    if peak >= 1.0 { 10 } else { (peak * 10.0).to_u8() }
+}
+
+priv fn producer_sound(mut s: ProducerSession, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    let old = now_ms.saturating_sub(s.stepped_ms) >= PRODUCER_STALE_MS
+    s.stepped_ms = now_ms
+    s.link.mute(!producer_may_speak(s, now_ms))
+    if s.mic.stage != .Off {
+        match (try freemix.devices.ProducerAudio.hear()) {
+            .Err(error) => producer_shut(mut s.mic, .Microphone, producer_device_text(error)),
+            .Ok(samples) => {
+                producer_watch(mut s.mic, .Microphone, !samples.is_empty(), now_ms)
+                if !samples.is_empty() {
+                    s.level = producer_level(samples)
+                    if !old { s.link.hear(samples) }
+                }
+            },
+        }
+    }
+    if s.mic.stage != .On { s.level = 0 }
+    if s.phase == .Live {
+        while s.link.next(now_ms) is .Some(request) { if !producer_send(mut s, request, now_ms) { break } }
+    }
+    s.live = s.mic.stage == .On && s.link.live()
+    if s.ear.stage == .Off { return }
+    match (try freemix.devices.ProducerAudio.room()) {
+        .Err(error) => producer_shut(mut s.ear, .Monitor, producer_device_text(error)),
+        .Ok(frames) => {
+            producer_watch(mut s.ear, .Monitor, frames > 0, now_ms)
+            if frames > 0 && (try freemix.devices.ProducerAudio.play(s.link.monitor(frames))) is .Err(error) {
+                producer_shut(mut s.ear, .Monitor, producer_device_text(error))
+            }
+        },
+    }
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn producer_job(mut s: ProducerSession, job: ProducerJob, now_ms: u64) needs { freemix.devices.ProducerAudio } {
+    match job {
+        .Wish(wish) => {
+            if wish.shown && !s.wish.shown {
+                s.look_at = 0
+                if s.phase == .Idle {
+                    s.stopped = false
+                    s.attempts = 0
+                    s.retry_at = now_ms
+                    s.problem = ""
+                }
+            }
+            s.wish = wish.clone()
+            s.wished_ms = now_ms
+        }
+        .AllowMic => {
+            if (try freemix.devices.ProducerAudio.ask_access()) is .Err(error) { s.note = producer_device_text(error) }
+            // The operator answers in a moment.
+            s.look_at = now_ms.saturating_add(PRODUCER_REST_MS)
+        }
+        .Act { epoch, action } => if epoch == s.epoch && s.phase == .Live {
+            s.note = ""
+            s.act = .Some(action.clone())
+        },
+    }
+}
+
+/// Advances everything without waiting for an answer. Call it every few
+/// milliseconds: a pause of `PRODUCER_STALE_MS` drops microphone sound.
+priv fn producer_step(mut s: ProducerSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    if now_ms.saturating_sub(s.wished_ms) >= PRODUCER_GONE_MS { s.wish = ProducerWish {} }
+    // After a device held this thread up, the wishes that waited are old too.
+    // The window sends the next one in a moment.
+    if now_ms.saturating_sub(s.stepped_ms) >= PRODUCER_STALE_MS { s.wish.talk.clear() }
+    producer_connect(mut s, target, now_ms)
+    producer_look(mut s, now_ms)
+    let live = s.phase == .Live
+    let mic: Option<ProducerPick> = if live && s.wish.shown && s.access == .Granted { s.wish.mic.clone() } else { .None }
+    let ear: Option<ProducerPick> = if live { s.wish.monitor.clone() } else { .None }
+    producer_follow(mut s.mic, .Microphone, mic, now_ms)
+    producer_follow(mut s.ear, .Monitor, ear, now_ms)
+    // Muting comes before asking, and before anything is read.
+    producer_sound(mut s, now_ms)
+    if s.phase == .Live { producer_ask(mut s, now_ms) }
+}
+
+/// Ends the session, which also ends the lease, and closes both devices.
+priv fn producer_close(mut s: ProducerSession) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio } {
+    s.link.disconnected()
+    producer_shut(mut s.mic, .Microphone, "")
+    producer_shut(mut s.ear, .Monitor, "")
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wish = ProducerWish {}
+    s.live = false
+}
+
+priv fn producer_frame(s: ProducerSession) -> ProducerFrame {
+    ProducerFrame {
+        online: s.phase == .Live, epoch: s.epoch, authority: if s.server is .Some(server) { server.state_epoch } else { 0 }, problem: s.problem.clone(),
+        status: s.status.clone(), access: s.access, devices: s.devices.clone(), mic: s.mic.stage, monitor: s.ear.stage,
+        mic_ended: s.mic.ended, mic_why: s.mic.why.clone(), monitor_ended: s.ear.ended, monitor_why: s.ear.why.clone(),
+        live: s.live, level: s.level, note: s.note.clone(),
+    }
+}
+
+/// Owns the session and both devices until `jobs` is closed. Run it beside
+/// `guest_worker`. Real devices need `ProducerAudio.Mac`, and `std.Unsafe` for
+/// it, from the program's root; without it there are none.
+priv fn producer_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<ProducerJob>, frames: std.sync.Channel<ProducerFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, freemix.devices.ProducerAudio } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_producer_session(nonce)
+        defer producer_close(mut s)
+        let shown = ProducerFrame {}
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..PRODUCER_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => producer_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            producer_step(mut s, target, now)
+            let frame = producer_frame(s)
+            if frame != shown && frames.try_send(frame.clone()) is .Ok(_) { shown = move frame }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+/// Call after `jobs` was closed and the worker was joined: drops what nobody
+/// took and frees both channels.
+priv fn producer_release(mut p: ProducerPort, move jobs: std.sync.Channel<ProducerJob>, move frames: std.sync.Channel<ProducerFrame>) {
+    while jobs.try_recv() is .Ok(_) {}
+    while frames.try_recv() is .Ok(_) {}
+    p = new_producer_port()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+}

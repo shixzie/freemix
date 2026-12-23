@@ -35,7 +35,13 @@ Package {
             "setSampleRate:", "setChannelCount:", "setExcludesCurrentProcessAudio:",
             "initWithFilter:configuration:delegate:", "addStreamOutput:type:sampleHandlerQueue:error:",
             "startCaptureWithCompletionHandler:", "stopCaptureWithCompletionHandler:",
+            "AudioQueueNewInput", "AudioQueueNewOutput", "AudioQueueAllocateBuffer", "AudioQueueEnqueueBuffer",
+            "AudioQueueSetProperty", "AudioQueueGetProperty", "AudioQueueStart", "AudioQueueDispose",
+            "AudioObjectGetPropertyDataSize", "AudioObjectGetPropertyData", "CFStringCreateWithBytes", "CFStringGetCString",
+            "freemix_producer_on_input", "freemix_producer_on_output",
+            "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:",
+            "mainBundle", "objectForInfoDictionaryKey:",
         ]
-        macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation", "CoreMedia", "CoreVideo", "Accelerate"] }
+        macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation", "CoreMedia", "CoreVideo", "Accelerate", "AudioToolbox", "CoreAudio"] }
     }
 }

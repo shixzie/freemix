@@ -1,0 +1,651 @@
+/// What the keyframe editor edits, and the two saved formats it reads and writes.
+namespace freemix.animation
+
+/// Scenes count frames of a 30/1 clock and replace the layer's own values.
+/// Titles count milliseconds and add to the element's own values.
+@derive(Copy, Eq, Show)
+pub enum KeyKind { Scene, Title }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum KeyChannel { X, Y, Width, Height, Scale, Rotation, Tilt, Opacity, CropX, CropY, CropWidth, CropHeight }
+
+pub const KEY_CHANNELS: [KeyChannel; 12] = [
+    KeyChannel.X, KeyChannel.Y, KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale, KeyChannel.Rotation,
+    KeyChannel.Tilt, KeyChannel.Opacity, KeyChannel.CropX, KeyChannel.CropY, KeyChannel.CropWidth, KeyChannel.CropHeight,
+]
+
+/// Most tracks, keys in one track and keys in all, as edited and as saved.
+pub const KEY_MAX_TRACKS: u64 = 256
+pub const KEY_MAX_TRACK_KEYS: u64 = 1_024
+pub const KEY_MAX_KEYS: u64 = 4_096
+priv const KEY_LAST_FRAME: u32 = 1_080_000
+priv const KEY_LAST_MS: u32 = 3_600_000
+
+@derive(Copy, Eq, Show)
+pub struct KeyPoint { pub time: u32, pub value: i64, pub curve: KeyCurve = KeyCurve.Linear }
+
+/// One property of one layer or element, by its stable number.
+@derive(Eq, Show)
+pub struct KeyTrack { pub target: u64, pub channel: KeyChannel, pub keys: Vec<KeyPoint> }
+
+/// `length`, `leave` and `stagger` are the title's own times. Scenes keep none.
+/// Tracks are sorted and never empty.
+@derive(Eq, Show)
+pub struct KeyDoc {
+    pub kind: KeyKind
+    pub length: u32 = 0
+    pub leave: u32 = 0
+    pub stagger: u32 = 0
+    pub tracks: Vec<KeyTrack> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyMark { pub target: u64, pub channel: KeyChannel, pub time: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum KeyDeskError {
+    UnknownName
+    Repeated
+    NotInOrder
+    TooLate
+    BadValue
+    TooMany
+    Collision { time: u32 }
+    Missing
+    NoSpan
+    NotSaved
+    LeavesBackwards
+    Turned
+}
+
+/// What to tell the operator.
+pub fn KeyDeskError.text(e: KeyDeskError) -> str {
+    match e {
+        .UnknownName => "It uses a property or curve this Studio does not know."
+        .Repeated => "It animates one property twice."
+        .NotInOrder => "It has two keys at one time, or keys out of order."
+        .TooLate => "That is later than an animation may last."
+        .BadValue => "That value is outside what this property allows."
+        .TooMany => "That needs more keys than an animation may hold."
+        .Collision { .. } => "Two keys would share one time."
+        .Missing => "That key is no longer there."
+        .NoSpan => "Choose keys at two or more times."
+        .NotSaved => "This kind of animation cannot save that property."
+        .LeavesBackwards => "A title leaves by playing its entrance backwards. Set the leave time instead."
+        .Turned => "A wipe needs a layer without rotation."
+    }
+}
+
+// ---- Channels -------------------------------------------------------------
+
+/// The name the file uses, or None if that kind of file has no such property.
+pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
+    if kind == .Title {
+        return match c {
+            .X => Option.Some("OffsetX")
+            .Y => Option.Some("OffsetY")
+            .Scale => Option.Some("Scale")
+            .Rotation => Option.Some("Rotation")
+            .Opacity => Option.Some("Opacity")
+            _ => Option.None
+        }
+    }
+    Option.Some(match c {
+        .X => "x"
+        .Y => "y"
+        .Width => "width"
+        .Height => "height"
+        .Scale => "scale"
+        .Rotation => "rotation"
+        .Tilt => "tilt"
+        .Opacity => "opacity"
+        .CropX => "crop_x"
+        .CropY => "crop_y"
+        .CropWidth => "crop_width"
+        .CropHeight => "crop_height"
+    })
+}
+
+priv fn key_channel_saved(name: str, kind: KeyKind) -> Option<KeyChannel> {
+    for i in 0..12u64 {
+        if KEY_CHANNELS[i].saved_name(kind) is .Some(own) && own == name { return Option.Some(KEY_CHANNELS[i]) }
+    }
+    Option.None
+}
+
+/// The values an edit may set.
+pub fn KeyChannel.limits(c: KeyChannel) -> (i64, i64) {
+    match c {
+        .X | .Y => (-1_000_000, 1_000_000)
+        .Rotation | .Tilt => (-36_000_000, 36_000_000)
+        .Scale => (0, MAX_SCALE_BP)
+        .Opacity => (0, OPACITY_IDENTITY)
+        _ => (0, 16_384)
+    }
+}
+
+pub fn KeyChannel.clamp(c: KeyChannel, value: i64) -> i64 {
+    let (low, high) = c.limits()
+    if value < low { low } else if value > high { high } else { value }
+}
+
+// How far straight lines may leave the curve they stand for.
+priv fn key_slack(c: KeyChannel) -> f64 {
+    match c {
+        .Scale => 20.0
+        .Rotation | .Tilt => 100.0
+        _ => 1.0
+    }
+}
+
+// ---- Reading a document ---------------------------------------------------
+
+pub fn KeyDoc.last_time(d: KeyDoc) -> u32 {
+    if d.kind == .Scene { KEY_LAST_FRAME } else { KEY_LAST_MS }
+}
+
+/// Ticks in one second.
+pub fn KeyKind.second(k: KeyKind) -> u32 { if k == .Scene { 30 } else { 1_000 } }
+
+/// The time of the last key.
+pub fn KeyDoc.last_key(d: KeyDoc) -> u32 {
+    let last: u32 = 0
+    for t in d.tracks {
+        if t.keys.len() > 0 && t.keys[t.keys.len() - 1].time > last { last = t.keys[t.keys.len() - 1].time }
+    }
+    last
+}
+
+/// How long the whole animation is.
+pub fn KeyDoc.span(d: KeyDoc) -> u32 {
+    let last = d.last_key()
+    if d.length > last { d.length } else { last }
+}
+
+pub fn KeyDoc.track_index(d: KeyDoc, target: u64, channel: KeyChannel) -> Option<u64> {
+    for i in 0..d.tracks.len() {
+        if d.tracks[i].target == target && d.tracks[i].channel == channel { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn KeyDoc.track_of(d: KeyDoc, target: u64, channel: KeyChannel) -> Option<KeyTrack> {
+    let .Some(i) = d.track_index(target, channel) else { return Option.None }
+    Option.Some(d.tracks[i].clone())
+}
+
+pub fn KeyDoc.point(d: KeyDoc, mark: KeyMark) -> Option<KeyPoint> {
+    let .Some(i) = d.track_index(mark.target, mark.channel) else { return Option.None }
+    for k in d.tracks[i].keys { if k.time == mark.time { return Option.Some(k) } }
+    Option.None
+}
+
+pub fn KeyDoc.key_total(d: KeyDoc) -> u64 {
+    let total: u64 = 0
+    for t in d.tracks { total += t.keys.len() }
+    total
+}
+
+/// The track's value at `time`, as the renderer finds it. Ends hold.
+pub fn KeyTrack.at(t: KeyTrack, time: f64) -> f64 {
+    let count = t.keys.len()
+    if count == 0 { return 0.0 }
+    if time <= t.keys[0].time.to_f64() { return t.keys[0].value.to_f64() }
+    for i in 1..count {
+        let b = t.keys[i]
+        if time < b.time.to_f64() {
+            let a = t.keys[i - 1]
+            let u = (time - a.time.to_f64()) / (b.time - a.time).to_f64()
+            return a.value.to_f64() + (b.value - a.value).to_f64() * a.curve.at(u)
+        }
+    }
+    t.keys[count - 1].value.to_f64()
+}
+
+/// The document as its file will hold it.
+pub fn KeyDoc.plain(d: KeyDoc) -> KeyDoc {
+    let tracks: Vec<KeyTrack> = Vec.with_capacity(d.tracks.len())
+    for t in d.tracks { tracks.push(t.plain(d.kind)) }
+    KeyDoc { kind: d.kind, length: d.length, leave: d.leave, stagger: d.stagger, tracks }
+}
+
+// ---- Saved formats --------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedKeyId { pub value: u64 }
+
+/// Field for field the `animation` of a saved scene.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedSceneKey { pub frame: u64, pub value: i32 }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedSceneTrack { pub layer: SavedKeyId, pub property: str, pub keyframes: Vec<SavedSceneKey> }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedSceneKeys { pub tracks: Vec<SavedSceneTrack> }
+
+/// Field for field the `animation` of a saved title.
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleKey { pub time_ms: u64, pub value: i64, pub easing: str }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleTrack { pub element: SavedKeyId, pub property: str, pub keyframes: Vec<SavedTitleKey> }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleKeys {
+    pub in_duration_ms: u64
+    pub out_duration_ms: u64
+    pub stagger_ms: u64
+    pub tracks: Vec<SavedTitleTrack>
+}
+
+@derive(Eq, Show)
+pub enum SavedKeys { Scene(SavedSceneKeys), Title(SavedTitleKeys) }
+
+pub fn SavedKeys.kind(s: SavedKeys) -> KeyKind {
+    match s { .Scene(_) => .Scene, .Title(_) => .Title }
+}
+
+priv fn saved_time(time: u64, last: u32) -> u32 fails { KeyDeskError } {
+    if time > last.to_u64() { fail KeyDeskError.TooLate }
+    time.to_u32()
+}
+
+/// Reads a saved animation. Anything that could not be written back the same
+/// is refused, so that saving never loses it. Tracks without keys do nothing
+/// in either format and are left out.
+pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
+    let doc = KeyDoc { kind: saved.kind() }
+    let last = doc.last_time()
+    match saved {
+        .Scene(scene) => {
+            if scene.tracks.len() > KEY_MAX_TRACKS { fail KeyDeskError.TooMany }
+            for t in scene.tracks {
+                let .Some(channel) = key_channel_saved(t.property, .Scene) else { fail KeyDeskError.UnknownName }
+                let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
+                for k in t.keyframes { keys.push(KeyPoint { time: saved_time(k.frame, last)?, value: k.value.to_i64() }) }
+                doc.join(t.layer.value, channel, keys)?
+            }
+        }
+        .Title(title) => {
+            if title.tracks.len() > KEY_MAX_TRACKS { fail KeyDeskError.TooMany }
+            doc.length = saved_time(title.in_duration_ms, last)?
+            doc.leave = saved_time(title.out_duration_ms, last)?
+            doc.stagger = saved_time(title.stagger_ms, last)?
+            for t in title.tracks {
+                let .Some(channel) = key_channel_saved(t.property, .Title) else { fail KeyDeskError.UnknownName }
+                let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
+                for k in t.keyframes {
+                    let .Some(curve) = key_curve_saved(k.easing) else { fail KeyDeskError.UnknownName }
+                    // Keeps every later sum and product exact.
+                    if k.value > 2_147_483_647 || k.value < -2_147_483_648 { fail KeyDeskError.BadValue }
+                    keys.push(KeyPoint { time: saved_time(k.time_ms, last)?, value: k.value, curve })
+                }
+                doc.join(t.element.value, channel, keys)?
+            }
+        }
+    }
+    doc.check()?
+    doc
+}
+
+priv fn KeyDoc.join(mut d: KeyDoc, target: u64, channel: KeyChannel, keys: Vec<KeyPoint>) fails { KeyDeskError } {
+    if d.track_index(target, channel).is_some() { fail KeyDeskError.Repeated }
+    if keys.len() > 0 { key_place(mut d, KeyTrack { target, channel, keys: keys.clone() }) }
+}
+
+/// The saved form of the whole document.
+pub fn KeyDoc.write(d: KeyDoc) -> SavedKeys fails { KeyDeskError } {
+    let doc = d.plain()
+    doc.check()?
+    if d.kind == .Scene {
+        let tracks: Vec<SavedSceneTrack> = []
+        for t in doc.tracks {
+            let .Some(property) = t.channel.saved_name(.Scene) else { fail KeyDeskError.NotSaved }
+            let keyframes: Vec<SavedSceneKey> = Vec.with_capacity(t.keys.len())
+            for k in t.keys { keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() }) }
+            tracks.push(SavedSceneTrack { layer: SavedKeyId { value: t.target }, property, keyframes })
+        }
+        return SavedKeys.Scene(SavedSceneKeys { tracks })
+    }
+    let tracks: Vec<SavedTitleTrack> = []
+    for t in doc.tracks {
+        let .Some(property) = t.channel.saved_name(.Title) else { fail KeyDeskError.NotSaved }
+        let keyframes: Vec<SavedTitleKey> = Vec.with_capacity(t.keys.len())
+        for k in t.keys { keyframes.push(SavedTitleKey { time_ms: k.time.to_u64(), value: k.value, easing: k.curve.name() }) }
+        tracks.push(SavedTitleTrack { element: SavedKeyId { value: t.target }, property, keyframes })
+    }
+    SavedKeys.Title(SavedTitleKeys { in_duration_ms: doc.length.to_u64(), out_duration_ms: doc.leave.to_u64(), stagger_ms: doc.stagger.to_u64(), tracks })
+}
+
+/// Whether the document could be saved as it stands, apart from curves.
+pub fn KeyDoc.check(d: KeyDoc) fails { KeyDeskError } {
+    if d.tracks.len() > KEY_MAX_TRACKS || d.key_total() > KEY_MAX_KEYS { fail KeyDeskError.TooMany }
+    let last = d.last_time()
+    if d.length > last || d.leave > last || d.stagger > last { fail KeyDeskError.TooLate }
+    for t in d.tracks {
+        if t.channel.saved_name(d.kind).is_none() { fail KeyDeskError.NotSaved }
+        if t.keys.len() > KEY_MAX_TRACK_KEYS { fail KeyDeskError.TooMany }
+        for i in 0..t.keys.len() {
+            if t.keys[i].time > last { fail KeyDeskError.TooLate }
+            if i > 0 && t.keys[i].time <= t.keys[i - 1].time { fail KeyDeskError.NotInOrder }
+        }
+    }
+}
+
+// ---- Edits. Each works on a copy the caller drops when it fails. ----------
+
+// Puts a track in its sorted place, over an old one. No keys: takes it away.
+priv fn key_place(mut d: KeyDoc, move track: KeyTrack) {
+    let at = d.tracks.len()
+    for i in 0..d.tracks.len() {
+        let id = d.tracks[i].target
+        let channel = d.tracks[i].channel
+        if id == track.target && channel == track.channel {
+            if track.keys.is_empty() { let _ = d.tracks.try_remove(i) } else { d.tracks[i] = move track }
+            return
+        }
+        if id > track.target || (id == track.target && channel > track.channel) {
+            at = i
+            break
+        }
+    }
+    if track.keys.is_empty() { return }
+    try { d.tracks.insert(at, move track)? } catch { std.NotFound {} => () }
+}
+
+priv fn key_marked(marks: [KeyMark], target: u64, channel: KeyChannel, time: u32) -> bool {
+    for m in marks { if m.time == time && m.target == target && m.channel == channel { return true } }
+    false
+}
+
+// Sorts moved keys back in. Two at one time would lose one, so that fails.
+priv fn key_ordered(move keys: Vec<KeyPoint>) -> Vec<KeyPoint> fails { KeyDeskError } {
+    keys.sort_by_key({ k => k.time })
+    for i in 1..keys.len() { if keys[i].time == keys[i - 1].time { fail KeyDeskError.Collision { time: keys[i].time } } }
+    keys
+}
+
+priv fn KeyDoc.require(d: KeyDoc, marks: [KeyMark]) fails { KeyDeskError } {
+    for m in marks { if d.point(m).is_none() { fail KeyDeskError.Missing } }
+}
+
+/// Adds a key or replaces the one at its time.
+pub fn KeyDoc.set(mut d: KeyDoc, target: u64, channel: KeyChannel, key: KeyPoint) fails { KeyDeskError } {
+    if channel.saved_name(d.kind).is_none() { fail KeyDeskError.NotSaved }
+    if channel.clamp(key.value) != key.value { fail KeyDeskError.BadValue }
+    if key.time > d.last_time() { fail KeyDeskError.TooLate }
+    let old = d.track_of(target, channel) ?? KeyTrack { target, channel, keys: [] }
+    let keys = [k for k in old.keys if k.time != key.time]
+    keys.push(key)
+    key_place(mut d, KeyTrack { target, channel, keys: key_ordered(move keys)? })
+    d.check()?
+}
+
+pub fn KeyDoc.drop_keys(mut d: KeyDoc, marks: [KeyMark]) fails { KeyDeskError } {
+    d.require(marks)?
+    let old = d.tracks.clone()
+    for t in old {
+        let keys = [k for k in t.keys if !key_marked(marks, t.target, t.channel, k.time)]
+        if keys.len() != t.keys.len() { key_place(mut d, KeyTrack { target: t.target, channel: t.channel, keys }) }
+    }
+}
+
+// How the marked keys move in time.
+@derive(Copy)
+priv enum KeyMove {
+    Shift { by: i64, lift: i64 }
+    Scale { anchor: u32, old: u32, new: u32 }
+}
+
+priv fn KeyDoc.moved(mut d: KeyDoc, marks: [KeyMark], how: KeyMove) -> Vec<KeyMark> fails { KeyDeskError } {
+    d.require(marks)?
+    let last = d.last_time()
+    let out: Vec<KeyMark> = Vec.with_capacity(marks.len())
+    let old = d.tracks.clone()
+    for t in old {
+        let keys: Vec<KeyPoint> = Vec.with_capacity(t.keys.len())
+        let touched = false
+        for k in t.keys {
+            if !key_marked(marks, t.target, t.channel, k.time) {
+                keys.push(k)
+                continue
+            }
+            touched = true
+            let next = k
+            match how {
+                .Shift { by, lift } => {
+                    next.time = (k.time.to_i64() + by).to_u32()
+                    // A saved value beyond the limits stays unless it is lifted.
+                    if lift != 0 { next.value = t.channel.clamp(k.value + lift) }
+                }
+                .Scale { anchor, old, new } => next.time = retime_frame(k.time, anchor, old, new, last)
+            }
+            keys.push(next)
+            out.push(KeyMark { target: t.target, channel: t.channel, time: next.time })
+        }
+        if touched { key_place(mut d, KeyTrack { target: t.target, channel: t.channel, keys: key_ordered(move keys)? }) }
+    }
+    out
+}
+
+/// Moves keys together. The whole group stops at either end of time.
+pub fn KeyDoc.shift(mut d: KeyDoc, marks: [KeyMark], by: i64, lift: i64) -> Vec<KeyMark> fails { KeyDeskError } {
+    if marks.len() == 0 { return [] }
+    let (first, end) = key_reach(marks)
+    let low = -first.to_i64()
+    let high = d.last_time().to_i64() - end.to_i64()
+    let step = if by < low { low } else if by > high { high } else { by }
+    d.moved(marks, .Shift { by: step, lift: if lift > 2_000_000_000 { 2_000_000_000 } else if lift < -2_000_000_000 { -2_000_000_000 } else { lift } })?
+}
+
+/// The first and last time among `marks`.
+pub fn key_reach(marks: [KeyMark]) -> (u32, u32) {
+    if marks.len() == 0 { return (0, 0) }
+    let first = marks[0].time
+    let last = marks[0].time
+    for m in marks {
+        if m.time < first { first = m.time }
+        if m.time > last { last = m.time }
+    }
+    (first, last)
+}
+
+/// Scales the time between the marked keys to `span`, in proportion. The
+/// first key stays, or the last if `from_end`.
+pub fn KeyDoc.retime(mut d: KeyDoc, marks: [KeyMark], span: u32, from_end: bool = false) -> Vec<KeyMark> fails { KeyDeskError } {
+    d.require(marks)?
+    let (first, last) = key_reach(marks)
+    if last == first || span == 0 { fail KeyDeskError.NoSpan }
+    if from_end && span > last { fail KeyDeskError.TooLate }
+    if !from_end && span > d.last_time() - first { fail KeyDeskError.TooLate }
+    d.moved(marks, .Scale { anchor: if from_end { last } else { first }, old: last - first, new: span })?
+}
+
+/// Every key, for the operations that take marks.
+pub fn KeyDoc.marks(d: KeyDoc) -> Vec<KeyMark> {
+    let out: Vec<KeyMark> = []
+    for t in d.tracks { for k in t.keys { out.push(KeyMark { target: t.target, channel: t.channel, time: k.time }) } }
+    out
+}
+
+/// Makes the whole animation `span` long, every key in proportion to zero.
+pub fn KeyDoc.stretch(mut d: KeyDoc, span: u32) fails { KeyDeskError } {
+    let old = d.span()
+    if span > d.last_time() { fail KeyDeskError.TooLate }
+    if span == 0 || old == 0 { fail KeyDeskError.NoSpan }
+    let _ = d.moved(d.marks(), .Scale { anchor: 0, old, new: span })?
+    if d.kind == .Title { d.length = retime_frame(d.length, 0, old, span, d.last_time()) }
+}
+
+pub fn KeyDoc.bend(mut d: KeyDoc, marks: [KeyMark], curve: KeyCurve) fails { KeyDeskError } {
+    d.require(marks)?
+    for i in 0..d.tracks.len() {
+        for j in 0..d.tracks[i].keys.len() {
+            if key_marked(marks, d.tracks[i].target, d.tracks[i].channel, d.tracks[i].keys[j].time) { d.tracks[i].keys[j].curve = curve }
+        }
+    }
+}
+
+/// Copied keys. Times count from the earliest.
+@derive(Copy, Eq, Show)
+pub struct KeyCopy { pub target: u64, pub channel: KeyChannel, pub key: KeyPoint }
+
+pub fn KeyDoc.copy_marked(d: KeyDoc, marks: [KeyMark]) -> Vec<KeyCopy> {
+    let (first, _) = key_reach(marks)
+    let out: Vec<KeyCopy> = []
+    for m in marks {
+        if d.point(m) is .Some(k) {
+            out.push(KeyCopy { target: m.target, channel: m.channel, key: KeyPoint { time: k.time - first, value: k.value, curve: k.curve } })
+        }
+    }
+    out
+}
+
+/// Pastes at `at`. Keys copied from one target land on `onto`; keys of several
+/// go back to their own.
+pub fn KeyDoc.paste_keys(mut d: KeyDoc, copies: [KeyCopy], onto: u64, at: u32) -> Vec<KeyMark> fails { KeyDeskError } {
+    let single = true
+    for c in copies { if c.target != copies[0].target { single = false } }
+    let out: Vec<KeyMark> = []
+    for c in copies {
+        let target = if single { onto } else { c.target }
+        let time = c.key.time.to_u64() + at.to_u64()
+        if time > d.last_time().to_u64() { fail KeyDeskError.TooLate }
+        d.set(target, c.channel, KeyPoint { time: time.to_u32(), value: c.channel.clamp(c.key.value), curve: c.key.curve })?
+        out.push(KeyMark { target, channel: c.channel, time: time.to_u32() })
+    }
+    out
+}
+
+// ---- Targets, presets and poses -------------------------------------------
+
+/// A layer or element at rest. Rotations are clockwise millidegrees.
+@derive(Eq, Show)
+pub struct KeyTarget {
+    pub id: u64
+    pub name: str
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rotation: i64 = 0
+    pub tilt: i64 = 0
+    pub opacity: i64 = 255
+    /// x, y, width and height of the part shown. None is all of the source.
+    pub crop: Option<(u32, u32, u32, u32)> = Option.None
+}
+
+/// What `channel` is worth without keys. `canvas` is the size of the scene.
+pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: (u32, u32)) -> i64 {
+    if channel == .Scale { return SCALE_IDENTITY_BP }
+    if kind == .Title { return if channel == .Opacity { OPACITY_IDENTITY } else { 0 } }
+    let crop = t.crop ?? (0u32, 0u32, canvas.0, canvas.1)
+    match channel {
+        .X => t.x.to_i64()
+        .Y => t.y.to_i64()
+        .Width => t.width.to_i64()
+        .Height => t.height.to_i64()
+        .Scale => SCALE_IDENTITY_BP
+        .Rotation => t.rotation
+        .Tilt => t.tilt
+        .Opacity => t.opacity
+        .CropX => crop.0.to_i64()
+        .CropY => crop.1.to_i64()
+        .CropWidth => crop.2.to_i64()
+        .CropHeight => crop.3.to_i64()
+    }
+}
+
+/// Where and how a target is drawn at one time: the centre, the size, the
+/// clockwise turn in millidegrees, and opacity from 0 to 255.
+@derive(Copy, Show)
+pub struct KeyPose { pub x: f64, pub y: f64, pub width: f64, pub height: f64, pub turn: f64, pub opacity: f64 }
+
+/// The pose for a preview outline. It scales and turns about the centre, so a
+/// layer with another anchor is drawn a little elsewhere on air.
+pub fn KeyDoc.pose(d: KeyDoc, t: KeyTarget, canvas: (u32, u32), time: f64) -> KeyPose {
+    let v: Vec<f64> = []
+    for i in 0..8u64 {
+        let channel = KEY_CHANNELS[i]
+        v.push(if d.track_index(t.id, channel) is .Some(at) { d.tracks[at].at(time) } else { t.rest(d.kind, channel, canvas).to_f64() })
+    }
+    let title = d.kind == .Title
+    let x = if title { t.x.to_f64() + v[0] } else { v[0] }
+    let y = if title { t.y.to_f64() + v[1] } else { v[1] }
+    let width = if title { t.width.to_f64() } else { v[2] }
+    let height = if title { t.height.to_f64() } else { v[3] }
+    let factor = v[4] / 10_000.0
+    KeyPose { x: x + width / 2.0, y: y + height / 2.0, width: width * factor, height: height * factor,
+        turn: if title { t.rotation.to_f64() + v[5] } else { v[5] + v[6] }, opacity: std.f64.clamp(v[7], 0.0, 255.0) }
+}
+
+priv fn desk_preset_curve(e: Easing) -> KeyCurve {
+    match e {
+        .CubicIn => .CubicIn
+        .CubicOut => .CubicOut
+        .CubicInOut => .CubicInOut
+        .QuadIn => .QuadIn
+        .BackIn => .BackIn
+        .BackOut => .BackOut
+        .BounceOut => .BounceOut
+        _ => .Linear
+    }
+}
+
+/// Writes an entrance or exit from `at` over `duration`, in place of the keys
+/// its properties had in that time. Returns the new keys.
+pub fn KeyDoc.preset(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), preset: AnimationPreset, phase: Phase, at: u32, duration: u32) -> Vec<KeyMark>
+    fails { KeyDeskError } {
+    if duration == 0 { fail KeyDeskError.NoSpan }
+    if duration.to_u64() + at.to_u64() > d.last_time().to_u64() { fail KeyDeskError.TooLate }
+    if d.kind == .Title && phase == .Out { fail KeyDeskError.LeavesBackwards }
+    if preset == .Wipe {
+        if d.kind == .Title { fail KeyDeskError.NotSaved }
+        if t.rotation != 0 || t.tilt != 0 { fail KeyDeskError.Turned }
+    }
+    // A turned layer leaves the canvas only with its corners.
+    let (sin, cos) = sin_cos_q30(t.rotation + t.tilt)
+    let across = std.i64.abs(cos)
+    let up = std.i64.abs(sin)
+    let w = t.width.to_i64()
+    let h = t.height.to_i64()
+    let wide = if w > 16_384 { 16_384 } else { w }
+    let tall = if h > 16_384 { 16_384 } else { h }
+    let bound_w = (wide * across + tall * up) / TRIG_ONE
+    let bound_h = (wide * up + tall * across) / TRIG_ONE
+    let bound = PresetGeometry { x: (t.x.to_i64() + (wide - bound_w) / 2).to_i32(), y: (t.y.to_i64() + (tall - bound_h) / 2).to_i32(),
+        width: bound_w.to_u32(), height: bound_h.to_u32(), canvas_width: canvas.0, canvas_height: canvas.1 }
+    let out: Vec<KeyMark> = []
+    for made in preset.keys(phase, duration, bound) {
+        // Files have one scale for both directions.
+        let channels: Vec<KeyChannel> = match made.0 {
+            .PositionX => [KeyChannel.X].to_vec()
+            .PositionY => [KeyChannel.Y].to_vec()
+            .ScaleX => [KeyChannel.Scale].to_vec()
+            .Opacity => [KeyChannel.Opacity].to_vec()
+            .CropRight => [KeyChannel.Width, KeyChannel.CropWidth].to_vec()
+            _ => []
+        }
+        for channel in channels {
+            let rest = t.rest(d.kind, channel, canvas)
+            let old = d.track_of(t.id, channel) ?? KeyTrack { target: t.id, channel, keys: [] }
+            let keys = [k for k in old.keys if k.time < at || k.time > at + duration]
+            for k in made.1 {
+                let .Scalar(v) = k.value else { continue }
+                let value = match channel {
+                    .X | .Y => rest + v
+                    .Opacity => round_half_up(rest * v, OPACITY_IDENTITY)
+                    .Scale => v
+                    // `v` is how much of the right side is cut off.
+                    _ => if bound_w == 0 { rest } else { round_half_up(rest * (bound_w - v), bound_w) }
+                }
+                keys.push(KeyPoint { time: at + k.frame, value: channel.clamp(value), curve: desk_preset_curve(k.easing) })
+                out.push(KeyMark { target: t.id, channel, time: at + k.frame })
+            }
+            key_place(mut d, KeyTrack { target: t.id, channel, keys: key_ordered(move keys)? })
+        }
+    }
+    d.check()?
+    out
+}

@@ -148,7 +148,13 @@ priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f6
     view
 }
 
-priv fn caption_at(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+priv fn caption_at(root: Ref, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+    let line = text_line(root, x, top, w)
+    put(mut line, title)
+}
+
+/// The same, kept in `faces` so that it follows the window's language.
+priv fn face_at(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
     let line = text_line(root, x, top, w)
     put(mut line, title)
     faces.push(Face { view: line.view, text: guide_label_text(title) })
@@ -165,10 +171,10 @@ priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit
     let destination = picker<u64>(root, "Project output", "Destination for recorders and displays. / Destino de grabación y pantallas.",
         130.0, 170.0, 260.0)
     let source = picker<str>(root, "Picture source", "Video for this output. / Vídeo de esta salida.", 393.0, 170.0, 270.0)
-    caption_at(root, mut faces, 20.0, 203.0, 98.0, "Grid cells")
+    face_at(root, mut faces, 20.0, 203.0, 98.0, "Grid cells")
     let cells = route_field(root, "Grid cells in order",
         "Up to 16: program,preview,input:2,mix:3,output:1. / Hasta 16 celdas separadas por comas.", 132.0, 201.0, 527.0)
-    caption_at(root, mut faces, 20.0, 236.0, 100.0, "Audio")
+    face_at(root, mut faces, 20.0, 236.0, 100.0, "Audio")
     let audio = picker<str>(root, "Audio map", "Master, follow video or a project bus. / Máster, seguir vídeo o bus.",
         130.0, 232.0, 260.0)
     let overlays = picker<str>(root, "Overlays", "Choose which overlays to take. / Elegir las superposiciones.",
@@ -176,7 +182,7 @@ priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit
     fill_picker(mut overlays, [("all", "All overlays"), ("clean", "Clean feed"), ("routed", "Routed"),
         ("channels", "Channels")].to_vec())
     let channels = route_field(root, "Overlay channels", "Channels 1–8, e.g. 1,3. / Canales 1–8, p. ej. 1,3.", 564.0, 234.0, 95.0)
-    caption_at(root, mut faces, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
+    face_at(root, mut faces, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
     let routes = RouteEditor {
         summaries, slot, destination, source, audio, overlays, channels, cells,
         edit: edit_buttons(root, picks, "Route", SAVE_ROUTE, 286.0),

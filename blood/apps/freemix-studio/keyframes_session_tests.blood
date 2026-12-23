@@ -1,0 +1,224 @@
+namespace freemix_studio_main
+
+// The worker's session and the page's port over the scripted in-memory
+// transport. `td_*` are the daemon's records from the replay session's tests:
+// its handshake is at revision 5.
+
+priv struct KstRig { s: KeyframesSession, port: KeyframesPort, now: u64 = 1_000 }
+
+// One pass of both sides, with the frames and jobs handed over directly.
+priv fn kst_pass(mut r: KstRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    keyframes_session_step(mut r.s, td_target()?, r.now)
+    if r.s.changed {
+        keyframes_port_take(mut r.port, keyframes_session_frame(r.s))
+        r.s.changed = false
+        r.s.answers = []
+    }
+    keyframes_sync(mut r.port.state, r.port.data)
+    if keyframes_next(mut r.port.state, r.port.data) is .Some(request) {
+        keyframes_session_job(mut r.s, keyframes_port_job(r.port, request), r.now)
+    }
+}
+
+// Answers every read at `revision`. The commands among what was sent are returned.
+priv fn kst_serve(mut r: KstRig, revision: u64, keys: str) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let commands: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..8 {
+        kst_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .Command(command) => commands.push(command.clone()),
+                .AnimationRequest(ask) => {
+                    let reply = if ask.query.part == .Tracks { klt_tracks([klt_track("x", keys)].to_vec()) } else { klt_targets() }
+                    td_inject(.Animation(freemix.protocol.AnimationMessage { request_id: ask.request_id.clone(), server: td_server(),
+                        owner: ask.query.owner, revision, reply }))?
+                }
+                .SceneLayoutRequest(ask) => {
+                    let row = freemix.protocol.SceneSummary { scene: freemix.protocol.WireSceneId { value: 7 }, name: "Main", layers: 1, inputs: [] }
+                    td_inject(.SceneLayout(freemix.protocol.SceneLayoutMessage { request_id: ask.request_id.clone(), server: td_server(), revision,
+                        reply: .Index { offset: 0, total: 1, scenes: [row].to_vec() } }))?
+                }
+                .TitleDeskRequest(ask) => td_inject(.TitleDesk(freemix.protocol.TitleDeskMessage { request_id: ask.request_id.clone(),
+                    server: td_server(), revision, reply: .Index { offset: 0, total: 0, titles: [] } }))?,
+                _ => {},
+            }
+        }
+    }
+    commands
+}
+
+priv fn kst_new() -> KstRig {
+    let r = KstRig { s: new_keyframes_session("run1"), port: new_keyframes_port(1) }
+    r.s.scrub = false
+    keyframes_session_job(mut r.s, .Show { visible: true }, r.now)
+    r
+}
+
+// Scene 7 is open with one track on layer 1.
+priv fn kst_open(role: freemix.protocol.Role) -> KstRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = kst_new()
+    kst_pass(mut r)?
+    td_hello(role)?
+    let _ = kst_serve(mut r, 5, "0,0,0;30,300,0")?
+    r
+}
+
+// Moves the second key and returns the one command this sends.
+priv fn kst_save(mut r: KstRig, value: i64) -> freemix.protocol.CommandMessage needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let _ = r.port.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value })
+    r.port.state.edit.save()
+    kst_pass(mut r)?
+    kst_pass(mut r)?
+    let found: Vec<freemix.protocol.CommandMessage> = []
+    for message in td_sent()? { if message is .Command(command) { found.push(command.clone()) } }
+    if found.len() != 1 { fail freemix.studio_admin.AdminError { message: "${found.len()} commands were sent" } }
+    found[0].clone()
+}
+
+priv fn kst_reject(id: str, code: str, message: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: message.clone(), fields: [], current_revision: 6, retryable: false, reason: .None })?
+}
+
+priv fn kst_changed(revision: u64, scene: u64) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .AnimationChanged { owner: .Scene { scene }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+test "keyframe session: it connects for the page, reads the first animation and saves changed tracks once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_keyframes_session("run0")
+        keyframes_session_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = kst_open(.Admin)?
+        assert keyframes_ready(r.port.state) && r.port.state.edit.can_edit() && r.port.data.choices.len() == 1
+        let command = kst_save(mut r, 400)?
+        assert command.expected_revision == .Some(5) && command.idempotency_key == command.id && command.id.starts_with("run1-keys-")
+        assert command.payload is .Animation { change } && change.tracks == [klt_track("x", "0,0,0;30,400,0")].to_vec()
+        td_inject(kst_changed(6, 7))?
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        kst_pass(mut r)?
+        // Accepted is not enough: the page waits for what the server holds.
+        assert r.port.state.edit.is_saving()
+        assert kst_serve(mut r, 6, "0,0,0;30,400,0")?.is_empty()
+        assert !r.port.state.edit.is_saving() && !r.port.state.edit.is_dirty()
+    }
+}
+
+test "keyframe session: a save is never repeated when its outcome is unknown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Graphics)?
+        let _ = kst_save(mut r, 400)?
+        let epoch = r.port.epoch
+        r.now += KS_SAVE_MS
+        kst_pass(mut r)?
+        assert r.port.epoch == epoch + 1 && !r.port.data.online && !r.port.data.problem.is_empty()
+        assert r.port.state.edit.is_dirty() && !r.port.state.edit.is_saving()
+        // It had not arrived. Reconnecting reads and sends nothing.
+        r.now += 1_000
+        kst_pass(mut r)?
+        td_hello(.Graphics)?
+        assert kst_serve(mut r, 5, "0,0,0;30,300,0")?.is_empty()
+        assert r.port.state.edit.can_edit() && r.port.state.edit.is_dirty()
+        r.port.state.edit.save()
+        assert kst_serve(mut r, 5, "0,0,0;30,300,0")?.len() == 1
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Admin)?
+        let command = kst_save(mut r, 400)?
+        kst_reject(command.id, "internal", "commit outcome unknown")?
+        kst_pass(mut r)?
+        assert !r.port.data.online && !r.port.state.edit.is_saving() && r.port.state.edit.is_dirty()
+        // It had arrived after all.
+        r.now += 1_000
+        kst_pass(mut r)?
+        td_hello(.Admin)?
+        assert kst_serve(mut r, 5, "0,0,0;30,400,0")?.is_empty() && !r.port.state.edit.is_dirty()
+    }
+}
+
+test "keyframe session: a stale save reads first, and a clash waits for the operator" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Admin)?
+        let command = kst_save(mut r, 400)?
+        kst_reject(command.id, "revision_conflict", "the show is at 6")?
+        td_inject(kst_changed(6, 7))?
+        assert kst_serve(mut r, 6, "0,0,0;30,111,0")?.is_empty()
+        assert r.port.state.edit.conflict && r.port.state.edit.is_dirty()
+        r.port.state.edit.keep_mine()
+        r.port.state.edit.save()
+        let sent = kst_serve(mut r, 6, "0,0,0;30,111,0")?
+        assert sent.len() == 1 && sent[0].expected_revision == .Some(6)
+        kst_reject(sent[0].id, "input_locked", "input 5's padlock is engaged")?
+        kst_pass(mut r)?
+        assert !r.port.state.edit.is_saving() && r.port.state.edit.is_dirty() && r.port.state.edit.note.contains("padlock")
+    }
+}
+
+test "keyframe session: other changes move the revision without a read, and a missed one asks again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Admin)?
+        td_inject(td_program(6, 1))?
+        td_inject(kst_changed(7, 8))?
+        kst_pass(mut r)?
+        kst_pass(mut r)?
+        assert td_sent()?.is_empty() && r.port.state.edit.revision == 7
+        let epoch = r.port.epoch
+        td_inject(td_program(9, 1))?
+        kst_pass(mut r)?
+        assert r.s.resync
+        r.now += KS_RESYNC_MS
+        kst_pass(mut r)?
+        // The page keeps working while the session greets again.
+        assert r.s.phase == .Greeting && r.port.data.online && r.port.epoch == epoch
+        let sent = td_sent()?
+        assert sent.len() == 1 && sent[0] is .Handshake(_)
+    }
+}
+
+test "keyframe session: a role that may not edit asks for nothing, and a bad credential is not tried again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Viewer)?
+        assert r.port.data.online && r.port.data.refusal == KS_ROLE && r.port.data.source.is_none() && r.port.data.choices.is_empty()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_new()
+        kst_pass(mut r)?
+        freemix.client.ClientTransport.close()
+        kst_pass(mut r)?
+        assert r.s.stopped && !r.port.data.problem.contains("local-secret")
+        r.now += 60_000
+        kst_pass(mut r)?
+        assert !freemix.client.ClientTransport.is_connected()
+        // Only a loopback address ever gets the credential.
+        let far = new_keyframes_session("run2")
+        keyframes_session_job(mut far, .Show { visible: true }, 1)
+        keyframes_session_step(mut far, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1)
+        assert far.stopped && !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "keyframe session: jobs without room and of older epochs are not sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = kst_open(.Admin)?
+        let _ = r.port.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 400 })
+        r.port.state.edit.save()
+        let .Some(.Save(save)) = keyframes_next(mut r.port.state, r.port.data) else { assert false; return }
+        keyframes_session_job(mut r.s, .Save { epoch: r.port.epoch - 1, save: save.clone() }, r.now)
+        assert r.s.held.is_none()
+        keyframes_port_unsent(mut r.port, .Save { epoch: r.port.epoch, save })
+        assert !r.port.state.edit.is_saving() && r.port.state.edit.is_dirty() && keyframes_unsaved(r.port)
+        // Out of sight and idle, the session ends. The draft stays.
+        keyframes_session_job(mut r.s, .Show { visible: false }, r.now)
+        kst_pass(mut r)?
+        assert r.s.phase == .Live
+        // Something was heard, so this is not the silence limit.
+        td_inject(td_program(6, 1))?
+        r.now += KS_HIDDEN_MS
+        kst_pass(mut r)?
+        assert r.s.phase == .Idle && !r.port.data.online && r.port.data.problem.is_empty() && r.port.state.edit.is_dirty()
+    }
+}

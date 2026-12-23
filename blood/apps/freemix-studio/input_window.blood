@@ -109,7 +109,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let source = input_field(root, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(root, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
-    caption_at(root, mut faces, 236.0, 476.0, 22.0, "ID")
+    face_at(root, mut faces, 236.0, 476.0, 22.0, "ID")
     let new_id = input_field(root, "New input ID", "Capture and network permissions use this ID. / Los permisos usan este ID.", 258.0, 474.0, 88.0)
     made.push((IN_ADD, push_button(root, picks, "Add input", IN_ADD, spot(349.0, 471.0, 98.0, 28.0))))
     made.push((IN_DUPLICATE, push_button(root, picks, "Duplicate", IN_DUPLICATE, spot(446.0, 471.0, 98.0, 28.0))))

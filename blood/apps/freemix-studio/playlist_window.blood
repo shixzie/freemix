@@ -74,9 +74,9 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
         349.0, 338.0, 173.0)
     fill_picker(mut mode, [(freemix.protocol.PlaylistLoop.Off, "Play once"), (.All, "Loop all"), (.One, "Repeat one")].to_vec())
     heading(root, mut faces, 381.0, "Entry settings")
-    caption_at(root, mut faces, 20.0, 410.0, 113.0, "Entry ID")
-    caption_at(root, mut faces, 163.0, 410.0, 218.0, "Input")
-    caption_at(root, mut faces, 435.0, 410.0, 165.0, "Duration (frames)")
+    face_at(root, mut faces, 20.0, 410.0, 113.0, "Entry ID")
+    face_at(root, mut faces, 163.0, 410.0, 218.0, "Input")
+    face_at(root, mut faces, 435.0, 410.0, 165.0, "Duration (frames)")
     let id = route_field(root, "Entry ID", "Unique positive number. / Número único positivo.", 21.0, 430.0, 131.0)
     let source = picker<u64>(root, "Playlist input", "Each entry takes a show input to Program. / Entrada para Programa.", 159.0, 428.0, 267.0)
     let length = route_field(root, "Duration in frames", "Entry length in frames. / Duración en fotogramas.", 437.0, 430.0, 112.0)
@@ -89,7 +89,7 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
     for i in 1..=8 { effects.push((.Stinger { slot: i.to_u8() }, "Stinger ${i}")) }
     fill_picker(mut effect, effects)
     let fade = route_field(root, "Transition frames", "1–3600, no longer than the entry. / Duración de la transición.", 236.0, 468.0, 72.0)
-    caption_at(root, mut faces, 315.0, 470.0, 66.0, "frames")
+    face_at(root, mut faces, 315.0, 470.0, 66.0, "frames")
     let media = check_box(root, picks, "Follow movie end", spot(434.0, 467.0, 224.0, 22.0))
     OutputKit.tip(media, words("Re-cue a movie and advance on its end trigger. / Avanzar al terminar el vídeo."))
     buttons.push(push_button(root, picks, "Save entry", PL_SAVE, spot(15.0, 507.0, 142.0, 28.0)))
@@ -104,7 +104,7 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
         "Press twice to remove this entry.", "Save just the loop setting.", "Discard local edits and reload the saved entry."]
     for i in 0..buttons.len() { OutputKit.tip(buttons[i], words(hints[i])) }
     let hint = text_line(root, 20.0, 550.0, 640.0)
-    caption_at(root, mut faces, 20.0, 578.0, 640.0, "Playlist edits are saved immediately. Undo Show Edit applies to other project settings.")
+    face_at(root, mut faces, 20.0, 578.0, 640.0, "Playlist edits are saved immediately. Undo Show Edit applies to other project settings.")
     PlaylistPage { faces, root, progress, clock, current, next, when, offset, from, buttons, order, lines,
         selection, mode, id, source, length, effect, fade, enabled, media, hint }
 }

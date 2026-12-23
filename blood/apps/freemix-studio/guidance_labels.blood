@@ -77,7 +77,7 @@ priv fn guide_short(english: str) -> str {
         "Add Layer" => "Añadir capa", "Snapping" => "Ajuste a guías",
         "Inputs" => "Entradas", "Buses" => "Buses", "Aux masters" => "Másteres aux", "Level and pan" => "Nivel y panorama", "Aux sends" => "Envíos aux", "Processing" => "Procesado",
         "All titles" => "Todos", "On air" => "Al aire", "Off air" => "Fuera del aire", "Unsaved" => "Sin guardar",
-        _ => "",
+        _ => guide_media_short(english),
     }
 }
 
@@ -118,7 +118,7 @@ priv fn guide_slot_text(name: str) -> freemix.ui.GuideText { guide_say(name) }
 priv fn guide_buttons() -> Vec<(i64, i64, str)> {
     let rows = MD_ROWS.to_i64()
     let fields = TK_FIELDS.to_i64()
-    [(TAG_APPLY, 1i64, "Apply"), (TAG_REVERT, 1, "Revert"), (TAG_UNDO, 1, "Undo Show Edit"), (TAG_REDO, 1, "Redo Show Edit"),
+    let out: Vec<(i64, i64, str)> = [(TAG_APPLY, 1i64, "Apply"), (TAG_REVERT, 1, "Revert"), (TAG_UNDO, 1, "Undo Show Edit"), (TAG_REDO, 1, "Redo Show Edit"),
         (SAVE_ROUTE, 1, "Save Route"), (CLEAR_ROUTE, 1, "Clear"), (LOAD_ROUTE, 1, "Reload"), (SAVE_SCREEN, 1, "Save Display"), (CLEAR_SCREEN, 1, "Clear"), (LOAD_SCREEN, 1, "Reload"),
         (SAVE_MIX, 1, "Save Mix"), (CLEAR_MIX, 1, "Clear"), (LOAD_MIX, 1, "Reload"), (MIX_PREVIEW, 1, "Set Preview"), (MIX_CUT, 1, "Cut"), (MIX_AUTO, 1, "Auto"),
         (MIX_BLACK, 1, "Fade to Black"), (MIX_LIVE, 1, "Return to Live"), (MIX_START, 1, "Start T-bar"), (MIX_COMMIT, 1, "Commit"), (MIX_CANCEL, 1, "Cancel"),
@@ -139,6 +139,8 @@ priv fn guide_buttons() -> Vec<(i64, i64, str)> {
         (MD_MUTE, rows + 1, "Mute"), (MD_SOLO, rows, "Solo"),
         (CB_GO, 1, "GO"), (CB_ARM, 1, "Arm"), (CB_STANDBY, 1, "Standby chosen"), (CB_BACK, 1, "Back"), (CB_SKIP, 1, "Skip"), (CB_STOP, 1, "Stop"), (CB_RESET, 1, "Reset"),
         (CB_CONFIRM, 1, "Confirm timers"), (CB_PREVIOUS, 1, "Previous"), (CB_NEXT, 1, "Next")].to_vec()
+    for row in guide_media_buttons() { out.push((row.0, row.1, row.2.clone())) }
+    out
 }
 
 /// The title of a button, or "" when its page writes it or it has no words.

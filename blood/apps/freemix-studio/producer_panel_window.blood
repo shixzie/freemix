@@ -1,0 +1,177 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Voice section, and the microphone strip that every
+// section of the Guests page shows. Main thread only. Device names are shown
+// to the operator; device keys, sound and credentials never are.
+
+priv struct ProducerRow { name: TextLine, text: TextLine }
+
+priv struct ProducerPane {
+    mics: Picker<str>
+    ears: Picker<str>
+    lines: Picker<Option<freemix.protocol.TalkGuest>>
+    inputs: Picker<Option<freemix.protocol.TalkInput>>
+    gain: Ref
+    level: TextLine
+    rows: Vec<ProducerRow>
+    text: TextLine
+    strip: TextLine
+    tone: Option<ProducerTone> = .None
+    window: Option<ProducerTone> = .None
+    // What the menus were last painted with. Only a difference from this is
+    // the operator's doing.
+    mic_shown: str = ""
+    ear_shown: str = ""
+    line_shown: Option<freemix.protocol.TalkGuest> = .None
+    input_shown: Option<freemix.protocol.TalkInput> = .None
+    // Whose gain the field was filled with.
+    gain_of: Option<freemix.protocol.TalkGuest> = .None
+}
+
+/// Fills the Voice section. Its buttons join those of the Guests page, which
+/// translates and explains them.
+priv fn build_producer_pane(mut g: GuestDeskPane, picks: Ref) -> ProducerPane needs { OutputKit } {
+    let root = g.voice
+    caption_at(root, 20.0, 128.0, 90.0, "Microphone")
+    let mics = picker<str>(root, "Your microphone / Tu micrófono", "Choosing one does not switch it on. / Elegirlo no lo enciende.", 110.0, 124.0, 250.0)
+    guest_desk_button(mut g.buttons, root, picks, "Allow microphone", "macOS asks whether Studio may use the microphone. / macOS pedirá permiso.", PP_ALLOW, 362.0, 123.0, 148.0)
+    guest_desk_button(mut g.buttons, root, picks, "Turn mic on", "Captures sound, but nobody hears it until you talk. / Nadie te oye hasta que hables.", PP_MIC, 510.0, 123.0, 154.0)
+    let level = text_line(root, 20.0, 154.0, 640.0)
+    caption_at(root, 20.0, 184.0, 90.0, "Headphones")
+    let ears = picker<str>(root, "Your headphones / Tus auriculares", "Choosing them plays nothing. / Elegirlos no reproduce nada.", 110.0, 180.0, 250.0)
+    let sure = check_box(root, picks, "Not a loudspeaker", spot(368.0, 182.0, 142.0, 22.0))
+    let sure_help = "Confirm only if no microphone can hear this device. / Confirma solo si ningún micrófono puede oírlo."
+    OutputKit.set_tag(sure, PP_SURE)
+    OutputKit.tip(sure, words(sure_help))
+    g.buttons.push(GuestDeskButton { tag: PP_SURE, view: sure, title: "Not a loudspeaker", spoken: sure_help })
+    guest_desk_button(mut g.buttons, root, picks, "Turn monitor on", "Plays only the guests you listen to. / Solo los invitados que escuches.", PP_EAR, 510.0, 179.0, 154.0)
+
+    let rows: Vec<ProducerRow> = []
+    for i in 0..PP_LINES {
+        let top = 214.0 + i.to_f64() * 27.0
+        guest_desk_button(mut g.buttons, root, picks, "Talk", "", PP_TALK + i.to_i64(), 15.0, top, 118.0)
+        guest_desk_button(mut g.buttons, root, picks, "Listen", "", PP_LISTEN + i.to_i64(), 131.0, top, 126.0)
+        rows.push(ProducerRow { name: text_line(root, 264.0, top + 5.0, 126.0, true), text: text_line(root, 394.0, top + 5.0, 266.0) })
+    }
+
+    caption_at(root, 20.0, 444.0, 90.0, "Settings for")
+    let lines = picker<Option<freemix.protocol.TalkGuest>>(root, "Guest to set up / Invitado que ajustar", "Whose settings these are. / De quién son estos ajustes.", 110.0, 440.0, 200.0)
+    let inputs = picker<Option<freemix.protocol.TalkInput>>(root, "Input that carries the voice / Entrada que lleva la voz",
+        "Only inputs granted at launch. / Solo entradas autorizadas al iniciar.", 314.0, 440.0, 226.0)
+    guest_desk_button(mut g.buttons, root, picks, "Assign", "Press twice. The voice is on air wherever this input is. / Pulsa dos veces. Sale al aire si la entrada lo está.",
+        PP_BIND, 544.0, 439.0, 120.0)
+    caption_at(root, 20.0, 480.0, 90.0, "Gain, dB")
+    let gain = input_field(root, "Voice gain in dB / Nivel de la voz en dB", "A whole number from -96 to 12. / Entero de -96 a 12.", 110.0, 478.0, 60.0)
+    guest_desk_button(mut g.buttons, root, picks, "Set gain", "Changes this guest's level on the input. / Cambia su nivel en la entrada.", PP_GAIN, 176.0, 475.0, 120.0)
+    guest_desk_button(mut g.buttons, root, picks, "Mute voice", "Silences this guest on the input. / Silencia su voz en la entrada.", PP_MUTE, 296.0, 475.0, 150.0)
+    guest_desk_button(mut g.buttons, root, picks, "Dim: off", "Lowers the guest's return while you talk. / Baja su retorno mientras hablas.", PP_DIM, 446.0, 475.0, 130.0)
+    let text = text_line(root, 20.0, 516.0, 640.0)
+    OutputKit.ink(text.view, OutputKit.orange(OutputKit.color_class()))
+
+    let strip = text_line(g.root, 20.0, 573.0, 520.0, true)
+    guest_desk_button(mut g.buttons, g.root, picks, "Mic off", "Switches the microphone off at once. / Apaga el micrófono al instante.", PP_STOP, 545.0, 568.0, 119.0)
+    ProducerPane { mics, ears, lines, inputs, gain, level, rows: move rows, text, strip }
+}
+
+/// Takes what the operator picked since the last pass. Before any press.
+priv fn producer_pane_collect(mut p: ProducerPane, mut d: ProducerDesk) needs { OutputKit } {
+    if selected(p.mics) is .Some(key) && key != p.mic_shown {
+        producer_panel_pick_mic(mut d, key)
+        p.mic_shown = key
+    }
+    if selected(p.ears) is .Some(key) && key != p.ear_shown {
+        producer_panel_pick_ear(mut d, key)
+        p.ear_shown = key
+    }
+    if selected(p.lines) is .Some(guest) && guest != p.line_shown {
+        producer_panel_pick_line(mut d, guest)
+        p.line_shown = guest
+        // The other menu was painted for the last guest.
+        return
+    }
+    if selected(p.inputs) is .Some(input) && input != p.input_shown {
+        producer_panel_pick_input(mut d, input)
+        p.input_shown = input
+    }
+}
+
+/// Whether typed keys reach this window. Only then may the microphone talk.
+priv fn producer_window_focused(app: Ref, win: Ref) -> bool needs { OutputKit, KeyKit } { OutputKit.active(app) && KeyKit.is_key(win) }
+
+/// The window's title says it on every page and in the window menu.
+priv fn paint_producer_window(mut p: ProducerPane, d: ProducerDesk, win: Ref) needs { OutputKit } {
+    let (tone, _) = producer_panel_strip(d)
+    if p.window == .Some(tone) { return }
+    p.window = .Some(tone)
+    OutputKit.title(win, words(producer_panel_window_title(tone)))
+}
+
+/// Paints the section, the strip and Talk on the People section. `person` is
+/// the guest chosen there.
+priv fn paint_producer(mut p: ProducerPane, mut g: GuestDeskPane, mut d: ProducerDesk, names: Vec<(u64, str)>, person: u64) needs { OutputKit } {
+    let c = OutputKit.color_class()
+    let (tone, strip) = producer_panel_strip(d)
+    if p.tone != .Some(tone) {
+        p.tone = .Some(tone)
+        // Black on these is easier to read than white.
+        OutputKit.background(p.strip.view, match tone { .Hot => OutputKit.red(c), .Open => OutputKit.orange(c), .Quiet => OutputKit.window_color(c) })
+        OutputKit.fill(p.strip.view, tone != .Quiet)
+        OutputKit.ink(p.strip.view, if tone == .Quiet { OutputKit.plain_color(c) } else { OutputKit.black(c) })
+    }
+    tool_line(mut p.strip, strip)
+
+    fill_picker(mut p.mics, producer_panel_choices(d.port.frame.devices, .Microphone, "Choose… / Elegir…"))
+    pick_value(p.mics, d.mic_key)
+    p.mic_shown = selected(p.mics) ?? ""
+    fill_picker(mut p.ears, producer_panel_choices(d.port.frame.devices, .Monitor, "Choose… / Elegir…"))
+    pick_value(p.ears, d.ear_key)
+    p.ear_shown = selected(p.ears) ?? ""
+    put(mut p.level, producer_panel_level(d))
+
+    let lines = producer_panel_lines(d)
+    for i in 0..p.rows.len() {
+        if i >= lines.len() {
+            put(mut p.rows[i].name, if i == 0 { "No open lines" } else { "" })
+            tool_line(mut p.rows[i].text, if i == 0 { "Admit a guest first. / Admite antes a un invitado." } else { "" })
+            continue
+        }
+        let l = lines[i].clone()
+        put(mut p.rows[i].name, "${l.guest.slot}   ${l.name}")
+        tool_line(mut p.rows[i].text, producer_panel_line_text(l, names, producer_panel_talking(d, l), producer_panel_listening(d, l)))
+    }
+
+    fill_picker(mut p.lines, producer_panel_guests(d))
+    pick_value(p.lines, d.chosen)
+    p.line_shown = selected(p.lines) ?? .None
+    fill_picker(mut p.inputs, producer_panel_inputs(d, names))
+    pick_value(p.inputs, producer_panel_input(d))
+    p.input_shown = selected(p.inputs) ?? .None
+    OutputKit.enable(p.mics.view, !d.port.frame.devices.is_empty())
+    OutputKit.enable(p.ears.view, !d.port.frame.devices.is_empty())
+    OutputKit.enable(p.lines.view, !lines.is_empty())
+    OutputKit.enable(p.inputs.view, d.chosen.is_some())
+    OutputKit.enable(p.gain, d.chosen.is_some())
+    if p.gain_of != d.chosen {
+        p.gain_of = d.chosen
+        let gain = ""
+        if d.chosen is .Some(guest) && producer_panel_line(d, guest) is .Some(l) { gain = "${l.levels.gain_millidb / 1000}" }
+        put_field(p.gain, gain)
+    }
+    tool_line(mut p.text, if d.port.note.is_empty() { d.port.frame.problem.clone() } else { d.port.note.clone() })
+
+    for i in 0..g.buttons.len() {
+        let tag = g.buttons[i].tag
+        if !producer_panel_tag(tag) { continue }
+        OutputKit.enable(g.buttons[i].view, producer_panel_off(d, tag, person).is_empty())
+        let title = producer_panel_title(d, tag, person)
+        // `guest_titles` puts it on the button, in the window's language.
+        if !title.is_empty() { g.buttons[i].title = title }
+        if tag == PP_SURE { OutputKit.set_state(g.buttons[i].view, if d.sure.is_empty() { 0 } else { 1 }) }
+        if tag < PP_TALK || tag >= PP_BIND { continue }
+        let at = if producer_panel_talks(tag) { tag - PP_TALK } else { tag - PP_LISTEN }
+        OutputKit.hide(g.buttons[i].view, at.to_u64() >= lines.len())
+        // VoiceOver says whose button this is.
+        g.buttons[i].spoken = if lines.get_cloned(at.to_u64()) is .Some(l) { "${l.guest.slot} ${l.name}" } else { "" }
+    }
+    producer_panel_looked(mut d)
+}

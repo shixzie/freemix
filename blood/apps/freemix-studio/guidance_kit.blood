@@ -190,6 +190,8 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
     guide_pair(mut g, l, page, ["cue.list", "cue.input", "cue.wait"], [c.lists.view, c.input.view, c.wait])
     for row in c.lines { guide_bind(mut g, l, page, [row.button]) }
     for row in c.buttons { guide_bind(mut g, l, page, [row.1]) }
+
+    guide_bind_media(mut g, l, p.media)
 }
 
 // ---- Reasons -------------------------------------------------------------
@@ -247,6 +249,7 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
 }
 
 priv fn guide_native_reason(b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, page: WindowPage, c: GuideControl) -> str needs { OutputKit } {
+    if guide_media_reason(n, page, c) is .Some(why) { return why }
     if !view.online { return "Waiting for the daemon." }
     match page {
         .Shortcuts => guide_keymap_reason(native_keys(view, n.feed, b.roster.loaded), p.keymap.form, p.keymap.menus, c.tag),
@@ -385,6 +388,7 @@ priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, but
     guide_relist(mut p.titles.filter, l)
     guide_relist(mut p.mixer.bank, l)
     guide_relist(mut p.mixer.section, l)
+    guide_label_media(mut p.media, l, buttons)
 }
 
 priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs { OutputKit } {
@@ -423,7 +427,7 @@ priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.Guid
 
 priv fn guide_visible(g: GuideDesk, page: WindowPage) -> Vec<bool> needs { OutputKit } {
     let out: Vec<bool> = []
-    for c in g.controls { out.push((c.page.is_none() || c.page == .Some(page)) && !OutputKit.hidden(c.view)) }
+    for c in g.controls { out.push((c.page.is_none() || c.page == .Some(page)) && !OutputKit.covered(c.view)) }
     out
 }
 

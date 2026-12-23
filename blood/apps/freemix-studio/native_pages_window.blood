@@ -9,6 +9,7 @@ priv struct NativePanes {
     mixer: MixerDeskPane
     cues: CueBoardPane
     preview: NativePreview
+    media: MediaPanes
     // The page of the last pass.
     page: WindowPage = .Controls
 }
@@ -77,23 +78,29 @@ priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, freemix.d
         keymap: build_keymap_page(b.natives[0], b.picks, []), designer: move designer, titles: move titles,
         preview: build_native_preview(b.natives[2], b.picks),
         mixer: build_mixer_desk_pane(b.natives[3], b.picks), cues: build_cue_board_pane(b.natives[4], b.picks),
+        media: build_media_panes(b),
     }
 }
 
 priv fn new_native_state() -> NativeState needs { std.sys.Random } fails { OutputsError } {
-    // Seven bytes, so that counting on from it cannot overflow.
+    let designer = new_designer_state(native_token()?) catch { _ => fail OutputsError.WindowUnavailable }
+    NativeState { designer: move designer, keys: new_keyframes_port(native_token()?) }
+}
+
+// Seven bytes, so that counting on from it cannot overflow.
+priv fn native_token() -> u64 needs { std.sys.Random } fails { OutputsError } {
     let bytes = std.sys.Random.bytes(7) catch { _ => fail OutputsError.WindowUnavailable }
     let token = 0u64
     for b in bytes { token = token * 256 + b.to_u64() }
-    let designer = new_designer_state(token + 1) catch { _ => fail OutputsError.WindowUnavailable }
-    NativeState { designer: move designer }
+    token + 1
 }
 
 /// The menus of these pages: the name and rows of each, in page order.
 priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     let titles = title_desk_menu()
     titles.push(menu_row("Show or Hide Draft Preview", NP_PREVIEW, "p", 0x140000))
-    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu())].to_vec()
+    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu()),
+        ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu())].to_vec()
 }
 
 /// Offers an event to the page on screen before AppKit and before shortcuts.
@@ -101,6 +108,7 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
 priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, app: Ref, event: Ref) -> bool
     needs { OutputKit, freemix.desktop.AppKit } {
     if page == .Designer { return designer_event(mut p.designer, mut n.designer, win, app, event) }
+    if page == .Keyframes { return keyframes_event(mut p.media.keys, mut n.keys.state, win, app, event) }
     if page != .Mixer { return false }
     let kind = OutputKit.kind(event)
     if kind != 1 && kind != 2 && kind != 6 { return false }
@@ -125,7 +133,8 @@ priv fn native_shortcut(request: KeymapRequest) -> freemix.studio_admin.OutputAc
     .Shortcut { operation: request.command.clone(), revision: request.revision }
 }
 
-/// Handles one tag that `take_input` left to these pages.
+/// Handles one tag that `take_input` left to these pages and `media_press` did
+/// not take.
 priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, tag: i64, now: u64)
     -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, KeyKit } {
     if tag == TAG_UNDO || tag == TAG_REDO {
@@ -156,12 +165,13 @@ priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studi
 }
 
 /// Whether a pointer drag of these pages is still held.
-priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() }
+priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() || n.keys.state.drag.is_some() }
 
 /// Ends a drag whose release was lost.
 priv fn native_let_go(mut p: NativePanes, mut n: NativeState) {
     if p.designer.held { designer_release(mut p.designer, mut n.designer) }
     mixer_desk_let_go(mut n.mixer)
+    if n.keys.state.drag.is_some() { keyframes_let_go(mut n.keys.state) }
 }
 
 /// One pass: leaves the old page, lets hidden pages finish and paints the one

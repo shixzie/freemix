@@ -1,0 +1,446 @@
+namespace freemix_studio_main
+
+// The replay quad view without AppKit or a socket (OR-014): what the operator
+// sees of one deck's angles, what they chose, and the next order for the
+// worker. Pictures and status live only here, and go when the page is hidden,
+// the access ends or the daemon stops confirming them.
+
+priv const QV_FIRST: i64 = 1401
+priv const QV_DECK_A: i64 = 1401
+priv const QV_DECK_B: i64 = 1402
+priv const QV_FOLLOW: i64 = 1403
+priv const QV_LIVE: i64 = 1404
+priv const QV_RECORDED: i64 = 1405
+priv const QV_DETAIL: i64 = 1406
+priv const QV_APPLY: i64 = 1407
+priv const QV_AUTO: i64 = 1408
+priv const QV_REVERT: i64 = 1409
+priv const QV_RETRY: i64 = 1410
+priv const QV_MORE: i64 = 1411
+priv const QV_ANGLE: i64 = 1421
+priv const QV_ANGLES: u64 = 8
+priv const QV_LAST: i64 = 1499
+
+/// The most angles of one view.
+priv const QV_TILES: u64 = 8
+/// A picture the daemon has not confirmed for this long is not live.
+priv const QV_STALE_MS: u64 = 2_000
+priv const QV_STATUS_MS: u64 = 3_500
+
+// ---- The daemon's records -------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum QuadMode { Follow, Live, Recorded }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum QuadPhase { Off, Waiting, NothingCued, NoCameras, Showing }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct QuadReport {
+    pub state: QuadPhase
+    pub live: bool
+    pub sequence: u64
+    pub in_sync: bool
+    pub skew_ns: u64
+    pub missing: u64
+    pub failed_reads: u64
+    pub replaced: u64
+    pub cached_pictures: u64
+    pub cached_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct QuadDeckStatus { pub mode: QuadMode, pub angles: Vec<u64>, pub report: QuadReport }
+
+/// `GET /api/monitor/replay/status`.
+@derive(Eq, Show, std.Json)
+priv struct QuadStatus {
+    pub a: QuadDeckStatus
+    pub b: QuadDeckStatus
+    pub cameras: Vec<u64>
+    pub running: bool
+    pub healthy: bool
+    pub recording: Vec<u64>
+    pub lost_frames: u64
+    pub storage: str
+    pub free_bytes: Option<u64>
+    pub bytes_per_second: u64
+    pub remaining_seconds: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct QuadAngleInfo { pub camera: u64, pub at_ns: Option<i64>, pub problem: Option<str> }
+
+/// The `X-FreeMix-Quad` header of a picture.
+@derive(Eq, Show, std.Json)
+priv struct QuadInfo {
+    pub generation: u64
+    pub sequence: u64
+    pub live: bool
+    pub event: Option<u64>
+    pub target_ns: i64
+    pub selected: u64
+    pub in_sync: bool
+    pub skew_ns: u64
+    pub angles: Vec<QuadAngleInfo>
+}
+
+// ---- Between the page and its worker --------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum QuadSize { Small, Medium, Large }
+
+priv fn quad_size_name(size: QuadSize) -> str { match size { .Small => "small", .Medium => "medium", .Large => "large" } }
+
+priv fn quad_size_pixels(size: QuadSize) -> (u32, u32) {
+    match size { .Small => (640, 360), .Medium => (1280, 720), .Large => (1920, 1080) }
+}
+
+/// One deck in one size. `second` is deck B.
+@derive(Copy, Eq, Show)
+priv struct QuadWant { second: bool, size: QuadSize }
+
+/// A change of what a deck's view shows. Sent once and never repeated.
+@derive(Eq, Show)
+priv struct QuadPick { token: u64, second: bool, mode: QuadMode, angles: Vec<u64> }
+
+@derive(Eq, Show)
+priv enum QuadOrder {
+    /// `None` stops every request.
+    Show(Option<QuadWant>)
+    Choose(QuadPick)
+    Retry
+}
+
+priv enum QuadResult { Done, Refused(str), Unconfirmed }
+
+/// One decoded picture, as a bitmap file that AppKit can load.
+priv struct QuadShot { want: QuadWant, info: QuadInfo, bitmap: Vec<u8> }
+
+priv enum QuadEvent {
+    Picture(QuadShot)
+    /// The last picture is still the current one.
+    Kept(QuadWant)
+    /// The view ended. Its picture must go at once.
+    Cleared { want: QuadWant, why: str }
+    Status(QuadStatus)
+    Answer { token: u64, result: QuadResult }
+    /// Nothing usable came. With `denied`, nothing more is asked until Retry.
+    Trouble { why: str, denied: bool }
+}
+
+// ---- The page -------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct QuadDraft { second: bool, base: Vec<u64>, angles: Vec<u64> }
+
+priv struct QuadView {
+    want: QuadWant = QuadWant { second: false, size: .Small }
+    asked: Option<QuadWant> = .None
+    picture: Option<QuadShot> = .None
+    /// Counts pictures, so that each is handed to AppKit once.
+    serial: u64 = 0
+    seen_ms: u64 = 0
+    status: Option<QuadStatus> = .None
+    status_ms: u64 = 0
+    names: Vec<(u64, str)> = []
+    draft: Option<QuadDraft> = .None
+    page: u64 = 0
+    sent: Option<u64> = .None
+    token: u64 = 0
+    /// Why there is no picture.
+    why: str = ""
+    denied: bool = false
+    note: str = ""
+    now_ms: u64 = 0
+    out: Vec<QuadOrder> = []
+}
+
+priv fn quad_drop(mut v: QuadView, why: str) {
+    v.picture = .None
+    v.why = why.clone()
+}
+
+/// The project, connection or credential changed. Nothing of the old one stays.
+priv fn quad_view_reset(mut v: QuadView) {
+    let token = v.token
+    let size = v.want.size
+    v = QuadView { token, want: QuadWant { second: false, size }, out: [.Show(.None)] }
+}
+
+priv fn quad_deck_status(v: QuadView) -> Option<QuadDeckStatus> {
+    let .Some(s) = v.status else { return .None }
+    if v.now_ms.saturating_sub(v.status_ms) >= QV_STATUS_MS { return .None }
+    .Some(if v.want.second { s.b.clone() } else { s.a.clone() })
+}
+
+/// The angles on the buttons: the draft, or what the deck is set to.
+priv fn quad_chosen(v: QuadView) -> Vec<u64> {
+    if v.draft is .Some(d) { return d.angles.clone() }
+    if quad_deck_status(v) is .Some(d) { d.angles.clone() } else { [] }
+}
+
+priv fn quad_page_count(v: QuadView) -> u64 {
+    let .Some(s) = v.status else { return 1 }
+    std.num.max<u64>((s.cameras.len() + QV_ANGLES - 1) / QV_ANGLES, 1)
+}
+
+priv fn quad_row_camera(v: QuadView, row: u64) -> Option<u64> {
+    let .Some(s) = v.status else { return .None }
+    s.cameras.get_cloned(v.page * QV_ANGLES + row)
+}
+
+/// Takes one event of the worker.
+priv fn quad_view_take(mut v: QuadView, move event: QuadEvent, now_ms: u64) {
+    v.now_ms = now_ms
+    match event {
+        .Picture(shot) => {
+            // One of a deck or size that was left in the meantime.
+            if v.asked != .Some(shot.want) { return }
+            v.picture = .Some(move shot)
+            v.serial += 1
+            v.seen_ms = now_ms
+            v.why = ""
+            v.denied = false
+        }
+        .Kept(want) => { if v.asked == .Some(want) && v.picture.is_some() { v.seen_ms = now_ms } }
+        .Cleared { want, why } => { if v.asked == .Some(want) { quad_drop(mut v, why) } }
+        .Status(status) => {
+            if v.asked.is_none() { return }
+            v.status = .Some(status)
+            v.status_ms = now_ms
+            v.denied = false
+            if v.page >= quad_page_count(v) { v.page = 0 }
+            // Somebody else changed this deck's angles, so the draft is about an old choice.
+            if v.draft is .Some(d) && v.sent.is_none() && quad_deck_status(v) is .Some(deck) && deck.angles != d.base {
+                v.draft = .None
+                v.note = "The angles were changed elsewhere. / Los ángulos cambiaron en otro puesto."
+            }
+        }
+        .Answer { token, result } => {
+            if v.sent != .Some(token) { return }
+            v.sent = .None
+            match result {
+                .Done => {
+                    v.draft = .None
+                    v.note = ""
+                }
+                .Refused(why) => v.note = "Not changed: ${why} / Sin cambios.",
+                .Unconfirmed => v.note = "No answer. The view may have changed; check it. / Sin respuesta: compruebe la vista.",
+            }
+        }
+        .Trouble { why, denied } => {
+            v.why = why.clone()
+            // One lost answer does not blank a live picture; QV_STALE_MS does.
+            if denied {
+                v.denied = true
+                v.status = .None
+                v.draft = .None
+                quad_drop(mut v, why)
+            }
+        }
+    }
+}
+
+priv fn quad_choose(mut v: QuadView, mode: QuadMode, angles: Vec<u64>) {
+    v.token += 1
+    v.sent = .Some(v.token)
+    v.note = ""
+    v.out.push(.Choose(QuadPick { token: v.token, second: v.want.second, mode, angles: angles.clone() }))
+}
+
+priv fn quad_switch(mut v: QuadView, want: QuadWant) {
+    if v.want == want { return }
+    if v.want.second != want.second { v.draft = .None }
+    v.want = want
+    v.note = ""
+}
+
+priv fn quad_toggle(mut v: QuadView, camera: u64) {
+    let .Some(deck) = quad_deck_status(v) else { return }
+    let angles = quad_chosen(v)
+    let kept: Vec<u64> = []
+    for id in angles { if id != camera { kept.push(id) } }
+    if kept.len() == angles.len() {
+        if kept.len() >= QV_TILES {
+            v.note = "At most ${QV_TILES} angles. / Como máximo ${QV_TILES} ángulos."
+            return
+        }
+        kept.push(camera)
+    }
+    v.note = ""
+    v.draft = if kept == deck.angles { Option.None } else { Option.Some(QuadDraft { second: v.want.second, base: deck.angles.clone(), angles: kept }) }
+}
+
+priv fn quad_enabled(v: QuadView, tag: i64) -> bool {
+    if tag == QV_DECK_A || tag == QV_DECK_B || tag == QV_DETAIL { return v.asked.is_some() }
+    if tag == QV_RETRY { return v.denied }
+    let .Some(deck) = quad_deck_status(v) else { return false }
+    if tag == QV_MORE { return quad_page_count(v) > 1 }
+    if v.denied || v.sent.is_some() { return false }
+    match tag {
+        QV_FOLLOW => deck.mode != .Follow,
+        QV_LIVE => deck.mode != .Live,
+        QV_RECORDED => deck.mode != .Recorded,
+        QV_APPLY => v.draft is .Some(d) && !d.angles.is_empty(),
+        QV_AUTO => !deck.angles.is_empty(),
+        QV_REVERT => v.draft.is_some(),
+        _ => tag >= QV_ANGLE && tag < QV_ANGLE + QV_ANGLES.to_i64() && quad_row_camera(v, (tag - QV_ANGLE).to_u64()).is_some(),
+    }
+}
+
+/// Handles a pressed control or menu item from QV_FIRST to QV_LAST.
+priv fn quad_view_press(mut v: QuadView, tag: i64) {
+    if !quad_enabled(v, tag) { return }
+    match tag {
+        QV_DECK_A => quad_switch(mut v, QuadWant { second: false, size: v.want.size }),
+        QV_DECK_B => quad_switch(mut v, QuadWant { second: true, size: v.want.size }),
+        QV_DETAIL => {
+            let next: QuadSize = match v.want.size { .Small => .Medium, .Medium => .Large, .Large => .Small }
+            quad_switch(mut v, QuadWant { second: v.want.second, size: next })
+        }
+        QV_RETRY => {
+            v.denied = false
+            v.why = ""
+            v.out.push(.Retry)
+        }
+        QV_MORE => v.page = (v.page + 1) % quad_page_count(v),
+        QV_REVERT => v.draft = .None,
+        _ => {
+            let .Some(deck) = quad_deck_status(v) else { return }
+            match tag {
+                QV_FOLLOW => quad_choose(mut v, .Follow, deck.angles),
+                QV_LIVE => quad_choose(mut v, .Live, deck.angles),
+                QV_RECORDED => quad_choose(mut v, .Recorded, deck.angles),
+                QV_AUTO => quad_choose(mut v, deck.mode, []),
+                QV_APPLY => { if v.draft.clone() is .Some(d) { quad_choose(mut v, deck.mode, d.angles) } }
+                _ => { if quad_row_camera(v, (tag - QV_ANGLE).to_u64()) is .Some(camera) { quad_toggle(mut v, camera) } }
+            }
+        }
+    }
+}
+
+/// Call once per pass, after the events. While nobody can see the page nothing
+/// is asked, and what it showed is freed.
+priv fn quad_view_pass(mut v: QuadView, visible: bool, names: Vec<(u64, str)>, now_ms: u64) {
+    v.now_ms = now_ms
+    if v.names != names { v.names = names.clone() }
+    let want: Option<QuadWant> = if visible { .Some(v.want) } else { .None }
+    if v.asked != want {
+        v.asked = want
+        v.out.push(.Show(want))
+        quad_drop(mut v, "")
+        if want.is_none() { v.status = .None }
+    }
+    if v.picture.is_some() && now_ms.saturating_sub(v.seen_ms) >= QV_STALE_MS {
+        let why = v.why.clone()
+        quad_drop(mut v, if why.is_empty() { "The picture stopped. / La imagen se detuvo." } else { why })
+    }
+}
+
+/// Hands orders to the worker in order. What does not fit stays for the next pass.
+priv fn quad_flush(mut v: QuadView, orders: std.sync.Channel<QuadOrder>) {
+    let sent = 0u64
+    for order in v.out {
+        if orders.try_send(order.clone()) is .Err(_) { break }
+        sent += 1
+    }
+    for _ in 0..sent { let _ = v.out.try_remove(0) }
+}
+
+// ---- Words ----------------------------------------------------------------
+
+priv fn quad_camera_name(v: QuadView, camera: u64) -> str {
+    for row in v.names { if row.0 == camera { return row.1.clone() } }
+    "Camera ${camera}"
+}
+
+/// The place in the view, then the name. Empty hides the button.
+priv fn quad_row_title(v: QuadView, row: u64) -> str {
+    let .Some(camera) = quad_row_camera(v, row) else { return "" }
+    let name = quad_camera_name(v, camera)
+    let angles = quad_chosen(v)
+    for i in 0..angles.len() { if angles[i] == camera { return "${i + 1} · ${name}" } }
+    name
+}
+
+priv fn quad_button_title(v: QuadView, tag: i64, plain: str) -> str {
+    let mode: Option<QuadMode> = if quad_deck_status(v) is .Some(d) { .Some(d.mode) } else { .None }
+    let on = match tag {
+        QV_DECK_A => !v.want.second, QV_DECK_B => v.want.second,
+        QV_FOLLOW => mode == .Some(.Follow), QV_LIVE => mode == .Some(.Live), QV_RECORDED => mode == .Some(.Recorded),
+        _ => false,
+    }
+    if tag == QV_DETAIL {
+        let (w, _) = quad_size_pixels(v.want.size)
+        return "${plain} ${w}"
+    }
+    if tag == QV_MORE { return "${plain} ${v.page + 1}/${quad_page_count(v)}" }
+    if on { "▸ ${plain}" } else { plain.clone() }
+}
+
+priv fn quad_summary(v: QuadView) -> str {
+    let deck = if v.want.second { "B" } else { "A" }
+    let .Some(shot) = v.picture else { return "Replay ${deck}" }
+    let what = if shot.info.live { "live angles" } else if shot.info.event is .Some(id) { "event ${id}" } else { "recorded" }
+    let sync = if shot.info.in_sync { "in sync" } else { "${shot.info.skew_ns / 1_000_000} ms apart" }
+    "Replay ${deck}: ${what}, ${sync}, on ${quad_camera_name(v, shot.info.selected)}"
+}
+
+/// What covers the empty picture.
+priv fn quad_cover(v: QuadView) -> str {
+    if v.picture.is_some() { return "" }
+    if !v.why.is_empty() { return v.why.clone() }
+    let .Some(deck) = quad_deck_status(v) else { return "Connecting / Conectando" }
+    match deck.report.state {
+        .NothingCued => "Nothing is cued on this deck. / No hay nada preparado.",
+        .NoCameras => "No camera is recording for replay. / Ninguna cámara está grabando.",
+        _ => "Waiting for the angles / Esperando los ángulos",
+    }
+}
+
+/// The angles that have no picture, and why.
+priv fn quad_caption(v: QuadView) -> str {
+    let .Some(shot) = v.picture else { return "" }
+    let out = ""
+    for a in shot.info.angles {
+        let .Some(problem) = a.problem else { continue }
+        if !out.is_empty() { out.push(" · ") }
+        out.push("${quad_camera_name(v, a.camera)}: ${std.text.ascii_lower_str(problem)}")
+    }
+    out
+}
+
+priv fn quad_time_left(seconds: u64) -> str {
+    if seconds >= 3600 { "${seconds / 3600} h ${seconds % 3600 / 60} min" } else { "${seconds / 60} min" }
+}
+
+/// The recording disk, and whether it needs attention.
+priv fn quad_health(v: QuadView) -> (str, bool) {
+    let .Some(s) = v.status else { return ("", false) }
+    if v.now_ms.saturating_sub(v.status_ms) >= QV_STATUS_MS { return ("", false) }
+    if !s.running { return ("Replay recording is not running. / La grabación no está en marcha.", true) }
+    let out = "Recording ${s.recording.len()} cameras"
+    if s.free_bytes is .Some(free) { out.push(", ${free / 1_000_000_000} GB free") }
+    if s.remaining_seconds is .Some(left) { out.push(", ${quad_time_left(left)} left") }
+    if s.storage != "ok" && s.storage != "unknown" { out.push(", disk ${s.storage}") }
+    if s.lost_frames > 0 { out.push(", ${s.lost_frames} frames lost") }
+    (out, !s.healthy || s.lost_frames > 0 || (s.storage != "ok" && s.storage != "unknown"))
+}
+
+priv fn quad_hint(v: QuadView) -> str {
+    if !v.note.is_empty() { return v.note.clone() }
+    if v.sent.is_some() { return "Sending / Enviando" }
+    if v.draft is .Some(d) {
+        return if d.angles.is_empty() { "Choose an angle, or press Automatic. / Elija un ángulo o Automático." }
+            else { "Not shown yet. Press Show angles. / Pulse Mostrar ángulos." }
+    }
+    if quad_deck_status(v) is .Some(deck) && deck.angles.is_empty() { return "Automatic: the first angles, and always the one on the deck. / Automático." }
+    ""
+}
+
+priv fn quad_menu() -> Vec<MenuRow> {
+    [menu_row("Replay A", QV_DECK_A), menu_row("Replay B", QV_DECK_B), menu_row("Follow Deck", QV_FOLLOW), menu_row("Live Angles", QV_LIVE),
+        menu_row("Recorded Angles", QV_RECORDED), menu_row("Change Detail", QV_DETAIL), menu_row("Show Angles", QV_APPLY),
+        menu_row("Automatic Angles", QV_AUTO), menu_row("Discard Angle Draft", QV_REVERT), menu_row("Try Again", QV_RETRY)].to_vec()
+}

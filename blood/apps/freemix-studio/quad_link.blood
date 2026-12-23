@@ -1,0 +1,237 @@
+namespace freemix_studio_main
+
+// The worker of the replay quad view. It owns the credential, every request
+// and the decoding; the page exchanges plain values with it. `QuadLink` decides
+// what to ask and what an answer means without a socket.
+
+priv const QL_PICTURE_MS: u64 = 100
+priv const QL_STATUS_MS: u64 = 1_000
+/// Longer than this without an answer, the page may have dropped its picture.
+priv const QL_TRUST_MS: u64 = 1_500
+priv const QL_PATH: str = "/api/monitor/replay/"
+
+/// Where the bearer token is sent. Not `Show`: it holds the credential.
+pub struct QuadTarget { priv base: str, priv token: str }
+
+/// `token` must be an operator's or a replay operator's: the daemon takes no
+/// administrator credential over HTTP. Without TLS it stays on this Mac.
+pub fn QuadTarget.open(url: str, token: str) -> QuadTarget fails { StudioUsageError } {
+    let base = match validate_base_url(url) { .Ok(b) => b, .Err(why) => fail StudioUsageError { message: "invalid address: ${why}" } }
+    if base.starts_with("http://") {
+        let rest: str = base[7..].clone()
+        let parts = rest.split(":")
+        if parts[0] != "127.0.0.1" && parts[0] != "localhost" { fail StudioUsageError { message: "the replay quad view needs https or a loopback address" } }
+    }
+    if token.is_empty() || token.len() > 256 { fail StudioUsageError { message: "the replay quad view needs an operator or replay token" } }
+    for b in std.bytes.of_str(token) { if b < 33 || b > 126 { fail StudioUsageError { message: "the token has an invalid character" } } }
+    QuadTarget { base, token: token.clone() }
+}
+
+@derive(Eq, Show)
+priv enum QuadAsk { Picture { want: QuadWant, after: Option<(u64, u64)> }, Status, Choose(QuadPick) }
+
+/// Status 0 means that no answer came. `unsent` is certain that the daemon got nothing.
+priv struct QuadRaw { status: u16 = 0, info: str = "", body: Vec<u8> = [], unsent: bool = false }
+
+priv struct QuadLink {
+    want: Option<QuadWant> = .None
+    /// Generation and sequence of the picture the page has.
+    held: Option<(u64, u64)> = .None
+    held_ms: u64 = 0
+    picks: Vec<QuadPick> = []
+    picture_ms: u64 = 0
+    status_ms: u64 = 0
+    denied: bool = false
+}
+
+priv fn quad_order(mut l: QuadLink, order: QuadOrder) {
+    match order {
+        .Show(want) => {
+            if l.want == want { return }
+            l.want = want
+            // A picture of another deck or size says nothing about this one.
+            l.held = .None
+            l.picture_ms = 0
+            l.status_ms = 0
+        }
+        .Choose(pick) => l.picks.push(pick.clone()),
+        .Retry => {
+            l.denied = false
+            l.held = .None
+            l.picture_ms = 0
+            l.status_ms = 0
+        }
+    }
+}
+
+priv fn quad_next(mut l: QuadLink, now_ms: u64) -> Option<QuadAsk> {
+    if l.picks.try_remove(0) is .Some(pick) { return .Some(.Choose(pick)) }
+    let .Some(want) = l.want else { return .None }
+    if l.denied { return .None }
+    if now_ms >= l.status_ms {
+        l.status_ms = now_ms + QL_STATUS_MS
+        return .Some(.Status)
+    }
+    if now_ms < l.picture_ms { return .None }
+    l.picture_ms = now_ms + QL_PICTURE_MS
+    .Some(.Picture { want, after: l.held })
+}
+
+priv fn quad_deck_path(second: bool) -> str { if second { "${QL_PATH}b" } else { "${QL_PATH}a" } }
+
+/// Path with query, and the body of a POST.
+priv fn quad_request(ask: QuadAsk) -> (str, Option<str>) {
+    match ask {
+        .Status => ("${QL_PATH}status", .None),
+        .Picture { want, after } => {
+            let path = "${quad_deck_path(want.second)}?size=${quad_size_name(want.size)}"
+            if after is .Some(at) { path.push("&after=${at.0}-${at.1}") }
+            (path, .None)
+        }
+        .Choose(pick) => {
+            let angles = ""
+            for id in pick.angles {
+                if !angles.is_empty() { angles.push(",") }
+                angles.push("${id}")
+            }
+            let mode = match pick.mode { .Follow => "Follow", .Live => "Live", .Recorded => "Recorded" }
+            (quad_deck_path(pick.second), .Some("{\"mode\":\"${mode}\",\"angles\":[${angles}]}"))
+        }
+    }
+}
+
+/// Checks a picture against what was asked before anything decodes or shows it.
+priv fn quad_shot(want: QuadWant, raw: QuadRaw) -> Option<QuadShot> {
+    let .Ok(info) = (try std.json.decode<QuadInfo>(raw.info)) else { return .None }
+    if info.angles.is_empty() || info.angles.len() > QV_TILES { return .None }
+    let b = raw.body
+    if b.len() < 22 || b[0] != 'q' || b[1] != 'o' || b[2] != 'i' || b[3] != 'f' { return .None }
+    let (w, h) = quad_size_pixels(want.size)
+    let pixels = image.decode(b, image.Caps { max_pixels: w.to_u64() * h.to_u64() }) catch { _ => return .None }
+    if pixels.w != w || pixels.h != h { return .None }
+    let bitmap = image.bmp_encode(pixels) catch { _ => return .None }
+    .Some(QuadShot { want, info, bitmap })
+}
+
+/// What an answer without anything to show means, and when to ask again.
+priv fn quad_trouble(mut l: QuadLink, status: u16, now_ms: u64) -> QuadEvent {
+    // The page may drop its picture now, so the next one has to come whole.
+    l.held = .None
+    if status == 401 || status == 403 {
+        l.denied = true
+        let why = if status == 401 { "This view needs an operator or replay token. / Se necesita un token de operador o de repetición." }
+            else { "This session may not run replay. / Esta sesión no puede usar la repetición." }
+        return .Trouble { why, denied: true }
+    }
+    let (why, wait) = match status {
+        0 => ("The daemon does not answer. / El servidor no responde.", 1_000u64),
+        404 => ("This daemon has no replay view. / Este servidor no tiene esta vista.", 5_000u64),
+        503 => ("The replay view is not running. / La vista no está en marcha.", 2_000u64),
+        200 => ("The answer cannot be read. / No se puede leer la respuesta.", 1_000u64),
+        code => ("The daemon answered ${code}. / El servidor respondió ${code}.", 1_000u64),
+    }
+    l.picture_ms = now_ms + wait
+    l.status_ms = now_ms + wait
+    .Trouble { why, denied: false }
+}
+
+priv fn quad_reply(mut l: QuadLink, ask: QuadAsk, raw: QuadRaw, now_ms: u64) -> Vec<QuadEvent> {
+    let out: Vec<QuadEvent> = []
+    match ask {
+        .Choose(pick) => {
+            // Read back what is true now, whatever the answer was.
+            l.status_ms = 0
+            let result: QuadResult = match raw.status {
+                204 => .Done,
+                400 => .Refused("these angles cannot be shown."),
+                401 => .Refused("the token was not accepted."),
+                403 => .Refused("an angle or this session is not allowed."),
+                404 | 503 => .Refused("the replay view is not running."),
+                0 => if raw.unsent { .Refused("the daemon cannot be reached.") } else { .Unconfirmed },
+                _ => .Unconfirmed,
+            }
+            if result is .Refused(_) {} else if l.want is .Some(want) && want.second == pick.second {
+                // The daemon ended the old view, and its picture with it.
+                l.held = .None
+                l.picture_ms = 0
+                out.push(.Cleared { want, why: "" })
+            }
+            out.push(.Answer { token: pick.token, result: move result })
+        }
+        .Status => {
+            if raw.status == 200 && (try std.json.decode<QuadStatus>(std.bytes.to_str(raw.body) ?? "")) is .Ok(status) { out.push(.Status(status)) }
+            else { out.push(quad_trouble(mut l, raw.status, now_ms)) }
+        }
+        .Picture { want, .. } => match raw.status {
+            200 => {
+                if quad_shot(want, raw) is .Some(shot) {
+                    l.held = .Some((shot.info.generation, shot.info.sequence))
+                    l.held_ms = now_ms
+                    out.push(.Picture(move shot))
+                } else { out.push(quad_trouble(mut l, 200, now_ms)) }
+            }
+            204 => {
+                if l.held.is_some() && now_ms.saturating_sub(l.held_ms) < QL_TRUST_MS {
+                    l.held_ms = now_ms
+                    out.push(.Kept(want))
+                } else {
+                    l.held = .None
+                    l.picture_ms = 0
+                }
+            }
+            202 => {
+                l.held = .None
+                out.push(.Cleared { want, why: "" })
+            }
+            code => out.push(quad_trouble(mut l, code, now_ms)),
+        }
+    }
+    out
+}
+
+// ---- The worker -----------------------------------------------------------
+
+priv fn quad_send(target: QuadTarget, ask: QuadAsk) -> QuadRaw needs { http.Client } {
+    let (path, body) = quad_request(ask)
+    let url = "${target.base}${path}"
+    let plain = match body { .None => http.ClientRequest.get(url), .Some(json) => http.ClientRequest.post(url).with_json_body(json) }
+    // The largest picture that never repeats a pixel is 8 MB; QOI may add a quarter.
+    let bounded = plain.with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 }).with_max_response_bytes(12_000_000)
+    let req = bounded.with_bearer(target.token) catch { _ => return QuadRaw { unsent: true } }
+    match (try http.Client.execute(req)) {
+        .Ok(reply) => QuadRaw { status: reply.status, info: reply.header("X-FreeMix-Quad") ?? "", body: reply.bytes().to_vec() },
+        .Err(.Request { kind, .. }) => {
+            QuadRaw { unsent: kind is .Connect { .. } || kind is .Dns { .. } || kind is .Tls { .. } }
+        }
+        .Err(_) => QuadRaw {},
+    }
+}
+
+/// Makes at most one request. Nothing is asked while the page still has
+/// events to take, so at most one picture waits. False: nothing to do.
+priv fn quad_worker_step(mut l: QuadLink, target: QuadTarget, events: std.sync.Channel<QuadEvent>) -> bool
+    needs { http.Client, std.sys.Clock } {
+    if events.len() > 0 { return false }
+    let .Some(ask) = quad_next(mut l, std.sys.Clock.now() / 1_000_000) else { return false }
+    let raw = quad_send(target, ask)
+    let replies = quad_reply(mut l, ask, raw, std.sys.Clock.now() / 1_000_000)
+    for event in move replies { let _ = events.try_send(move event) }
+    true
+}
+
+/// Fork once beside the window. Returns after `orders` is closed. `events`
+/// needs room for four.
+priv fn quad_worker(target: QuadTarget, orders: std.sync.Channel<QuadOrder>, events: std.sync.Channel<QuadEvent>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let l = QuadLink {}
+    loop {
+        loop {
+            match orders.try_recv() {
+                .Ok(order) => quad_order(mut l, order),
+                .Err(.Closed) => return,
+                .Err(.Empty) => break,
+            }
+        }
+        if !quad_worker_step(mut l, target, events) { std.tasks.sleep(std.time.millis(10)) catch { _ => return } }
+    }
+}

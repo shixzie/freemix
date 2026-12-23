@@ -1,0 +1,406 @@
+namespace freemix.devices
+
+// CoreAudio through AudioQueue, without a helper process. It shares the small
+// memory and Objective-C tools of `screenkit_mac.blood`.
+//
+// AudioQueue calls the two `producer_on_` functions on a thread of its own,
+// which has no Blood runtime. They allocate nothing and take no lock: they
+// put the address of a finished buffer into a CoreMedia queue of fixed size.
+// The caller of this layer reads or fills the buffer and hands it back. Every
+// opening has memory of its own that is never freed or used again, some
+// hundred bytes, so a call that comes late is harmless.
+
+@target(os: "macos")
+pub shareable extern service ProducerSys {
+    priv fn pa_new_input(@ptr format: [u64], call: u64, user: u64, run_loop: u64, mode: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "AudioQueueNewInput";
+    priv fn pa_new_output(@ptr format: [u64], call: u64, user: u64, run_loop: u64, mode: u64, flags: u32, @ptr mut out: [u64]) -> i32 = "AudioQueueNewOutput";
+    priv fn pa_buffer(queue: u64, bytes: u32, @ptr mut out: [u64]) -> i32 = "AudioQueueAllocateBuffer";
+    priv fn pa_enqueue(queue: u64, buffer: u64, packets: u32, about: u64) -> i32 = "AudioQueueEnqueueBuffer";
+    priv fn pa_set(queue: u64, id: u32, @ptr value: [u64], size: u32) -> i32 = "AudioQueueSetProperty";
+    priv fn pa_get(queue: u64, id: u32, @ptr mut value: [u64], @ptr mut size: [u32]) -> i32 = "AudioQueueGetProperty";
+    priv fn pa_start(queue: u64, time: u64) -> i32 = "AudioQueueStart";
+    priv fn pa_dispose(queue: u64, now: u8) -> i32 = "AudioQueueDispose";
+
+    priv fn pa_size(object: u32, @ptr address: [u32], extra: u32, about: u64, @ptr mut size: [u32]) -> i32 = "AudioObjectGetPropertyDataSize";
+    priv fn pa_read(object: u32, @ptr address: [u32], extra: u32, about: u64, @ptr mut size: [u32], @ptr mut out: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    priv fn pa_read_ref(object: u32, @ptr address: [u32], extra: u32, about: u64, @ptr mut size: [u32], @ptr mut out: [u64]) -> i32 = "AudioObjectGetPropertyData";
+
+    priv fn pa_string(allocator: u64, @ptr bytes: [u8], count: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    priv fn pa_chars(text: u64, @ptr mut out: [u8], capacity: i64, encoding: u32) -> u8 = "CFStringGetCString";
+
+    @c_symbol("freemix_producer_on_input")
+    priv fn pa_input_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>;
+    @c_symbol("freemix_producer_on_output")
+    priv fn pa_output_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+
+    @objc("authorizationStatusForMediaType:")
+    priv fn pa_allowed(cls: KitObj, kind: KitObj) -> i64;
+    @objc("requestAccessForMediaType:completionHandler:")
+    priv fn pa_ask(cls: KitObj, kind: KitObj, done: KitObj);
+    @objc("mainBundle")
+    priv fn pa_bundle(cls: KitObj) -> Option<KitObj>;
+    @objc("objectForInfoDictionaryKey:")
+    priv fn pa_info(bundle: KitObj, key: KitObj) -> Option<KitObj>;
+}
+
+priv const PA_UTF8: u32 = 0x0800_0100
+priv const PA_SYSTEM: u32 = 1
+priv const PA_GLOBAL: u32 = 0x676C_6F62
+priv const PA_IN: u32 = 0x696E_7074
+priv const PA_OUT: u32 = 0x6F75_7470
+priv const PA_DEVICES: u32 = 0x6465_7623
+priv const PA_UID: u32 = 0x7569_6420
+priv const PA_NAME: u32 = 0x6C6E_616D
+priv const PA_STREAMS: u32 = 0x7374_6D23
+priv const PA_SOURCE: u32 = 0x7373_7263
+priv const PA_HEADPHONES: u32 = 0x6864_706E
+priv const PA_HIDDEN: u32 = 0x6869_646E
+/// kAudioQueueProperty_CurrentDevice.
+priv const PA_CURRENT: u32 = 0x6171_6364
+priv const PA_MOST_DEVICES: u64 = 64
+
+/// 120 ms for the microphone, so that a late caller loses nothing it would
+/// still send, and 40 ms for the monitor.
+priv const PA_MIC_BUFFERS: u64 = 12
+priv const PA_EAR_BUFFERS: u64 = 4
+priv const PA_FIFO: i32 = 16
+
+// Words of a side's memory. The queue is zero while the side is closed.
+priv const PA_QUEUE: u64 = 0
+priv const PA_READY: u64 = 1
+priv const PA_WORDS: u64 = 2
+
+// Words of the memory for the permission question.
+priv const PA_ASK_BLOCK: u64 = 0
+priv const PA_ASK_SHAPE: u64 = 8
+priv const PA_ASK_TYPES: u64 = 12
+priv const PA_ASK_WORDS: u64 = 16
+
+/// AudioQueueInputCallback.
+@target(os: "macos")
+@c_fn("freemix_producer_on_input")
+@overflow(wrap)
+pub fn producer_on_input(user: u64, queue: u64, buffer: u64, time: u64, packets: u32, about: u64) {
+    provide { std.Unsafe, KitSys } { producer_done(user, queue, buffer) }
+}
+
+/// AudioQueueOutputCallback.
+@target(os: "macos")
+@c_fn("freemix_producer_on_output")
+@overflow(wrap)
+pub fn producer_on_output(user: u64, queue: u64, buffer: u64) {
+    provide { std.Unsafe, KitSys } { producer_done(user, queue, buffer) }
+}
+
+@overflow(wrap)
+priv fn producer_done(user: u64, queue: u64, buffer: u64) needs { std.Unsafe, KitSys } {
+    if user == 0 || queue == 0 || buffer == 0 { return }
+    let side: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(user)
+    // From a device that was closed.
+    if KitSys.kit_add(0, side).to_u64() != queue { return }
+    // It has room for every buffer there is.
+    let _ = KitSys.kit_put(side.read_at(PA_READY), buffer)
+}
+
+priv struct PaSide {
+    /// Of this opening only.
+    memory: u64 = 0
+    queue: u64 = 0
+    /// Played buffers, to be filled again.
+    empty: Vec<u64> = []
+}
+
+priv struct PaHost {
+    mic: PaSide = PaSide {}
+    ear: PaSide = PaSide {}
+    /// AVCaptureDevice and AVMediaTypeAudio.
+    devices: u64 = 0
+    kind: u64 = 0
+    ask: u64 = 0
+}
+
+// ---- Text ----------------------------------------------------------------
+
+/// Owned by the caller; zero if it failed.
+priv fn pa_make(text: str) -> u64 needs { ProducerSys } {
+    ProducerSys.pa_string(0, std.bytes.of_str(text), text.len().to_i64(), PA_UTF8, 0)
+}
+
+/// "" for a text that does not fit.
+priv fn pa_text(text: u64) -> str needs { ProducerSys } {
+    let bytes: [u8; 1024] = [0u8; 1024]
+    if text == 0 || ProducerSys.pa_chars(text, mut bytes, 1024, PA_UTF8) == 0 { return "" }
+    kit_label(bytes[0..1024])
+}
+
+// ---- Permission ----------------------------------------------------------
+
+priv fn pa_ready(mut h: PaHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !std.os.macos() { fail DeviceError.Unsupported }
+    if h.devices != 0 { return }
+    let image = KitSys.kit_open(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 2)
+    if image == 0 { fail DeviceError.Unsupported }
+    h.kind = kit_constant(image, c"AVMediaTypeAudio")
+    let devices = KitSys.kit_class(c"AVCaptureDevice")
+    if h.kind == 0 || devices == 0 { fail DeviceError.Unsupported }
+    h.devices = devices
+}
+
+/// Whether the application's Info.plist says why it needs the microphone.
+priv fn pa_purpose() -> bool needs { KitSys, ProducerSys } {
+    let .Some(bundle) = ProducerSys.pa_bundle(KitObj { raw: KitSys.kit_class(c"NSBundle") }) else { return false }
+    let key = pa_make("NSMicrophoneUsageDescription")
+    if key == 0 { return false }
+    let found = ProducerSys.pa_info(bundle, KitObj { raw: key }).is_some()
+    KitSys.kit_drop(key)
+    found
+}
+
+priv fn pa_access(mut h: PaHost) -> ProducerAccess needs { std.Unsafe, KitSys, ProducerSys } {
+    if (try pa_ready(mut h)).is_err() { return .Unsupported }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    producer_access(ProducerSys.pa_allowed(KitObj { raw: h.devices }, KitObj { raw: h.kind }), pa_purpose())
+}
+
+priv fn pa_question(mut h: PaHost) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    match pa_access(mut h) {
+        .Granted => return,
+        .NotAsked => {},
+        .Unsupported | .NoPurpose => fail DeviceError.Unsupported,
+        .Denied => fail DeviceError.Denied,
+    }
+    if h.ask == 0 {
+        let memory = KitSys.kit_memory(PA_ASK_WORDS, 8)
+        if memory.is_null() { fail DeviceError.Overflow }
+        h.ask = memory.raw()
+        kit_types(h.ask, PA_ASK_TYPES, "v20@?0B8")
+        let shape = kit_shape(h.ask, PA_ASK_SHAPE, PA_ASK_TYPES)
+        // The answer is read with `access`, so this function does nothing.
+        kit_block(h.ask, PA_ASK_BLOCK, KitSys.kit_barrier_fn().raw(), shape, 0)
+    }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    ProducerSys.pa_ask(KitObj { raw: h.devices }, KitObj { raw: h.kind }, KitObj { raw: h.ask })
+}
+
+// ---- Devices -------------------------------------------------------------
+
+/// A number, or zero if the device does not have it.
+priv fn pa_number(id: u32, what: u32, scope: u32) -> u32 needs { ProducerSys } {
+    let size: [u32; 1] = [4u32]
+    let out: [u32; 1] = [0u32]
+    if ProducerSys.pa_read(id, [what, scope, 0u32], 0, 0, mut size, mut out) != 0 { 0 } else { out[0] }
+}
+
+priv fn pa_name(id: u32, what: u32) -> str needs { KitSys, ProducerSys } {
+    let size: [u32; 1] = [8u32]
+    let out: [u64; 1] = [0u64]
+    if ProducerSys.pa_read_ref(id, [what, PA_GLOBAL, 0u32], 0, 0, mut size, mut out) != 0 || out[0] == 0 { return "" }
+    let text = pa_text(out[0])
+    KitSys.kit_drop(out[0])
+    text
+}
+
+priv fn pa_streams(id: u32, scope: u32) -> bool needs { ProducerSys } {
+    let size: [u32; 1] = [0u32]
+    ProducerSys.pa_size(id, [PA_STREAMS, scope, 0u32], 0, 0, mut size) == 0 && size[0] > 0
+}
+
+priv fn pa_list() -> Vec<ProducerDevice> needs { KitSys, ProducerSys } fails { DeviceError } {
+    if !std.os.macos() { fail DeviceError.Unsupported }
+    let size: [u32; 1] = [0u32]
+    let ids: [u32; 64] = [0u32; 64]
+    if ProducerSys.pa_size(PA_SYSTEM, [PA_DEVICES, PA_GLOBAL, 0u32], 0, 0, mut size) != 0 { fail DeviceError.ProbeFailed }
+    // A short list could hide that two devices have one UID.
+    if size[0].to_u64() > PA_MOST_DEVICES * 4 { fail DeviceError.Overflow }
+    size[0] = (PA_MOST_DEVICES * 4).to_u32()
+    if ProducerSys.pa_read(PA_SYSTEM, [PA_DEVICES, PA_GLOBAL, 0u32], 0, 0, mut size, mut ids) != 0 { fail DeviceError.ProbeFailed }
+    let out: Vec<ProducerDevice> = []
+    for i in 0..(size[0] / 4).to_u64() {
+        let id = ids[i]
+        if id == 0 || pa_number(id, PA_HIDDEN, PA_GLOBAL) != 0 { continue }
+        let (microphone, monitor) = (pa_streams(id, PA_IN), pa_streams(id, PA_OUT))
+        if !microphone && !monitor { continue }
+        let .Some(key) = producer_key(pa_name(id, PA_UID)) else { continue }
+        let name = pa_name(id, PA_NAME)
+        out.push(ProducerDevice { key, name: if name.is_empty() { "Audio device ${i + 1}" } else { name }, microphone, monitor,
+            headphones: monitor && pa_number(id, PA_SOURCE, PA_OUT) == PA_HEADPHONES })
+    }
+    out
+}
+
+// ---- Sound ---------------------------------------------------------------
+
+/// AudioStreamBasicDescription: packed native 32-bit float at 48 kHz.
+priv fn pa_format(channels: u64) -> [u64; 5] {
+    let rate: f64 = 48_000.0
+    let frame = channels * 4
+    [rate.to_bits(), KIT_LPCM.to_u64() | (9u64 << 32), frame | (1u64 << 32), frame | (channels << 32), 32u64]
+}
+
+priv fn pa_shut(mut s: PaSide) needs { std.Unsafe, KitSys, ProducerSys } {
+    if s.queue == 0 { return }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    // First the callbacks are cut off, then the device. This also frees the
+    // buffers. A callback may still be on its way into the memory, which is
+    // therefore left behind.
+    kit_store(s.memory, PA_QUEUE, 0)
+    let _ = ProducerSys.pa_dispose(s.queue, 1)
+    s.queue = 0
+    s.memory = 0
+    s.empty.clear()
+}
+
+priv fn pa_memory() -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    let block = KitSys.kit_memory(PA_WORDS, 8)
+    if block.is_null() { fail DeviceError.Overflow }
+    let fifo: [u64; 1] = [0u64]
+    if KitSys.kit_fifo(0, PA_FIFO, mut fifo) != 0 || fifo[0] == 0 {
+        KitSys.kit_free(block.raw())
+        fail DeviceError.Overflow
+    }
+    block.write_at(PA_READY, fifo[0])
+    block.raw()
+}
+
+/// Binds the queue to the device and reads back that it did.
+priv fn pa_bind(queue: u64, uid: str) -> bool needs { KitSys, ProducerSys } {
+    let text = pa_make(uid)
+    if text == 0 { return false }
+    let want: [u64; 1] = [text]
+    let set = ProducerSys.pa_set(queue, PA_CURRENT, want, 8)
+    let have: [u64; 1] = [0u64]
+    let size: [u32; 1] = [8u32]
+    // Who owns this text is not documented, so it is not released.
+    let same = set == 0 && ProducerSys.pa_get(queue, PA_CURRENT, mut have, mut size) == 0 && pa_text(have[0]) == uid
+    KitSys.kit_drop(text)
+    same
+}
+
+priv fn pa_buffers(s: PaSide, count: u64, bytes: u64, played: bool) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
+    for _ in 0..count {
+        let made: [u64; 1] = [0u64]
+        if ProducerSys.pa_buffer(s.queue, bytes.to_u32(), mut made) != 0 || made[0] == 0 { fail DeviceError.Overflow }
+        if played {
+            // The device starts on silence.
+            let words = kit_words(made[0])
+            let data = kit_words(words.read_at(1))
+            for i in 0..bytes / 8 { data.write_at(i, 0) }
+            words.write_at(2, bytes)
+        }
+        if ProducerSys.pa_enqueue(s.queue, made[0], 0, 0) != 0 { fail DeviceError.CaptureFailed }
+    }
+}
+
+priv fn pa_begin(mut s: PaSide, mic: bool, uid: str) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    let memory = pa_memory()?
+    let out: [u64; 1] = [0u64]
+    // Without a run loop of ours, AudioQueue calls back on its own thread.
+    let failed = if mic { ProducerSys.pa_new_input(pa_format(1), ProducerSys.pa_input_fn().raw(), memory, 0, 0, 0, mut out) }
+        else { ProducerSys.pa_new_output(pa_format(2), ProducerSys.pa_output_fn().raw(), memory, 0, 0, 0, mut out) }
+    if failed != 0 || out[0] == 0 {
+        // No callback has seen it.
+        KitSys.kit_drop(kit_words(memory).read_at(PA_READY))
+        KitSys.kit_free(memory)
+        fail DeviceError.CaptureFailed
+    }
+    s.memory = memory
+    s.queue = out[0]
+    kit_store(s.memory, PA_QUEUE, s.queue)
+    // Before any buffer exists, so that no other device is ever opened.
+    if !pa_bind(s.queue, uid) { fail DeviceError.Lost }
+    if mic { pa_buffers(s, PA_MIC_BUFFERS, PRODUCER_BLOCK * 4, false)? } else { pa_buffers(s, PA_EAR_BUFFERS, PRODUCER_BLOCK * 8, true)? }
+    if ProducerSys.pa_start(s.queue, 0) != 0 { fail DeviceError.Busy }
+}
+
+priv fn pa_open(mut h: PaHost, side: ProducerSide, key: str) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if side == .Microphone && pa_access(mut h) != .Granted { fail DeviceError.Denied }
+    let device = producer_find(pa_list()?, side, key)?
+    let uid: str = device.key[10..].clone()
+    if side == .Microphone { pa_attempt(mut h.mic, true, uid)? } else { pa_attempt(mut h.ear, false, uid)? }
+}
+
+priv fn pa_attempt(mut s: PaSide, mic: bool, uid: str) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    pa_shut(mut s)
+    if (try pa_begin(mut s, mic, uid)) is .Err(error) {
+        pa_shut(mut s)
+        fail error
+    }
+}
+
+priv fn pa_hear(h: PaHost) -> Vec<f32> needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if h.mic.queue == 0 { fail DeviceError.InvalidSelection }
+    let out: Vec<f32> = []
+    let fifo = kit_words(h.mic.memory).read_at(PA_READY)
+    for _ in 0..PA_MIC_BUFFERS {
+        let buffer = KitSys.kit_get(fifo)
+        if buffer == 0 { break }
+        // AudioQueueBuffer: capacity, address, then the bytes it holds.
+        let words = kit_words(buffer)
+        let count = std.num.min<u64>(words.read_at(2) & 0xFFFF_FFFF, PRODUCER_BLOCK * 4) / 4
+        let data: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(words.read_at(1))
+        for i in 0..count { out.push(data.read_at(i)) }
+        if ProducerSys.pa_enqueue(h.mic.queue, buffer, 0, 0) != 0 { fail DeviceError.CaptureFailed }
+    }
+    out
+}
+
+priv fn pa_room(mut h: PaHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if h.ear.queue == 0 { fail DeviceError.InvalidSelection }
+    let fifo = kit_words(h.ear.memory).read_at(PA_READY)
+    while h.ear.empty.len() < PA_EAR_BUFFERS {
+        let buffer = KitSys.kit_get(fifo)
+        if buffer == 0 { break }
+        h.ear.empty.push(buffer)
+    }
+    h.ear.empty.len() * PRODUCER_BLOCK
+}
+
+priv fn pa_play(mut h: PaHost, samples: [f32]) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
+    if h.ear.queue == 0 { fail DeviceError.InvalidSelection }
+    let at = 0u64
+    while at + PRODUCER_BLOCK <= samples.len() && h.ear.empty.try_remove(0) is .Some(buffer) {
+        let words = kit_words(buffer)
+        let data: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(words.read_at(1))
+        for i in 0..PRODUCER_BLOCK {
+            let v = samples[at + i]
+            let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+            data.write_at(i * 2, held)
+            data.write_at(i * 2 + 1, held)
+        }
+        words.write_at(2, PRODUCER_BLOCK * 8)
+        if ProducerSys.pa_enqueue(h.ear.queue, buffer, 0, 0) != 0 { fail DeviceError.CaptureFailed }
+        at += PRODUCER_BLOCK
+    }
+}
+
+priv fn pa_end(state: std.sync.Mutex<PaHost>) needs { std.Unsafe, KitSys, ProducerSys } {
+    state.with { mut h =>
+        pa_shut(mut h.mic)
+        pa_shut(mut h.ear)
+    }
+}
+
+/// The devices of this Mac. Every call may block while CoreAudio does, so
+/// keep it off the main thread. Leaving the scope closes both sides. Only a
+/// program's root can hand over `std.Unsafe`, so real devices stay its
+/// decision: `provide { std.Unsafe } { provide { ProducerAudio.Mac } { ... } }`.
+pub layer ProducerAudio.Mac: ProducerAudio needs { std.Unsafe, KitSys, ProducerSys } {
+    let state: std.sync.Mutex<PaHost> = std.sync.Mutex.new(PaHost {})
+    defer pa_end(state)
+
+    fn access() -> ProducerAccess { state.with { mut h => pa_access(mut h) } }
+    fn ask_access() fails { DeviceError } { state.with_try { mut h => pa_question(mut h)? } }
+    fn devices() -> Vec<ProducerDevice> fails { DeviceError } { pa_list()? }
+    fn open(side: ProducerSide, key: str) fails { DeviceError } { state.with_try { mut h => pa_open(mut h, side, key)? } }
+    fn hear() -> Vec<f32> fails { DeviceError } { state.with_try { mut h => pa_hear(h)? } }
+    fn room() -> u64 fails { DeviceError } { state.with_try { mut h => pa_room(mut h)? } }
+    fn play(samples: [f32]) fails { DeviceError } { state.with_try { mut h => pa_play(mut h, samples)? } }
+    fn close(side: ProducerSide) {
+        state.with { mut h => if side == .Microphone { pa_shut(mut h.mic) } else { pa_shut(mut h.ear) } }
+    }
+}

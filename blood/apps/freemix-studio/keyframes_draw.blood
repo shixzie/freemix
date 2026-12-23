@@ -1,0 +1,226 @@
+namespace freemix_studio_main
+
+// The three pictures of the keyframe page, as plain pixels: the timeline, the
+// curve of the chosen track, and the outlines at the playhead.
+
+// Two pixels to a point, as Studio's Macs have.
+priv const KF_DOTS: f64 = 2.0
+
+priv const KF_BACK_INK: (u8, u8, u8) = (30, 32, 36)
+priv const KF_BAND_INK: (u8, u8, u8) = (44, 47, 53)
+priv const KF_LINE_INK: (u8, u8, u8) = (78, 82, 90)
+priv const KF_KEY_INK: (u8, u8, u8) = (205, 210, 218)
+priv const KF_PICK_INK: (u8, u8, u8) = (255, 159, 10)
+priv const KF_CURVE_INK: (u8, u8, u8) = (90, 200, 250)
+priv const KF_HEAD_INK: (u8, u8, u8) = (255, 69, 58)
+
+priv struct KfPicture { w: u64, h: u64, pixels: Vec<u8> }
+
+/// Everything the pictures depend on. Equal views need no new pictures.
+@derive(Eq)
+priv struct KfView {
+    doc: freemix.animation.KeyDoc
+    marks: Vec<freemix.animation.KeyMark>
+    targets: Vec<freemix.animation.KeyTarget>
+    target: u64
+    channel: freemix.animation.KeyChannel
+    head: u32
+    first: u32
+    across: u32
+    low: i64
+    high: i64
+    drag: Option<KfDrag>
+}
+
+priv fn kf_view(s: KeyframesState) -> KfView {
+    KfView { doc: s.edit.doc.clone(), marks: s.edit.marks.clone(), targets: s.edit.targets.clone(), target: s.target, channel: s.channel, head: s.head,
+        first: s.first, across: s.across, low: s.low, high: s.high, drag: s.drag }
+}
+
+priv fn kf_blank(width: f64, height: f64) -> KfPicture {
+    let w = (width * KF_DOTS).to_u64()
+    let h = (height * KF_DOTS).to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..w * h {
+        pixels.push(KF_BACK_INK.0)
+        pixels.push(KF_BACK_INK.1)
+        pixels.push(KF_BACK_INK.2)
+        pixels.push(255)
+    }
+    KfPicture { w, h, pixels: move pixels }
+}
+
+// Fills from (x, y) in points. What lies outside is left out.
+priv fn kf_fill(mut p: KfPicture, x: f64, y: f64, w: f64, h: f64, ink: (u8, u8, u8)) {
+    let left = std.f64.round(std.f64.clamp(x * KF_DOTS, 0.0, p.w.to_f64())).to_u64()
+    let right = std.f64.round(std.f64.clamp((x + w) * KF_DOTS, 0.0, p.w.to_f64())).to_u64()
+    let top = std.f64.round(std.f64.clamp(y * KF_DOTS, 0.0, p.h.to_f64())).to_u64()
+    let bottom = std.f64.round(std.f64.clamp((y + h) * KF_DOTS, 0.0, p.h.to_f64())).to_u64()
+    for row in top..bottom {
+        for column in left..right {
+            let at = (row * p.w + column) * 4
+            p.pixels[at] = ink.0
+            p.pixels[at + 1] = ink.1
+            p.pixels[at + 2] = ink.2
+        }
+    }
+}
+
+priv fn kf_line(mut p: KfPicture, from: (f64, f64), to: (f64, f64), thick: f64, ink: (u8, u8, u8)) {
+    // Both ends within reach of the picture keep the loop short.
+    let far = 4_000.0
+    let ax = std.f64.clamp(from.0, -far, far)
+    let ay = std.f64.clamp(from.1, -far, far)
+    let bx = std.f64.clamp(to.0, -far, far)
+    let by = std.f64.clamp(to.1, -far, far)
+    let steps = std.f64.ceil(std.f64.max((bx - ax).abs(), (by - ay).abs()) * KF_DOTS).to_u64() + 1
+    for i in 0..=steps {
+        let u = i.to_f64() / steps.to_f64()
+        kf_fill(mut p, ax + (bx - ax) * u - thick / 2.0, ay + (by - ay) * u - thick / 2.0, thick, thick, ink)
+    }
+}
+
+priv fn kf_diamond(mut p: KfPicture, x: f64, y: f64, size: f64, ink: (u8, u8, u8)) {
+    let rows = (size * 2.0 * KF_DOTS).to_u64()
+    for i in 0..rows {
+        let dy = i.to_f64() / KF_DOTS - size
+        let half = size - dy.abs()
+        kf_fill(mut p, x - half, y + dy, half * 2.0, 1.0 / KF_DOTS, ink)
+    }
+}
+
+// Seconds, or a coarser step when they would be too close together.
+priv fn kf_grid(s: KeyframesState, width: f64) -> u32 {
+    let step = s.kind.second()
+    let least = 40.0 / width * s.across.to_f64()
+    if step.to_f64() >= least * 10.0 { step = std.num.max(step / 10, 1) }
+    while step.to_f64() < least { step = step * 2 }
+    step
+}
+
+priv fn kf_ruled(mut p: KfPicture, s: KeyframesState, width: f64, height: f64) {
+    let step = kf_grid(s, width)
+    let at = (s.first + step - 1) / step * step
+    while at <= s.first + s.across {
+        kf_fill(mut p, kf_x(s, at.to_f64(), width), 0.0, 0.5, height, KF_LINE_INK)
+        at += step
+    }
+}
+
+priv fn keyframes_time_picture(s: KeyframesState) -> KfPicture {
+    let height = KF_RULER + KF_ROW_H * KF_ROWS.to_f64()
+    let p = kf_blank(KF_TIME_W, height)
+    kf_fill(mut p, 0.0, 0.0, KF_TIME_W, KF_RULER, KF_BAND_INK)
+    let rows = kf_rows(s)
+    for i in 0..rows.len() {
+        if rows[i].0 == s.target && rows[i].1 == s.channel { kf_fill(mut p, 0.0, KF_RULER + i.to_f64() * KF_ROW_H, KF_TIME_W, KF_ROW_H, KF_BAND_INK) }
+    }
+    kf_ruled(mut p, s, KF_TIME_W, height)
+    let (first, last) = freemix.animation.key_reach(s.edit.marks)
+    if first != last {
+        let left = kf_x(s, first.to_f64(), KF_TIME_W)
+        let right = kf_x(s, last.to_f64(), KF_TIME_W)
+        kf_fill(mut p, left, 15.0, right - left, 3.0, KF_PICK_INK)
+        kf_fill(mut p, left - 2.0, 10.0, 4.0, 13.0, KF_PICK_INK)
+        kf_fill(mut p, right - 2.0, 10.0, 4.0, 13.0, KF_PICK_INK)
+    }
+    for i in 0..rows.len() {
+        let .Some(t) = s.edit.doc.track_of(rows[i].0, rows[i].1) else { continue }
+        let y = KF_RULER + (i.to_f64() + 0.5) * KF_ROW_H
+        let left = kf_x(s, t.keys[0].time.to_f64(), KF_TIME_W)
+        kf_fill(mut p, left, y - 0.5, kf_x(s, t.keys[t.keys.len() - 1].time.to_f64(), KF_TIME_W) - left, 1.0, KF_LINE_INK)
+        for k in t.keys {
+            let x = kf_x(s, k.time.to_f64(), KF_TIME_W)
+            if x < -8.0 || x > KF_TIME_W + 8.0 { continue }
+            let chosen = s.edit.marks.contains(freemix.animation.KeyMark { target: t.target, channel: t.channel, time: k.time })
+            kf_diamond(mut p, x, y, 5.0, if chosen { KF_PICK_INK } else { KF_KEY_INK })
+        }
+    }
+    if s.kind == .Title && s.edit.doc.length > 0 { kf_fill(mut p, kf_x(s, s.edit.doc.length.to_f64(), KF_TIME_W), 0.0, 1.5, height, KF_CURVE_INK) }
+    kf_fill(mut p, kf_x(s, s.head.to_f64(), KF_TIME_W) - 0.5, 0.0, 1.5, height, KF_HEAD_INK)
+    if s.drag is .Some(.Around { from, to }) {
+        let a = (kf_points_of(from.x), kf_points_of(from.y))
+        let b = (kf_points_of(to.x), kf_points_of(to.y))
+        kf_box(mut p, [a, (b.0, a.1), b, (a.0, b.1)], KF_PICK_INK, 1.0)
+    }
+    p
+}
+
+priv fn kf_box(mut p: KfPicture, corners: [(f64, f64)], ink: (u8, u8, u8), thick: f64) {
+    for i in 0..corners.len() { kf_line(mut p, corners[i], corners[(i + 1) % corners.len()], thick, ink) }
+}
+
+priv fn keyframes_graph_picture(s: KeyframesState) -> KfPicture {
+    let p = kf_blank(KF_GRAPH_W, KF_GRAPH_H)
+    kf_ruled(mut p, s, KF_GRAPH_W, KF_GRAPH_H)
+    if s.low <= 0 && s.high >= 0 { kf_fill(mut p, 0.0, kf_y(s, 0.0), KF_GRAPH_W, 0.5, KF_LINE_INK) }
+    kf_fill(mut p, kf_x(s, s.head.to_f64(), KF_GRAPH_W) - 0.5, 0.0, 1.5, KF_GRAPH_H, KF_HEAD_INK)
+    let .Some(t) = kf_track(s) else {
+        kf_fill(mut p, 0.0, kf_y(s, kf_value(s, 0.0).to_f64()), KF_GRAPH_W, 1.0, KF_LINE_INK)
+        return p
+    }
+    let old: (f64, f64) = (0.0, kf_y(s, t.at(kf_time(s, 0.0, KF_GRAPH_W))))
+    let steps = (KF_GRAPH_W / 2.0).to_u64()
+    for i in 1..=steps {
+        let x = i.to_f64() * 2.0
+        let next = (x, kf_y(s, t.at(kf_time(s, x, KF_GRAPH_W))))
+        kf_line(mut p, old, next, 1.5, KF_CURVE_INK)
+        old = next
+    }
+    if kf_handles(s) is .Some(pair) && kf_segment(s) is .Some(part) && part.1 is .Some(b) {
+        let a = part.0
+        kf_line(mut p, (kf_x(s, a.time.to_f64(), KF_GRAPH_W), kf_y(s, a.value.to_f64())), pair.0, 1.0, KF_PICK_INK)
+        kf_line(mut p, (kf_x(s, b.time.to_f64(), KF_GRAPH_W), kf_y(s, b.value.to_f64())), pair.1, 1.0, KF_PICK_INK)
+        for h in [pair.0, pair.1] { kf_fill(mut p, h.0 - 3.5, h.1 - 3.5, 7.0, 7.0, KF_PICK_INK) }
+    }
+    for k in t.keys {
+        let x = kf_x(s, k.time.to_f64(), KF_GRAPH_W)
+        if x < -8.0 || x > KF_GRAPH_W + 8.0 { continue }
+        let chosen = s.edit.marks.contains(freemix.animation.KeyMark { target: t.target, channel: t.channel, time: k.time })
+        kf_diamond(mut p, x, kf_y(s, k.value.to_f64()), 5.5, if chosen { KF_PICK_INK } else { KF_KEY_INK })
+    }
+    p
+}
+
+/// The corners of a target at the playhead, in points of the stage picture.
+priv fn kf_corners(s: KeyframesState, target: freemix.animation.KeyTarget) -> Vec<(f64, f64)> {
+    let pose = s.edit.doc.pose(target, s.edit.canvas, s.head.to_f64())
+    let wide = std.num.max(s.edit.canvas.0, 1).to_f64()
+    let tall = std.num.max(s.edit.canvas.1, 1).to_f64()
+    let scale = kf_min(KF_STAGE_W / wide, KF_STAGE_H / tall)
+    let left = (KF_STAGE_W - wide * scale) / 2.0
+    let top = (KF_STAGE_H - tall * scale) / 2.0
+    let (sin, cos) = std.f64.sin_cos(pose.turn / 1_000.0 / 180.0 * std.f64.PI)
+    let out: Vec<(f64, f64)> = []
+    let unit: [(f64, f64); 4] = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+    for corner in unit {
+        let dx = corner.0 * pose.width
+        let dy = corner.1 * pose.height
+        out.push((left + (pose.x + dx * cos - dy * sin) * scale, top + (pose.y + dx * sin + dy * cos) * scale))
+    }
+    out
+}
+
+/// Outlines only. Fainter ones are more transparent.
+priv fn keyframes_stage_picture(s: KeyframesState) -> KfPicture {
+    let p = kf_blank(KF_STAGE_W, KF_STAGE_H)
+    let whole = freemix.animation.KeyTarget { id: 0, name: "", width: s.edit.canvas.0, height: s.edit.canvas.1 }
+    let edge = kf_corners(s, whole)
+    kf_fill(mut p, edge[0].0, edge[0].1, edge[2].0 - edge[0].0, edge[2].1 - edge[0].1, (0, 0, 0))
+    let chosen: Option<Vec<(f64, f64)>> = .None
+    let drawn = 0u64
+    for t in s.edit.targets {
+        if t.id == s.target {
+            chosen = .Some(kf_corners(s, t))
+            continue
+        }
+        // More outlines than this would only hide one another.
+        if drawn >= 64 { continue }
+        drawn += 1
+        let level = (50.0 + s.edit.doc.pose(t, s.edit.canvas, s.head.to_f64()).opacity * 0.4).to_u8()
+        kf_box(mut p, kf_corners(s, t), (level, level, level), 1.0)
+    }
+    // The chosen one lies above the others.
+    if chosen is .Some(corners) { kf_box(mut p, corners, KF_PICK_INK, 1.5) }
+    p
+}

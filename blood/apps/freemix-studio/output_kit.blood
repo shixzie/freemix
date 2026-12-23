@@ -100,6 +100,12 @@ pub extern service OutputKit {
     priv fn minimized(win: Ref) -> bool;
     @objc("isHidden")
     priv fn hidden(app: Ref) -> bool;
+    /// Whether the application is the active one.
+    @objc("isActive")
+    priv fn active(app: Ref) -> bool;
+    /// A view that is hidden itself or lies in a hidden one.
+    @objc("isHiddenOrHasHiddenAncestor")
+    priv fn covered(view: Ref) -> bool;
     @objc("close")
     priv fn close(win: Ref);
     @objc("miniaturize:")

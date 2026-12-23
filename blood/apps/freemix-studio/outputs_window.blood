@@ -163,7 +163,7 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
         fail OutputsError.WindowUnavailable
     }
     OutputKit.release_on_close(win, false)
-    OutputKit.title(win, words("FreeMix Studio Outputs"))
+    OutputKit.title(win, words(PP_WINDOW))
     let parent = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())
     // Snapshots draw only the views, so the window color is a view too.
@@ -758,7 +758,8 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
 }
 
 priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
-    views: std.sync.Channel<BoardFrame>) -> freemix.studio_admin.OutputView needs { OutputKit, KeyKit, freemix.desktop.AppKit, std.sys.Clock } {
+    views: std.sync.Channel<BoardFrame>, wires: MediaWires) -> freemix.studio_admin.OutputView
+    needs { OutputKit, KeyKit, GuestClipboard, freemix.desktop.AppKit, std.sys.Clock } {
     let frame = BoardFrame {}
     let routing = false
     let mode = words("kCFRunLoopDefaultMode")
@@ -809,7 +810,20 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         } else { released = 0 }
         let now = std.sys.Clock.now()
         let input = take_input(mut b, frame.view, now)
+        if input.quit && media_keep_open(mut native, now) {
+            input.quit = false
+            set_page(mut b, .Keyframes)
+            // Quit also works while the window is minimized or hidden, where
+            // nobody would see why it stays.
+            OutputKit.show(b.win, .None)
+            OutputKit.activate(app, true)
+        }
+        let seen = media_window_seen(b, app, offscreen)
+        let sight = MediaSight { seen, focused: !offscreen && producer_window_focused(app, b.win), offscreen }
+        media_voice_turn(mut native, b.page, sight, now / 1_000_000, wires)
+        guest_mount_pull(mut native.guests, frame.view, seen && !offscreen && b.page == .Guests, wires.guest_jobs, wires.guest_frames)
         for tag in input.natives {
+            if media_press(mut panes.media, mut native, tag, now, wires) { continue }
             if native_press(mut panes, mut native, frame.view, b.roster.loaded, b.win, tag, now) is .Some(action) { input.actions.push(action) }
         }
         for tag in input.guides {
@@ -845,6 +859,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         sync_bar(mut b.mixes.hand, view)
         paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
+        media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
         paint_guidance(mut guide, b, panes, native, view, now)
         native_flush(mut native, b.page, jobs)
         OutputKit.update(app)
@@ -852,23 +867,30 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             let reported = if b.page == .Routing {
                 view.online && (!view.can_inspect || frame.inventory.is_some() || !frame.problem.is_empty())
             } else if b.page != .Controls {
-                view.online && !view.busy
+                view.online && !view.busy && media_reported(native, b.page)
             } else {
                 view.online && (!view.live_lan.enabled || view.live_lan_status is .Some(_))
                     && view.recorders.all { row => row.sample is .Some(_) }
             }
             let waited = now - started
             if (reported && waited > 300_000_000) || waited > 6_000_000_000 { break }
-        } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { break }
+        } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) {
+            if !media_keep_open(mut native, now) { break }
+            // Closed with unsaved keys. The window still exists.
+            set_page(mut b, .Keyframes)
+            OutputKit.show(b.win, .None)
+        }
     }
     frame.view.clone()
 }
 
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
-pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>, locale: freemix.ui.GuideLocale,
-    page: OutputPage = OutputPage.Controls)
-    needs { OutputKit, KeyKit, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+/// `deck` is where the Keyframes and Guests pages and the producer's voice connect, and `quad` where the
+/// angles come from, or why there are none.
+priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
+    locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls)
+    needs { OutputKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -889,6 +911,7 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         defer OutputKit.release(b.win)
         let panes = build_native_panes(b)?
         let native = new_native_state()?
+        if quad is .Err(why) { native.quad_problem = why.clone() }
         let guide = build_guidance(mut b, mut panes, locale)
         if offscreen && guide.unpaired > 0 { fail OutputsError.CheckFailed }
         set_page(mut b, window_page(page))
@@ -900,16 +923,34 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         }
         let jobs = std.sync.Channel.new<BoardJob>(4)
         let views = std.sync.Channel.new<BoardFrame>(2)
+        let wires = new_media_wires()
         let saved = true
         let last = scope {
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
-            let view = drive_board(mut b, mut panes, mut native, mut guide, app, offscreen, jobs, views)
+            let keys = fork { if deck is .Some(to) { keyframes_worker(to, nonce.text(), wires.key_jobs, wires.key_frames) } }
+            let guests = fork { if deck is .Some(to) { guest_worker(to, nonce.text(), wires.guest_jobs, wires.guest_frames) } }
+            let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
+            // Without this worker no microphone or loudspeaker can be opened.
+            let voice = fork { if !offscreen && deck is .Some(to) { producer_worker(to, nonce.text(), wires.voice_jobs, wires.voice_frames) } }
+            let view = drive_board(mut b, mut panes, mut native, mut guide, app, offscreen, jobs, views, wires)
             if picture is .Some(path) { saved = capture_window(b.win, path) }
+            // The clipboard gives up our link before the window is gone.
+            guest_desk_closing(mut native.guests.desk)
+            // So is the microphone closed, while the window can still say so.
+            media_voice_off(mut native, wires)
+            voice.join_ok()
             OutputKit.close(b.win)
             jobs.close()
+            media_hang_up(wires)
             work.join_ok()
+            keys.join_ok()
+            guests.join_ok()
+            angles.join_ok()
             view
         }
+        guest_mount_end(mut native.guests, wires.guest_frames)
+        producer_panel_end(mut native.voice, wires.voice_jobs, wires.voice_frames)
+        media_release(move wires)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move views)
         if !saved { fail OutputsError.SnapshotFailed }

@@ -7,10 +7,12 @@ Package {
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.ui" }
+        Dep { name: "freemix.animation" }
         Dep { name: "freemix.studio" }
         Dep { name: "freemix.client" }
         Dep { name: "freemix.transport", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.devices", allow_ffi: true }
         Dep { name: "freemix.studio_admin", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "freemix.desktop", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -32,7 +34,8 @@ Package {
             "NSFont", "NSColor", "NSDictionary", "alloc", "autorelease", "initWithBytes:length:encoding:",
             "getCString:maxLength:encoding:", "sharedApplication", "setActivationPolicy:", "finishLaunching",
             "activateIgnoringOtherApps:", "initWithContentRect:styleMask:backing:defer:", "setReleasedWhenClosed:",
-            "contentView", "bounds", "center", "makeKeyAndOrderFront:", "isVisible", "isMiniaturized", "isHidden",
+            "contentView", "bounds", "center", "makeKeyAndOrderFront:", "isVisible", "isMiniaturized", "isHidden", "isActive", "isHiddenOrHasHiddenAncestor",
+            "NSPasteboard", "generalPasteboard", "clearContents", "setString:forType:", "changeCount",
             "close", "miniaturize:", "updateWindows", "dateWithTimeIntervalSinceNow:",
             "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "addSubview:", "setFrame:",
             "initWithFrame:", "initWithFrame:pullsDown:", "labelWithString:", "setStringValue:", "stringValue",

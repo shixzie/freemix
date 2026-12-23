@@ -148,6 +148,7 @@ priv fn guide_fields() -> Vec<GuideEntry> {
     guide_input_fields(mut out)
     guide_keymap_fields(mut out)
     guide_desk_fields(mut out)
+    guide_media_fields(mut out)
     out
 }
 

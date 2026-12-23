@@ -29,10 +29,10 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
     OutputKit.tip(slot, words("Choose a fullscreen assignment. / Elegir una salida de pantalla completa."))
     let screen = picker<freemix.protocol.DisplaySelector>(root, "Physical display",
         "Follow the display by ID, then unique name. / Seguir la pantalla por ID y después por nombre único.", 146.0, 407.0, 517.0)
-    caption_at(root, mut faces, 20.0, 444.0, 112.0, "Source")
+    face_at(root, mut faces, 20.0, 444.0, 112.0, "Source")
     let source = picker<freemix.protocol.DisplayOutputSource>(root, "Fullscreen source",
         "Choose the signal to send to this display. / Elegir la señal que se enviará a esta pantalla.", 146.0, 440.0, 517.0)
-    caption_at(root, mut faces, 20.0, 477.0, 123.0, "Mode")
+    face_at(root, mut faces, 20.0, 477.0, 123.0, "Mode")
     let mode = picker<freemix.protocol.ModeRequest>(root, "Display mode",
         "An unavailable exact mode falls back to current. / Si el modo no está disponible, se usa el actual.",
         146.0, 473.0, 259.0)
@@ -45,7 +45,7 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
     fill_picker(mut hdr, [(freemix.protocol.HdrRequest.Off, "HDR off"), (.Auto, "HDR auto")].to_vec())
     let detail = text_line(root, 20.0, 510.0, 640.0)
     let edit = edit_buttons(root, picks, "Display", SAVE_SCREEN, 539.0)
-    caption_at(root, mut faces, 20.0, 584.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
+    face_at(root, mut faces, 20.0, 584.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
     DisplayEditor { presenter, signals, slot, screen, source, mode, scaling, hdr, detail, edit }
 }
 

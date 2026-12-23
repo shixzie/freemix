@@ -53,7 +53,22 @@ priv fn guide_tagged(list: [GuideEntry], tag: i64) -> Option<(GuideEntry, i64)> 
 // ---- Roles ---------------------------------------------------------------
 
 priv fn guide_permission(need: GuideNeed) -> Option<freemix.ui.ControlPermission> {
-    match need { .Open => .None, .Preview => .Some(.SelectPreview), .Take | .Run => .Some(.Transition), .Audio => .Some(.ControlAudio), .Edit => .Some(.EditProject) }
+    match need { .Open => .None, .Preview => .Some(.SelectPreview), .Take | .Run => .Some(.Transition), .Audio => .Some(.ControlAudio), .Edit => .Some(.EditProject),
+        .Host | .HostAdmin | .Angles => .None }
+}
+
+/// Guests and replay angles have rules of their own, outside the table.
+priv fn guide_allows(need: GuideNeed, role: freemix.protocol.Role) -> bool {
+    match need {
+        .Host => guest_desk_operator(.Some(role)),
+        .HostAdmin => role == .Admin,
+        // Asked over HTTP, where the daemon takes no administrator key.
+        .Angles => role == .Replay || role == .Operator,
+        _ => {
+            let .Some(permission) = guide_permission(need) else { return false }
+            freemix.ui.session_permissions_for_role(role).allows(permission)
+        }
+    }
 }
 
 priv fn guide_role(role: freemix.protocol.Role) -> freemix.ui.GuideText {
@@ -63,13 +78,12 @@ priv fn guide_role(role: freemix.protocol.Role) -> freemix.ui.GuideText {
     })
 }
 
-/// The roles that the permission table allows, or "" for everyone.
+/// The roles that may use a control, or "" for everyone.
 priv fn guide_roles(need: GuideNeed, language: freemix.ui.GuideLanguage) -> str {
-    let .Some(permission) = guide_permission(need) else { return "" }
     let names: Vec<str> = []
     let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
     for role in all {
-        if freemix.ui.session_permissions_for_role(role).allows(permission) { names.push(guide_role(role).pick(language)) }
+        if guide_allows(need, role) { names.push(guide_role(role).pick(language)) }
     }
     std.text.join(names, ", ")
 }
@@ -133,6 +147,7 @@ priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -
     match title {
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
         "Outputs" => "Salidas", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
+        "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos",
         _ => title.clone(),
     }
 }
@@ -144,7 +159,8 @@ priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -
 priv fn guide_gate(need: GuideNeed, view: freemix.studio_admin.OutputView, audio: Option<str>) -> str {
     if !view.online { return "Waiting for the daemon." }
     let why: Option<str> = match need {
-        .Open => .None
+        // Those pages have a session of their own and say why themselves.
+        .Open | .Host | .HostAdmin | .Angles => .None
         .Preview => if view.can_preview_mix { .None } else { .Some(freemix.ui.ControlPermission.message(.SelectPreview)) },
         .Take => if view.can_take_mix { .None } else { .Some(freemix.ui.ControlPermission.message(.Transition)) },
         .Run => view.run_refusal.clone(),

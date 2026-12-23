@@ -1,0 +1,113 @@
+namespace freemix_studio_main
+
+// The AppKit side of the replay quad view. Main thread only. The host builds
+// it in an empty page that fills the window and calls `quad_frame` once per
+// pass, also while the page is hidden.
+
+priv struct QuadButton { tag: i64, view: Ref, plain: str, title: str }
+
+priv struct QuadPane {
+    summary: TextLine
+    picture: Ref
+    cover: TextLine
+    caption: TextLine
+    health: TextLine
+    hint: TextLine
+    buttons: Vec<QuadButton>
+    drawn: Option<u64> = .None
+    warned: bool = false
+}
+
+priv fn quad_button(root: Ref, picks: Ref, mut buttons: Vec<QuadButton>, plain: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = push_button(root, picks, plain, tag, spot(x, top, w, 28.0))
+    OutputKit.tip(view, words(help))
+    buttons.push(QuadButton { tag, view, plain: plain.clone(), title: plain.clone() })
+}
+
+/// Builds the page inside `root`, which must fill the content view.
+priv fn build_quad_pane(root: Ref, picks: Ref) -> QuadPane needs { OutputKit } {
+    let buttons: Vec<QuadButton> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    quad_button(root, picks, mut buttons, "Replay A", "Watch the angles of deck A. / Ver los ángulos de A.", QV_DECK_A, 14.0, 87.0, 100.0)
+    quad_button(root, picks, mut buttons, "Replay B", "Watch the angles of deck B. / Ver los ángulos de B.", QV_DECK_B, 112.0, 87.0, 100.0)
+    quad_button(root, picks, mut buttons, "Follow", "Show what the deck shows, live or recorded. / Seguir el reproductor.", QV_FOLLOW, 222.0, 87.0, 90.0)
+    quad_button(root, picks, mut buttons, "Live", "Always the newest moment of every camera. / Siempre en directo.", QV_LIVE, 310.0, 87.0, 78.0)
+    quad_button(root, picks, mut buttons, "Recorded", "Always the cued event. / Siempre lo preparado.", QV_RECORDED, 386.0, 87.0, 104.0)
+    quad_button(root, picks, mut buttons, "Detail", "Change the width of the picture that is loaded. / Cambiar el detalle.", QV_DETAIL, 546.0, 87.0, 120.0)
+    let back = text_line(root, 20.0, 120.0, 640.0)
+    OutputKit.frame(back.view, spot(20.0, 120.0, 640.0, 360.0))
+    OutputKit.background(back.view, OutputKit.black(OutputKit.color_class()))
+    OutputKit.fill(back.view, true)
+    OutputKit.spoken(back.view, false)
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(20.0, 120.0, 640.0, 360.0)))
+    // Fits the view and keeps the shape.
+    OutputKit.scale(picture, 3)
+    OutputKit.speak(picture, words("Synchronized replay angles / Ángulos sincronizados"))
+    OutputKit.add(root, picture)
+    let cover = text_line(root, 32.0, 291.0, 616.0)
+    OutputKit.ink(cover.view, OutputKit.orange(OutputKit.color_class()))
+    let caption = text_line(root, 20.0, 483.0, 640.0)
+    for i in 0..QV_ANGLES {
+        quad_button(root, picks, mut buttons, "", "Add or remove this angle. The number is its place. / Añadir o quitar este ángulo.",
+            QV_ANGLE + i.to_i64(), 14.0 + 163.0 * (i % 4).to_f64(), 503.0 + 27.0 * (i / 4).to_f64(), 165.0)
+    }
+    quad_button(root, picks, mut buttons, "Show angles", "Show the numbered angles to everyone who watches this deck. / Mostrar los ángulos numerados.", QV_APPLY, 14.0, 560.0, 130.0)
+    quad_button(root, picks, mut buttons, "Automatic", "The first angles, and always the one on the deck. / Ángulos automáticos.", QV_AUTO, 142.0, 560.0, 110.0)
+    quad_button(root, picks, mut buttons, "Revert", "Drop the angles not shown yet. / Descartar la selección.", QV_REVERT, 250.0, 560.0, 90.0)
+    quad_button(root, picks, mut buttons, "Cameras", "More cameras. / Más cámaras.", QV_MORE, 338.0, 560.0, 130.0)
+    quad_button(root, picks, mut buttons, "Try again", "Ask the daemon again. / Volver a intentarlo.", QV_RETRY, 546.0, 560.0, 120.0)
+    let health = text_line(root, 20.0, 592.0, 640.0)
+    let hint = text_line(root, 20.0, 612.0, 640.0)
+    QuadPane { summary, picture, cover, caption, health, hint, buttons: move buttons }
+}
+
+priv fn paint_quad(mut p: QuadPane, v: QuadView) needs { OutputKit } {
+    let shown: Option<u64> = if v.picture.is_some() { .Some(v.serial) } else { .None }
+    if p.drawn != shown {
+        p.drawn = shown
+        // The old picture goes even if the new one cannot be loaded.
+        let made: Option<Ref> = .None
+        if v.picture is .Some(shot) {
+            let data = OutputKit.data(OutputKit.data_class(), shot.bitmap, shot.bitmap.len())
+            made = OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data)
+        }
+        OutputKit.set_image(p.picture, made)
+        if made is .Some(one) { OutputKit.release(one) }
+    }
+    tool_line(mut p.summary, quad_summary(v))
+    put(mut p.cover, quad_cover(v))
+    tool_line(mut p.caption, quad_caption(v))
+    let (health, warn) = quad_health(v)
+    tool_line(mut p.health, health)
+    if p.warned != warn {
+        p.warned = warn
+        let c = OutputKit.color_class()
+        OutputKit.ink(p.health.view, if warn { OutputKit.orange(c) } else { OutputKit.plain_color(c) })
+    }
+    tool_line(mut p.hint, quad_hint(v))
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let view = p.buttons[i].view
+        let angle = tag >= QV_ANGLE
+        let title = if angle { quad_row_title(v, (tag - QV_ANGLE).to_u64()) } else { quad_button_title(v, tag, p.buttons[i].plain) }
+        if p.buttons[i].title != title {
+            OutputKit.title(view, words(title))
+            p.buttons[i].title = title.clone()
+        }
+        if angle { OutputKit.hide(view, title.is_empty()) }
+        if tag == QV_MORE { OutputKit.hide(view, quad_page_count(v) < 2) }
+        OutputKit.enable(view, quad_enabled(v, tag))
+    }
+}
+
+/// One pass: takes the worker's events, follows the page and sends orders.
+/// `visible` is false on another page and while the window is minimized or
+/// hidden. `names` are the show's inputs.
+priv fn quad_frame(mut p: QuadPane, mut v: QuadView, visible: bool, names: Vec<(u64, str)>, now_ms: u64,
+    orders: std.sync.Channel<QuadOrder>, events: std.sync.Channel<QuadEvent>) needs { OutputKit } {
+    while events.try_recv() is .Ok(event) { quad_view_take(mut v, move event, now_ms) }
+    quad_view_pass(mut v, visible, names, now_ms)
+    quad_flush(mut v, orders)
+    // A page that was left must not keep its last picture either.
+    if visible || p.drawn.is_some() { paint_quad(mut p, v) }
+}

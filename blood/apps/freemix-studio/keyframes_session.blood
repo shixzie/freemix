@@ -1,0 +1,677 @@
+namespace freemix_studio_main
+
+// The control session of the Keyframes page. It has a connection of its own,
+// because the session of the other pages does not carry animations. The worker
+// owns the socket and what was read; the main thread owns the page and its
+// drafts. Only jobs and frames pass between them.
+//
+// A save is sent at most once. When its outcome is unknown the epoch changes:
+// the page then stops waiting, reads the animation again and shows whether the
+// save arrived. Only the operator saves again.
+
+priv const KS_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const KS_SILENCE_MS: u64 = 16_000
+priv const KS_SAVE_MS: u64 = 5_000
+priv const KS_RESYNC_MS: u64 = 1_000
+// An unanswered list is asked for again after this long.
+priv const KS_LIST_MS: u64 = 1_000
+// Between two reads, well under the daemon's command rate.
+priv const KS_ASK_GAP_MS: u64 = 20
+/// A session nobody looks at is closed after this long.
+priv const KS_HIDDEN_MS: u64 = 30_000
+priv const KS_LINES: u64 = 256
+priv const KS_JOBS: u64 = 8
+/// Scenes and titles past this many are not offered, of each.
+priv const KS_CHOICES: u64 = 1_024
+/// Room in the channels between the page and its worker.
+priv const KEYFRAMES_JOB_ROOM: u64 = 8
+priv const KEYFRAMES_FRAME_ROOM: u64 = 2
+
+/// From the page to the worker.
+@derive(Eq, Show)
+priv enum KeyframesJob {
+    /// Whether the page is on screen or still saving. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    Open { kind: freemix.animation.KeyKind, owner: u64 }
+    /// `epoch` is that of the frame the save was made on.
+    Save { epoch: u64, save: freemix.animation.KeySave }
+}
+
+/// From the worker to the page. The answers belong to `epoch`.
+priv struct KeyframesFrame {
+    epoch: u64 = 0
+    data: KeyframesData = KeyframesData {}
+    answers: Vec<freemix.animation.KeySaveAnswer> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum KsPhase { Idle, Greeting, Live }
+
+priv struct KsSent { id: str, token: u64, until_ms: u64 }
+
+// The scenes or the titles of the show, read in pages. The last complete list
+// stays until a newer one is.
+priv struct KsList {
+    kind: freemix.animation.KeyKind
+    rows: Vec<KeyframesChoice> = []
+    ready: bool = false
+    due: bool = true
+    pages: Option<Vec<KeyframesChoice>> = .None
+    // Rows the daemon sent, also those left out.
+    offset: u32 = 0
+    id: str = ""
+    asked_at: Option<u64> = .None
+}
+
+priv struct KeyframesSession {
+    nonce: str
+    link: KeyframesLink = KeyframesLink {}
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    serial: u64 = 0
+    wanted: bool = false
+    stopped: bool = false
+    hidden_at: u64 = 0
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    synced_at: u64 = 0
+    ask_at: u64 = 0
+    resync: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    role: freemix.protocol.Role = .Viewer
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
+    scenes: KsList = KsList { kind: .Scene }
+    titles: KsList = KsList { kind: .Title }
+    read_id: str = ""
+    sent: Option<KsSent> = .None
+    // The page has at most one save out, so one place is enough.
+    held: Option<freemix.animation.KeySave> = .None
+    answers: Vec<freemix.animation.KeySaveAnswer> = []
+    problem: str = ""
+    // Why the animation has not been read yet.
+    wait: str = ""
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+priv fn new_keyframes_session(nonce: str) -> KeyframesSession { KeyframesSession { nonce: nonce.clone() } }
+
+// ---- Connection -----------------------------------------------------------
+
+priv fn ks_write(s: KeyframesSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn ks_offline(mut s: KeyframesSession, problem: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that a save still out is uncertain.
+    if s.link.server.is_some() { s.epoch += 1 }
+    link_server(mut s.link, .None)
+    s.phase = .Idle
+    s.server = .None
+    s.pending_sheet = .None
+    s.resync = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+    s.wait = ""
+    s.problem = problem.clone()
+    s.stopped = stop
+    s.attempts += 1
+    s.retry_at = now_ms.saturating_add(if s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) })
+    s.changed = true
+}
+
+priv fn ks_lost(mut s: KeyframesSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    ks_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+}
+
+priv fn ks_greet(mut s: KeyframesSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.pending_sheet = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return ks_offline(mut s, "Keyframes work only over local control. / Solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return ks_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return ks_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !ks_write(s, "Bearer ${target.token}\n") || !ks_write(s, hello) { ks_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn keyframes_session_step(mut s: KeyframesSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        ks_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return ks_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            ks_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return ks_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return ks_offline(mut s, "The server closed the keyframe session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms {
+        return ks_offline(mut s, "The server did not answer the save. / El servidor no respondió.", now_ms)
+    }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return ks_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if !s.wanted && s.sent.is_none() && s.held.is_none() && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        ks_offline(mut s, "", now_ms)
+        s.attempts = 0
+        return
+    }
+    if s.resync && s.sent.is_none() {
+        // Only a new handshake returns the present revision. What is known
+        // stays, and the epoch too if it is the same server run.
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return ks_greet(mut s, target, now_ms)
+    }
+    ks_save(mut s, now_ms)
+    if s.phase == .Live { ks_ask(mut s, now_ms) }
+}
+
+/// Ends the session. A save still out may have been done.
+priv fn KeyframesSession.close(mut s: KeyframesSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+}
+
+// ---- Reading --------------------------------------------------------------
+
+priv fn ks_id(mut s: KeyframesSession) -> str {
+    s.serial += 1
+    "${s.nonce}-keys-${s.serial}"
+}
+
+// Sends one read if one is due.
+priv fn ks_ask(mut s: KeyframesSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if now_ms < s.ask_at || !s.role.allows_edit() { return }
+    let ask: Option<freemix.protocol.ClientMessage> = .None
+    if link_query(mut s.link, now_ms) is .Some(query) {
+        let id = ks_id(mut s)
+        s.read_id = id.clone()
+        ask = .Some(.AnimationRequest(link_request(query, id)))
+    } else if ks_list_due(mut s.scenes, now_ms) {
+        let id = ks_id(mut s)
+        s.scenes.id = id.clone()
+        ask = .Some(.SceneLayoutRequest(freemix.protocol.SceneLayoutRequest { request_id: id, query: .Index { offset: s.scenes.offset } }))
+    } else if ks_list_due(mut s.titles, now_ms) {
+        let id = ks_id(mut s)
+        s.titles.id = id.clone()
+        ask = .Some(.TitleDeskRequest(freemix.protocol.TitleDeskRequest { request_id: id, query: .Index { offset: s.titles.offset } }))
+    }
+    let .Some(message) = ask else { return }
+    s.ask_at = now_ms + KS_ASK_GAP_MS
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return }
+    if !ks_write(s, line) { ks_lost(mut s, now_ms) }
+}
+
+priv fn ks_list_due(mut l: KsList, now_ms: u64) -> bool {
+    if l.pages.is_none() {
+        if !l.due { return false }
+        l.due = false
+        l.pages = .Some([])
+        l.offset = 0
+        l.asked_at = .None
+    }
+    if l.asked_at is .Some(at) && now_ms.saturating_sub(at) < KS_LIST_MS { return false }
+    l.asked_at = .Some(now_ms)
+    true
+}
+
+// Starts over, whatever was being read.
+priv fn ks_list_reset(mut l: KsList) {
+    l.due = true
+    l.pages = .None
+    l.id = ""
+    l.asked_at = .None
+}
+
+priv fn ks_list_finish(mut l: KsList) {
+    if l.pages is .Some(rows) { l.rows = rows.clone() }
+    l.pages = .None
+    l.asked_at = .None
+    l.id = ""
+    l.ready = true
+}
+
+// Pages of two revisions may be joined: a change of the list makes it due
+// again, and a row that moved between pages is kept once.
+priv fn ks_list_take(mut l: KsList, id: str, offset: u32, total: u32, rows: [(u64, str)]) {
+    if l.id != id || offset != l.offset { return }
+    let .Some(pages) = l.pages.clone() else { return }
+    for row in rows {
+        if pages.len() >= KS_CHOICES { break }
+        if pages.any({ old => old.owner == row.0 }) { continue }
+        let word = if l.kind == .Scene { "Scene" } else { "Title" }
+        pages.push(KeyframesChoice { kind: l.kind, owner: row.0, name: if row.1.trim().is_empty() { "${word} ${row.0}" } else { row.1.clone() } })
+    }
+    let full = pages.len() >= KS_CHOICES
+    l.offset = offset + rows.len().to_u32()
+    l.pages = .Some(pages)
+    l.asked_at = .None
+    if rows.is_empty() || full || l.offset >= total { ks_list_finish(mut l) }
+}
+
+// ---- Saving ---------------------------------------------------------------
+
+priv fn ks_answer(mut s: KeyframesSession, answer: freemix.animation.KeySaveAnswer) {
+    s.answers.push(answer.clone())
+    s.changed = true
+}
+
+// Sends the save that waits, once the session is able to.
+priv fn ks_save(mut s: KeyframesSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.sent.is_some() { return }
+    let .Some(save) = s.held.take() else { return }
+    if !s.role.allows_edit() { return ks_answer(mut s, .Refused { token: save.token, reason: KS_ROLE }) }
+    let out = match link_submit(s.link, save) {
+        .Ok(ready) => ready
+        .Err(answer) => return ks_answer(mut s, answer)
+    }
+    let id = ks_id(mut s)
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .Some(out.expected_revision), deadline_ms: .None, payload: .Animation { change: out.change.clone() },
+    })) catch { _ => return ks_answer(mut s, .Refused { token: save.token, reason: "These keys cannot be sent." }) }
+    s.sent = .Some(KsSent { id, token: out.token, until_ms: now_ms.saturating_add(KS_SAVE_MS) })
+    // Part of the line may have left.
+    if !ks_write(s, line) { ks_lost(mut s, now_ms) }
+}
+
+// Settles the save that is out.
+priv fn ks_settle(mut s: KeyframesSession, outcome: freemix.studio_admin.EditorOutcome, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(sent) = s.sent.take() else { return }
+    if outcome == .Unconfirmed {
+        return ks_offline(mut s, "The server could not confirm the save. / El servidor no pudo confirmar.", now_ms)
+    }
+    if link_receipt(mut s.link, sent.token, outcome) is .Some(answer) { ks_answer(mut s, answer) }
+}
+
+// ---- Messages -------------------------------------------------------------
+
+priv const KS_ROLE: str = "Keyframes need the graphics or admin role. / Requiere el rol de gráficos o administrador."
+
+priv fn ks_accept(mut s: KeyframesSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return ks_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms) }
+            // A change that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) {
+        return ks_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms)
+    }
+    match move frame {
+        .CommandResult(result) => ks_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return ks_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return ks_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+                }
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+                s.role = response.granted_role
+            }
+            .Snapshot(snapshot) => {
+                if s.phase != .Greeting || s.revision != snapshot.revision {
+                    return ks_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms)
+                }
+                if snapshot.playlist_follows { s.pending_sheet = .Some(move snapshot) } else { ks_install(mut s, snapshot, now_ms) }
+            }
+            .PlaylistState(message) => {
+                // Live playlist reports are the other session's business.
+                let .Some(snapshot) = s.pending_sheet.take() else { return }
+                if !message.matches(snapshot) { return ks_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms) }
+                ks_install(mut s, snapshot, now_ms)
+            }
+            .DurableEventBatch(batch) => ks_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return ks_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !ks_write(s, answer) { ks_lost(mut s, now_ms) }
+            }
+            .Animation(page) => {
+                if s.phase != .Live { return }
+                s.wait = ""
+                link_take(mut s.link, page)
+                // Changes that came during the read and left it alone.
+                link_observe(mut s.link, s.revision, false)
+                s.changed = true
+            }
+            .SceneLayout(page) => {
+                if s.phase != .Live || s.server != .Some(page.server.clone()) { return }
+                if page.reply is .Index { offset, total, scenes } {
+                    let rows: Vec<(u64, str)> = []
+                    for row in scenes { rows.push((row.scene.value, row.name.clone())) }
+                    ks_list_take(mut s.scenes, page.request_id, offset, total, rows)
+                    s.changed = true
+                }
+            }
+            .TitleDesk(page) => {
+                if s.phase != .Live || s.server != .Some(page.server.clone()) { return }
+                if page.reply is .Index { offset, total, titles } {
+                    let rows: Vec<(u64, str)> = []
+                    for row in titles { rows.push((row.input.value, row.name.clone())) }
+                    ks_list_take(mut s.titles, page.request_id, offset, total, rows)
+                    s.changed = true
+                }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return ks_offline(mut s, "The server refused the keyframe session. / El servidor rechazó la sesión.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { ks_error(mut s, id, error.error.code, error.error.message, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn ks_outcome(result: freemix.protocol.CommandResult) -> freemix.studio_admin.EditorOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, .. } => {
+            // The daemon says so when its store may or may not have acted.
+            if message.contains("outcome unknown") { return .Unconfirmed }
+            if code == "revision_conflict" { return .Stale }
+            .Refused { issue: code.clone(), reason: message.clone() }
+        }
+    }
+}
+
+priv fn ks_result(mut s: KeyframesSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = freemix.client.command_result_id(result)
+    if s.sent is .Some(sent) && sent.id == id {
+        return ks_settle(mut s, ks_outcome(result), now_ms)
+    }
+    // A read can be refused this way too, for example while a title loads.
+    if s.phase == .Live && !s.read_id.is_empty() && id == s.read_id && result is .Rejected { message, retryable, .. } {
+        // Without an answer the query is repeated by itself.
+        if retryable { s.wait = message.clone() } else { link_refuse(mut s.link, message) }
+        s.changed = true
+    }
+}
+
+priv fn ks_error(mut s: KeyframesSession, id: str, code: str, message: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let limited = code == "resource_exhausted"
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only the rate limit is certain to be checked before the save.
+        let outcome: freemix.studio_admin.EditorOutcome = .Unconfirmed
+        if limited { outcome = .Refused { issue: code.clone(), reason: "Too many commands. Save again." } }
+        return ks_settle(mut s, outcome, now_ms)
+    }
+    // Reads that met the rate limit are repeated by themselves.
+    if limited || s.phase != .Live { return }
+    if !s.read_id.is_empty() && id == s.read_id { link_refuse(mut s.link, message) }
+    if id == s.scenes.id { ks_list_finish(mut s.scenes) }
+    if id == s.titles.id { ks_list_finish(mut s.titles) }
+    s.changed = true
+}
+
+priv fn ks_install(mut s: KeyframesSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(server) = s.server.clone() else { return ks_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms) }
+    if server.engine_identity() != snapshot.engine { return ks_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms) }
+    if s.link.server == .Some(server.clone()) {
+        // The same run after a gap: anything may have changed.
+        link_observe(mut s.link, snapshot.revision, true)
+    } else {
+        if s.link.server.is_some() {
+            s.epoch += 1
+            s.held = .None
+            s.answers = []
+        }
+        link_server(mut s.link, .Some(server))
+    }
+    ks_list_reset(mut s.scenes)
+    ks_list_reset(mut s.titles)
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.problem = ""
+    s.wait = ""
+    s.changed = true
+}
+
+/// What one durable event may have done to the open animation and the lists.
+@derive(Copy, Eq, Show)
+priv struct KsTouch { keys: bool = false, scenes: bool = false, titles: bool = false }
+
+priv fn ks_touch(owner: Option<freemix.protocol.AnimationOwner>, event: freemix.protocol.DurableEvent) -> KsTouch {
+    let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else {
+        return match event.event_type {
+            // Nothing here shows these.
+            "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed"
+                | "media_list_item_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
+                | "title_taken" | "title_off_air" | "title_playback_changed" | "title_fields_updated" | "input_frozen_changed"
+                | "shortcut_fired" | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome"
+                | "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed"
+                | "lock_changed" | "show_renamed" => KsTouch {},
+            "scene_layer_changed" | "scene_flatten_changed" | "virtual_set_changed" => KsTouch { keys: true },
+            // Undo, another show, or an event newer than this Studio.
+            _ => KsTouch { keys: true, scenes: true, titles: true },
+        }
+    }
+    match payload {
+        .AnimationChanged { owner: changed, .. } => KsTouch { keys: owner == .Some(changed) }
+        .SceneLayoutChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene.value }) }
+        .TitleChanged { change, .. } => KsTouch { keys: change.state.is_none() && owner == .Some(.Title { input: change.input.value }) }
+        .InputLifecycleChanged { change, .. } => match change {
+            .Categories { .. } => KsTouch {}
+            .Renamed { .. } | .Reordered { .. } => KsTouch { scenes: true, titles: true }
+            _ => KsTouch { keys: true, scenes: true, titles: true }
+        }
+        .InputRenamed { .. } | .InputOrderChanged { .. } => KsTouch { scenes: true, titles: true }
+        .InputAdded { .. } | .InputRemoved { .. } => KsTouch { keys: true, scenes: true, titles: true }
+        _ => KsTouch {}
+    }
+}
+
+priv fn ks_commit(mut s: KeyframesSession, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    if revision != s.revision + 1 {
+        s.resync = true
+        return
+    }
+    s.revision = revision
+    let all = KsTouch {}
+    for event in batch.events {
+        let one = ks_touch(s.link.owner, event)
+        if one.keys { all.keys = true }
+        if one.scenes { all.scenes = true }
+        if one.titles { all.titles = true }
+    }
+    link_observe(mut s.link, revision, all.keys)
+    if all.scenes { s.scenes.due = true }
+    if all.titles { s.titles.due = true }
+    s.changed = true
+}
+
+// ---- Work -----------------------------------------------------------------
+
+priv fn keyframes_session_job(mut s: KeyframesSession, job: KeyframesJob, now_ms: u64) {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle {
+                s.stopped = false
+                s.attempts = 0
+                s.retry_at = now_ms
+                s.problem = ""
+            }
+        }
+        .Open { kind, owner } => {
+            if s.link.owner != .Some(link_owner(kind, owner)) { s.wait = "" }
+            link_open(mut s.link, kind, owner)
+        }
+        // A save of an older epoch: the page has given it up.
+        .Save { epoch, save } => if epoch == s.epoch && s.phase != .Idle { s.held = .Some(save.clone()) }
+    }
+    s.changed = true
+}
+
+priv fn keyframes_session_frame(s: KeyframesSession) -> KeyframesFrame {
+    let choices: Vec<KeyframesChoice> = []
+    // The page opens the first one by itself, so wait for both lists.
+    if s.scenes.ready && s.titles.ready {
+        for row in s.scenes.rows { choices.push(row.clone()) }
+        for row in s.titles.rows { choices.push(row.clone()) }
+    }
+    let online = s.link.server.is_some()
+    let data = link_data(s.link, choices, if online && !s.role.allows_edit() { KS_ROLE } else { "" })
+    if data.source.is_none() && data.refusal.is_empty() { data.refusal = s.wait.clone() }
+    data.problem = s.problem.clone()
+    KeyframesFrame { epoch: s.epoch, data, answers: s.answers.clone() }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn keyframes_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_keyframes_session(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..KS_JOBS {
+                match jobs.try_recv() {
+                    .Ok(job) => keyframes_session_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            keyframes_session_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(keyframes_session_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ----------------------------------------------------
+
+/// The Keyframes page and what it knows of its session. Main thread.
+priv struct KeyframesPort {
+    state: KeyframesState
+    data: KeyframesData = KeyframesData {}
+    epoch: u64 = 0
+    // What the worker was told about the page.
+    told: bool = false
+}
+
+/// `token` must be a fresh random number.
+priv fn new_keyframes_port(token: u64) -> KeyframesPort { KeyframesPort { state: new_keyframes_state(token) } }
+
+/// Whether closing the window would lose keys.
+priv fn keyframes_unsaved(port: KeyframesPort) -> bool { !port.state.edit.can_leave() }
+
+priv fn keyframes_port_take(mut port: KeyframesPort, frame: KeyframesFrame) {
+    if frame.epoch != port.epoch {
+        port.epoch = frame.epoch
+        keyframes_restarted(mut port.state)
+    }
+    for answer in frame.answers { port.state.edit.answer(answer) }
+    port.data = frame.data.clone()
+}
+
+/// The job for a request the page made.
+priv fn keyframes_port_job(port: KeyframesPort, request: KeyframesRequest) -> KeyframesJob {
+    match request {
+        .Open { kind, owner } => .Open { kind, owner }
+        .Save(save) => .Save { epoch: port.epoch, save: save.clone() }
+    }
+}
+
+/// The worker had no room for the job, so it was not sent.
+priv fn keyframes_port_unsent(mut port: KeyframesPort, job: KeyframesJob) {
+    match job {
+        .Show { .. } => {}
+        .Open { .. } => { port.state.asked = false }
+        .Save { save, .. } => port.state.edit.answer(.Refused { token: save.token, reason: "The session is busy. Save again." })
+    }
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: a save goes on in the background. It paints only when `shown`.
+priv fn keyframes_turn(mut pane: KeyframesPane, mut port: KeyframesPort, shown: bool,
+    jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>) needs { OutputKit } {
+    while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
+    // A release outside the page never arrives here.
+    if !shown && port.state.drag.is_some() { keyframes_let_go(mut port.state) }
+    let request: Option<KeyframesRequest> = .None
+    if shown { request = keyframes_frame(mut pane, mut port.state, port.data) } else {
+        keyframes_sync(mut port.state, port.data)
+        request = keyframes_next(mut port.state, port.data)
+    }
+    let visible = shown || port.state.edit.is_saving()
+    if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
+    let .Some(made) = request else { return }
+    let job = keyframes_port_job(port, made)
+    if jobs.try_send(job.clone()) is .Err(_) { keyframes_port_unsent(mut port, job) }
+}

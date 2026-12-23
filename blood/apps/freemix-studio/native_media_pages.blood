@@ -1,0 +1,124 @@
+namespace freemix_studio_main
+
+// The Keyframes, Guests and Replay Angles pages in the Outputs window, without
+// AppKit. Each has a connection of its own beside the window's session, so
+// each has its own worker and two channels.
+
+/// The channels of the four workers, all owned by `run_outputs_window`.
+priv struct MediaWires {
+    key_jobs: std.sync.Channel<KeyframesJob>
+    key_frames: std.sync.Channel<KeyframesFrame>
+    guest_jobs: std.sync.Channel<GuestLinkJob>
+    guest_frames: std.sync.Channel<GuestLinkFrame>
+    quad_orders: std.sync.Channel<QuadOrder>
+    quad_events: std.sync.Channel<QuadEvent>
+    voice_jobs: std.sync.Channel<ProducerJob>
+    voice_frames: std.sync.Channel<ProducerFrame>
+}
+
+priv fn new_media_wires() -> MediaWires {
+    MediaWires {
+        key_jobs: std.sync.Channel.new<KeyframesJob>(KEYFRAMES_JOB_ROOM), key_frames: std.sync.Channel.new<KeyframesFrame>(KEYFRAMES_FRAME_ROOM),
+        guest_jobs: std.sync.Channel.new<GuestLinkJob>(4), guest_frames: std.sync.Channel.new<GuestLinkFrame>(2),
+        quad_orders: std.sync.Channel.new<QuadOrder>(4), quad_events: std.sync.Channel.new<QuadEvent>(4),
+        voice_jobs: std.sync.Channel.new<ProducerJob>(PRODUCER_JOB_ROOM), voice_frames: std.sync.Channel.new<ProducerFrame>(PRODUCER_FRAME_ROOM),
+    }
+}
+
+/// Ends the producer's worker, which closes the microphone and headphones.
+/// Join it before the window goes, so that the window says "live" until then.
+priv fn media_voice_off(mut n: NativeState, w: MediaWires) {
+    producer_panel_closing(mut n.voice)
+    w.voice_jobs.close()
+}
+
+/// Ends the other workers. What still waits is not sent. Join them afterwards.
+priv fn media_hang_up(w: MediaWires) {
+    w.key_jobs.close()
+    w.guest_jobs.close()
+    w.quad_orders.close()
+}
+
+/// Call after the workers have ended and `guest_mount_end` took what was left.
+priv fn media_release(move w: MediaWires) {
+    let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames } = move w
+    std.sync.Channel.release(move key_jobs)
+    std.sync.Channel.release(move key_frames)
+    std.sync.Channel.release(move guest_jobs)
+    std.sync.Channel.release(move guest_frames)
+    std.sync.Channel.release(move quad_orders)
+    std.sync.Channel.release(move quad_events)
+    std.sync.Channel.release(move voice_jobs)
+    std.sync.Channel.release(move voice_frames)
+}
+
+// ---- Replay Angles -------------------------------------------------------
+
+/// Where the angles come from, or the sentence that the page shows instead.
+/// The daemon takes no administrator key over HTTP, so this is never the
+/// credential of the control session.
+priv fn media_quad_target(url: str, token: Option<str>) -> Result<QuadTarget, str> {
+    let .Some(key) = token else {
+        return .Err("Start Studio with --url and an operator or replay --token to see the angles. / Inicia Studio con --url y un --token de operador o de repetición.")
+    }
+    match (try QuadTarget.open(url, key)) {
+        .Ok(target) => .Ok(move target),
+        .Err(e) => .Err("The angles are off: ${e.message}. / Los ángulos están desactivados: revisa --url y --token."),
+    }
+}
+
+/// Call once per pass before `quad_frame`. Pictures of a project or connection
+/// that is gone must not stay, and without a target the page says why.
+priv fn media_quad_follow(mut n: NativeState, now_ms: u64) {
+    if n.feed.epoch != n.quad_epoch {
+        n.quad_epoch = n.feed.epoch
+        quad_view_reset(mut n.quad)
+    }
+    if n.quad_problem.is_empty() || n.quad.asked.is_none() || n.quad.denied { return }
+    let why = n.quad_problem.clone()
+    quad_view_take(mut n.quad, .Trouble { why, denied: true }, now_ms)
+}
+
+// ---- Producer voice ------------------------------------------------------
+
+/// Whether the window can be seen, has the keyboard, and is no snapshot.
+@derive(Copy, Eq, Show)
+priv struct MediaSight { seen: bool, focused: bool, offscreen: bool }
+
+/// Once per pass on every page, before any press. A snapshot asks for
+/// nothing: there is no worker, and the section stays empty.
+priv fn media_voice_turn(mut n: NativeState, page: WindowPage, sight: MediaSight, now_ms: u64, w: MediaWires) {
+    if sight.offscreen { return }
+    producer_turn(mut n.voice.port, sight.seen && page == .Guests, sight.focused, now_ms, w.voice_jobs, w.voice_frames)
+    producer_panel_follow(mut n.voice, now_ms)
+}
+
+/// One press. The worker hears of it now and not with the next pass, so that
+/// letting go takes effect at once.
+priv fn media_voice_press(mut n: NativeState, tag: i64, person: u64, gain: str, now_ms: u64, w: MediaWires) {
+    producer_panel_press(mut n.voice, tag, person, gain, now_ms)
+    let _ = w.voice_jobs.try_send(.Wish(n.voice.port.wish.clone()))
+}
+
+// ---- The window ----------------------------------------------------------
+
+priv fn media_names(view: freemix.studio_admin.OutputView) -> Vec<(u64, str)> { view.catalogue.map { row => (row.input.value, row.name.clone()) } }
+
+/// Whether closing must wait for a second try, because it would lose keys.
+/// The page then says so. The second try counts for a few seconds.
+priv fn media_keep_open(mut n: NativeState, now: u64) -> bool {
+    if !keyframes_unsaved(n.keys) || now < n.leave_until { return false }
+    n.leave_until = now.saturating_add(CONFIRM_NS)
+    n.keys.state.edit.note = "Unsaved keys. Save them, or close again to lose them. / Claves sin guardar. Guárdalas, o cierra otra vez para perderlas."
+    true
+}
+
+/// Whether a snapshot of the page has what it will show. Guests stay offline
+/// in a snapshot, so that no name or message gets into a file.
+priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
+    match page {
+        .Keyframes => keyframes_ready(n.keys.state) || !n.keys.data.problem.is_empty() || !n.keys.data.refusal.is_empty(),
+        .Quad => n.quad.picture.is_some() || n.quad.status.is_some() || !n.quad.why.is_empty(),
+        _ => true,
+    }
+}

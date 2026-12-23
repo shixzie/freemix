@@ -1,0 +1,390 @@
+namespace freemix_studio_main
+
+// Page, worker and a small daemon in one thread, over scripted devices and
+// the in-memory transport. `td_*` are records from the replay session's tests.
+
+priv struct PatState {
+    access: freemix.devices.ProducerAccess = freemix.devices.ProducerAccess.Granted
+    asked: u64 = 0
+    /// Every device that was opened.
+    opened: Vec<str> = []
+    mic: bool = false
+    ear: bool = false
+    /// The microphone gives nothing, like one that hangs.
+    still: bool = false
+    lost: bool = false
+    played: u64 = 0
+    /// The loudest sample that was played.
+    loud: f32 = 0.0
+}
+
+priv service PatTape {
+    fn look() -> PatState
+    fn put(state: PatState)
+}
+
+priv layer PatTape.Mem: PatTape {
+    let state: std.sync.Mutex<PatState> = std.sync.Mutex.new(PatState {})
+    fn look() -> PatState { state.with { mut s => s.clone() } }
+    fn put(next: PatState) { state.with { mut s => s = next.clone() } }
+}
+
+/// 20 ms of sound for every call, which is one pass.
+priv layer PatDevices: freemix.devices.ProducerAudio needs { PatTape } {
+    fn access() -> freemix.devices.ProducerAccess { PatTape.look().access }
+    fn ask_access() fails { freemix.devices.DeviceError } {
+        let s = PatTape.look()
+        s.asked += 1
+        s.access = .Granted
+        PatTape.put(s)
+    }
+    fn devices() -> Vec<freemix.devices.ProducerDevice> fails { freemix.devices.DeviceError } { pat_devices() }
+    fn open(side: freemix.devices.ProducerSide, key: str) fails { freemix.devices.DeviceError } {
+        let s = PatTape.look()
+        s.opened.push(key.clone())
+        if side == .Microphone { s.mic = true } else { s.ear = true }
+        PatTape.put(s)
+    }
+    fn hear() -> Vec<f32> fails { freemix.devices.DeviceError } {
+        let s = PatTape.look()
+        if s.lost { fail freemix.devices.DeviceError.Lost }
+        if !s.mic || s.still { return [] }
+        Vec.filled(960, 0.5f32)
+    }
+    fn room() -> u64 fails { freemix.devices.DeviceError } { 960 }
+    fn play(samples: [f32]) fails { freemix.devices.DeviceError } {
+        let s = PatTape.look()
+        s.played += samples.len()
+        for v in samples { if v > s.loud { s.loud = v } }
+        PatTape.put(s)
+    }
+    fn close(side: freemix.devices.ProducerSide) {
+        let s = PatTape.look()
+        if side == .Microphone { s.mic = false } else { s.ear = false }
+        PatTape.put(s)
+    }
+}
+
+priv fn pat_devices() -> Vec<freemix.devices.ProducerDevice> {
+    [
+        freemix.devices.ProducerDevice { key: "coreaudio:mic", name: "Desk mic", microphone: true, monitor: false, headphones: false },
+        freemix.devices.ProducerDevice { key: "coreaudio:ears", name: "Headphones", microphone: false, monitor: true, headphones: true },
+        freemix.devices.ProducerDevice { key: "coreaudio:room", name: "Room", microphone: false, monitor: true, headphones: false },
+    ].to_vec()
+}
+
+priv struct PatRig {
+    port: ProducerPort
+    s: ProducerSession
+    now: u64 = 1_000
+    shown: bool = true
+    focused: bool = true
+    // The daemon.
+    guest: freemix.protocol.TalkGuest
+    lease: Option<freemix.protocol.TalkLease> = .None
+    /// Another session has the seat.
+    taken: bool = false
+    talking: bool = false
+    listening: bool = false
+    /// Answer exchanges as if too many came.
+    crowded: bool = false
+    exchanges: u64 = 0
+    /// Microphone samples that reached the daemon.
+    heard: u64 = 0
+    bound: u64 = 0
+}
+
+priv fn pat_rig() -> PatRig {
+    let r = PatRig { port: new_producer_port(), s: new_producer_session("run1"), guest: freemix.protocol.TalkGuest { slot: 1, guest: 2, generation: 1 } }
+    r.s.scrub = false
+    r
+}
+
+priv fn pat_status(r: PatRig) -> freemix.protocol.TalkDeskStatus {
+    let line = freemix.protocol.TalkLine {
+        guest: r.guest, name: "Ana", input: .None, microphone: true, talking: r.talking, listening: r.listening,
+        levels: freemix.protocol.TalkLevels { gain_millidb: 0, muted: false, talk_gain_millidb: 0, dim: true },
+        fault: .None, delay_ms: .None, delay: .Unknown, echo: .Unknown,
+    }
+    freemix.protocol.TalkDeskStatus {
+        run: 7, held: r.taken || r.lease.is_some(), lease: r.lease, expires_in_ms: if r.lease.is_some() { 2_000 } else { 0 }, key: 1,
+        lines: [line].to_vec(), inputs: [],
+    }
+}
+
+priv fn pat_reply(mut r: PatRig, action: freemix.protocol.TalkbackAction) -> freemix.protocol.TalkbackAnswer {
+    match action {
+        .Status => {},
+        .Claim { .. } => {
+            if r.taken { return .Refused(.Busy) }
+            if r.lease.is_none() { r.lease = .Some(freemix.protocol.TalkLease { run: 7, epoch: 1 }) }
+        },
+        .Release { .. } => {
+            r.lease = .None
+            r.talking = false
+            r.listening = false
+        },
+        .Talk { guest, on, .. } => if guest == r.guest { r.talking = on } else { return .Refused(.Stale) },
+        .Listen { guest, on, .. } => if guest == r.guest { r.listening = on } else { return .Refused(.Stale) },
+        .Bind { .. } => r.bound += 1,
+        .Levels { .. } => {},
+        .Exchange { lease, sound, .. } => {
+            r.exchanges += 1
+            if r.lease != .Some(lease) { return .Refused(.Lapsed) }
+            r.heard += sound.pcm.frames()
+            let back = freemix.protocol.TalkSound.none(0)
+            if r.listening { back.pcm = freemix.protocol.TalkPcm.from_samples(Vec.filled(960, 0.25f32)) }
+            return .Sound(freemix.protocol.TalkSoundReply { lease, expires_in_ms: 2_000, key: 1, talking: r.talking, dropped: .None, sound: back })
+        },
+    }
+    .Status(pat_status(r))
+}
+
+/// `passes` turns of page, worker and daemon, 20 ms each.
+priv fn pat_run(mut r: PatRig, passes: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    for _ in 0..passes {
+        r.now += 20
+        producer_attend(mut r.port, r.shown, r.focused, r.now)
+        let jobs = r.port.jobs.clone()
+        r.port.jobs.clear()
+        for job in jobs { producer_job(mut r.s, job, r.now) }
+        producer_job(mut r.s, .Wish(r.port.wish.clone()), r.now)
+        pat_serve(mut r)?
+    }
+}
+
+/// The worker and the daemon only, as while the window hangs.
+priv fn pat_serve(mut r: PatRig) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    producer_step(mut r.s, td_target()?, r.now)
+    producer_take(mut r.port, producer_frame(r.s))
+    for message in td_sent()? {
+        match message {
+            .Handshake(_) => td_hello(.Operator)?,
+            .Talkback(request) => {
+                if r.crowded && request.is_sound() {
+                    td_inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(request.request_id.clone()), current_revision: .None,
+                        error: freemix.protocol.StructuredError.new("resource_exhausted", "too many", true) }))?
+                    continue
+                }
+                let answer = pat_reply(mut r, request.action)
+                td_inject(.Talkback(freemix.protocol.TalkbackMessage { request_id: request.request_id.clone(), server: td_server(), answer }))?
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Connected, with the microphone on and the talk key for the guest down.
+priv fn pat_talk() -> PatRig needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = pat_rig()
+    pat_run(mut r, 10)?
+    producer_arm(mut r.port, .Some("coreaudio:mic"))
+    pat_run(mut r, 10)?
+    producer_talk(mut r.port, 2, true)
+    pat_run(mut r, 10)?
+    r
+}
+
+test "producer audio: no device opens and nothing is asked until the operator says so" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let tape = PatTape.look()
+        tape.access = .NotAsked
+        PatTape.put(tape)
+        let r = pat_rig()
+        pat_run(mut r, 20)?
+        assert producer_view(r.port).online && PatTape.look().opened.is_empty() && PatTape.look().asked == 0
+        assert r.lease.is_none() && r.exchanges == 0
+        producer_arm(mut r.port, .Some("coreaudio:mic"))
+        producer_talk(mut r.port, 2, true)
+        pat_run(mut r, 5)?
+        assert PatTape.look().opened.is_empty() && PatTape.look().asked == 0 && r.port.wish.talk.is_empty()
+        producer_allow_mic(mut r.port)
+        pat_run(mut r, 60)?
+        assert PatTape.look().asked == 1 && producer_view(r.port).access == .Granted && PatTape.look().opened.is_empty()
+    }
+}
+
+test "producer audio: an armed microphone is heard by nobody until the talk key is down" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_rig()
+        pat_run(mut r, 10)?
+        producer_arm(mut r.port, .Some("coreaudio:mic"))
+        pat_run(mut r, 20)?
+        assert PatTape.look().opened == ["coreaudio:mic"].to_vec() && r.port.frame.mic == .On && r.port.frame.level == 5
+        assert r.lease.is_some() && r.exchanges > 0 && r.heard == 0 && !producer_view(r.port).live
+        producer_talk(mut r.port, 2, true)
+        pat_run(mut r, 10)?
+        assert r.talking && r.heard > 0 && producer_view(r.port).live && producer_view(r.port).lines[0].talking
+        producer_talk(mut r.port, 2, false)
+        let before = r.heard
+        pat_run(mut r, 10)?
+        assert r.heard == before && !r.talking && !producer_view(r.port).live
+        // Switching off gives the seat back.
+        producer_arm(mut r.port, .None)
+        pat_run(mut r, 10)?
+        assert r.lease.is_none() && !PatTape.look().mic
+    }
+}
+
+test "producer audio: losing focus or the page mutes at once and never talks again by itself" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        let before = r.heard
+        assert before > 0
+        r.focused = false
+        pat_run(mut r, 5)?
+        assert r.heard == before && !r.talking && PatTape.look().mic
+        r.focused = true
+        pat_run(mut r, 10)?
+        assert r.heard == before && r.port.wish.talk.is_empty()
+        r.shown = false
+        pat_run(mut r, 5)?
+        assert !PatTape.look().mic && r.port.wish.mic.is_none()
+    }
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        r.focused = false
+        pat_run(mut r, PRODUCER_AWAY_MS / 20 + 2)?
+        assert !PatTape.look().mic && r.port.wish.mic.is_none() && !producer_view(r.port).text.is_empty()
+    }
+}
+
+test "producer audio: a window that hangs, or a worker that was held up, sends nothing old" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        for _ in 0..PRODUCER_PULSE_MS / 20 {
+            r.now += 20
+            pat_serve(mut r)?
+        }
+        let before = r.heard
+        for _ in 0..10 {
+            r.now += 20
+            pat_serve(mut r)?
+        }
+        assert r.heard == before && !r.talking
+    }
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        let before = r.heard
+        r.now += PRODUCER_STALE_MS
+        // A wish that waited in the channel is not a pressed key.
+        producer_job(mut r.s, .Wish(r.port.wish.clone()), r.now)
+        pat_serve(mut r)?
+        assert r.heard == before && !r.s.live
+    }
+}
+
+test "producer audio: a lost device or connection stays off until it is chosen again" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        let tape = PatTape.look()
+        tape.lost = true
+        PatTape.put(tape)
+        pat_run(mut r, 10)?
+        tape = PatTape.look()
+        assert !tape.mic && r.port.wish.mic.is_none() && !producer_view(r.port).text.is_empty()
+        tape.lost = false
+        PatTape.put(tape)
+        pat_run(mut r, 20)?
+        assert PatTape.look().opened.len() == 1 && !r.talking
+    }
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        let tape = PatTape.look()
+        tape.still = true
+        PatTape.put(tape)
+        pat_run(mut r, PRODUCER_STALL_MS / 20 + 5)?
+        assert !PatTape.look().mic && r.port.wish.mic.is_none()
+    }
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        let epoch = r.s.epoch
+        freemix.client.ClientTransport.close()
+        r.lease = .None
+        r.talking = false
+        let before = r.heard
+        pat_run(mut r, 100)?
+        assert r.s.epoch == epoch + 1 && r.port.frame.online
+        assert !PatTape.look().mic && r.heard == before && !r.talking && r.port.wish.talk.is_empty()
+    }
+}
+
+test "producer audio: a guest who connected again is not talked to" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        r.guest.generation = 2
+        r.talking = false
+        // At most one status later.
+        pat_run(mut r, PRODUCER_POLL_MS / 20 + 5)?
+        let before = r.heard
+        pat_run(mut r, 20)?
+        assert r.port.wish.talk.is_empty() && !r.talking && r.heard == before
+    }
+}
+
+test "producer audio: the monitor needs headphones or a confirmation, and plays only what is listened to" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_rig()
+        pat_run(mut r, 10)?
+        producer_monitor(mut r.port, .Some("coreaudio:room"), false)
+        pat_run(mut r, 5)?
+        assert PatTape.look().opened.is_empty() && r.port.wish.monitor.is_none() && !producer_view(r.port).text.is_empty()
+        producer_monitor(mut r.port, .Some("coreaudio:room"), true)
+        pat_run(mut r, 10)?
+        assert PatTape.look().opened == ["coreaudio:room"].to_vec()
+        producer_monitor(mut r.port, .Some("coreaudio:ears"), false)
+        pat_run(mut r, 10)?
+        assert PatTape.look().ear && PatTape.look().played > 0 && PatTape.look().loud == 0.0 && !PatTape.look().mic
+        producer_listen(mut r.port, 2, true)
+        pat_run(mut r, 15)?
+        assert r.listening && PatTape.look().loud > 0.2 && r.heard == 0
+        producer_monitor(mut r.port, .None, false)
+        pat_run(mut r, 10)?
+        assert !PatTape.look().ear && !r.listening && r.lease.is_none()
+    }
+}
+
+test "producer audio: refused exchanges leave no request open, and the seat is claimed again" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_talk()?
+        r.crowded = true
+        pat_run(mut r, 100)?
+        assert r.port.frame.online
+        r.crowded = false
+        let before = r.heard
+        pat_run(mut r, 60)?
+        // The key is still down.
+        assert r.heard > before && producer_view(r.port).live
+    }
+}
+
+test "producer audio: another producer keeps the seat, and a binding waits for its connection" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let r = pat_rig()
+        r.taken = true
+        pat_run(mut r, 10)?
+        producer_arm(mut r.port, .Some("coreaudio:mic"))
+        pat_run(mut r, 10)?
+        producer_talk(mut r.port, 2, true)
+        pat_run(mut r, 20)?
+        assert producer_view(r.port).busy && r.exchanges == 0 && !r.talking
+        producer_board(mut r.port, .Bind { slot: 1, input: .None })
+        pat_run(mut r, 5)?
+        assert r.bound == 1
+        producer_job(mut r.s, .Act { epoch: r.s.epoch - 1, action: .Bind { run: 7, authority: 1, guest: r.guest, input: .None } }, r.now)
+        pat_run(mut r, 5)?
+        assert r.bound == 1
+    }
+}
+
+test "producer audio: only a loopback address gets the credential" {
+    provide { freemix.client.ClientTransport.Memory, PatTape.Mem, PatDevices } {
+        let s = new_producer_session("run2")
+        producer_job(mut s, .Wish(ProducerWish { shown: true }), 1_000)
+        producer_step(mut s, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1_000)
+        assert s.stopped && !freemix.client.ClientTransport.is_connected() && !s.problem.contains("local-secret")
+    }
+}

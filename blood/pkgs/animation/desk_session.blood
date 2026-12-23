@@ -1,0 +1,603 @@
+/// An editing session over one saved animation: selection, bounded undo,
+/// gestures, and saves that never overwrite another operator unnoticed.
+namespace freemix.animation
+
+/// Most steps undo goes back.
+pub const KEY_UNDO_STEPS: u64 = 64
+priv const KEY_SAVE_TRIES: u64 = 5
+
+/// The animation as the server holds it at `revision`. `epoch` changes with
+/// the project or server run; `owner` is the scene or title.
+@derive(Eq, Show)
+pub struct KeySource {
+    pub epoch: str
+    pub owner: u64
+    pub revision: u64
+    pub canvas: (u32, u32)
+    pub targets: Vec<KeyTarget>
+    pub saved: SavedKeys
+}
+
+/// Replaces the owner's whole animation if the show is still at `revision`.
+/// The host answers it once, unless the session goes offline.
+@derive(Eq, Show)
+pub struct KeySave { pub token: u64, pub owner: u64, pub revision: u64, pub saved: SavedKeys }
+
+@derive(Eq, Show)
+pub enum KeySaveAnswer {
+    Accepted { token: u64, revision: u64 }
+    /// Refused only because the show moved past the save's revision.
+    Stale { token: u64 }
+    Refused { token: u64, reason: str }
+}
+
+priv struct KeyStep { doc: KeyDoc, marks: Vec<KeyMark> }
+
+priv struct KeyFlight { token: u64, revision: u64, doc: KeyDoc, plain: KeyDoc, landed: Option<u64> = Option.None }
+
+priv fn key_canvas() -> (u32, u32) { (1920u32, 1080u32) }
+
+pub struct KeySession {
+    pub kind: KeyKind = KeyKind.Scene
+    pub epoch: str = ""
+    pub owner: u64 = 0
+    pub revision: u64 = 0
+    pub canvas: (u32, u32) = key_canvas()
+    pub targets: Vec<KeyTarget> = []
+    /// What is on screen, unsaved edits included.
+    pub doc: KeyDoc = KeyDoc { kind: KeyKind.Scene }
+    pub marks: Vec<KeyMark> = []
+    pub loaded: bool = false
+    /// Both this operator and another changed one track.
+    pub conflict: bool = false
+    /// Why nothing can be edited, or "".
+    pub lock: str = "Waiting for the daemon."
+    pub note: str = ""
+    // The saved document: with the curves drawn here, and as the file holds it.
+    priv base: KeyDoc = KeyDoc { kind: KeyKind.Scene }
+    priv base_plain: KeyDoc = KeyDoc { kind: KeyKind.Scene }
+    priv held: Option<SavedKeys> = Option.None
+    priv undo: Vec<KeyStep> = []
+    priv redo: Vec<KeyStep> = []
+    priv copies: Vec<KeyCopy> = []
+    priv gesture: Option<KeyStep> = Option.None
+    priv flight: Option<KeyFlight> = Option.None
+    priv wanted: bool = false
+    priv stale_at: Option<u64> = Option.None
+    priv tries: u64 = 0
+    priv tokens: u64 = 0
+}
+
+/// `token` starts the save tokens and must be a fresh random number.
+pub fn KeySession.open(token: u64) -> KeySession { KeySession { tokens: token } }
+
+pub fn KeySession.is_dirty(s: KeySession) -> bool { s.loaded && s.doc != s.base }
+pub fn KeySession.is_saving(s: KeySession) -> bool { s.wanted || s.flight.is_some() }
+pub fn KeySession.is_moving(s: KeySession) -> bool { s.gesture.is_some() }
+pub fn KeySession.can_edit(s: KeySession) -> bool { s.loaded && s.lock.is_empty() }
+pub fn KeySession.can_undo(s: KeySession) -> bool { s.can_edit() && s.undo.len() > 0 && s.gesture.is_none() }
+pub fn KeySession.can_redo(s: KeySession) -> bool { s.can_edit() && s.redo.len() > 0 && s.gesture.is_none() }
+pub fn KeySession.can_paste(s: KeySession) -> bool { s.can_edit() && s.copies.len() > 0 }
+pub fn KeySession.undo_depth(s: KeySession) -> u64 { s.undo.len() }
+
+pub fn KeySession.target(s: KeySession, id: u64) -> Option<KeyTarget> {
+    for t in s.targets { if t.id == id { return Option.Some(t.clone()) } }
+    Option.None
+}
+
+/// Whether another scene or title can be opened without losing work.
+pub fn KeySession.can_leave(s: KeySession) -> bool { !s.is_dirty() && !s.is_saving() && s.gesture.is_none() }
+
+// ---- Following the server -------------------------------------------------
+
+priv fn key_known(targets: [KeyTarget], id: u64) -> bool {
+    for t in targets { if t.id == id { return true } }
+    false
+}
+
+priv fn key_names(mut names: Vec<(u64, KeyChannel)>, d: KeyDoc) {
+    for t in d.tracks { if !names.contains((t.target, t.channel)) { names.push((t.target, t.channel)) } }
+}
+
+priv struct KeyMerge { base: KeyDoc, mine: KeyDoc, clash: bool = false }
+
+// Three-way merge by track. A track only one side changed follows that side.
+// `base` keeps the curves drawn here where the server holds their lines.
+priv fn key_merge(base: KeyDoc, base_plain: KeyDoc, sent: Option<KeyFlight>, fresh: KeyDoc, mine: KeyDoc, targets: [KeyTarget]) -> KeyMerge {
+    let out = KeyMerge { base: fresh.clone(), mine: fresh.clone() }
+    let names: Vec<(u64, KeyChannel)> = []
+    key_names(mut names, base)
+    key_names(mut names, fresh)
+    key_names(mut names, mine)
+    for name in names {
+        let (target, channel) = name
+        let b = base.track_of(target, channel)
+        let m = mine.track_of(target, channel)
+        let n = fresh.track_of(target, channel)
+        let next_base = n.clone()
+        let next_mine = m.clone()
+        let drawn: Option<KeyTrack> = Option.None
+        let came_from_here = false
+        if sent is .Some(f) && f.plain.track_of(target, channel) == n {
+            drawn = f.doc.track_of(target, channel)
+            came_from_here = true
+        }
+        let plain: Option<KeyTrack> = if m is .Some(t) { Option.Some(t.plain(mine.kind)) } else { Option.None }
+        if n == base_plain.track_of(target, channel) { next_base = b.clone() }
+        else if came_from_here { next_base = drawn.clone() }
+        else if plain == n { next_base = m.clone() }
+        else if m == b { next_mine = n.clone() }
+        else { out.clash = true }
+        // A layer that is gone takes its keys along.
+        if !key_known(targets, target) {
+            next_base = Option.None
+            next_mine = Option.None
+        }
+        key_place(mut out.base, next_base ?? KeyTrack { target, channel, keys: [] })
+        key_place(mut out.mine, next_mine ?? KeyTrack { target, channel, keys: [] })
+    }
+    let (length, a) = merge_time(base.length, fresh.length, mine.length)
+    let (leave, b) = merge_time(base.leave, fresh.leave, mine.leave)
+    let (stagger, c) = merge_time(base.stagger, fresh.stagger, mine.stagger)
+    out.mine.length = length
+    out.mine.leave = leave
+    out.mine.stagger = stagger
+    if a || b || c { out.clash = true }
+    out
+}
+
+priv fn merge_time(base: u32, fresh: u32, mine: u32) -> (u32, bool) {
+    if mine == base { (fresh, false) } else { (mine, fresh != base && fresh != mine) }
+}
+
+// Marks of keys that are gone would name nothing.
+priv fn KeySession.keep_marks(mut s: KeySession) {
+    let kept: Vec<KeyMark> = []
+    for m in s.marks { if s.doc.point(m).is_some() { kept.push(m) } }
+    s.marks = kept
+}
+
+priv fn KeySession.forget(mut s: KeySession) {
+    s.loaded = false
+    s.conflict = false
+    s.held = Option.None
+    s.marks = []
+    s.undo = []
+    s.redo = []
+    s.gesture = Option.None
+    s.flight = Option.None
+    s.wanted = false
+    s.stale_at = Option.None
+    s.tries = 0
+}
+
+/// No connection. Edits stay; an unanswered save is settled by the next `sync`.
+pub fn KeySession.offline(mut s: KeySession) {
+    s.cancel_gesture()
+    if s.is_saving() { s.note = "Connection lost. Check whether the last save arrived." }
+    s.flight = Option.None
+    s.wanted = false
+    s.stale_at = Option.None
+    s.lock = "Waiting for the daemon."
+}
+
+/// Another server run: its revisions cannot be compared with those before.
+/// Edits stay and merge with what it holds.
+pub fn KeySession.restarted(mut s: KeySession) {
+    s.offline()
+    s.revision = 0
+}
+
+/// Takes the newest saved state. Call once per pass while online. `refusal`
+/// says why this operator may not edit, or "".
+pub fn KeySession.sync(mut s: KeySession, source: KeySource, refusal: str) {
+    let same = s.owner == source.owner && s.epoch == source.epoch && s.kind == source.saved.kind()
+    if !same {
+        s.note = if s.is_dirty() || s.is_saving() { "Another animation was opened. Unsaved keys were discarded." } else { "" }
+        s.forget()
+        s.epoch = source.epoch.clone()
+        s.owner = source.owner
+        s.kind = source.saved.kind()
+        s.revision = 0
+        s.copies = []
+    }
+    // An old picture must not undo a newer one.
+    if same && s.held.is_some() && source.revision < s.revision { return }
+    s.revision = source.revision
+    s.canvas = source.canvas
+    let moved = s.targets != source.targets
+    let lost = false
+    for t in s.targets { if !key_known(source.targets, t.id) { lost = true } }
+    if moved { s.targets = source.targets.clone() }
+    if moved || s.held != Option.Some(source.saved.clone()) {
+        let read = try KeyDoc.read(source.saved)
+        match read {
+            .Ok(fresh) => {
+                s.take(fresh, lost)
+                s.held = Option.Some(source.saved.clone())
+            }
+            .Err(e) => {
+                // Not editing is the only way not to lose what it says.
+                let dropped = s.is_dirty()
+                s.forget()
+                s.held = Option.Some(source.saved.clone())
+                s.note = if dropped { "Unsaved keys were discarded." } else { "" }
+                s.lock = "This animation cannot be edited here. ${e.text()}"
+                return
+            }
+        }
+    }
+    if !s.loaded { return }
+    let landed = s.flight is .Some(f) && f.landed is .Some(at) && s.revision >= at
+    if landed { s.settle() }
+    if !refusal.is_empty() { s.cancel_gesture() }
+    s.lock = refusal.clone()
+}
+
+priv fn KeySession.settle(mut s: KeySession) {
+    s.flight = Option.None
+    s.tries = 0
+    s.note = if s.conflict { "Another operator changed the same keys." } else if s.is_dirty() { "Saved. Newer changes are not saved yet." } else { "Saved." }
+}
+
+// `lost`: a layer or element was removed.
+priv fn KeySession.take(mut s: KeySession, fresh: KeyDoc, lost: bool) {
+    if !s.loaded {
+        s.loaded = true
+        s.base = fresh.clone()
+        s.base_plain = fresh.clone()
+        s.doc = fresh.clone()
+        return
+    }
+    if fresh == s.base_plain && !lost { return }
+    if s.gesture.is_some() {
+        s.cancel_gesture()
+        s.note = "Another operator changed this animation. The drag was dropped."
+    }
+    let next = key_merge(s.base, s.base_plain, s.flight, fresh, s.doc, s.targets)
+    // Steps follow the server too, or undo would bring back what others
+    // replaced. Steps that clash, and all before them, are gone.
+    let undo: Vec<KeyStep> = []
+    let i = s.undo.len()
+    while i > 0 {
+        i -= 1
+        let step = key_merge(s.base, s.base_plain, s.flight, fresh, s.undo[i].doc, s.targets)
+        if step.clash { break }
+        undo.push(KeyStep { doc: step.mine.clone(), marks: s.undo[i].marks.clone() })
+    }
+    undo.reverse()
+    s.undo = move undo
+    s.redo = []
+    if next.clash {
+        s.conflict = true
+        s.wanted = false
+        s.note = "Another operator changed the same keys. Keep yours or reload."
+    }
+    s.base = next.base.clone()
+    s.base_plain = fresh.clone()
+    s.doc = next.mine.clone()
+    s.keep_marks()
+}
+
+/// After a conflict: the next save replaces the other operator's keys.
+pub fn KeySession.keep_mine(mut s: KeySession) {
+    if !s.conflict { return }
+    s.conflict = false
+    s.note = "Your keys will replace the others when you save."
+}
+
+/// Drops every unsaved change.
+pub fn KeySession.reload(mut s: KeySession) {
+    if !s.loaded || s.flight.is_some() { return }
+    s.gesture = Option.None
+    s.doc = s.base.clone()
+    s.undo = []
+    s.redo = []
+    s.wanted = false
+    s.stale_at = Option.None
+    s.conflict = false
+    s.note = ""
+    s.keep_marks()
+}
+
+// ---- Saving ---------------------------------------------------------------
+
+/// Asks for a save. It leaves through `next_save`.
+pub fn KeySession.save(mut s: KeySession) {
+    if !s.can_edit() || s.gesture.is_some() || s.is_saving() || !s.is_dirty() { return }
+    if s.conflict {
+        s.note = "Keep yours or reload first."
+        return
+    }
+    let plain = s.doc.plain()
+    if plain == s.base_plain {
+        // Only curves changed that the file holds as the same lines.
+        s.base = s.doc.clone()
+        s.note = "Nothing to send. The saved animation already moves this way."
+        return
+    }
+    if (try s.doc.write()) is .Err(e) {
+        s.note = "Not saved. ${e.text()}"
+        return
+    }
+    s.wanted = true
+    s.tries = 0
+    s.note = "Saving."
+}
+
+/// The save to send now, if any. Call once per pass after `sync`.
+pub fn KeySession.next_save(mut s: KeySession) -> Option<KeySave> {
+    if !s.wanted || s.flight.is_some() || s.gesture.is_some() || !s.can_edit() || s.conflict { return Option.None }
+    if s.stale_at is .Some(at) && s.revision <= at { return Option.None }
+    s.wanted = false
+    s.stale_at = Option.None
+    // The save of an attempt before may have arrived after all.
+    if !s.is_dirty() {
+        s.note = "Saved."
+        return Option.None
+    }
+    let written = try s.doc.write()
+    let saved = match written {
+        .Ok(rows) => rows
+        .Err(e) => {
+            s.note = "Not saved. ${e.text()}"
+            return Option.None
+        }
+    }
+    s.tokens += 1
+    s.flight = Option.Some(KeyFlight { token: s.tokens, revision: s.revision, doc: s.doc.clone(), plain: s.doc.plain() })
+    Option.Some(KeySave { token: s.tokens, owner: s.owner, revision: s.revision, saved })
+}
+
+/// Takes the host's answer. Answers to other saves are ignored.
+pub fn KeySession.answer(mut s: KeySession, answer: KeySaveAnswer) {
+    let .Some(f) = s.flight.clone() else { return }
+    let token = f.token
+    let revision = f.revision
+    match answer {
+        .Accepted { token: own, revision: at } => {
+            if own != token { return }
+            // Done once the saved state that includes it has been read.
+            if s.revision >= at { s.settle() } else { s.flight = Option.Some(KeyFlight { landed: Option.Some(at), ..f }) }
+        }
+        .Stale { token: own } => {
+            if own != token { return }
+            s.flight = Option.None
+            s.tries += 1
+            if s.tries >= KEY_SAVE_TRIES {
+                s.tries = 0
+                s.note = "The show keeps changing. Save again."
+                return
+            }
+            // Again on the next revision, once its changes are merged.
+            s.wanted = !s.conflict
+            s.stale_at = Option.Some(revision)
+        }
+        .Refused { token: own, reason } => {
+            if own != token { return }
+            s.flight = Option.None
+            s.tries = 0
+            s.note = "Not saved. ${reason}"
+        }
+    }
+}
+
+// ---- Edits and undo -------------------------------------------------------
+
+priv fn key_push(mut steps: Vec<KeyStep>, move step: KeyStep) {
+    if steps.len() >= KEY_UNDO_STEPS { let _ = steps.try_remove(0) }
+    steps.push(move step)
+}
+
+// Makes `next` current as one step. Keys past the end of a title make it longer.
+priv fn KeySession.commit(mut s: KeySession, next: KeyDoc, marks: Vec<KeyMark>) {
+    let doc = next.clone()
+    s.fit(mut doc, s.doc)
+    if doc != s.doc {
+        key_push(mut s.undo, KeyStep { doc: s.doc.clone(), marks: s.marks.clone() })
+        s.redo = []
+        s.doc = move doc
+    }
+    s.marks = marks.clone()
+    s.note = ""
+}
+
+priv fn KeySession.fit(s: KeySession, mut doc: KeyDoc, before: KeyDoc) {
+    let last = doc.last_key()
+    if s.kind == .Title && last > doc.length && last > before.last_key() { doc.length = last }
+}
+
+priv fn KeySession.failed(mut s: KeySession, e: KeyDeskError) -> bool {
+    s.note = e.text()
+    false
+}
+
+/// Keeps only marks of keys that exist.
+pub fn KeySession.select(mut s: KeySession, marks: [KeyMark]) {
+    if s.gesture.is_some() { return }
+    s.marks = marks.to_vec()
+    s.keep_marks()
+}
+
+pub fn KeySession.set_key(mut s: KeySession, target: u64, channel: KeyChannel, key: KeyPoint) -> bool {
+    if !s.ready() || s.target(target).is_none() { return false }
+    let next = s.doc.clone()
+    if (try next.set(target, channel, key)) is .Err(e) { return s.failed(e) }
+    s.commit(next, [KeyMark { target, channel, time: key.time }].to_vec())
+    true
+}
+
+/// Moves one key to another time and value as one step.
+pub fn KeySession.replace_key(mut s: KeySession, mark: KeyMark, key: KeyPoint) -> bool {
+    if !s.ready() { return false }
+    let next = s.doc.clone()
+    let to = KeyMark { target: mark.target, channel: mark.channel, time: key.time }
+    if to != mark && next.point(to).is_some() { return s.failed(.Collision { time: key.time }) }
+    if (try next.drop_keys([mark])) is .Err(e) { return s.failed(e) }
+    if (try next.set(mark.target, mark.channel, key)) is .Err(e) { return s.failed(e) }
+    s.commit(next, [to].to_vec())
+    true
+}
+
+pub fn KeySession.remove_marked(mut s: KeySession) -> bool {
+    if !s.ready() || s.marks.is_empty() { return false }
+    let next = s.doc.clone()
+    if (try next.drop_keys(s.marks)) is .Err(e) { return s.failed(e) }
+    s.commit(next, [])
+    true
+}
+
+pub fn KeySession.set_curve(mut s: KeySession, curve: KeyCurve) -> bool {
+    if !s.ready() || s.marks.is_empty() { return false }
+    let next = s.doc.clone()
+    if (try next.bend(s.marks, curve)) is .Err(e) { return s.failed(e) }
+    s.commit(next, s.marks.clone())
+    true
+}
+
+/// Scales the marked keys to `span`, or everything when fewer than two times
+/// are marked.
+pub fn KeySession.retime(mut s: KeySession, span: u32) -> bool {
+    if !s.ready() { return false }
+    let next = s.doc.clone()
+    let (first, last) = key_reach(s.marks)
+    if first == last {
+        if (try next.stretch(span)) is .Err(e) { return s.failed(e) }
+        s.commit(next, [])
+        return true
+    }
+    match (try next.retime(s.marks, span)) {
+        .Ok(marks) => s.commit(next, marks)
+        .Err(e) => return s.failed(e)
+    }
+    true
+}
+
+pub fn KeySession.set_times(mut s: KeySession, length: u32, leave: u32, stagger: u32) -> bool {
+    if !s.ready() || s.kind != .Title { return false }
+    if length < s.doc.last_key() {
+        s.note = "Keys come after that time. Retime the animation instead."
+        return false
+    }
+    let next = s.doc.clone()
+    next.length = length
+    next.leave = leave
+    next.stagger = stagger
+    if (try next.check()) is .Err(e) { return s.failed(e) }
+    s.commit(next, s.marks.clone())
+    true
+}
+
+pub fn KeySession.apply_preset(mut s: KeySession, target: u64, preset: AnimationPreset, phase: Phase, at: u32, duration: u32) -> bool {
+    if !s.ready() { return false }
+    let .Some(t) = s.target(target) else { return false }
+    let next = s.doc.clone()
+    match (try next.preset(t, s.canvas, preset, phase, at, duration)) {
+        .Ok(marks) => s.commit(next, marks)
+        .Err(e) => return s.failed(e)
+    }
+    true
+}
+
+pub fn KeySession.copy_keys(mut s: KeySession) -> bool {
+    if !s.loaded || s.marks.is_empty() { return false }
+    s.copies = s.doc.copy_marked(s.marks)
+    s.note = "${s.copies.len()} keys copied."
+    true
+}
+
+pub fn KeySession.paste(mut s: KeySession, onto: u64, at: u32) -> bool {
+    if !s.ready() || s.copies.is_empty() || s.target(onto).is_none() { return false }
+    let several = false
+    let gone = false
+    for c in s.copies {
+        if c.target != s.copies[0].target { several = true }
+        if !key_known(s.targets, c.target) { gone = true }
+    }
+    if several && gone { return s.failed(.Missing) }
+    let next = s.doc.clone()
+    match (try next.paste_keys(s.copies, onto, at)) {
+        .Ok(marks) => s.commit(next, marks)
+        .Err(e) => return s.failed(e)
+    }
+    true
+}
+
+priv fn KeySession.ready(s: KeySession) -> bool { s.can_edit() && s.gesture.is_none() }
+
+pub fn KeySession.step_back(mut s: KeySession) -> bool {
+    if !s.can_undo() { return false }
+    let .Some(step) = s.undo.try_pop() else { return false }
+    key_push(mut s.redo, KeyStep { doc: s.doc.clone(), marks: s.marks.clone() })
+    s.doc = step.doc.clone()
+    s.marks = step.marks.clone()
+    s.keep_marks()
+    s.note = ""
+    true
+}
+
+pub fn KeySession.step_forward(mut s: KeySession) -> bool {
+    if !s.can_redo() { return false }
+    let .Some(step) = s.redo.try_pop() else { return false }
+    key_push(mut s.undo, KeyStep { doc: s.doc.clone(), marks: s.marks.clone() })
+    s.doc = step.doc.clone()
+    s.marks = step.marks.clone()
+    s.keep_marks()
+    s.note = ""
+    true
+}
+
+// ---- Gestures: many small changes, one undo step --------------------------
+
+pub fn KeySession.begin_gesture(mut s: KeySession) -> bool {
+    if !s.ready() || s.marks.is_empty() { return false }
+    s.gesture = Option.Some(KeyStep { doc: s.doc.clone(), marks: s.marks.clone() })
+    true
+}
+
+/// What to do with the keys as they were when the gesture began.
+@derive(Copy, Eq, Show)
+pub enum KeyGesture {
+    Move { by: i64, lift: i64 }
+    Retime { span: u32, from_end: bool }
+    Curve(KeyCurve)
+}
+
+/// Shows the gesture so far. A step that cannot be is skipped and the last
+/// good one stays.
+pub fn KeySession.show_gesture(mut s: KeySession, how: KeyGesture) -> bool {
+    let .Some(start) = s.gesture.clone() else { return false }
+    let next = start.doc.clone()
+    let from = start.marks.clone()
+    let made: Result<Vec<KeyMark>, KeyDeskError> = match how {
+        .Move { by, lift } => (try next.shift(from, by, lift))
+        .Retime { span, from_end } => (try next.retime(from, span, from_end))
+        .Curve(curve) => match (try next.bend(from, curve)) { .Ok(_) => .Ok(from.clone()), .Err(e) => .Err(e) }
+    }
+    match made {
+        .Ok(marks) => {
+            s.fit(mut next, start.doc)
+            s.doc = move next
+            s.marks = marks.clone()
+            s.note = ""
+            true
+        }
+        .Err(e) => s.failed(e)
+    }
+}
+
+pub fn KeySession.end_gesture(mut s: KeySession) {
+    let .Some(start) = s.gesture.clone() else { return }
+    let step = KeyStep { doc: start.doc.clone(), marks: start.marks.clone() }
+    s.gesture = Option.None
+    if step.doc == s.doc { return }
+    key_push(mut s.undo, move step)
+    s.redo = []
+}
+
+pub fn KeySession.cancel_gesture(mut s: KeySession) {
+    let .Some(start) = s.gesture.clone() else { return }
+    s.doc = start.doc.clone()
+    s.marks = start.marks.clone()
+    s.gesture = Option.None
+}

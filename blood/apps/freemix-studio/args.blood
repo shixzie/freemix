@@ -19,11 +19,11 @@ pub enum StudioCliCommand {
 }
 
 @derive(Copy, Eq, Show)
-pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues }
+pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad }
 
 // Each also has a `-snapshot` form with a PNG path.
-priv const OUTPUT_PAGE_FLAGS: [str; 11] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
-    "--shortcuts", "--designer", "--titles", "--mixer", "--cues"]
+priv const OUTPUT_PAGE_FLAGS: [str; 14] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+    "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -41,6 +41,9 @@ priv fn output_page(arg: str) -> OutputPage {
         "--titles" | "--titles-snapshot" => .Titles,
         "--mixer" | "--mixer-snapshot" => .Mixer,
         "--cues" | "--cues-snapshot" => .Cues,
+        "--keyframes" | "--keyframes-snapshot" => .Keyframes,
+        "--guests" | "--guests-snapshot" => .Guests,
+        "--quad" | "--quad-snapshot" => .Quad,
         _ => .Controls,
     }
 }
@@ -519,9 +522,16 @@ pub fn help_text() -> str {
     out.push("  --titles           Edit title fields, preview the draft and take titles\n")
     out.push("  --mixer            Ride faders, mutes and solos and set channel processing\n")
     out.push("  --cues             Run saved cue lists\n")
+    out.push("  --keyframes        Edit the keyframes of scenes and titles\n")
+    out.push("  --guests           Admit remote guests, make invitations and chat. Needs an operator\n")
+    out.push("                     or administrator key\n")
+    out.push("  --quad             Watch the synchronized replay angles. With --control, also give\n")
+    out.push("                     --url and an operator or replay --token\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
-    out.push("                     Titles screenshots include the title text\n")
+    out.push("  --keyframes-snapshot <png> | --guests-snapshot <png> | --quad-snapshot <png>\n")
+    out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
+    out.push("                     stays offline and shows no guest\n")
     out.push("  --playlist-snapshot <png> | --inputs-snapshot <png>\n")
     out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
     out.push("                     Save the chosen live page offscreen without sending commands\n")

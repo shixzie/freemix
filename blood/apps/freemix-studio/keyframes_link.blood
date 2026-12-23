@@ -1,0 +1,303 @@
+namespace freemix_studio_main
+
+// Between the keyframe page and a control session. It asks for one animation
+// in pages, joins pages of one revision, and turns a save into the tracks that
+// changed. A title's animation belongs to its input. Nothing here sends or
+// stores, or knows the page: it runs on the worker.
+
+priv const KL_ASK_MS: u64 = 1_000
+priv const LINK_UNREADABLE: str = "The daemon's answer cannot be read."
+
+@derive(Eq, Show)
+priv struct LinkSubmit { token: u64, server: freemix.protocol.ServerIdentity, expected_revision: u64, change: freemix.protocol.AnimationChange }
+
+// Pages of one revision, until all are here.
+priv struct LinkPages {
+    revision: u64
+    canvas: (u32, u32)
+    times: freemix.protocol.AnimationTimes
+    tracks: Vec<freemix.protocol.AnimationTrack> = []
+    track_total: u32 = 0
+    targets: Vec<freemix.protocol.AnimationTarget> = []
+    target_total: Option<u32> = .None
+}
+
+priv struct KeyframesLink {
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    owner: Option<freemix.protocol.AnimationOwner> = .None
+    pages: Option<LinkPages> = .None
+    source: Option<freemix.animation.KeySource> = .None
+    // Where `source` was read. Later revisions it was moved to changed nothing in it.
+    read_at: u64 = 0
+    // The newest revision that may hold a change to this animation.
+    due: u64 = 0
+    asked: Option<(freemix.protocol.AnimationQuery, u64)> = .None
+    problem: str = ""
+}
+
+// ---- Keys as text ---------------------------------------------------------
+
+// None: a value or curve the records do not have.
+priv fn link_pack(keys: [freemix.animation.KeyPoint]) -> Option<str> {
+    let out: Vec<freemix.protocol.AnimationKey> = []
+    for k in keys {
+        if k.value > 2_147_483_647 || k.value < -2_147_483_648 { return .None }
+        let found: Option<u32> = .None
+        for i in 0..freemix.animation.KEY_CURVES_SAVED { if freemix.animation.KEY_CURVES[i] == k.curve { found = .Some(i.to_u32()) } }
+        let .Some(curve) = found else { return .None }
+        out.push(freemix.protocol.AnimationKey { time: k.time, value: k.value.to_i32(), curve })
+    }
+    .Some(freemix.protocol.pack_animation_keys(out))
+}
+
+priv fn link_unpack(owner: freemix.protocol.AnimationOwner, track: freemix.protocol.AnimationTrack) -> Option<Vec<freemix.animation.KeyPoint>> {
+    let .Ok(points) = (try track.points(owner)) else { return .None }
+    let out: Vec<freemix.animation.KeyPoint> = []
+    for k in points { out.push(freemix.animation.KeyPoint { time: k.time, value: k.value.to_i64(), curve: freemix.animation.KEY_CURVES[k.curve.to_u64()] }) }
+    .Some(out)
+}
+
+priv fn link_saved(owner: freemix.protocol.AnimationOwner, times: freemix.protocol.AnimationTimes, tracks: [freemix.protocol.AnimationTrack]) -> Option<freemix.animation.SavedKeys> {
+    if owner is .Scene { .. } {
+        let out: Vec<freemix.animation.SavedSceneTrack> = []
+        for t in tracks {
+            let .Some(keys) = link_unpack(owner, t) else { return .None }
+            let keyframes: Vec<freemix.animation.SavedSceneKey> = []
+            for k in keys {
+                keyframes.push(freemix.animation.SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() })
+            }
+            out.push(freemix.animation.SavedSceneTrack { layer: freemix.animation.SavedKeyId { value: t.target }, property: t.property.clone(), keyframes })
+        }
+        return .Some(.Scene(freemix.animation.SavedSceneKeys { tracks: out }))
+    }
+    let out: Vec<freemix.animation.SavedTitleTrack> = []
+    for t in tracks {
+        let .Some(keys) = link_unpack(owner, t) else { return .None }
+        let keyframes: Vec<freemix.animation.SavedTitleKey> = []
+        for k in keys { keyframes.push(freemix.animation.SavedTitleKey { time_ms: k.time.to_u64(), value: k.value, easing: k.curve.name() }) }
+        out.push(freemix.animation.SavedTitleTrack { element: freemix.animation.SavedKeyId { value: t.target }, property: t.property.clone(), keyframes })
+    }
+    .Some(.Title(freemix.animation.SavedTitleKeys { in_duration_ms: times.in_ms.to_u64(), out_duration_ms: times.out_ms.to_u64(),
+        stagger_ms: times.stagger_ms.to_u64(), tracks: out }))
+}
+
+// ---- Reading --------------------------------------------------------------
+
+priv fn link_owner(kind: freemix.animation.KeyKind, owner: u64) -> freemix.protocol.AnimationOwner {
+    if kind == .Scene { .Scene { scene: owner } } else { .Title { input: owner } }
+}
+
+/// Opens an animation. Also what `KeyframesRequest.Open` asks for.
+priv fn link_open(mut l: KeyframesLink, kind: freemix.animation.KeyKind, owner: u64) {
+    let next = link_owner(kind, owner)
+    if l.owner == .Some(next) { return }
+    l.owner = .Some(next)
+    l.pages = .None
+    l.source = .None
+    l.asked = .None
+    l.due = 0
+    l.problem = ""
+}
+
+/// Follows the connection. Call with every identity the session reports, and
+/// with `None` while offline. The page must then call `keyframes_restarted`.
+priv fn link_server(mut l: KeyframesLink, server: Option<freemix.protocol.ServerIdentity>) {
+    if l.server == server { return }
+    l.server = server.clone()
+    l.pages = .None
+    l.source = .None
+    l.asked = .None
+    l.due = 0
+    l.problem = ""
+}
+
+/// The show moved to `revision`. `touched` is true if this animation, its
+/// layers or elements, or their places may have changed.
+priv fn link_observe(mut l: KeyframesLink, revision: u64, touched: bool) {
+    if touched {
+        l.due = std.num.max(l.due, revision)
+        // Whatever could not be read may be right by now.
+        l.problem = ""
+        return
+    }
+    // Nothing to read, but the next save must name the newest revision.
+    if l.source is .Some(held) && held.revision >= l.due && revision > held.revision {
+        l.source = .Some(freemix.animation.KeySource { revision, ..held.clone() })
+    }
+}
+
+priv fn link_wanted(l: KeyframesLink) -> Option<freemix.protocol.AnimationQuery> {
+    let .Some(owner) = l.owner else { return .None }
+    if l.server.is_none() || !l.problem.is_empty() { return .None }
+    if l.pages is .Some(p) {
+        if p.tracks.len() < p.track_total.to_u64() { return .Some(freemix.protocol.AnimationQuery { owner, part: .Tracks, offset: p.tracks.len().to_u32(), at: .Some(p.revision) }) }
+        return .Some(freemix.protocol.AnimationQuery { owner, part: .Targets, offset: p.targets.len().to_u32(), at: .Some(p.revision) })
+    }
+    if l.source is .Some(held) && held.revision >= l.due { return .None }
+    .Some(freemix.protocol.AnimationQuery { owner, part: .Tracks, offset: 0 })
+}
+
+/// The query to send now. An unanswered one is repeated after a second.
+priv fn link_query(mut l: KeyframesLink, now_ms: u64) -> Option<freemix.protocol.AnimationQuery> {
+    let .Some(query) = link_wanted(l) else { return .None }
+    if l.asked is .Some(last) && last.0 == query && now_ms >= last.1 && now_ms - last.1 < KL_ASK_MS { return .None }
+    l.asked = .Some((query.clone(), now_ms))
+    .Some(query)
+}
+
+priv fn link_refuse(mut l: KeyframesLink, why: str) {
+    l.pages = .None
+    l.source = .None
+    l.problem = why.clone()
+}
+
+/// Takes one answer. Those of another server, animation or page are ignored.
+priv fn link_take(mut l: KeyframesLink, message: freemix.protocol.AnimationMessage) {
+    if (try message.validate()).is_err() {
+        if l.server == .Some(message.server.clone()) && l.owner == .Some(message.owner) { link_refuse(mut l, LINK_UNREADABLE) }
+        return
+    }
+    if l.server != .Some(message.server.clone()) || l.owner != .Some(message.owner) { return }
+    let .Some(query) = link_wanted(l) else { return }
+    // The show moved between pages. Halves of two states must not be joined.
+    if l.pages is .Some(p) && p.revision != message.revision {
+        l.pages = .None
+        l.asked = .None
+        return
+    }
+    if l.pages.is_none() && message.revision < l.due { return }
+    match message.reply {
+        .UnknownOwner => link_refuse(mut l, "This scene or title is no longer there.")
+        .Unsupported => link_refuse(mut l, "This animation cannot be edited here. Update Studio.")
+        .Tracks { width, height, times, offset, total, tracks } => {
+            if query.part != .Tracks || offset != query.offset { return }
+            let next = match l.pages.clone() { .Some(p) => p, .None => LinkPages { revision: message.revision, canvas: (width, height), times, track_total: total } }
+            if total != next.track_total || next.tracks.len() + tracks.len() > total.to_u64() || times != next.times {
+                link_refuse(mut l, LINK_UNREADABLE)
+                return
+            }
+            for t in tracks { next.tracks.push(t.clone()) }
+            l.pages = .Some(next)
+        }
+        .Targets { offset, total, targets } => {
+            if query.part != .Targets || offset != query.offset { return }
+            let .Some(next) = l.pages.clone() else { return }
+            let fits = next.target_total is .None || next.target_total == .Some(total)
+            if !fits || next.targets.len() + targets.len() > total.to_u64() {
+                link_refuse(mut l, LINK_UNREADABLE)
+                return
+            }
+            for t in targets { next.targets.push(t.clone()) }
+            next.target_total = .Some(total)
+            let done = next.targets.len() == total.to_u64()
+            l.pages = .Some(next)
+            if done { link_finish(mut l) }
+        }
+    }
+    l.asked = .None
+}
+
+priv fn link_finish(mut l: KeyframesLink) {
+    let .Some(p) = l.pages.clone() else { return }
+    let .Some(owner) = l.owner else { return }
+    let .Some(server) = l.server.clone() else { return }
+    let targets: Vec<freemix.animation.KeyTarget> = []
+    for t in p.targets {
+        if targets.any({ old => old.id == t.id }) {
+            link_refuse(mut l, LINK_UNREADABLE)
+            return
+        }
+        let crop: Option<(u32, u32, u32, u32)> = if t.crop is .Some(c) { Option.Some((c.x, c.y, c.width, c.height)) } else { Option.None }
+        targets.push(freemix.animation.KeyTarget { id: t.id, name: t.name.clone(), x: t.x, y: t.y, width: t.width, height: t.height,
+            rotation: t.rotation.to_i64(), tilt: t.tilt.to_i64(), opacity: t.opacity.to_i64(), crop })
+    }
+    let .Some(saved) = link_saved(owner, p.times, p.tracks) else {
+        link_refuse(mut l, LINK_UNREADABLE)
+        return
+    }
+    let id = owner.id()
+    l.pages = .None
+    l.read_at = p.revision
+    // A restart keeps the project, so its drafts are still about the same thing.
+    l.source = .Some(freemix.animation.KeySource { epoch: "${server.engine_id}/${server.project_id}", owner: id, revision: p.revision, canvas: p.canvas, targets, saved })
+}
+
+/// What the page needs from its host, from the newest complete read.
+priv fn link_data(l: KeyframesLink, choices: Vec<KeyframesChoice>, refusal: str) -> KeyframesData {
+    // Until a change that is known of has been read, saving would only be stale.
+    let source: Option<freemix.animation.KeySource> = if l.source is .Some(held) && held.revision >= l.due { .Some(held.clone()) } else { Option.None }
+    KeyframesData { online: l.server.is_some(), refusal: if l.problem.is_empty() { refusal.clone() } else { l.problem.clone() }, choices: choices.clone(), source }
+}
+
+// ---- Saving ---------------------------------------------------------------
+
+/// The record to send for a query.
+priv fn link_request(query: freemix.protocol.AnimationQuery, request_id: str) -> freemix.protocol.AnimationRequest {
+    freemix.protocol.AnimationRequest { request_id: request_id.clone(), query }
+}
+
+/// Turns a save into the tracks that differ from what it replaces, or says why
+/// it cannot go out. The show may have moved on since the page made it, as long
+/// as nothing changed in this animation.
+priv fn link_submit(l: KeyframesLink, save: freemix.animation.KeySave) -> Result<LinkSubmit, freemix.animation.KeySaveAnswer> {
+    let stale = freemix.animation.KeySaveAnswer.Stale { token: save.token }
+    let .Some(held) = l.source.clone() else { return .Err(stale) }
+    let .Some(owner) = l.owner else { return .Err(stale) }
+    let .Some(server) = l.server.clone() else { return .Err(stale) }
+    let current = save.revision >= l.read_at && save.revision <= held.revision && held.revision >= l.due
+    if !current || held.owner != save.owner || held.saved.kind() != save.saved.kind() { return .Err(stale) }
+    match link_change(owner, held.saved, save.saved) {
+        .Ok(change) => .Ok(LinkSubmit { token: save.token, server, expected_revision: held.revision, change })
+        .Err(reason) => .Err(.Refused { token: save.token, reason })
+    }
+}
+
+priv fn link_change(owner: freemix.protocol.AnimationOwner, old: freemix.animation.SavedKeys, new: freemix.animation.SavedKeys) -> Result<freemix.protocol.AnimationChange, str> {
+    let .Ok(before) = (try freemix.animation.KeyDoc.read(old)) else { return .Err("The saved animation cannot be read.") }
+    let .Ok(after) = (try freemix.animation.KeyDoc.read(new)) else { return .Err("The new animation cannot be read.") }
+    let tracks: Vec<freemix.protocol.AnimationTrack> = []
+    for t in after.tracks {
+        if before.track_of(t.target, t.channel) == .Some(t.clone()) { continue }
+        let .Some(property) = t.channel.saved_name(after.kind) else { return .Err("That property cannot be saved.") }
+        let .Some(keys) = link_pack(t.keys) else { return .Err("That curve cannot be saved.") }
+        tracks.push(freemix.protocol.AnimationTrack { target: t.target, property, keys })
+    }
+    for t in before.tracks {
+        if after.track_index(t.target, t.channel).is_some() { continue }
+        let .Some(property) = t.channel.saved_name(before.kind) else { return .Err("That property cannot be saved.") }
+        tracks.push(freemix.protocol.AnimationTrack { target: t.target, property, keys: "" })
+    }
+    let own = freemix.protocol.AnimationTimes { in_ms: after.length, out_ms: after.leave, stagger_ms: after.stagger }
+    let same = own == freemix.protocol.AnimationTimes { in_ms: before.length, out_ms: before.leave, stagger_ms: before.stagger }
+    let change = freemix.protocol.AnimationChange { owner, times: if same { Option.None } else { Option.Some(own) }, tracks }
+    match (try change.validate()) {
+        .Ok(_) => .Ok(change)
+        .Err(.FieldValueTooLong { .. }) | .Err(.TooManyItems { .. }) => .Err("Too much changed for one save. Undo some of it and save in parts.")
+        .Err(_) => .Err("These keys cannot be saved.")
+    }
+}
+
+/// Takes the receipt of a submit, in the words of the control session, and
+/// returns the page's answer. None: unknown, so the page must restart.
+priv fn link_receipt(mut l: KeyframesLink, token: u64, outcome: freemix.studio_admin.EditorOutcome) -> Option<freemix.animation.KeySaveAnswer> {
+    match outcome {
+        .Accepted { revision } => {
+            // The page settles only on what the server then says it holds.
+            link_observe(mut l, revision, true)
+            .Some(.Accepted { token, revision })
+        }
+        .Stale => {
+            if l.source is .Some(held) { link_observe(mut l, held.revision + 1, true) }
+            .Some(.Stale { token })
+        }
+        .Refused { reason, .. } => .Some(.Refused { token, reason: reason.clone() })
+        .Unconfirmed => {
+            // Never sent again by itself. A fresh read shows whether it was
+            // done, and the merge then keeps or drops the draft.
+            l.pages = .None
+            l.source = .None
+            l.asked = .None
+            .None
+        }
+    }
+}

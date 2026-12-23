@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Keyframes, Guests and Replay Angles pages: builds
+// them, hands them events and presses, and runs one pass of each. Main thread
+// only.
+
+priv struct MediaPanes {
+    keys: KeyframesPane
+    guests: GuestDeskPane
+    voice: ProducerPane
+    quad: QuadPane
+    // Whether the last pass had the Guests page on screen.
+    guests_shown: bool = false
+    lang: freemix.ui.GuideLanguage = .En
+    // The titles and spoken texts that `guest_titles` was last called with.
+    // The page writes its titles in English whenever they change.
+    titled: Vec<str> = []
+}
+
+/// Fills the empty pages that `build_board` made for these three.
+priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
+    let first = page_index(.Keyframes) - NATIVE_FIRST
+    let guests = build_guest_desk_pane(b.natives[first + 1], b.picks)
+    let voice = build_producer_pane(mut guests, b.picks)
+    MediaPanes {
+        keys: build_keyframes_pane(b.natives[first], b.picks),
+        guests: move guests, voice: move voice,
+        quad: build_quad_pane(b.natives[first + 2], b.picks),
+    }
+}
+
+/// Whether anyone can see the window. A snapshot counts.
+priv fn media_window_seen(b: Board, app: Ref, offscreen: bool) -> bool needs { OutputKit } {
+    offscreen || (OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app))
+}
+
+/// Handles one tag of these pages. False: it belongs to another page.
+priv fn media_press(mut p: MediaPanes, mut n: NativeState, tag: i64, now: u64, w: MediaWires) -> bool needs { OutputKit, GuestClipboard } {
+    let .Some(page) = native_tag_page(tag) else { return false }
+    match page {
+        .Keyframes => keyframes_button(p.keys, mut n.keys.state, tag),
+        .Guests => if producer_panel_tag(tag) {
+            producer_pane_collect(mut p.voice, mut n.voice)
+            // Whoever was painted next to the button.
+            let person = if p.guests.seen.person is .Some(who) { who.guest } else { 0 }
+            media_voice_press(mut n, tag, person, exact_text(p.voice.gain), now / 1_000_000, w)
+        } else {
+            let next = guest_desk_pressed(mut p.guests, mut n.guests.desk, n.guests.data, tag, now)
+            guest_mount_send(mut n.guests, next, w.guest_jobs)
+        }
+        .Quad => quad_view_press(mut n.quad, tag),
+        _ => return false,
+    }
+    true
+}
+
+/// One pass of all three, after `guest_mount_pull` and `media_voice_turn`. A hidden page asks for
+/// nothing new, but a save that is out goes on.
+priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, sight: MediaSight, now: u64, w: MediaWires)
+    needs { OutputKit, GuestClipboard } {
+    let now_ms = now / 1_000_000
+    let seen = sight.seen
+    keyframes_turn(mut p.keys, mut n.keys, seen && page == .Keyframes, w.key_jobs, w.key_frames)
+
+    let shown = seen && page == .Guests
+    if p.guests_shown && !shown { guest_desk_left_page(mut p.guests, mut n.guests.desk, n.guests.data) }
+    p.guests_shown = shown
+    if shown {
+        let next = guest_desk_frame(mut p.guests, mut n.guests.desk, n.guests.data, now)
+        guest_mount_send(mut n.guests, next, w.guest_jobs)
+        producer_pane_collect(mut p.voice, mut n.voice)
+        paint_producer(mut p.voice, mut p.guests, mut n.voice, media_names(view), n.guests.desk.guest)
+    } else {
+        guest_desk_hidden(mut n.guests.desk, n.guests.data, now)
+    }
+    guest_titles(mut p)
+    // Also while another page is open, until the device is closed.
+    paint_producer_window(mut p.voice, n.voice, win)
+
+    media_quad_follow(mut n, now_ms)
+    quad_frame(mut p.quad, mut n.quad, seen && page == .Quad, media_names(view), now_ms, w.quad_orders, w.quad_events)
+    // Without a target there is no worker to take the orders.
+    if !n.quad_problem.is_empty() { while w.quad_orders.try_recv() is .Ok(_) {} }
+}
+
+/// Puts the titles that the Guests page wrote into the window's language, on
+/// the button and for VoiceOver.
+priv fn guest_titles(mut p: MediaPanes) needs { OutputKit } {
+    let now: Vec<str> = []
+    for i in 0..p.guests.buttons.len() {
+        let button = p.guests.buttons[i]
+        now.push("${button.title}. ${button.spoken}")
+        if i < p.titled.len() && p.titled[i] == now[i] { continue }
+        let title = media_guest_title(button.title, p.lang)
+        OutputKit.title(button.view, words(title))
+        OutputKit.speak(button.view, words("${title}. ${button.spoken}"))
+    }
+    p.titled = move now
+}

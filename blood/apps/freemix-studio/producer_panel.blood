@@ -1,0 +1,523 @@
+namespace freemix_studio_main
+
+// The Voice section of the Guests page without AppKit (AU-008): the devices
+// the operator chose, whom they talk and listen to, and the input that
+// carries a guest's voice. `ProducerPort` holds the wishes and the worker the
+// devices; this decides what a press means.
+//
+// Nothing here is on until it is pressed. A press means what its button said
+// when it was painted, because the port lets keys go by itself: a click on
+// "Stop talking" must never start to talk. Letting go is never refused, and
+// everything else acts on exactly the guest and connection that was painted.
+
+priv const PP_FIRST: i64 = 1371
+priv const PP_ALLOW: i64 = 1371
+priv const PP_MIC: i64 = 1372
+priv const PP_EAR: i64 = 1373
+priv const PP_SURE: i64 = 1374
+priv const PP_STOP: i64 = 1375
+priv const PP_TALK: i64 = 1376
+priv const PP_LISTEN: i64 = 1384
+priv const PP_BIND: i64 = 1392
+priv const PP_GAIN: i64 = 1393
+priv const PP_MUTE: i64 = 1394
+priv const PP_DIM: i64 = 1395
+priv const PP_LAST: i64 = 1395
+/// One for each public slot.
+priv const PP_LINES: u64 = 8
+
+/// An assignment can put a guest on air, so it takes a second press.
+priv const PP_AGAIN_MS: u64 = 4_000
+/// A setting without an answer is given up after this long.
+priv const PP_ANSWER_MS: u64 = 5_000
+
+priv const PP_CHANGED: str = "This changed. Look again before pressing. / Esto cambió. Revisa antes de pulsar."
+priv const PP_WAITING: str = "Waiting for the talkback server. / Esperando al servidor del intercomunicador."
+priv const PP_NO_GUEST: str = "Choose a guest with an open line first. / Elige antes un invitado con línea abierta."
+
+/// Whether this section handles a tag. Talk on the People section is its too.
+priv fn producer_panel_tag(tag: i64) -> bool { tag == GD_TALK || (tag >= PP_FIRST && tag <= PP_LAST) }
+
+priv fn producer_panel_talks(tag: i64) -> bool { tag == GD_TALK || (tag >= PP_TALK && tag < PP_TALK + PP_LINES.to_i64()) }
+
+priv fn producer_panel_listens(tag: i64) -> bool { tag >= PP_LISTEN && tag < PP_LISTEN + PP_LINES.to_i64() }
+
+/// One line as it was painted.
+@derive(Copy, Eq, Show)
+priv struct ProducerSeenLine { guest: freemix.protocol.TalkGuest, talk: bool, listen: bool, levels: freemix.protocol.TalkLevels }
+
+@derive(Eq, Show)
+priv struct ProducerSeen { mic: bool = false, ear: bool = false, sure: bool = false, lines: Vec<ProducerSeenLine> = [] }
+
+@derive(Copy, Eq, Show)
+priv struct ProducerAgain { guest: freemix.protocol.TalkGuest, input: Option<freemix.protocol.TalkInput>, until_ms: u64 }
+
+/// A setting that was sent. The worker holds only one, so the next one waits
+/// until the server shows this.
+@derive(Copy, Eq, Show)
+priv struct ProducerPending { guest: freemix.protocol.TalkGuest, change: ProducerChange, epoch: u64, until_ms: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum ProducerChange { Input(Option<u64>), Levels(freemix.protocol.TalkLevels) }
+
+priv struct ProducerDesk {
+    port: ProducerPort = ProducerPort {}
+    /// The chosen devices, or "". Never the system's default, and choosing
+    /// one does not switch it on.
+    mic_key: str = ""
+    ear_key: str = ""
+    /// The device that the operator said is not a loudspeaker.
+    sure: str = ""
+    /// Whose settings are shown.
+    chosen: Option<freemix.protocol.TalkGuest> = .None
+    /// Picked but not assigned. None follows the server.
+    input: Option<Option<freemix.protocol.TalkInput>> = .None
+    again: Option<ProducerAgain> = .None
+    pending: Option<ProducerPending> = .None
+    seen: ProducerSeen = ProducerSeen {}
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProducerTone { Quiet, Open, Hot }
+
+// ---- Lines ---------------------------------------------------------------
+
+/// The line of exactly this guest on this connection.
+priv fn producer_panel_line(d: ProducerDesk, guest: freemix.protocol.TalkGuest) -> Option<freemix.protocol.TalkLine> {
+    let .Some(status) = d.port.frame.status else { return .None }
+    for line in status.lines { if line.guest == guest { return .Some(line.clone()) } }
+    .None
+}
+
+/// Lines in the order of their slots, no more than there are rows.
+priv fn producer_panel_lines(d: ProducerDesk) -> Vec<freemix.protocol.TalkLine> {
+    let out: Vec<freemix.protocol.TalkLine> = []
+    let .Some(status) = d.port.frame.status else { return out }
+    for slot in 1..=freemix.protocol.MAX_GUEST_SLOTS {
+        for line in status.lines { if line.guest.slot == slot && out.len() < PP_LINES { out.push(line.clone()) } }
+    }
+    out
+}
+
+priv fn producer_panel_talking(d: ProducerDesk, line: freemix.protocol.TalkLine) -> bool {
+    d.port.wish.talk.contains(line.guest) || (line.talking && producer_panel_mine(d))
+}
+
+priv fn producer_panel_listening(d: ProducerDesk, line: freemix.protocol.TalkLine) -> bool {
+    d.port.wish.listen.contains(line.guest) || (line.listening && producer_panel_mine(d))
+}
+
+/// Whether this session has the talkback, and not another producer.
+priv fn producer_panel_mine(d: ProducerDesk) -> bool { d.port.frame.status is .Some(status) && status.lease.is_some() }
+
+priv fn producer_panel_busy(d: ProducerDesk) -> bool { d.port.frame.status is .Some(status) && status.held && status.lease.is_none() }
+
+/// The painted line that a talk or listen button stands for. `person` is the
+/// guest whose Talk button was painted on the People section, or zero.
+priv fn producer_panel_aim(d: ProducerDesk, tag: i64, person: u64) -> Option<ProducerSeenLine> {
+    if tag == GD_TALK {
+        for line in d.seen.lines { if line.guest.guest == person { return .Some(line) } }
+        return .None
+    }
+    let first = if producer_panel_talks(tag) { PP_TALK } else { PP_LISTEN }
+    d.seen.lines.get_cloned((tag - first).to_u64())
+}
+
+// ---- Following the worker ------------------------------------------------
+
+/// Whether the microphone captures, is about to, or has not closed yet.
+priv fn producer_panel_open(d: ProducerDesk) -> bool {
+    d.port.wish.mic.is_some() || d.port.frame.mic != .Off || d.port.frame.live
+}
+
+/// Call once per pass, after `producer_turn` and before any press.
+priv fn producer_panel_follow(mut d: ProducerDesk, now_ms: u64) {
+    producer_panel_devices(mut d)
+    if d.chosen is .Some(guest) && producer_panel_line(d, guest).is_none() {
+        d.chosen = .None
+        d.input = .None
+        d.again = .None
+        if d.port.frame.online { producer_say(mut d.port, "The chosen line ended. Choose again. / La línea elegida terminó. Elige otra vez.") }
+    }
+    if d.again is .Some(again) && now_ms >= again.until_ms { d.again = .None }
+    let .Some(pending) = d.pending else { return }
+    let line = producer_panel_line(d, pending.guest)
+    let done = match line {
+        .None => true,
+        .Some(l) => match pending.change {
+            .Input(want) => want == producer_panel_input_of(l),
+            .Levels(want) => want == l.levels,
+        },
+    }
+    // Any message since the press asks the operator to look first.
+    if done || pending.epoch != d.port.frame.epoch || !d.port.note.is_empty() { d.pending = .None }
+    else if now_ms >= pending.until_ms {
+        d.pending = .None
+        producer_say(mut d.port, "No answer. Check the setting before pressing again. / Sin respuesta. Comprueba el ajuste antes de repetir.")
+    }
+}
+
+priv fn producer_panel_input_of(line: freemix.protocol.TalkLine) -> Option<u64> {
+    if line.input is .Some(row) { .Some(row.input.value) } else { .None }
+}
+
+priv fn producer_panel_devices(mut d: ProducerDesk) {
+    if !d.mic_key.is_empty() && (try freemix.devices.producer_find(d.port.frame.devices, .Microphone, d.mic_key)).is_err() {
+        let was_on = d.port.wish.mic.is_some()
+        d.mic_key = ""
+        if was_on {
+            producer_arm(mut d.port, .None)
+            producer_say(mut d.port, producer_device_text(.Lost))
+        }
+    }
+    if d.ear_key.is_empty() { return }
+    let listed = try freemix.devices.producer_find(d.port.frame.devices, .Monitor, d.ear_key)
+    let headphones: Option<bool> = match listed { .Ok(device) => .Some(device.headphones), .Err(_) => .None }
+    let was_on = d.port.wish.monitor.is_some()
+    if headphones is .Some(known) {
+        // The Mac's own output keeps its key when the headphones are pulled
+        // out, and is a loudspeaker then. What was said before that is void.
+        if known { d.sure = "" } else if was_on && d.sure != d.ear_key {
+            producer_monitor(mut d.port, .None, false)
+            producer_say(mut d.port, "The headphones were unplugged, so listening stopped. / Se desconectaron los auriculares; la escucha se detuvo.")
+        }
+        return
+    }
+    d.ear_key = ""
+    d.sure = ""
+    if was_on {
+        producer_monitor(mut d.port, .None, false)
+        producer_say(mut d.port, producer_device_text(.Lost))
+    }
+}
+
+/// Another microphone was picked from the list. It has to be switched on.
+priv fn producer_panel_pick_mic(mut d: ProducerDesk, key: str) {
+    if d.mic_key == key { return }
+    producer_arm(mut d.port, .None)
+    d.mic_key = key.clone()
+}
+
+/// Another monitor was picked. What was confirmed for the last one is void.
+priv fn producer_panel_pick_ear(mut d: ProducerDesk, key: str) {
+    if d.ear_key == key { return }
+    producer_monitor(mut d.port, .None, false)
+    d.ear_key = key.clone()
+    d.sure = ""
+}
+
+priv fn producer_panel_pick_line(mut d: ProducerDesk, guest: Option<freemix.protocol.TalkGuest>) {
+    if d.chosen == guest { return }
+    d.chosen = guest
+    d.input = .None
+    d.again = .None
+}
+
+priv fn producer_panel_pick_input(mut d: ProducerDesk, input: Option<freemix.protocol.TalkInput>) {
+    d.input = .Some(input)
+    d.again = .None
+}
+
+/// Call after painting. The next press is about this picture.
+priv fn producer_panel_looked(mut d: ProducerDesk) {
+    let seen = ProducerSeen { mic: d.port.wish.mic.is_some(), ear: d.port.wish.monitor.is_some(), sure: !d.sure.is_empty() }
+    for line in producer_panel_lines(d) {
+        seen.lines.push(ProducerSeenLine { guest: line.guest, talk: producer_panel_talking(d, line), listen: producer_panel_listening(d, line), levels: line.levels })
+    }
+    d.seen = move seen
+}
+
+/// Before the window closes: nothing is captured, sent or played any more.
+priv fn producer_panel_closing(mut d: ProducerDesk) {
+    producer_arm(mut d.port, .None)
+    producer_monitor(mut d.port, .None, false)
+    d.port.jobs.clear()
+}
+
+/// After the worker has ended: drops what nobody took.
+priv fn producer_panel_end(mut d: ProducerDesk, jobs: std.sync.Channel<ProducerJob>, frames: std.sync.Channel<ProducerFrame>) {
+    while jobs.try_recv() is .Ok(_) {}
+    while frames.try_recv() is .Ok(_) {}
+    d = ProducerDesk {}
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// What Assign would do now: the pick, or else what the server has.
+priv fn producer_panel_input(d: ProducerDesk) -> Option<freemix.protocol.TalkInput> {
+    if d.input is .Some(picked) { return picked }
+    let .Some(guest) = d.chosen else { return .None }
+    let .Some(line) = producer_panel_line(d, guest) else { return .None }
+    line.input
+}
+
+/// Why a control is off, in both languages, or "". `person` is the guest
+/// whose Talk button is on the People section.
+priv fn producer_panel_off(d: ProducerDesk, tag: i64, person: u64) -> str {
+    let f = d.port.frame
+    // Switching off and letting go always work.
+    if tag == PP_STOP { return if producer_panel_open(d) { "" } else { "The microphone is off. / El micrófono está apagado." } }
+    if tag == PP_MIC && d.port.wish.mic.is_some() { return "" }
+    if tag == PP_EAR && d.port.wish.monitor.is_some() { return "" }
+    let talks = producer_panel_talks(tag)
+    let listens = producer_panel_listens(tag)
+    let line: Option<freemix.protocol.TalkLine> = .None
+    if talks || listens {
+        let lines = producer_panel_lines(d)
+        if tag == GD_TALK {
+            for l in lines { if l.guest.guest == person { line = .Some(l.clone()) } }
+        } else { line = lines.get_cloned((tag - (if talks { PP_TALK } else { PP_LISTEN })).to_u64()) }
+        if line is .Some(l) && (if talks { producer_panel_talking(d, l) } else { producer_panel_listening(d, l) }) { return "" }
+    }
+    if tag == PP_ALLOW {
+        return match f.access {
+            .NotAsked => "",
+            .Granted => "The microphone is allowed already. / El micrófono ya está permitido.",
+            _ => producer_access_text(f.access),
+        }
+    }
+    if tag == PP_SURE {
+        if d.ear_key.is_empty() { return "Choose headphones first. / Elige antes los auriculares." }
+        return match (try freemix.devices.producer_find(f.devices, .Monitor, d.ear_key)) {
+            .Ok(device) => if device.headphones { "macOS already sees headphones here. / macOS ya detecta auriculares aquí." } else { "" },
+            .Err(why) => producer_device_text(why),
+        }
+    }
+    if !f.online { return if f.problem.is_empty() { PP_WAITING.clone() } else { f.problem.clone() } }
+    if tag == PP_MIC {
+        if f.access != .Granted { return producer_access_text(f.access) }
+        return if d.mic_key.is_empty() { "Choose a microphone first. / Elige antes un micrófono." } else { "" }
+    }
+    if tag == PP_EAR {
+        if d.ear_key.is_empty() { return "Choose headphones first. / Elige antes los auriculares." }
+        return match (try freemix.devices.producer_find(f.devices, .Monitor, d.ear_key)) {
+            .Ok(device) => if device.headphones || d.sure == d.ear_key { "" } else { "Confirm first that this is not a loudspeaker. / Confirma antes que no es un altavoz." },
+            .Err(why) => producer_device_text(why),
+        }
+    }
+    if talks || listens {
+        if tag == GD_TALK && person == 0 { return GUEST_DESK_CHOOSE.clone() }
+        if line.is_none() { return PRODUCER_NO_LINE.clone() }
+        if producer_panel_busy(d) { return producer_fault_text(.Busy) }
+        if talks { return if d.port.wish.mic.is_some() && f.mic == .On { "" } else { "Switch the microphone on first. / Activa antes el micrófono." } }
+        return if d.port.wish.monitor.is_some() && f.monitor == .On { "" } else { "Switch the headphones on first. / Activa antes los auriculares." }
+    }
+    let .Some(guest) = d.chosen else { return PP_NO_GUEST.clone() }
+    let .Some(chosen) = producer_panel_line(d, guest) else { return PP_NO_GUEST.clone() }
+    if d.pending.is_some() { return "Waiting for the last change. / Esperando el último cambio." }
+    if tag == PP_BIND && producer_panel_input(d) == chosen.input { return "This is assigned already. / Ya está asignado." }
+    ""
+}
+
+/// Presses a control for which `producer_panel_tag` is true. `gain` is what
+/// the field reads.
+priv fn producer_panel_press(mut d: ProducerDesk, tag: i64, person: u64, gain: str, now_ms: u64) {
+    let again = d.again
+    d.again = .None
+    // First what stops something. It asks for nothing.
+    if tag == PP_STOP || (tag == PP_MIC && d.seen.mic) { return producer_arm(mut d.port, .None) }
+    if tag == PP_EAR && d.seen.ear { return producer_monitor(mut d.port, .None, false) }
+    if producer_panel_talks(tag) || producer_panel_listens(tag) { return producer_panel_key(mut d, tag, person) }
+    if tag == PP_SURE && d.seen.sure {
+        d.sure = ""
+        return producer_monitor(mut d.port, .None, false)
+    }
+    let why = producer_panel_off(d, tag, person)
+    if !why.is_empty() { return producer_say(mut d.port, why) }
+    match tag {
+        PP_ALLOW => producer_allow_mic(mut d.port),
+        PP_MIC => {
+            let key = d.mic_key.clone()
+            producer_arm(mut d.port, .Some(key))
+        }
+        PP_EAR => {
+            let key = d.ear_key.clone()
+            let confirmed = d.sure == d.ear_key
+            producer_monitor(mut d.port, .Some(key), confirmed)
+        }
+        PP_SURE => {
+            d.sure = d.ear_key.clone()
+            producer_say(mut d.port, "")
+        }
+        _ => producer_panel_set(mut d, tag, gain, again, now_ms),
+    }
+}
+
+// A talk or listen button. What it said when it was painted decides whether
+// this lets go.
+priv fn producer_panel_key(mut d: ProducerDesk, tag: i64, person: u64) {
+    let talks = producer_panel_talks(tag)
+    let .Some(aim) = producer_panel_aim(d, tag, person) else {
+        let why = producer_panel_off(d, tag, person)
+        return producer_say(mut d.port, if why.is_empty() { PP_CHANGED.clone() } else { why })
+    }
+    let id = aim.guest.guest
+    if talks && aim.talk { return producer_talk(mut d.port, id, false) }
+    if !talks && aim.listen { return producer_listen(mut d.port, id, false) }
+    // The same guest on a new connection is another line.
+    if producer_line(d.port, id) != .Some(aim.guest) { return producer_say(mut d.port, PP_CHANGED) }
+    if producer_panel_busy(d) { return producer_say(mut d.port, producer_fault_text(.Busy)) }
+    if talks { producer_talk(mut d.port, id, true) } else { producer_listen(mut d.port, id, true) }
+}
+
+// Assign, gain, mute and dim, for the chosen line.
+priv fn producer_panel_set(mut d: ProducerDesk, tag: i64, gain: str, again: Option<ProducerAgain>, now_ms: u64) {
+    let .Some(guest) = d.chosen else { return }
+    let seen: Option<ProducerSeenLine> = .None
+    for line in d.seen.lines { if line.guest == guest { seen = .Some(line) } }
+    let .Some(shown) = seen else { return producer_say(mut d.port, PP_CHANGED) }
+    // `producer_board` finds the guest by slot, so it must still be this one.
+    if producer_line(d.port, guest.guest) != .Some(guest) { return producer_say(mut d.port, PP_CHANGED) }
+    let levels = shown.levels
+    let change: ProducerChange = .Levels(levels)
+    let action: freemix.routing.TalkBoardAction = .Status
+    if tag == PP_BIND {
+        let want = producer_panel_input(d)
+        if want is .Some(input) && !producer_panel_offered(d, input) { return producer_say(mut d.port, PP_CHANGED) }
+        let agreed = again is .Some(last) && last.guest == guest && last.input == want && now_ms < last.until_ms
+        if !agreed {
+            d.again = .Some(ProducerAgain { guest, input: want, until_ms: now_ms.saturating_add(PP_AGAIN_MS) })
+            return producer_say(mut d.port, "")
+        }
+        let value: Option<u64> = if want is .Some(input) { .Some(input.input.value) } else { .None }
+        change = .Input(value)
+        action = .Bind { slot: guest.slot, input: value }
+    } else if tag == PP_GAIN {
+        let typed: Option<i64> = freemix.protocol.parse_canonical_i64(gain.trim())
+        let .Some(db) = typed else { return producer_say(mut d.port, PP_GAIN_HELP) }
+        if db < -96 || db > 12 { return producer_say(mut d.port, PP_GAIN_HELP) }
+        levels.gain_millidb = db * 1000
+        change = .Levels(levels)
+        action = .Gain { slot: guest.slot, db }
+    } else if tag == PP_MUTE {
+        levels.muted = !shown.levels.muted
+        change = .Levels(levels)
+        action = .Mute { slot: guest.slot, on: levels.muted }
+    } else if tag == PP_DIM {
+        levels.dim = !shown.levels.dim
+        change = .Levels(levels)
+        action = .Dim { slot: guest.slot, on: levels.dim }
+    } else { return }
+    producer_board(mut d.port, action)
+    if d.port.note.is_empty() {
+        d.pending = .Some(ProducerPending { guest, change, epoch: d.port.frame.epoch, until_ms: now_ms.saturating_add(PP_ANSWER_MS) })
+        if tag == PP_BIND { d.input = .None }
+    }
+}
+
+priv const PP_GAIN_HELP: str = "Enter a whole number from -96 to 12 dB. / Escribe un número entero de -96 a 12 dB."
+
+/// Whether this very input can still be assigned.
+priv fn producer_panel_offered(d: ProducerDesk, input: freemix.protocol.TalkInput) -> bool {
+    let .Some(status) = d.port.frame.status else { return false }
+    status.inputs.any { row => row.input == input.input && row.generation == .Some(input.generation) }
+}
+
+// ---- What is on screen ---------------------------------------------------
+
+/// Two equal lines would become one in a menu, and the wrong device would
+/// open. `none` stands first and is chosen until the operator picks.
+priv fn producer_panel_choices(devices: Vec<freemix.devices.ProducerDevice>, side: freemix.devices.ProducerSide, none: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("", none.clone())].to_vec()
+    for device in devices {
+        if !(if side == .Microphone { device.microphone } else { device.monitor }) || device.key.is_empty() { continue }
+        let title = device.name.clone()
+        let n = 1u64
+        while (out.any { row => row.1 == title }) {
+            n += 1
+            title = "${device.name} (${n})"
+        }
+        out.push((device.key.clone(), title))
+    }
+    out
+}
+
+priv fn producer_panel_guests(d: ProducerDesk) -> Vec<(Option<freemix.protocol.TalkGuest>, str)> {
+    let first: Option<freemix.protocol.TalkGuest> = .None
+    let out: Vec<(Option<freemix.protocol.TalkGuest>, str)> = [(first, "Choose… / Elegir…")].to_vec()
+    for line in producer_panel_lines(d) { out.push((.Some(line.guest), "${line.guest.slot}   ${line.name}")) }
+    out
+}
+
+/// The inputs that were granted at launch and are free or carry this guest.
+priv fn producer_panel_inputs(d: ProducerDesk, names: Vec<(u64, str)>) -> Vec<(Option<freemix.protocol.TalkInput>, str)> {
+    let first: Option<freemix.protocol.TalkInput> = .None
+    let out: Vec<(Option<freemix.protocol.TalkInput>, str)> = [(first, "No input / Ninguna")].to_vec()
+    let .Some(status) = d.port.frame.status else { return out }
+    let .Some(guest) = d.chosen else { return out }
+    for row in status.inputs {
+        let .Some(generation) = row.generation else { continue }
+        if row.slot is .Some(slot) && slot != guest.slot { continue }
+        out.push((.Some(freemix.protocol.TalkInput { input: row.input, generation }), "${row.input.value}   ${producer_panel_name(names, row.input.value)}"))
+    }
+    out
+}
+
+priv fn producer_panel_name(names: Vec<(u64, str)>, input: u64) -> str {
+    for row in names { if row.0 == input { return row.1.clone() } }
+    ""
+}
+
+/// The state of the microphone, for the strip that is on every section and,
+/// shorter, for the window's title. It errs towards "live".
+priv fn producer_panel_strip(d: ProducerDesk) -> (ProducerTone, str) {
+    let f = d.port.frame
+    let who: Vec<str> = []
+    for line in producer_panel_lines(d) { if producer_panel_talking(d, line) { who.push(line.name.clone()) } }
+    if f.live || !who.is_empty() {
+        let names = if who.is_empty() { "a guest / un invitado" } else { std.text.join(who, ", ") }
+        return (.Hot, if f.live { "● MIC LIVE   ·   MICRÓFONO ABIERTO   ·   ${names}" } else { "● OPENING TALK   ·   ABRIENDO   ·   ${names}" })
+    }
+    // A message matters more than an idle microphone, but never hides an open one.
+    let more = if d.port.note.is_empty() { "" } else { "   ·   ${d.port.note}" }
+    if d.port.wish.mic.is_some() {
+        return (.Open, if f.mic == .On { "MIC ON, nobody hears you / Micrófono encendido, nadie te oye${more}" } else { "Opening the microphone / Abriendo el micrófono${more}" })
+    }
+    if f.mic != .Off { return (.Open, "Closing the microphone / Cerrando el micrófono${more}") }
+    (.Quiet, "Mic off / Micrófono apagado${more}")
+}
+
+priv const PP_WINDOW: str = "FreeMix Studio Outputs"
+
+priv fn producer_panel_window_title(tone: ProducerTone) -> str {
+    match tone { .Hot => "● MIC LIVE   ·   ${PP_WINDOW}", .Open => "MIC ON   ·   ${PP_WINDOW}", .Quiet => PP_WINDOW.clone() }
+}
+
+priv fn producer_panel_level(d: ProducerDesk) -> str {
+    // Before the worker's first report nothing is known.
+    if !d.port.frame.online && d.port.frame.devices.is_empty() { return "" }
+    if d.port.frame.mic != .On { return producer_access_text(d.port.frame.access) }
+    let level = if d.port.frame.level > 10 { 10u64 } else { d.port.frame.level.to_u64() }
+    let bar = ""
+    for i in 0..10u64 { bar.push(if i < level { "■" } else { "□" }) }
+    "Level / Nivel   ${bar}"
+}
+
+priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u64, str)>, talks: bool, listens: bool) -> str {
+    let parts: Vec<str> = []
+    if talks { parts.push(if line.talking { "HEARS YOU / TE OYE" } else { "calling / llamando" }) }
+    if listens { parts.push(if line.listening { "you listen / escuchas" } else { "opening / abriendo" }) }
+    if !line.microphone { parts.push("mic blocked / micro bloqueado") }
+    parts.push(if line.input is .Some(row) { "input / entrada ${row.input.value} ${producer_panel_name(names, row.input.value)}" } else { "no input / sin entrada" })
+    if line.levels.muted { parts.push("muted / silenciado") }
+    std.text.join(parts, "   ·   ")
+}
+
+/// The English title of a control whose title follows the state, or "".
+priv fn producer_panel_title(d: ProducerDesk, tag: i64, person: u64) -> str {
+    if tag == PP_MIC { return if d.port.wish.mic.is_some() { "Turn mic off" } else { "Turn mic on" } }
+    if tag == PP_EAR { return if d.port.wish.monitor.is_some() { "Turn monitor off" } else { "Turn monitor on" } }
+    if tag == PP_BIND { return if d.again.is_some() { "Press again" } else { "Assign" } }
+    let lines = producer_panel_lines(d)
+    if tag == GD_TALK {
+        for l in lines { if l.guest.guest == person && producer_panel_talking(d, l) { return "Talk: on" } }
+        return "Talk: off"
+    }
+    if producer_panel_talks(tag) { return if lines.get_cloned((tag - PP_TALK).to_u64()) is .Some(l) && producer_panel_talking(d, l) { "Stop talking" } else { "Talk" } }
+    if producer_panel_listens(tag) { return if lines.get_cloned((tag - PP_LISTEN).to_u64()) is .Some(l) && producer_panel_listening(d, l) { "Stop listening" } else { "Listen" } }
+    if tag != PP_MUTE && tag != PP_DIM { return "" }
+    let levels: Option<freemix.protocol.TalkLevels> = .None
+    if d.chosen is .Some(guest) && producer_panel_line(d, guest) is .Some(l) { levels = .Some(l.levels) }
+    let on = levels is .Some(now) && (if tag == PP_MUTE { now.muted } else { now.dim })
+    if tag == PP_MUTE { if on { "Unmute voice" } else { "Mute voice" } } else if on { "Dim: on" } else { "Dim: off" }
+}

@@ -1,0 +1,168 @@
+namespace freemix_studio_main
+
+priv fn klt_server(run: u64) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: run, log_id: "log-${run}" }
+}
+
+priv fn klt_message(run: u64, revision: u64, reply: freemix.protocol.AnimationReply) -> freemix.protocol.AnimationMessage {
+    freemix.protocol.AnimationMessage { request_id: "keys-1", server: klt_server(run), owner: .Scene { scene: 7 }, revision, reply: reply.clone() }
+}
+
+priv fn klt_tracks(tracks: Vec<freemix.protocol.AnimationTrack>, offset: u32 = 0, total: u32 = 1) -> freemix.protocol.AnimationReply {
+    .Tracks { width: 1920, height: 1080, times: freemix.protocol.AnimationTimes { in_ms: 0, out_ms: 0, stagger_ms: 0 }, offset, total, tracks: tracks.clone() }
+}
+
+priv fn klt_track(property: str, keys: str) -> freemix.protocol.AnimationTrack { freemix.protocol.AnimationTrack { target: 1, property: property.clone(), keys: keys.clone() } }
+
+priv fn klt_targets() -> freemix.protocol.AnimationReply {
+    .Targets { offset: 0, total: 1, targets: [freemix.protocol.AnimationTarget { id: 1, name: "Camera", x: 0, y: 0, width: 960, height: 540, rotation: 0, tilt: 0, opacity: 255 }].to_vec() }
+}
+
+// What the worker and the page do together, without the frames between them.
+priv fn klt_connect(mut l: KeyframesLink, mut s: KeyframesState, server: Option<freemix.protocol.ServerIdentity>) {
+    link_server(mut l, server)
+    keyframes_restarted(mut s)
+}
+
+priv fn klt_submit(l: KeyframesLink, mut s: KeyframesState, save: freemix.animation.KeySave) -> Option<LinkSubmit> {
+    match link_submit(l, save) {
+        .Ok(out) => .Some(out)
+        .Err(answer) => {
+            s.edit.answer(answer)
+            .None
+        }
+    }
+}
+
+priv fn klt_receipt(mut l: KeyframesLink, mut s: KeyframesState, token: u64, outcome: freemix.studio_admin.EditorOutcome) {
+    match link_receipt(mut l, token, outcome) {
+        .Some(answer) => s.edit.answer(answer)
+        .None => keyframes_restarted(mut s)
+    }
+}
+
+// Answers the whole read at `revision` and lets the page follow it.
+priv fn klt_read(mut l: KeyframesLink, mut s: KeyframesState, run: u64, revision: u64, keys: str) {
+    link_take(mut l, klt_message(run, revision, klt_tracks([klt_track("x", keys)].to_vec())))
+    link_take(mut l, klt_message(run, revision, klt_targets()))
+    klt_pass(mut l, mut s)
+}
+
+priv fn klt_pass(mut l: KeyframesLink, mut s: KeyframesState) {
+    let choices = [KeyframesChoice { kind: .Scene, owner: 7, name: "Main" }].to_vec()
+    keyframes_sync(mut s, link_data(l, choices, ""))
+}
+
+priv fn klt_open(mut l: KeyframesLink, mut s: KeyframesState) {
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    klt_read(mut l, mut s, 1, 5, "0,0,0;30,300,0")
+}
+
+// Sets one key and returns what would be sent.
+priv fn klt_save(mut l: KeyframesLink, mut s: KeyframesState, value: i64) -> Option<LinkSubmit> {
+    let _ = s.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value })
+    s.edit.save()
+    let .Some(save) = s.edit.next_save() else { return .None }
+    klt_submit(l, mut s, save)
+}
+
+test "keyframe editor: link joins pages of one revision only" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    assert link_query(mut l, 0) is .Some(q) && q.offset == 0 && q.at.is_none()
+    assert link_query(mut l, 500).is_none() && link_query(mut l, 1_000).is_some()
+    link_take(mut l, klt_message(1, 5, klt_tracks([klt_track("x", "0,0,0")].to_vec(), 0, 2)))
+    assert link_query(mut l, 1_100) is .Some(q) && q.offset == 1 && q.at == .Some(5)
+    // The second page is of a newer show, so the read starts over.
+    link_take(mut l, klt_message(1, 6, klt_tracks([klt_track("y", "0,0,0")].to_vec(), 1, 2)))
+    assert l.pages.is_none() && link_query(mut l, 1_200) is .Some(q) && q.offset == 0
+    // Another server run is not listened to.
+    link_take(mut l, klt_message(2, 9, klt_tracks([])))
+    assert l.pages.is_none() && l.problem.is_empty()
+    link_take(mut l, klt_message(1, 6, klt_tracks([])))
+    assert !l.problem.is_empty() && link_query(mut l, 9_000).is_none()
+}
+
+test "keyframe editor: link sends only changed tracks at the revision it read" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_open(mut l, mut s)
+    assert keyframes_ready(s) && link_query(mut l, 0).is_none()
+    // Unrelated changes elsewhere only move the revision along.
+    link_observe(mut l, 8, false)
+    klt_pass(mut l, mut s)
+    let .Some(out) = klt_save(mut l, mut s, 400) else { assert false; return }
+    assert out.expected_revision == 8 && out.server == klt_server(1) && out.change.times.is_none()
+    assert out.change.tracks == [klt_track("x", "0,0,0;30,400,0")].to_vec()
+    klt_receipt(mut l, mut s, out.token, .Accepted { revision: 9 })
+    assert s.edit.is_saving() && link_query(mut l, 0).is_some()
+    klt_read(mut l, mut s, 1, 9, "0,0,0;30,400,0")
+    assert !s.edit.is_saving() && !s.edit.is_dirty()
+}
+
+test "keyframe editor: link never replaces a change it has not read" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_open(mut l, mut s)
+    let .Some(out) = klt_save(mut l, mut s, 400) else { assert false; return }
+    klt_receipt(mut l, mut s, out.token, .Stale)
+    klt_pass(mut l, mut s)
+    assert s.edit.next_save().is_none() && link_query(mut l, 0).is_some()
+    // Another operator moved the same track: this one must choose.
+    klt_read(mut l, mut s, 1, 6, "0,0,0;30,111,0")
+    assert s.edit.conflict && s.edit.next_save().is_none()
+    s.edit.keep_mine()
+    s.edit.save()
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    assert save.revision == 6
+    // A change is known of but not read yet, so nothing leaves.
+    link_observe(mut l, 7, true)
+    assert klt_submit(l, mut s, save).is_none() && s.edit.is_dirty()
+}
+
+test "keyframe editor: link settles an unconfirmed save by reading, and a restart keeps drafts" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_open(mut l, mut s)
+    let .Some(out) = klt_save(mut l, mut s, 400) else { assert false; return }
+    klt_receipt(mut l, mut s, out.token, .Unconfirmed)
+    assert !s.edit.is_saving() && s.edit.is_dirty() && s.edit.next_save().is_none()
+    // It had been done.
+    klt_read(mut l, mut s, 1, 6, "0,0,0;30,400,0")
+    assert !s.edit.is_dirty() && !s.edit.conflict
+    let .Some(next) = klt_save(mut l, mut s, 500) else { assert false; return }
+    // The daemon restarts with lower revisions and without that save.
+    klt_connect(mut l, mut s, .Some(klt_server(2)))
+    klt_receipt(mut l, mut s, next.token, .Unconfirmed)
+    klt_read(mut l, mut s, 2, 2, "0,0,0;30,400,0")
+    assert s.edit.is_dirty() && s.edit.revision == 2 && s.edit.next_save().is_none()
+    s.edit.save()
+    assert s.edit.next_save() is .Some(save) && save.revision == 2
+    klt_receipt(mut l, mut s, 0, .Refused { issue: "locked", reason: "Locked." })
+    assert s.edit.is_saving()
+}
+
+test "keyframe editor: link edits a title of one input with its curves and times" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    let _ = keyframes_open(mut s, .Title, 4)
+    link_open(mut l, .Title, 4)
+    let owner = freemix.protocol.AnimationOwner.Title { input: 4 }
+    let times = freemix.protocol.AnimationTimes { in_ms: 500, out_ms: 300, stagger_ms: 40 }
+    let track = freemix.protocol.AnimationTrack { target: 1, property: "OffsetX", keys: "0,-300,6;500,0,0" }
+    link_take(mut l, freemix.protocol.AnimationMessage { request_id: "keys-1", server: klt_server(1), owner, revision: 5,
+        reply: .Tracks { width: 1920, height: 1080, times, offset: 0, total: 1, tracks: [track].to_vec() } })
+    link_take(mut l, freemix.protocol.AnimationMessage { request_id: "keys-2", server: klt_server(1), owner, revision: 5, reply: klt_targets() })
+    keyframes_sync(mut s, link_data(l, [KeyframesChoice { kind: .Title, owner: 4, name: "Name" }].to_vec(), ""))
+    assert keyframes_ready(s) && s.edit.doc.leave == 300 && s.edit.doc.tracks[0].keys[0].curve == .CubicOut
+    assert s.edit.set_times(600, 300, 40)
+    s.edit.save()
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    let .Some(out) = klt_submit(l, mut s, save) else { assert false; return }
+    // The keys did not change, so only the times go out.
+    assert out.change.owner == owner && out.change.tracks.is_empty() && out.change.times is .Some(t) && t.in_ms == 600
+}

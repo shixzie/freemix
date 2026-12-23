@@ -1,0 +1,252 @@
+namespace freemix_studio_main
+
+// Simulations only: scripted transport, channels in memory, no window, socket,
+// clipboard or daemon.
+
+/// Hands every waiting job to the guest worker's session.
+priv fn mpt_guest_jobs(mut s: GuestLink, w: MediaWires, now: u64) needs { freemix.client.ClientTransport } {
+    while w.guest_jobs.try_recv() is .Ok(job) { guest_link_job(mut s, job, now) }
+}
+
+/// What the worker does after a step: one frame, each answer once.
+priv fn mpt_guest_frame(mut s: GuestLink, w: MediaWires) {
+    assert w.guest_frames.try_send(guest_link_frame(s)) is .Ok(_)
+    s.answers.clear()
+}
+
+priv fn mpt_known(label: str, why: str) needs { std.test.Asserts } {
+    let both = guide_say(why)
+    std.test.assert_eq("${label}: ${why}", !both.en.is_empty() && both.es != both.en && !both.es.contains("(en inglés)") && !both.en.contains(" / "), true)
+}
+
+/// A page port that holds revision 3 of the scene, on connection 1.
+priv fn mpt_keys() -> KeyframesPort {
+    let port = new_keyframes_port(1)
+    keyframes_port_take(mut port, KeyframesFrame { epoch: 1, data: kft_data(3) })
+    keyframes_sync(mut port.state, port.data)
+    port
+}
+
+test "native media pages: each page owns its whole range, its menu, a key and a scope" {
+    let rows = [(WindowPage.Keyframes, KF_FIRST, KF_LAST), (WindowPage.Guests, GD_FIRST, GD_LAST), (WindowPage.Quad, QV_FIRST, QV_LAST)]
+    for i in 0..rows.len() {
+        assert (rows[i].1, rows[i].2) == PAGE_TAG_RANGES[i] && native_page(rows[i].0)
+        for tag in rows[i].1..=rows[i].2 { assert native_tag_page(tag) == .Some(rows[i].0) }
+        for tag in [rows[i].1 - 1, rows[i].2 + 1] { assert native_tag_page(tag) != .Some(rows[i].0) }
+        assert page_key(page_index(rows[i].0)) == ("${6 + i}", 0x140000u64)
+        assert tag_page(TAG_PAGE + page_index(rows[i].0).to_i64()) == .Some(rows[i].0)
+    }
+    assert native_scope(.Keyframes) == .Some("animation") && native_scope(.Quad) == .Some("replay") && native_scope(.Guests).is_none()
+    for page in [WindowPage.Keyframes, .Quad] { if native_scope(page) is .Some(scope) { assert freemix.protocol.shortcut_scope_is_valid(scope) } }
+    let es = freemix.ui.guide_locale(.Es)
+    for name in ["Keyframes", "Guests", "Replay Angles"] { assert guide_menu_title(es, name, 0) != name }
+}
+
+test "native media pages: a guest request goes out once and its answer comes back to the page" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let n = npt_state()?
+        // Nothing may leave the test before `media_release`.
+        let w = new_media_wires()
+        let view = cbt_view()
+        // Another page: the worker is told nothing and connects to nothing.
+        guest_mount_pull(mut n.guests, view, false, w.guest_jobs, w.guest_frames)
+        assert w.guest_jobs.try_recv() is .Err(_) && n.guests.data.inputs.len() == view.catalogue.len()
+        guest_mount_pull(mut n.guests, view, true, w.guest_jobs, w.guest_frames)
+        let s = new_guest_link("n")
+        s.scrub = false
+        mpt_guest_jobs(mut s, w, 1_000)
+        let hello: Option<()> = try td_hello(.Admin)
+        assert hello.is_some()
+        guest_link_step(mut s, target, 1_000)
+        let _ = glt_lines()
+        mpt_guest_frame(mut s, w)
+        guest_mount_pull(mut n.guests, view, true, w.guest_jobs, w.guest_frames)
+        assert n.guests.data.online && n.guests.data.role == .Some(.Admin)
+
+        guest_desk_sync(mut n.guests.desk, n.guests.data, 1_000)
+        guest_mount_send(mut n.guests, guest_desk_next(mut n.guests.desk), w.guest_jobs)
+        mpt_guest_jobs(mut s, w, 1_010)
+        assert glt_lines().len() == 1 && s.sent.len() == 1
+        let reply: Option<()> = try glt_reply(s.sent[0].id, .Status { status: gdt_status(9) })
+        assert reply.is_some()
+        guest_link_step(mut s, target, 1_020)
+        mpt_guest_frame(mut s, w)
+        guest_mount_pull(mut n.guests, view, true, w.guest_jobs, w.guest_frames)
+        guest_desk_sync(mut n.guests.desk, n.guests.data, 1_030)
+        assert guest_desk_lobby(n.guests.desk) == 9
+
+        // No room for the command: the page hears that it was not sent.
+        while w.guest_jobs.try_send(.Show { visible: true }) is .Ok(_) {}
+        guest_desk_choose(mut n.guests.desk, 2)
+        let talk = gdt_press(mut n.guests.desk, n.guests.data, GD_MIC)
+        assert talk.is_some() && n.guests.desk.flight.is_some()
+        guest_mount_send(mut n.guests, talk, w.guest_jobs)
+        assert n.guests.desk.flight.is_none()
+        mpt_guest_jobs(mut s, w, 1_040)
+        assert glt_lines().is_empty()
+
+        media_hang_up(w)
+        assert w.guest_jobs.try_recv() is .Err(.Closed) && w.key_jobs.try_recv() is .Err(.Closed) && w.quad_orders.try_recv() is .Err(.Closed)
+        guest_link_close(mut s)
+        guest_mount_end(mut n.guests, w.guest_frames)
+        assert !n.guests.data.online
+        media_release(move w)
+    }
+}
+
+test "native media pages: a new connection empties the angles, and one without a token says why" {
+    let n = npt_state()?
+    n.quad = qvt_view([])
+    media_quad_follow(mut n, 1_010)
+    assert n.quad.picture.is_some() && !n.quad.denied
+    n.feed.epoch = 1
+    media_quad_follow(mut n, 1_020)
+    assert n.quad.picture.is_none() && n.quad.status.is_none() && n.quad.asked.is_none() && n.quad.out == [QuadOrder.Show(.None)].to_vec()
+    // The next pass asks again, and only once.
+    media_quad_follow(mut n, 1_030)
+    quad_view_pass(mut n.quad, true, [], 1_030)
+    assert n.quad.out.len() == 2 && n.quad.asked.is_some()
+
+    let off = npt_state()?
+    if media_quad_target("http://127.0.0.1:9000", .None) is .Err(why) { off.quad_problem = why.clone() }
+    assert !off.quad_problem.is_empty()
+    media_quad_follow(mut off, 1_000)
+    assert !off.quad.denied
+    quad_view_pass(mut off.quad, true, [], 1_000)
+    media_quad_follow(mut off, 1_010)
+    assert off.quad.denied && quad_cover(off.quad) == off.quad_problem && quad_enabled(off.quad, QV_RETRY) && media_reported(off, .Quad)
+    quad_view_press(mut off.quad, QV_RETRY)
+    media_quad_follow(mut off, 1_020)
+    assert off.quad.denied && quad_cover(off.quad) == off.quad_problem
+}
+
+test "native media pages: the angles take only the HTTP token, and never print it" {
+    assert media_quad_target("http://127.0.0.1:9000", .Some("operator-key")).is_ok() && media_quad_target("https://studio.example", .Some("operator-key")).is_ok()
+    for bad in [("http://192.168.1.4:80", "operator-key"), ("http://127.0.0.1:80", "operator key"), ("", "operator-key")] {
+        if media_quad_target(bad.0, .Some(bad.1.clone())) is .Err(why) {
+            assert !why.contains(bad.1)
+            mpt_known("target", why)
+        } else { assert false }
+    }
+    if media_quad_target("http://127.0.0.1:80", .None) is .Err(why) { mpt_known("token", why) } else { assert false }
+}
+
+test "native media pages: a save belongs to its connection, and closing asks once about unsaved keys" {
+    let n = npt_state()?
+    assert !media_keep_open(mut n, 5) && !media_reported(n, .Keyframes)
+    n.keys = mpt_keys()
+    assert media_reported(n, .Keyframes) && !media_keep_open(mut n, 5)
+    assert n.keys.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 500 })
+    assert media_keep_open(mut n, 1_000) && keyframes_hint(n.keys.state, n.keys.data).starts_with("Unsaved keys.")
+    // The second try counts, but only for a while.
+    assert !media_keep_open(mut n, 2_000) && media_keep_open(mut n, 1_000 + CONFIRM_NS)
+
+    let w = new_media_wires()
+    n.keys.state.asked = true
+    keyframes_press(mut n.keys.state, KeyframesForm {}, KF_SAVE)
+    let .Some(request) = keyframes_next(mut n.keys.state, n.keys.data) else { assert false; return }
+    let job = keyframes_port_job(n.keys, request)
+    assert job is .Save { epoch: 1, .. } && w.key_jobs.try_send(job.clone()) is .Ok(_)
+    // The connection broke: the page stops waiting and nothing goes again.
+    assert w.key_frames.try_send(KeyframesFrame { epoch: 2, data: kft_data(3) }) is .Ok(_)
+    while w.key_frames.try_recv() is .Ok(frame) { keyframes_port_take(mut n.keys, frame) }
+    keyframes_sync(mut n.keys.state, n.keys.data)
+    n.keys.state.asked = true
+    assert !n.keys.state.edit.is_saving() && n.keys.state.edit.is_dirty() && keyframes_next(mut n.keys.state, n.keys.data).is_none()
+    media_release(move w)
+}
+
+test "native media pages: every keyframe control says why it is off, in both languages" {
+    let ready = mpt_keys()
+    let locked = mpt_keys()
+    locked.data.refusal = "Keyframes need the graphics or admin role. / Requiere el rol de gráficos o administrador."
+    keyframes_sync(mut locked.state, locked.data)
+    let gone = mpt_keys()
+    gone.data = KeyframesData {}
+    let refused = mpt_keys()
+    refused.data = KeyframesData { problem: "The server's control port is unreachable. / No se alcanza el servidor." }
+    let empty = new_keyframes_port(1)
+    empty.data = KeyframesData { online: true }
+    let unread = new_keyframes_port(1)
+    unread.data = KeyframesData { online: true, refusal: LINK_UNREADABLE }
+    for port in [ready, locked, gone, refused, empty, unread] {
+        for e in guide_actions() { if e.first >= KF_FIRST && e.first <= KF_LAST { mpt_known(e.id, guide_keyframes_reason(port.state, port.data, e.first, e.id)) } }
+        for id in GUIDE_KEYFRAME_FIELDS { mpt_known(id, guide_keyframes_reason(port.state, port.data, 0, id)) }
+    }
+    let one = mpt_keys()
+    assert guide_keyframes_reason(one.state, one.data, KF_SAVE, "") == GUIDE_SAVED && guide_keyframes_reason(one.state, one.data, KF_PASTE, "").starts_with("Copy some")
+}
+
+test "native media pages: every guest control says why it is off, and no reason holds a name or code" {
+    let admin = gdt_data(.Admin)
+    let operator = gdt_data(.Operator)
+    let offline = GuestDeskData { problem: "The server closed the guest session. / El servidor cerró la sesión." }
+    let waiting = gdt_open(admin)
+    guest_desk_choose(mut waiting, 3)
+    let invited = gdt_open(admin)
+    gdt_invited(mut invited, admin)
+    let closed = GuestDeskState {}
+    gdt_read(mut closed, admin, 10_000, gdt_closed())
+    for pair in [(gdt_open(admin), admin.clone()), (gdt_open(operator), operator), (GuestDeskState {}, offline), (waiting, admin.clone()), (invited, admin.clone()), (closed, admin)] {
+        for e in guide_actions() {
+            if e.first < GD_FIRST || e.first > GD_LAST || producer_panel_tag(e.first) { continue }
+            let why = guide_guest_reason(pair.0, pair.1, e.first, e.id)
+            assert !why.contains("fmg1_") && !why.contains("Guest 2")
+            mpt_known(e.id, why)
+        }
+        for id in GUIDE_GUEST_FIELDS { mpt_known(id, guide_guest_reason(pair.0, pair.1, 0, id)) }
+    }
+    for why in ["Not ready: no device check yet / sin comprobar", "Not ready: echo; needs headphones / eco; usar auriculares"] { mpt_known("admit", guide_guest_sentence(why)) }
+}
+
+test "native media pages: every angle control says why it is off, in both languages" {
+    let denied = qvt_view([])
+    quad_view_take(mut denied, .Trouble { why: "This session may not run replay. / Esta sesión no puede usar la repetición.", denied: true }, 1_010)
+    assert guide_quad_reason(denied, QV_LIVE).starts_with("This session may not")
+    let sending = qvt_view([])
+    quad_view_press(mut sending, QV_LIVE)
+    for v in [QuadView {}, qvt_view([]), qvt_view([1u64, 2]), denied, sending] {
+        for e in guide_actions() { if e.first >= QV_FIRST && e.first <= QV_LAST { mpt_known(e.id, guide_quad_reason(v, e.first)) } }
+    }
+}
+
+test "native media pages: roles follow the rules of each page" {
+    let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in all {
+        let name = freemix.protocol.Role.token(role)
+        assert guide_roles(.Host, .En).contains(name) == guest_desk_operator(.Some(role))
+        assert guide_roles(.HostAdmin, .En).contains(name) == (role == .Admin)
+        assert guide_roles(.Angles, .En).contains(name) == (role == .Replay || role == .Operator)
+    }
+    for need in [GuideNeed.Host, .HostAdmin, .Angles] { assert guide_gate(need, cbt_view(), .None).is_empty() && !guide_roles(need, .Es).is_empty() }
+}
+
+test "native media pages: the titles that the Guests page writes have Spanish twins" {
+    let data = gdt_data(.Admin)
+    let states = [gdt_open(data), GuestDeskState {}]
+    guest_desk_choose(mut states[0], 3)
+    for s in states {
+        for tag in GD_FIRST..=GD_VOICE {
+            let title = guest_desk_title(s, tag)
+            if title.is_empty() { continue }
+            // Only this one is the same word.
+            if title != "Chat" && title != "▸ Chat" { std.test.assert_eq(title, media_guest_title(title, .Es) != title, true) }
+            assert media_guest_title(title, .En) == title
+        }
+    }
+    for title in ["Previous", "Next", "Admit", "Decline", "Apply return", "Create invitation", "Copy link", "Copy PIN", "Reveal", "Hide", "Forget", "Revoke", "Withdraw", "Show private",
+        "Hide private", "Older", "Newer", "Drop group", "Send", "Refresh", "Open", "Close lobby", "Press again", "Take from group", "Mic: on", "Camera: on", "Chat: off", "Talk: on", "PIN: off", "Voice", "Allow microphone", "Turn mic on", "Turn mic off", "Mic off",
+        "Not a loudspeaker", "Turn monitor on", "Turn monitor off", "Talk", "Stop talking", "Listen", "Stop listening", "Assign", "Set gain", "Mute voice", "Unmute voice",
+        "Dim: on", "Dim: off"] {
+        std.test.assert_eq(title, media_guest_title(title, .Es) != title, true)
+    }
+    assert media_guest_title("▸ Guests (2 waiting)", .Es) == "▸ Invitados (2)" && media_guest_title("Make group (3)", .Es) == "Crear grupo (3)"
+    // Two equal lines would become one in a menu.
+    let seen: Vec<str> = []
+    for i in 0..8u64 {
+        let title = guide_label(kf_preset_title(freemix.animation.AnimationPreset.ALL[i]), .Es)
+        assert !seen.contains(title)
+        seen.push(title)
+    }
+}

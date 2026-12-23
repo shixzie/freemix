@@ -41,7 +41,7 @@ test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
     let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(),
-        GUIDE_KEYMAP_FIELDS.to_vec()]
+        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec()]
     let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
         "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
     for list in lists { for id in list { used.push(id.clone()) } }
@@ -286,11 +286,13 @@ test "operator guidance: every button with words has a Spanish title" {
         gt_check("${row.2} English", guide_button_title(rows, row.0, .En) == row.2)
         gt_check("${row.2} Spanish", !guide_button_title(rows, row.0, .Es).is_empty())
     }
-    // Painted by their page, drawn as signs, sliders, or only in a menu.
+    // Painted by their page, drawn as signs, sliders, or only in a menu. The
+    // Guests page writes all its titles: see `media_guest_title`.
     let other = ["quit", "minimize", "record", "stream", "bar", "bar.less", "bar.more", "bar.less.far", "bar.more.far", "bar.zero", "bar.full", "input.row", "keys.leave",
         "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
-        "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
-    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == other.contains(e.id)) }
+        "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
+        "anim.back", "anim.ahead", "quad.angle", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
+    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || e.id.starts_with("guest."))) }
 }
 
 test "operator guidance: labels translate numbers and leave names alone" {

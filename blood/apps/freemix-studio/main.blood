@@ -33,7 +33,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                     outcome.exit_code
                 } else if opts.project is .Some(project) {
-                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
+                    // Raw memory is handed out only here and below, for the producer's
+                    // audio devices of the Outputs window.
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
                         provide { freemix.process.Processes.Posix } { run_supervised(opts, project) }
                     }
                 } else {
@@ -60,7 +62,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
-                    provide { std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } { run_modes(opts, control, admin, deck) }
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
+                        run_modes(opts, control, admin, deck)
+                    }
                 }
             },
         },
@@ -80,7 +84,7 @@ priv fn control_key() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
-    needs { std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let plan = plan_launch(project, opts.daemon, opts.grants) catch { error => return refuse(error.message) }
     let control = plan.target() catch { error => return refuse(error.message) }
     let deck = plan.deck() catch { error => return refuse(error.message) }
@@ -110,16 +114,11 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 }
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
-    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8 needs { std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
-        return match (try run_outputs_window(target, opts.outputs_snapshot, guidance_start(opts.language), opts.page)) {
-            .Ok(()) => 0u8,
-            .Err(error) => {
-                std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")
-                1u8
-            }
-        }
+        return run_outputs(opts, target, deck)
     }
     if opts.multiview || opts.multiview_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--multiview requires --control") }
@@ -147,6 +146,29 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
                 provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control, deck) }
             } else {
                 provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control, deck) }
+            }
+        }
+    }
+}
+
+/// The Outputs window. Its Replay Angles page is read over HTTP with the token
+/// of `opts`, and its Guests page may use the clipboard, and the microphone and
+/// headphones once the operator switches them on. Only those devices use the raw
+/// memory that `main` allows; elsewhere than on a Mac there are none.
+priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>) -> u8
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    let quad = media_quad_target(opts.url, opts.token)
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        provide { GuestClipboard.Mac } {
+            provide { freemix.devices.ProducerAudio.Mac } {
+                match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, guidance_start(opts.language), opts.page)) {
+                    .Ok(()) => 0u8,
+                    .Err(error) => {
+                        std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")
+                        1u8
+                    }
+                }
             }
         }
     }

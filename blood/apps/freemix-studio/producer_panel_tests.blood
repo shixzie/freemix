@@ -1,0 +1,446 @@
+namespace freemix_studio_main
+
+// The Voice section over the scripted devices and daemon of
+// `producer_audio_tests`: no window, device, socket or sound.
+
+priv layer PptTape: PatTape {
+    let state: std.sync.Mutex<PatState> = std.sync.Mutex.new(PatState {})
+    fn look() -> PatState { state.with { mut s => s.clone() } }
+    fn put(next: PatState) { state.with { mut s => s = next.clone() } }
+}
+
+/// `passes` turns of window, worker and daemon, 20 ms each, as `drive_board`
+/// runs them: follow, then paint.
+priv fn ppt_run(mut d: ProducerDesk, mut r: PatRig, passes: u64) needs { freemix.client.ClientTransport, freemix.devices.ProducerAudio }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    for _ in 0..passes {
+        r.now += 20
+        producer_attend(mut d.port, r.shown, r.focused, r.now)
+        let jobs = d.port.jobs.clone()
+        d.port.jobs.clear()
+        for job in jobs { producer_job(mut r.s, job, r.now) }
+        producer_job(mut r.s, .Wish(d.port.wish.clone()), r.now)
+        pat_serve(mut r)?
+        producer_take(mut d.port, producer_frame(r.s))
+        producer_panel_follow(mut d, r.now)
+        producer_panel_looked(mut d)
+    }
+}
+
+/// Presses a control; guest 2 is chosen on the People section.
+priv fn ppt_press(mut d: ProducerDesk, tag: i64, now: u64 = 1_000, gain: str = "") { producer_panel_press(mut d, tag, 2, gain, now) }
+
+priv fn ppt_guest(generation: u64) -> freemix.protocol.TalkGuest { freemix.protocol.TalkGuest { slot: 1, guest: 2, generation } }
+
+/// A report with one open line and input 5, without any device on.
+priv fn ppt_frame(generation: u64 = 1) -> ProducerFrame {
+    let r = pat_rig()
+    r.guest = ppt_guest(generation)
+    let status = pat_status(r)
+    status.inputs = [freemix.protocol.TalkInputRow { input: input_wire(5), generation: .Some(3), slot: .None },
+        freemix.protocol.TalkInputRow { input: input_wire(6), generation: .None, slot: .None },
+        freemix.protocol.TalkInputRow { input: input_wire(7), generation: .Some(1), slot: .Some(4) }].to_vec()
+    ProducerFrame { online: true, epoch: 1, authority: 9, status: .Some(status), access: .Granted, devices: pat_devices() }
+}
+
+/// The window takes a report, without painting it yet.
+priv fn ppt_take(mut d: ProducerDesk, frame: ProducerFrame, now: u64 = 1_000) {
+    producer_take(mut d.port, frame)
+    producer_panel_follow(mut d, now)
+}
+
+priv fn ppt_desk() -> ProducerDesk {
+    let d = ProducerDesk {}
+    producer_attend(mut d.port, true, true, 1_000)
+    ppt_take(mut d, ppt_frame())
+    producer_panel_looked(mut d)
+    d
+}
+
+/// With the microphone on and painted so.
+priv fn ppt_armed() -> ProducerDesk {
+    let d = ppt_desk()
+    producer_panel_pick_mic(mut d, "coreaudio:mic")
+    ppt_press(mut d, PP_MIC)
+    let frame = ppt_frame()
+    frame.mic = .On
+    ppt_take(mut d, frame)
+    producer_panel_looked(mut d)
+    d
+}
+
+test "producer panel: choosing opens nothing, on is heard by nobody, and only Talk lets a guest hear" {
+    provide { freemix.client.ClientTransport.Memory, PptTape, PatDevices } {
+        let d = ProducerDesk {}
+        let r = pat_rig()
+        ppt_run(mut d, mut r, 10)?
+        // Nothing is chosen for the operator.
+        assert d.port.frame.online && d.mic_key.is_empty() && d.ear_key.is_empty()
+        ppt_press(mut d, PP_MIC, r.now)
+        ppt_press(mut d, GD_TALK, r.now)
+        ppt_run(mut d, mut r, 10)?
+        assert PatTape.look().opened.is_empty() && d.port.wish.mic.is_none() && d.port.wish.talk.is_empty()
+        producer_panel_pick_mic(mut d, "coreaudio:mic")
+        ppt_run(mut d, mut r, 10)?
+        assert PatTape.look().opened.is_empty() && producer_panel_strip(d).0 == .Quiet
+
+        ppt_press(mut d, PP_MIC, r.now)
+        assert producer_panel_strip(d).0 == .Open
+        ppt_run(mut d, mut r, 15)?
+        assert PatTape.look().opened == ["coreaudio:mic"].to_vec() && r.heard == 0 && producer_panel_strip(d).0 == .Open
+
+        // The button of the People section talks through this session.
+        ppt_press(mut d, GD_TALK, r.now)
+        assert producer_panel_strip(d).0 == .Hot && producer_panel_title(d, GD_TALK, 2) == "Talk: on"
+        ppt_run(mut d, mut r, 10)?
+        let (tone, text) = producer_panel_strip(d)
+        assert r.talking && r.heard > 0 && tone == .Hot && text.contains("MIC LIVE") && text.contains("Ana")
+        assert producer_panel_window_title(tone).contains("MIC LIVE")
+        ppt_press(mut d, GD_TALK, r.now)
+        let before = r.heard
+        ppt_run(mut d, mut r, 10)?
+        assert r.heard == before && !r.talking && producer_panel_strip(d).0 == .Open
+
+        ppt_press(mut d, PP_TALK, r.now)
+        ppt_run(mut d, mut r, 10)?
+        assert r.heard > before
+        ppt_press(mut d, PP_STOP, r.now)
+        before = r.heard
+        ppt_run(mut d, mut r, 10)?
+        assert r.heard == before && !PatTape.look().mic && producer_panel_strip(d).0 == .Quiet && r.lease.is_none()
+        assert PatTape.look().opened.len() == 1 && PatTape.look().played == 0
+    }
+}
+
+test "producer panel: macOS is asked only by its own button" {
+    provide { freemix.client.ClientTransport.Memory, PptTape, PatDevices } {
+        let tape = PatTape.look()
+        tape.access = .NotAsked
+        PatTape.put(tape)
+        let d = ProducerDesk {}
+        let r = pat_rig()
+        ppt_run(mut d, mut r, 10)?
+        producer_panel_pick_mic(mut d, "coreaudio:mic")
+        for tag in PP_MIC..=PP_LAST { ppt_press(mut d, tag, r.now) }
+        ppt_run(mut d, mut r, 10)?
+        assert PatTape.look().asked == 0 && PatTape.look().opened.is_empty()
+        ppt_press(mut d, PP_ALLOW, r.now)
+        ppt_run(mut d, mut r, 60)?
+        assert PatTape.look().asked == 1 && PatTape.look().opened.is_empty() && !producer_panel_off(d, PP_ALLOW, 0).is_empty()
+    }
+}
+
+test "producer panel: a click that was meant to stop never starts" {
+    // The key went up by itself between the picture and the click.
+    let d = ppt_armed()
+    ppt_press(mut d, PP_TALK)
+    producer_panel_looked(mut d)
+    assert d.port.wish.talk.len() == 1 && d.seen.lines[0].talk
+    producer_attend(mut d.port, true, true, 1_000 + PRODUCER_PULSE_MS)
+    assert d.port.wish.talk.is_empty()
+    for tag in [PP_TALK, GD_TALK] {
+        ppt_press(mut d, tag)
+        assert d.port.wish.talk.is_empty()
+    }
+    // The microphone ended by itself.
+    let gone = ppt_frame()
+    gone.mic_ended = 1
+    gone.mic_why = producer_device_text(.Lost)
+    ppt_take(mut d, gone)
+    assert d.port.wish.mic.is_none() && d.seen.mic
+    ppt_press(mut d, PP_MIC)
+    assert d.port.wish.mic.is_none()
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_MIC)
+    assert d.port.wish.mic.is_some()
+}
+
+test "producer panel: a press is for the guest and connection that was painted" {
+    let d = ppt_armed()
+    let again = ppt_frame(2)
+    again.mic = .On
+    ppt_take(mut d, again)
+    for tag in [PP_TALK, GD_TALK, PP_LISTEN] {
+        ppt_press(mut d, tag)
+        assert d.port.wish.talk.is_empty() && d.port.wish.listen.is_empty() && d.port.note == PP_CHANGED
+    }
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_TALK)
+    assert d.port.wish.talk == [ppt_guest(2)].to_vec()
+    // Rows without a line, and a guest without one.
+    producer_attend(mut d.port, true, false, 1_020)
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_TALK + 3)
+    producer_panel_press(mut d, GD_TALK, 77, "", 1_000)
+    producer_panel_press(mut d, GD_TALK, 0, "", 1_000)
+    assert d.port.wish.talk.is_empty()
+    // Without the keyboard nobody is talked to.
+    ppt_press(mut d, PP_TALK)
+    assert d.port.wish.talk.is_empty() && !d.port.note.is_empty()
+}
+
+test "producer panel: a monitor that may be a loudspeaker needs a confirmation of its own" {
+    let d = ppt_desk()
+    producer_panel_pick_ear(mut d, "coreaudio:room")
+    ppt_press(mut d, PP_EAR)
+    assert d.port.wish.monitor.is_none() && producer_panel_off(d, PP_EAR, 0).starts_with("Confirm first")
+    ppt_press(mut d, PP_SURE)
+    producer_panel_looked(mut d)
+    assert d.port.wish.monitor.is_none()
+    ppt_press(mut d, PP_EAR)
+    producer_panel_looked(mut d)
+    assert d.port.wish.monitor.is_some()
+    // Taking it back stops the sound.
+    ppt_press(mut d, PP_SURE)
+    assert d.port.wish.monitor.is_none() && d.sure.is_empty()
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_SURE)
+    producer_panel_pick_ear(mut d, "coreaudio:ears")
+    producer_panel_pick_ear(mut d, "coreaudio:room")
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_EAR)
+    assert d.port.wish.monitor.is_none()
+}
+
+test "producer panel: pulling out the headphones stops the sound, and so does losing the device" {
+    let d = ppt_desk()
+    producer_panel_pick_ear(mut d, "coreaudio:ears")
+    ppt_press(mut d, PP_EAR)
+    let frame = ppt_frame()
+    frame.monitor = .On
+    ppt_take(mut d, frame)
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_LISTEN)
+    assert d.port.wish.listen.len() == 1
+    // The same output is a loudspeaker now.
+    frame.devices[1].headphones = false
+    ppt_take(mut d, frame)
+    assert d.port.wish.monitor.is_none() && d.port.wish.listen.is_empty() && d.port.note.contains("unplugged")
+    producer_panel_looked(mut d)
+    ppt_press(mut d, PP_EAR)
+    assert d.port.wish.monitor.is_none()
+
+    // No other device takes the place of one that is gone, for either side.
+    let e = ppt_armed()
+    producer_panel_pick_ear(mut e, "coreaudio:ears")
+    ppt_press(mut e, PP_EAR)
+    let bare = ppt_frame()
+    bare.devices = [bare.devices[2].clone()].to_vec()
+    ppt_take(mut e, bare)
+    assert e.port.wish.mic.is_none() && e.port.wish.monitor.is_none() && e.mic_key.is_empty() && e.ear_key.is_empty()
+    // It came back: still off.
+    ppt_take(mut e, ppt_frame())
+    assert e.port.wish.mic.is_none() && e.mic_key.is_empty()
+}
+
+test "producer panel: another choice in a list switches the last device off and none on" {
+    let d = ppt_armed()
+    ppt_press(mut d, PP_TALK)
+    producer_panel_pick_mic(mut d, "")
+    assert d.port.wish.mic.is_none() && d.port.wish.talk.is_empty()
+    // Two devices with one name stay apart, and the first line is no device.
+    let twins = pat_devices()
+    twins.push(freemix.devices.ProducerDevice { key: "coreaudio:mic2", name: "Desk mic", microphone: true, monitor: false, headphones: false })
+    twins.push(freemix.devices.ProducerDevice { key: "coreaudio:mic3", name: "Desk mic (2)", microphone: true, monitor: false, headphones: false })
+    let rows = producer_panel_choices(twins, .Microphone, "None")
+    assert rows.len() == 4 && rows[0].0.is_empty() && rows[1].0 == "coreaudio:mic" && rows[2] == ("coreaudio:mic2", "Desk mic (2)")
+    for i in 0..rows.len() {
+        for j in 0..i { assert rows[i].1 != rows[j].1 }
+        assert !rows[i].1.contains("coreaudio:")
+    }
+}
+
+test "producer panel: a voice is assigned by a second press, to the very input and guest that were chosen" {
+    let d = ppt_desk()
+    ppt_press(mut d, PP_BIND)
+    assert d.port.jobs.is_empty() && d.port.note == PP_NO_GUEST
+    producer_panel_pick_line(mut d, .Some(ppt_guest(1)))
+    // Closed inputs and those of other guests are not offered.
+    let rows = producer_panel_inputs(d, [(5u64, "Guest 1")].to_vec())
+    assert rows.len() == 2 && rows[1].1.contains("Guest 1")
+    let input = freemix.protocol.TalkInput { input: input_wire(5), generation: 3 }
+    producer_panel_pick_input(mut d, .Some(input))
+    ppt_press(mut d, PP_BIND, 1_000)
+    assert d.port.jobs.is_empty() && producer_panel_title(d, PP_BIND, 0) == "Press again"
+    // Too late, and after another press, it starts over.
+    ppt_press(mut d, PP_BIND, 1_000 + PP_AGAIN_MS)
+    assert d.port.jobs.is_empty()
+    ppt_press(mut d, PP_STOP, 5_100)
+    ppt_press(mut d, PP_BIND, 5_200)
+    assert d.port.jobs.is_empty()
+    ppt_press(mut d, PP_BIND, 5_300)
+    assert d.port.jobs == [ProducerJob.Act { epoch: 1, action: .Bind { run: 7, authority: 9, guest: ppt_guest(1), input: .Some(input) } }].to_vec()
+
+    // The input was replaced, or the guest came back, between two presses.
+    for other in [0u64, 1] {
+        let e = ppt_desk()
+        producer_panel_pick_line(mut e, .Some(ppt_guest(1)))
+        producer_panel_pick_input(mut e, .Some(input))
+        ppt_press(mut e, PP_BIND)
+        let next = ppt_frame(1 + other)
+        if other == 0 && next.status is .Some(status) {
+            let changed = status.clone()
+            changed.inputs[0].generation = .Some(4)
+            next.status = .Some(changed)
+        }
+        ppt_take(mut e, next)
+        ppt_press(mut e, PP_BIND)
+        assert e.port.jobs.is_empty() && !e.port.note.is_empty()
+    }
+}
+
+test "producer panel: one setting is out at a time, and what was pressed is what was painted" {
+    let d = ppt_desk()
+    producer_panel_pick_line(mut d, .Some(ppt_guest(1)))
+    for bad in ["", "x", "13", "-97", "1.5", "99999999999999999999"] {
+        ppt_press(mut d, PP_GAIN, 1_000, bad)
+        assert d.port.jobs.is_empty() && d.port.note == PP_GAIN_HELP
+    }
+    ppt_press(mut d, PP_MUTE)
+    assert d.port.jobs.len() == 1 && d.pending.is_some()
+    // The worker holds one request, so a second would replace this one.
+    ppt_press(mut d, PP_DIM)
+    assert d.port.jobs.len() == 1 && d.port.note.starts_with("Waiting for the last")
+    d.port.note = ""
+    d.port.jobs.clear()
+    let muted = ppt_frame()
+    if muted.status is .Some(status) {
+        let changed = status.clone()
+        changed.lines[0].levels.muted = true
+        muted.status = .Some(changed)
+    }
+    ppt_take(mut d, muted)
+    // It is muted, but the button still said "Mute voice".
+    assert d.pending.is_none()
+    ppt_press(mut d, PP_MUTE)
+    if d.port.jobs.get_cloned(0) is .Some(.Act { action: .Levels { levels, .. }, .. }) { assert levels.muted } else { assert false }
+    // Without an answer the operator is told to look.
+    let e = ppt_desk()
+    producer_panel_pick_line(mut e, .Some(ppt_guest(1)))
+    ppt_press(mut e, PP_GAIN, 1_000, " -6 ")
+    ppt_take(mut e, ppt_frame(), 1_000 + PP_ANSWER_MS)
+    assert e.pending.is_none() && e.port.note.starts_with("No answer.")
+}
+
+test "producer panel: hiding, losing the keyboard and closing end what they must" {
+    let n = npt_state()?
+    let w = new_media_wires()
+    let there = MediaSight { seen: true, focused: true, offscreen: false }
+    // A snapshot says nothing to anybody.
+    media_voice_turn(mut n, .Guests, MediaSight { seen: true, focused: false, offscreen: true }, 1_000, w)
+    assert w.voice_jobs.len() == 0 && producer_panel_lines(n.voice).is_empty() && producer_panel_strip(n.voice).0 == .Quiet
+
+    n.voice = ppt_armed()
+    media_voice_turn(mut n, .Guests, there, 1_020, w)
+    producer_panel_looked(mut n.voice)
+    while w.voice_jobs.try_recv() is .Ok(_) {}
+    media_voice_press(mut n, GD_TALK, 2, "", 1_020, w)
+    // The worker hears of a press at once.
+    assert w.voice_jobs.try_recv() is .Ok(.Wish(wish)) && wish.talk.len() == 1
+    media_voice_turn(mut n, .Guests, MediaSight { seen: true, focused: false, offscreen: false }, 1_040, w)
+    assert n.voice.port.wish.talk.is_empty() && n.voice.port.wish.mic.is_some()
+    media_voice_turn(mut n, .Mixes, there, 1_060, w)
+    assert n.voice.port.wish.mic.is_none()
+
+    n.voice = ppt_armed()
+    ppt_press(mut n.voice, PP_TALK)
+    media_voice_turn(mut n, .Guests, MediaSight { seen: false, focused: true, offscreen: false }, 1_080, w)
+    assert n.voice.port.wish.mic.is_none() && n.voice.port.wish.talk.is_empty()
+
+    n.voice = ppt_armed()
+    media_voice_off(mut n, w)
+    assert n.voice.port.wish.mic.is_none() && n.voice.port.wish.monitor.is_none() && n.voice.port.jobs.is_empty()
+    assert w.voice_frames.try_send(ppt_frame()) is .Ok(_)
+    // Nothing reaches a worker that has ended.
+    assert w.voice_jobs.try_send(.AllowMic) is .Err(_)
+    producer_panel_end(mut n.voice, w.voice_jobs, w.voice_frames)
+    assert w.voice_jobs.len() == 0 && w.voice_frames.len() == 0 && !n.voice.port.frame.online && n.voice.mic_key.is_empty()
+    media_release(move w)
+}
+
+test "producer panel: the strip errs towards live and never hides an open microphone" {
+    let d = ppt_desk()
+    let frame = ppt_frame()
+    // Switched off here, but the worker has not said so yet.
+    frame.mic = .On
+    ppt_take(mut d, frame)
+    assert producer_panel_strip(d).0 == .Open && producer_panel_off(d, PP_STOP, 0).is_empty()
+    frame.live = true
+    ppt_take(mut d, frame)
+    assert producer_panel_strip(d).0 == .Hot
+    producer_say(mut d.port, "Something else.")
+    assert producer_panel_strip(d).1.contains("MIC LIVE")
+    // Another producer who talks is not this microphone.
+    let other = ppt_frame()
+    if other.status is .Some(status) {
+        let changed = status.clone()
+        changed.held = true
+        changed.lines[0].talking = true
+        other.status = .Some(changed)
+    }
+    ppt_take(mut d, other)
+    assert producer_panel_strip(d).0 == .Quiet && producer_panel_off(d, PP_TALK, 2) == producer_fault_text(.Busy)
+}
+
+/// Every button is pressed, and nothing may come of it.
+priv fn ppt_stays_off(mut d: ProducerDesk) {
+    producer_panel_looked(mut d)
+    for tag in PP_FIRST..=PP_LAST { ppt_press(mut d, tag) }
+    assert d.port.wish.mic.is_none() && d.port.wish.monitor.is_none() && d.port.wish.talk.is_empty() && d.port.wish.listen.is_empty()
+    assert d.port.jobs.is_empty()
+}
+
+/// Every reason is known in both languages, and none shows a device's key.
+priv fn ppt_explains(d: ProducerDesk) needs { std.test.Asserts } {
+    for tag in PP_FIRST..=PP_LAST {
+        let why = guide_producer_reason(d, 2, tag, "")
+        mpt_known("${tag}", why)
+        assert !why.contains("coreaudio:")
+    }
+    for id in GUIDE_PRODUCER_FIELDS { mpt_known(id, guide_producer_reason(d, 0, 0, id)) }
+    mpt_known("talk", guide_producer_reason(d, 0, GD_TALK, ""))
+    assert !producer_panel_strip(d).1.contains("coreaudio:")
+}
+
+test "producer panel: without support, permission or a connection everything stays off and says why" {
+    let nothing = ProducerDesk {}
+    producer_attend(mut nothing.port, true, true, 1_000)
+    ppt_explains(nothing)
+    ppt_stays_off(mut nothing)
+
+    let denied = ppt_desk()
+    let frame = ppt_frame()
+    frame.access = .Denied
+    ppt_take(mut denied, frame)
+    producer_panel_pick_mic(mut denied, "coreaudio:mic")
+    ppt_explains(denied)
+    ppt_stays_off(mut denied)
+
+    let lost = ppt_armed()
+    ppt_press(mut lost, PP_TALK)
+    assert lost.port.wish.talk.len() == 1
+    ppt_take(mut lost, ProducerFrame { epoch: 2, problem: "The control connection was lost. / Se perdió la conexión.", devices: pat_devices() })
+    assert lost.port.wish.talk.is_empty()
+    // "Turn mic off" is what the button said, also without a connection.
+    ppt_press(mut lost, PP_MIC)
+    assert lost.port.wish.mic.is_none()
+
+    let ready = ppt_desk()
+    ppt_explains(ready)
+    let armed = ppt_armed()
+    ppt_explains(armed)
+}
+
+test "producer panel: its tags are its own, and Talk is no longer a lobby command" {
+    assert PP_FIRST > GD_CHAT_ROW + GD_CHAT_ROWS.to_i64() - 1 && PP_LAST <= GD_LAST && PP_LINES == freemix.protocol.MAX_GUEST_SLOTS.to_u64()
+    assert PP_TALK + PP_LINES.to_i64() == PP_LISTEN && PP_LISTEN + PP_LINES.to_i64() == PP_BIND
+    let actions = guide_actions()
+    for tag in PP_FIRST..=PP_LAST {
+        assert native_tag_page(tag) == .Some(.Guests) && producer_panel_tag(tag) && guide_tagged(actions, tag).is_some()
+    }
+    for tag in [GD_VOICE, GD_MIC, GD_CHAT_ROW, PP_FIRST - 1, PP_LAST + 1] { assert !producer_panel_tag(tag) }
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    guest_desk_choose(mut s, 2)
+    assert producer_panel_tag(GD_TALK) && gdt_press(mut s, data, GD_TALK).is_none() && s.flight.is_none()
+}

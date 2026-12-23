@@ -211,7 +211,7 @@ priv fn guide_slot_phrases() -> Vec<(str, str)> {
 
 priv fn guide_phrases() -> Vec<(str, str)> {
     let out = guide_session_phrases()
-    for list in [guide_window_phrases(), guide_live_phrases(), guide_input_phrases(), guide_keymap_phrases(), guide_desk_phrases(), guide_slot_phrases()] {
+    for list in [guide_window_phrases(), guide_live_phrases(), guide_input_phrases(), guide_keymap_phrases(), guide_desk_phrases(), guide_slot_phrases(), guide_media_phrases()] {
         for row in list { out.push((row.0.clone(), row.1.clone())) }
     }
     out

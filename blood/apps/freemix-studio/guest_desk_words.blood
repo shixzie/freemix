@@ -1,0 +1,198 @@
+namespace freemix_studio_main
+
+// What the Guests page says. Nothing here returns a code, a PIN or the text of
+// a private message, except `guest_desk_body` after the operator asked.
+
+// No shortcuts: letting someone on air needs a deliberate press.
+priv fn guest_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Show Guests", GD_PEOPLE), menu_row("Show Invitations", GD_INVITES), menu_row("Show Guest Chat", GD_CHAT), menu_row("Show Producer Voice", GD_VOICE),
+        menu_row("Refresh Guests", GD_REFRESH), menu_row("Open Guest Lobby", GD_OPEN), menu_row("Close Guest Lobby", GD_CLOSE),
+        menu_row("Admit Chosen Guest", GD_ADMIT), menu_row("Remove Chosen Guest", GD_REMOVE), menu_row("Switch Microphone Off", PP_STOP)].to_vec()
+}
+
+/// The names of the return pictures, with the show's inputs.
+priv fn guest_desk_pictures(data: GuestDeskData) -> Vec<(freemix.protocol.GuestReturnPicture, str)> {
+    let out: Vec<(freemix.protocol.GuestReturnPicture, str)> = [(freemix.protocol.GuestReturnPicture.None, "No picture"),
+        (freemix.protocol.GuestReturnPicture.Program, "Program"), (freemix.protocol.GuestReturnPicture.Preview, "Preview")].to_vec()
+    for row in data.inputs { out.push((.Input { input: input_wire(row.0) }, "${row.0}   ${row.1}")) }
+    out
+}
+
+priv fn guest_desk_sounds() -> Vec<(freemix.protocol.GuestReturnSound, str)> {
+    let out: Vec<(freemix.protocol.GuestReturnSound, str)> = [(freemix.protocol.GuestReturnSound.Master, "Master"),
+        (freemix.protocol.GuestReturnSound.Headphones, "Headphones")].to_vec()
+    let buses = ["A", "B", "C", "D", "E", "F", "G"]
+    for i in 1..=4u8 { out.push((.Output { number: i }, "Output ${i}")) }
+    for i in 0..buses.len() { out.push((.Aux { number: i.to_u8() + 1 }, "Bus ${buses[i]}")) }
+    out
+}
+
+priv fn guest_desk_name(s: GuestDeskState, guest: u64) -> str {
+    if guest_desk_person(s, guest) is .Some(p) { "#${guest} ${p.name}" } else { "#${guest}" }
+}
+
+/// Nobody is chosen at first, and the first choice says so.
+priv fn guest_desk_targets(s: GuestDeskState) -> Vec<(Option<freemix.protocol.GuestAddress>, str)> {
+    let out: Vec<(Option<freemix.protocol.GuestAddress>, str)> = [(Option<freemix.protocol.GuestAddress>.None, "Choose who gets it / Elige destinatario")].to_vec()
+    let .Some(status) = s.status else { return out }
+    for row in status.groups {
+        let title = "Everyone on air"
+        if row.group != freemix.protocol.GUEST_EVERYONE_ID {
+            let names: Vec<str> = []
+            for id in row.members { if id != freemix.protocol.GUEST_PRODUCER_ID { names.push(guest_desk_name(s, id)) } }
+            title = "Group ${row.group}: ${std.text.join(names, ", ")}"
+        }
+        out.push((.Some(.Group { group: row.group }), title))
+    }
+    for p in guest_desk_people(s) { out.push((.Some(.Guest { guest: p.guest }), "Private: #${p.guest} ${p.name}")) }
+    out
+}
+
+priv fn guest_desk_waiting(s: GuestDeskState) -> u64 {
+    let n: u64 = 0
+    if s.status is .Some(status) { for p in status.people { if p.slot.is_none() { n += 1 } } }
+    n
+}
+
+priv fn guest_desk_header(s: GuestDeskState) -> str {
+    if !s.online { return "Guests   ·   Waiting for the server" }
+    let .Some(status) = s.status else { return if s.paused.is_empty() { "Guests   ·   Loading" } else { "Guests   ·   Not available" } }
+    if status.lobby.is_none() { return "Guests   ·   Lobby closed / Sala cerrada" }
+    let waiting = guest_desk_waiting(s)
+    let old = if s.now_ms.saturating_sub(s.status_ms) > GUEST_DESK_FRESH_MS { "   ·   OUT OF DATE" } else { "" }
+    "Lobby open   ·   ${status.people.len() - waiting} of ${freemix.protocol.MAX_GUEST_SLOTS} places   ·   ${waiting} waiting${old}"
+}
+
+priv fn guest_desk_on(flag: bool) -> str { if flag { "on" } else { "off" } }
+
+/// The title of a control whose title follows the state, or "".
+priv fn guest_desk_title(s: GuestDeskState, tag: i64) -> str {
+    if s.again == tag && guest_desk_twice(tag) { return "Press again" }
+    let person = guest_desk_person(s, s.guest)
+    let waits = person is .Some(w) && w.slot.is_none()
+    let grant = if waits { s.welcome } else if person is .Some(p) { p.grant } else { freemix.protocol.GuestGrantSet { chat: false } }
+    let waiting = guest_desk_waiting(s)
+    let unread = guest_desk_unread(s)
+    match tag {
+        GD_PEOPLE => "${if s.tab == .People { "▸ " } else { "" }}Guests${if waiting > 0 { " (${waiting} waiting)" } else { "" }}",
+        GD_INVITES => "${if s.tab == .Invites { "▸ " } else { "" }}Invitations",
+        GD_CHAT => "${if s.tab == .Chat { "▸ " } else { "" }}Chat${if unread > 0 { " (${unread} new)" } else { "" }}",
+        GD_VOICE => "${if s.tab == .Voice { "▸ " } else { "" }}Voice",
+        GD_CLOSE => "Close lobby",
+        GD_REMOVE => if waits { "Decline" } else { "Remove" },
+        GD_MIC => "Mic: ${guest_desk_on(grant.audio)}",
+        GD_CAMERA => "Camera: ${guest_desk_on(grant.video)}",
+        GD_MAY_CHAT => "Chat: ${guest_desk_on(grant.chat)}",
+        GD_MARK => if s.marked.contains(s.guest) { "Take from group" } else { "Add to group" },
+        GD_GROUP => "Make group (${s.marked.len()})",
+        GD_PIN => "PIN: ${guest_desk_on(s.pin)}",
+        GD_REVOKE => "Revoke",
+        GD_REVEAL => if guest_desk_revealed(s) { "Hide" } else { "Reveal" },
+        GD_WITHDRAW => "Withdraw",
+        GD_PRIVATE => if s.open_private { "Hide private" } else { "Show private" },
+        GD_UNGROUP => "Drop group",
+        _ => "",
+    }
+}
+
+priv fn guest_desk_place(p: freemix.protocol.GuestPerson) -> str {
+    let lost = if p.connected { "" } else { "LOST, " }
+    let .Some(slot) = p.slot else {
+        let unready = guest_desk_unready(p)
+        return "${lost}WAITING, ${if unready.is_empty() { "ready / listo" } else { unready }}"
+    }
+    "${lost}Place ${slot}, allowed ${p.grant.text().replace(",", ", ")}${if p.talkback { ", TALKBACK" } else { "" }}"
+}
+
+priv fn guest_desk_health(name: str, device: freemix.protocol.GuestDevice) -> str {
+    let state = match device { .Unknown => "not checked", .Ready => "ready", .Disabled => "off", .PermissionDenied => "BLOCKED", .Unavailable => "MISSING" }
+    "${name} ${state}"
+}
+
+/// What the guest's browser reported, and what the server measured.
+priv fn guest_desk_stats(p: freemix.protocol.GuestPerson) -> (str, str) {
+    let parts: Vec<str> = []
+    if p.lag_ms is .Some(ms) { parts.push("Lag ${ms} ms") }
+    parts.push(if p.media { "Media connected" } else { "No media" })
+    let .Some(r) = p.report else { return ("No device report yet. / Sin informe de dispositivos.", std.text.join(parts, "   ·   ")) }
+    let devices = [guest_desk_health("Microphone", r.microphone), guest_desk_health("Speaker", r.speaker), guest_desk_health("Camera", r.camera),
+        "Sharing ${if r.audio_on { if r.video_on { "sound and picture" } else { "sound" } } else if r.video_on { "picture" } else { "nothing" }}"].to_vec()
+    if r.round_trip_ms is .Some(ms) { parts.push("Round trip ${ms} ms") }
+    if r.jitter_ms is .Some(ms) { parts.push("Jitter ${ms} ms") }
+    if r.loss_permille is .Some(n) { parts.push("Loss ${n / 10}.${n % 10}%") }
+    if r.send_kbps is .Some(n) { parts.push("Sends ${n} kbit/s") }
+    if (p.report_age_ms ?? 0) >= 10_000 { parts.push("REPORT ${(p.report_age_ms ?? 0) / 1_000} s OLD") }
+    (std.text.join(devices, "   ·   "), std.text.join(parts, "   ·   "))
+}
+
+priv fn guest_desk_marked(s: GuestDeskState) -> str {
+    if s.marked.is_empty() { return "A group chats without the others. / Un grupo habla sin los demás." }
+    std.text.join(s.marked.map { id => guest_desk_name(s, id) }, ", ")
+}
+
+priv fn guest_desk_left(ms: u64) -> str {
+    let minutes = (ms + 59_999) / 60_000
+    if minutes >= 120 { "${minutes / 60} h" } else { "${minutes} min" }
+}
+
+priv fn guest_desk_invite_text(s: GuestDeskState, row: freemix.protocol.GuestInviteRow) -> str {
+    let left = row.expires_in_ms.saturating_sub(s.now_ms.saturating_sub(s.status_ms))
+    let place = if row.slot is .Some(n) { "place ${n}" } else { "any place" }
+    let pin = if row.locked { "LOCKED: wrong PINs. Revoke it" } else if row.pin { "PIN" } else { "no PIN" }
+    "${place}, ${pin}, ${guest_desk_left(left)} left"
+}
+
+priv fn guest_desk_private(row: freemix.protocol.GuestChatRow) -> bool {
+    !(row.to is .Group { group } && group == freemix.protocol.GUEST_EVERYONE_ID)
+}
+
+priv fn guest_desk_from(row: freemix.protocol.GuestChatRow) -> str {
+    let who = if row.sender == freemix.protocol.GUEST_PRODUCER_ID { "Producer" } else { "#${row.sender} ${row.sender_name}" }
+    let to = match row.to {
+        .Guest { guest } => if guest == freemix.protocol.GUEST_PRODUCER_ID { "producer" } else { "#${guest}" },
+        .Group { group } => if group == freemix.protocol.GUEST_EVERYONE_ID { "everyone" } else { "group ${group}" },
+    }
+    "${who} → ${to}"
+}
+
+/// One line of a message. A private one only once the operator asked.
+priv fn guest_desk_body(s: GuestDeskState, row: freemix.protocol.GuestChatRow) -> str {
+    let .Some(body) = row.body else { return "Withdrawn / Retirado" }
+    if guest_desk_private(row) && !s.open_private { return "Private, hidden / Privado, oculto" }
+    body.replace("\n", " ⏎ ")
+}
+
+priv fn guest_desk_chat_range(s: GuestDeskState) -> str {
+    if s.chat.is_empty() { return "No messages / Sin mensajes" }
+    let stop = guest_desk_chat_stop(s)
+    let newer = s.chat.len() - stop
+    "${stop.saturating_sub(GD_CHAT_ROWS) + 1} to ${stop} of ${s.chat.len()}${if s.gap { ", some lost" } else { "" }}${if newer > 0 { ", ${newer} newer" } else { "" }}"
+}
+
+priv fn guest_desk_hint(s: GuestDeskState, data: GuestDeskData) -> str {
+    match s.again {
+        GD_CLOSE => return "Press again to end every guest's session and all links. / Pulsa otra vez para terminar todas las sesiones.",
+        GD_REMOVE => return "Press again to end the session of ${guest_desk_name(s, s.guest)}. / Pulsa otra vez para terminar su sesión.",
+        GD_REVOKE => return "Press again to make this link useless. / Pulsa otra vez para anular el enlace.",
+        GD_UNGROUP => return "Press again to drop this group. / Pulsa otra vez para quitar el grupo.",
+        GD_WITHDRAW => return "Press again to withdraw the message for all. / Pulsa otra vez para retirar el mensaje.",
+        _ => {}
+    }
+    if !s.note.is_empty() && s.warn { return s.note.clone() }
+    let why = guest_desk_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.is_empty() && (s.note.is_empty() || s.status.is_none() || !s.paused.is_empty()) { return why }
+    if !s.note.is_empty() { return s.note.clone() }
+    if guest_desk_lobby(s) == 0 {
+        return if s.role == .Some(.Admin) { "Open the lobby to invite guests. / Abre la sala para invitar." } else { "An administrator can open the lobby. / Un administrador puede abrir la sala." }
+    }
+    match s.tab {
+        .People => {
+            if guest_desk_person(s, s.guest) is .Some(p) && p.slot.is_none() && guest_desk_plan(s, data, GD_ADMIT) is .Err(off) { return off }
+            if s.guest == 0 { "Press a number to choose a guest. / Pulsa un número para elegir." } else { "Changes apply at once. / Los cambios son inmediatos." }
+        }
+        .Invites => if s.role == .Some(.Admin) { "A link works once. / Cada enlace sirve una vez." } else { "Only an administrator sees invitations. / Solo los ve un administrador." },
+        .Chat => "You see all messages. Guests are told so. / Ves todos los mensajes. Los invitados lo saben.",
+        .Voice => "Nothing is on until you switch it on. / Nada está activo hasta que lo enciendas.",
+    }
+}

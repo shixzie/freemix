@@ -1,0 +1,135 @@
+namespace freemix_studio_main
+
+priv fn kft_data(revision: u64) -> KeyframesData {
+    let rows = [freemix.animation.SavedSceneKey { frame: 0, value: 0 }, freemix.animation.SavedSceneKey { frame: 30, value: 300 },
+        freemix.animation.SavedSceneKey { frame: 60, value: 600 }].to_vec()
+    let track = freemix.animation.SavedSceneTrack { layer: freemix.animation.SavedKeyId { value: 1 }, property: "x", keyframes: rows }
+    let one = freemix.animation.KeyTarget { id: 1, name: "Camera", width: 960, height: 540 }
+    let two = freemix.animation.KeyTarget { id: 2, name: "Logo", x: 100, y: 100, width: 200, height: 100 }
+    KeyframesData { online: true, choices: [KeyframesChoice { kind: .Scene, owner: 7, name: "Main" }, KeyframesChoice { kind: .Title, owner: 9, name: "Name" }].to_vec(),
+        source: .Some(freemix.animation.KeySource { epoch: "a", owner: 7, revision, canvas: (1920, 1080), targets: [one, two].to_vec(),
+            saved: .Scene(freemix.animation.SavedSceneKeys { tracks: [track].to_vec() }) }) }
+}
+
+priv fn kft_state() -> KeyframesState {
+    let s = new_keyframes_state(1)
+    keyframes_sync(mut s, kft_data(3))
+    s
+}
+
+priv fn kft_mark(time: u32) -> freemix.animation.KeyMark { freemix.animation.KeyMark { target: 1, channel: .X, time } }
+
+// The middle of the first timeline row.
+priv const KFT_ROW: f64 = 32.0
+
+test "keyframe editor: page opens the first scene once and saves through one request" {
+    let s = kft_state()
+    let data = kft_data(3)
+    assert s.owner == 7 && keyframes_ready(s) && s.target == 1 && s.channel == .X
+    assert keyframes_next(mut s, data) == .Some(.Open { kind: .Scene, owner: 7 }) && keyframes_next(mut s, data).is_none()
+    assert !keyframes_enabled(s, KF_SAVE)
+    s.head = 45
+    keyframes_press(mut s, KeyframesForm {}, KF_ADD)
+    assert s.edit.doc.point(kft_mark(45)) is .Some(k) && k.value == 450
+    // Unsaved work holds the page here.
+    assert !keyframes_open(mut s, .Title, 9) && s.owner == 7
+    assert keyframes_preview(s) is .Some(p) && p.time == 45
+    keyframes_press(mut s, KeyframesForm {}, KF_SAVE)
+    assert keyframes_next(mut s, data) is .Some(.Save(save)) && save.owner == 7 && save.revision == 3
+    assert keyframes_next(mut s, data).is_none() && !keyframes_enabled(s, KF_RELOAD)
+}
+
+test "keyframe editor: dragging a key snaps and undoes in one step" {
+    let s = kft_state()
+    let x = kf_x(s, 30.0, KF_TIME_W)
+    keyframes_time_down(mut s, x, KFT_ROW)
+    assert s.edit.marks == [kft_mark(30)].to_vec() && s.edit.is_moving()
+    // A shaking click moves nothing.
+    keyframes_drag(mut s, x + 1.0, KFT_ROW)
+    assert s.edit.marks[0].time == 30
+    keyframes_drag(mut s, kf_x(s, 42.0, KF_TIME_W), KFT_ROW)
+    keyframes_drag(mut s, kf_x(s, 45.0, KF_TIME_W), KFT_ROW)
+    assert s.edit.marks[0].time == 45
+    // Close to zero it takes the playhead's place only if no key is there.
+    keyframes_drag(mut s, kf_x(s, 0.0, KF_TIME_W), KFT_ROW)
+    assert s.edit.marks[0].time == 45 && s.edit.doc.key_total() == 3
+    keyframes_let_go(mut s)
+    assert s.drag.is_none() && s.edit.undo_depth() == 1
+    keyframes_press(mut s, KeyframesForm {}, KF_UNDO)
+    assert s.edit.doc.point(kft_mark(30)).is_some() && !s.edit.is_dirty()
+}
+
+test "keyframe editor: box selection and bar ends retime in proportion" {
+    let s = kft_state()
+    keyframes_time_down(mut s, kf_x(s, 15.0, KF_TIME_W), KFT_ROW - 6.0)
+    keyframes_drag(mut s, KF_TIME_W, KFT_ROW + 6.0)
+    keyframes_let_go(mut s)
+    assert s.edit.marks == [kft_mark(30), kft_mark(60)].to_vec() && s.edit.undo_depth() == 0
+    keyframes_press(mut s, KeyframesForm {}, KF_TRACK)
+    assert s.edit.marks.len() == 3
+    keyframes_time_down(mut s, kf_x(s, 60.0, KF_TIME_W), 12.0)
+    keyframes_drag(mut s, kf_x(s, 40.0, KF_TIME_W), 12.0)
+    keyframes_let_go(mut s)
+    assert s.edit.doc.point(kft_mark(20)) is .Some(k) && k.value == 300 && s.edit.doc.last_key() == 40
+    // The ruler itself only moves the playhead.
+    s.edit.select([])
+    keyframes_time_down(mut s, kf_x(s, 25.0, KF_TIME_W), 5.0)
+    keyframes_drag(mut s, -50.0, 5.0)
+    keyframes_let_go(mut s)
+    assert s.head == 0 && s.edit.undo_depth() == 1
+    keyframes_press(mut s, KeyframesForm { span: "80" }, KF_RETIME)
+    assert s.edit.doc.last_key() == 80 && s.edit.doc.point(kft_mark(40)).is_some()
+}
+
+test "keyframe editor: graph drags values and curve handles" {
+    let s = kft_state()
+    let y = kf_y(s, 300.0)
+    keyframes_graph_down(mut s, kf_x(s, 30.0, KF_GRAPH_W), y)
+    keyframes_drag(mut s, kf_x(s, 30.0, KF_GRAPH_W) + 2.0, kf_y(s, 420.0))
+    keyframes_let_go(mut s)
+    assert s.edit.doc.point(kft_mark(30)) is .Some(k) && k.value >= 419 && k.value <= 421
+    keyframes_curve(mut s, KF_CUSTOM)
+    assert kf_curve(s) == KF_CUSTOM && kf_handles(s).is_some()
+    let .Some(pair) = kf_handles(s) else { assert false; return }
+    keyframes_graph_down(mut s, pair.0.0, pair.0.1)
+    keyframes_drag(mut s, kf_x(s, 45.0, KF_GRAPH_W), kf_y(s, 420.0))
+    keyframes_let_go(mut s)
+    let text = kf_points_text(s)
+    assert text.starts_with("0.5, 0,") || text.starts_with("0.5, 0.00") || text.starts_with("0.5, -0.00")
+    let form = KeyframesForm { time: "30", value: "420", points: "0.25, -0.5, 0.75, 1.5" }
+    keyframes_press(mut s, form, KF_SET)
+    assert kf_points_text(s) == "0.25, -0.5, 0.75, 1.5"
+    keyframes_press(mut s, KeyframesForm { time: "30", value: "420", points: "2, 0, 0, 0" }, KF_SET)
+    assert kf_points_text(s) == "0.25, -0.5, 0.75, 1.5" && !s.edit.note.is_empty()
+    assert keyframes_hint(s, kft_data(3)) == s.edit.note
+}
+
+test "keyframe editor: a change elsewhere ends a drag and the pictures keep their size" {
+    let s = kft_state()
+    keyframes_time_down(mut s, kf_x(s, 30.0, KF_TIME_W), KFT_ROW)
+    keyframes_drag(mut s, kf_x(s, 40.0, KF_TIME_W), KFT_ROW)
+    let data = kft_data(4)
+    if data.source is .Some(source) {
+        let next = source.clone()
+        next.saved = .Scene(freemix.animation.SavedSceneKeys { tracks: [] })
+        data.source = .Some(next)
+    }
+    keyframes_sync(mut s, data)
+    assert s.drag.is_none() && !s.edit.is_moving() && s.edit.doc.tracks.is_empty() && !s.edit.is_dirty()
+    let again = kft_state()
+    again.zoom = 8
+    kf_fit(mut again)
+    keyframes_press(mut again, KeyframesForm {}, KF_TRACK)
+    let line = keyframes_time_picture(again)
+    assert line.w == 980 && line.h == 304 && line.pixels.len() == line.w * line.h * 4
+    let graph = keyframes_graph_picture(again)
+    assert graph.pixels.len() == graph.w * graph.h * 4
+    let stage = keyframes_stage_picture(again)
+    assert stage.w == 452 && stage.pixels.len() == stage.w * stage.h * 4
+    // The chosen layer rests in the top left quarter of the canvas.
+    let corners = kf_corners(again, again.edit.targets[0])
+    assert corners[0].0 < 1.0 && corners[2].0 > 110.0 && corners[2].0 < 115.0
+    assert kf_view(again) == kf_view(again)
+    keyframes_sync(mut again, KeyframesData {})
+    assert !keyframes_enabled(again, KF_ADD) && !again.asked
+}

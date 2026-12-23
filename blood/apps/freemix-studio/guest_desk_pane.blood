@@ -1,0 +1,406 @@
+namespace freemix_studio_main
+
+// The Guests page of the Outputs window. The host owns the session: it calls
+// `guest_desk_frame` once per pass while the page is on screen, and
+// `guest_desk_hidden` otherwise, and performs what they return.
+
+/// The Mac's clipboard, for a link or PIN that the operator asked to copy.
+pub service GuestClipboard default GuestClipboard.Off {
+    /// Replaces what is there, marked as concealed for clipboard managers.
+    /// Returns the change count after it, or None if it failed.
+    fn put_secret(text: str) -> Option<i64>
+    /// Clears it, but only while the change count is still `count`.
+    fn clear_own(count: i64)
+}
+
+/// Copies nothing. The page then says to use Reveal.
+pub layer GuestClipboard.Off: GuestClipboard {
+    fn put_secret(_text: str) -> Option<i64> { .None }
+    fn clear_own(_count: i64) {}
+}
+
+priv struct GuestDeskLine { button: Ref, name: TextLine, text: TextLine, spoken: str = "" }
+
+priv struct GuestDeskButton { tag: i64, view: Ref, title: str, spoken: str }
+
+priv struct GuestDeskPane {
+    root: Ref
+    summary: TextLine
+    hint: TextLine
+    sections: Vec<(GuestDeskTab, Ref)>
+    // Empty. `build_producer_pane` fills it.
+    voice: Ref
+    buttons: Vec<GuestDeskButton>
+
+    people_pages: TextLine
+    people: Vec<GuestDeskLine>
+    chosen: TextLine
+    devices: TextLine
+    stats: TextLine
+    picture: Picker<freemix.protocol.GuestReturnPicture>
+    sound: Picker<freemix.protocol.GuestReturnSound>
+    marked: TextLine
+
+    label: Ref
+    slot: Picker<u8>
+    lifetime: Picker<u64>
+    language: Picker<bool>
+    site: Ref
+    site_hint: TextLine
+    secret_name: TextLine
+    // Written with `put` only, so that no tooltip repeats them.
+    link: TextLine
+    pin: TextLine
+    invites_pages: TextLine
+    invites: Vec<GuestDeskLine>
+
+    chat_pages: TextLine
+    chat: Vec<GuestDeskLine>
+    message: TextLine
+    to: Picker<Option<freemix.protocol.GuestAddress>>
+    draft: Ref
+
+    // What the controls were last painted with. Only a difference from this
+    // is the operator's doing.
+    picture_shown: Option<freemix.protocol.GuestReturnPicture> = .None
+    sound_shown: Option<freemix.protocol.GuestReturnSound> = .None
+    to_shown: Option<freemix.protocol.GuestAddress> = .None
+    label_shown: str = ""
+    site_shown: str = ""
+    draft_shown: str = ""
+    seen: GuestDeskSeen = GuestDeskSeen {}
+}
+
+priv fn guest_desk_section(root: Ref) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.view_class()), spot(0.0, 0.0, OUT_W, OUT_H)))
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn guest_desk_button(mut buttons: Vec<GuestDeskButton>, root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
+    OutputKit.speak(view, words("${title}. ${spoken}"))
+    OutputKit.tip(view, words(spoken))
+    buttons.push(GuestDeskButton { tag, view, title: title.clone(), spoken: spoken.clone() })
+}
+
+priv fn guest_desk_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64, name: f64) -> Vec<GuestDeskLine> needs { OutputKit } {
+    let out: Vec<GuestDeskLine> = []
+    for i in 0..count {
+        let y = top + i.to_f64() * 21.0
+        out.push(GuestDeskLine { button: push_button(root, picks, "", first + i.to_i64(), spot(15.0, y - 2.0, 60.0, 22.0)),
+            name: text_line(root, 80.0, y, name, true), text: text_line(root, 86.0 + name, y, 574.0 - name) })
+    }
+    out
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_guest_desk_pane(root: Ref, picks: Ref) -> GuestDeskPane needs { OutputKit } {
+    let b: Vec<GuestDeskButton> = []
+    // Each section fills the page, so what all of them share is added last,
+    // above them.
+    let people = guest_desk_section(root)
+    let invites = guest_desk_section(root)
+    let chat = guest_desk_section(root)
+    let voice = guest_desk_section(root)
+
+    let people_pages = text_line(people, 20.0, 126.0, 440.0)
+    guest_desk_button(mut b, people, picks, "Previous", "Previous guests. / Invitados anteriores.", GD_PEOPLE_BACK, 474.0, 120.0, 98.0)
+    guest_desk_button(mut b, people, picks, "Next", "Next guests. / Invitados siguientes.", GD_PEOPLE_NEXT, 570.0, 120.0, 94.0)
+    let people_lines = guest_desk_lines(people, picks, GD_PERSON_ROW, GD_PERSON_ROWS, 154.0, 200.0)
+    let chosen = text_line(people, 20.0, 332.0, 640.0, true)
+    let devices = text_line(people, 20.0, 353.0, 640.0)
+    let stats = text_line(people, 20.0, 374.0, 640.0)
+    guest_desk_button(mut b, people, picks, "Admit", "Let this guest in, with the switches as shown. / Admitir con estos permisos.", GD_ADMIT, 15.0, 402.0, 110.0)
+    guest_desk_button(mut b, people, picks, "Remove", "Press twice. Ends this guest's session. / Pulsa dos veces para terminar su sesión.", GD_REMOVE, 123.0, 402.0, 110.0)
+    guest_desk_button(mut b, people, picks, "Mic: off", "Whether the studio may use this guest's sound. / Permitir su sonido.", GD_MIC, 231.0, 402.0, 106.0)
+    guest_desk_button(mut b, people, picks, "Camera: off", "Whether the studio may use this guest's picture. / Permitir su imagen.", GD_CAMERA, 335.0, 402.0, 118.0)
+    guest_desk_button(mut b, people, picks, "Chat: off", "Whether this guest may write. / Permitir que escriba.", GD_MAY_CHAT, 451.0, 402.0, 106.0)
+    guest_desk_button(mut b, people, picks, "Talk: off", "Talk to this guest off air. / Hablar con el invitado fuera del aire.", GD_TALK, 555.0, 402.0, 109.0)
+    caption_at(people, 20.0, 444.0, 100.0, "Guest sees")
+    let picture = picker<freemix.protocol.GuestReturnPicture>(people, "Picture the guest sees / Imagen de retorno",
+        "Used after Apply. / Se usa al aplicar.", 100.0, 440.0, 210.0)
+    caption_at(people, 316.0, 444.0, 50.0, "hears")
+    let sound = picker<freemix.protocol.GuestReturnSound>(people, "Sound the guest hears / Sonido de retorno",
+        "The guest's own voice is left out. / Sin su propia voz.", 360.0, 440.0, 170.0)
+    guest_desk_button(mut b, people, picks, "Apply return", "Use this picture and sound. / Usar esta imagen y sonido.", GD_RETURN, 534.0, 439.0, 130.0)
+    guest_desk_button(mut b, people, picks, "Add to group", "Collect guests for a chat group. / Reunir invitados para un grupo.", GD_MARK, 15.0, 478.0, 150.0)
+    guest_desk_button(mut b, people, picks, "Make group (0)", "Create a chat group of these guests. / Crear el grupo de chat.", GD_GROUP, 163.0, 478.0, 150.0)
+    let marked = text_line(people, 322.0, 484.0, 338.0)
+
+    caption_at(invites, 20.0, 128.0, 60.0, "For")
+    let label = input_field(invites, "Who the invitation is for / Para quién es", "The guest sees their own name, not this. / El invitado no ve esto.", 60.0, 126.0, 210.0)
+    let slot = picker<u8>(invites, "Place / Lugar", "Place the guest gets. / Lugar para el invitado.", 276.0, 123.0, 120.0)
+    let slots: Vec<(u8, str)> = [(0u8, "Any place")].to_vec()
+    for n in 1..=freemix.protocol.MAX_GUEST_SLOTS { slots.push((n, "Place ${n}")) }
+    fill_picker(mut slot, slots)
+    let lifetime = picker<u64>(invites, "How long the link works / Duración del enlace", "After this the link is useless. / Después no sirve.", 400.0, 123.0, 120.0)
+    fill_picker(mut lifetime, [(900_000u64, "15 minutes"), (3_600_000u64, "1 hour"), (14_400_000u64, "4 hours"), (86_400_000u64, "24 hours")].to_vec())
+    let language = picker<bool>(invites, "Language of the guest's page / Idioma de la página", "Language of the guest's page. / Idioma de la página.", 524.0, 123.0, 140.0)
+    fill_picker(mut language, [(false, "English"), (true, "Español")].to_vec())
+    caption_at(invites, 20.0, 162.0, 130.0, "Address for guests")
+    let site = input_field(invites, "Address guests open / Dirección para invitados", "Such as https://mix.example:8443. / Con https.", 150.0, 160.0, 510.0)
+    let site_hint = text_line(invites, 20.0, 188.0, 640.0)
+    guest_desk_button(mut b, invites, picks, "PIN: on", "Ask for a PIN as well as the link. / Pedir un PIN además del enlace.", GD_PIN, 15.0, 212.0, 110.0)
+    guest_desk_button(mut b, invites, picks, "Create invitation", "Make a link that works once. / Crear un enlace de un solo uso.", GD_CREATE, 123.0, 212.0, 180.0)
+    let secret_name = text_line(invites, 20.0, 256.0, 640.0, true)
+    let link = text_line(invites, 20.0, 277.0, 640.0)
+    let pin = text_line(invites, 20.0, 298.0, 640.0)
+    guest_desk_button(mut b, invites, picks, "Copy link", "Copy the link. The clipboard is cleared in a minute. / Copiar el enlace.", GD_COPY_LINK, 15.0, 322.0, 150.0)
+    guest_desk_button(mut b, invites, picks, "Copy PIN", "Copy the PIN. Send it another way than the link. / Copiar el PIN.", GD_COPY_PIN, 163.0, 322.0, 150.0)
+    guest_desk_button(mut b, invites, picks, "Reveal", "Show the link and PIN for a moment. / Mostrar un momento el enlace y el PIN.", GD_REVEAL, 311.0, 322.0, 150.0)
+    guest_desk_button(mut b, invites, picks, "Forget", "Drop the link from this page. The invitation stays. / Olvidar el enlace.", GD_FORGET, 459.0, 322.0, 150.0)
+    let invites_pages = text_line(invites, 20.0, 378.0, 440.0)
+    guest_desk_button(mut b, invites, picks, "Previous", "Previous invitations. / Invitaciones anteriores.", GD_INVITES_BACK, 474.0, 372.0, 98.0)
+    guest_desk_button(mut b, invites, picks, "Next", "Next invitations. / Invitaciones siguientes.", GD_INVITES_NEXT, 570.0, 372.0, 94.0)
+    let invite_lines = guest_desk_lines(invites, picks, GD_INVITE_ROW, GD_INVITE_ROWS, 408.0, 250.0)
+    guest_desk_button(mut b, invites, picks, "Revoke", "Press twice. Makes the chosen link useless. / Pulsa dos veces para anular el enlace.", GD_REVOKE, 15.0, 542.0, 150.0)
+
+    let chat_pages = text_line(chat, 20.0, 126.0, 300.0)
+    guest_desk_button(mut b, chat, picks, "Show private", "Show private and group messages until you leave this page. / Mostrar mensajes privados.", GD_PRIVATE, 330.0, 120.0, 142.0)
+    guest_desk_button(mut b, chat, picks, "Older", "Older messages. / Mensajes anteriores.", GD_OLDER, 474.0, 120.0, 98.0)
+    guest_desk_button(mut b, chat, picks, "Newer", "Newer messages. / Mensajes más nuevos.", GD_NEWER, 570.0, 120.0, 94.0)
+    let chat_lines = guest_desk_lines(chat, picks, GD_CHAT_ROW, GD_CHAT_ROWS, 154.0, 190.0)
+    let message = text_line(chat, 20.0, 374.0, 480.0)
+    guest_desk_button(mut b, chat, picks, "Withdraw", "Press twice. Takes the chosen message back for all. / Pulsa dos veces para retirar el mensaje.", GD_WITHDRAW, 514.0, 368.0, 150.0)
+    caption_at(chat, 20.0, 418.0, 40.0, "To")
+    let to = picker<Option<freemix.protocol.GuestAddress>>(chat, "Who gets the message / Destinatario", "Only they and the producer read it. / Solo ellos y el productor lo leen.", 56.0, 414.0, 452.0)
+    guest_desk_button(mut b, chat, picks, "Drop group", "Press twice. Removes the chosen chat group. / Pulsa dos veces para quitar el grupo.", GD_UNGROUP, 514.0, 413.0, 150.0)
+    let draft = input_field(chat, "Message / Mensaje", "Up to 2000 bytes. / Hasta 2000 bytes.", 20.0, 454.0, 486.0)
+    guest_desk_button(mut b, chat, picks, "Send", "Send to the chosen guest or group. / Enviar al destinatario elegido.", GD_SEND, 514.0, 451.0, 150.0)
+
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    guest_desk_button(mut b, root, picks, "Guests", "Who waits and who is on air. / Quién espera y quién está al aire.", GD_PEOPLE, 15.0, 88.0, 142.0)
+    guest_desk_button(mut b, root, picks, "Invitations", "Make and revoke links. / Crear y anular enlaces.", GD_INVITES, 153.0, 88.0, 106.0)
+    guest_desk_button(mut b, root, picks, "Chat", "Messages. / Mensajes.", GD_CHAT, 255.0, 88.0, 92.0)
+    guest_desk_button(mut b, root, picks, "Voice", "Your microphone, headphones and guest lines. / Tu micrófono, auriculares y líneas.", GD_VOICE, 343.0, 88.0, 66.0)
+    guest_desk_button(mut b, root, picks, "Refresh", "Read the lobby again. / Volver a leer la sala.", GD_REFRESH, 405.0, 88.0, 80.0)
+    guest_desk_button(mut b, root, picks, "Open", "Open the guest lobby. / Abrir la sala de invitados.", GD_OPEN, 483.0, 88.0, 70.0)
+    guest_desk_button(mut b, root, picks, "Close lobby", "Press twice. Ends every session and link. / Pulsa dos veces para terminar todo.", GD_CLOSE, 551.0, 88.0, 113.0)
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    let c = OutputKit.color_class()
+    OutputKit.ink(site_hint.view, OutputKit.orange(c))
+
+    GuestDeskPane {
+        root, summary, hint, buttons: move b, voice,
+        sections: [(GuestDeskTab.People, people), (GuestDeskTab.Invites, invites), (GuestDeskTab.Chat, chat), (GuestDeskTab.Voice, voice)].to_vec(),
+        people_pages, people: move people_lines, chosen, devices, stats, picture, sound, marked,
+        label, slot, lifetime, language, site, site_hint, secret_name, link, pin, invites_pages, invites: move invite_lines,
+        chat_pages, chat: move chat_lines, message, to, draft,
+    }
+}
+
+// Takes what the operator changed since the last pass.
+priv fn guest_desk_collect(mut p: GuestDeskPane, mut s: GuestDeskState) needs { OutputKit } {
+    if selected(p.picture) is .Some(picture) && p.picture_shown.is_some() && p.picture_shown != .Some(picture) {
+        p.picture_shown = .Some(picture)
+        s.picture = .Some(picture)
+    }
+    if selected(p.sound) is .Some(sound) && p.sound_shown.is_some() && p.sound_shown != .Some(sound) {
+        p.sound_shown = .Some(sound)
+        s.sound = .Some(sound)
+    }
+    if selected(p.to) is .Some(to) && to != p.to_shown {
+        p.to_shown = to
+        s.to = to
+        guest_desk_calm(mut s)
+        guest_desk_say(mut s, "")
+    }
+    if selected(p.slot) is .Some(slot) { s.slot = slot }
+    if selected(p.lifetime) is .Some(lifetime) { s.lifetime_ms = lifetime }
+    if selected(p.language) is .Some(spanish) { s.spanish = spanish }
+    let label = exact_text(p.label)
+    if label != p.label_shown {
+        if label == "\n" { guest_desk_say(mut s, "This name is too long. / El nombre es demasiado largo.") } else { s.label = label.clone() }
+        p.label_shown = move label
+    }
+    let site = exact_text(p.site)
+    if site != p.site_shown {
+        if site != "\n" {
+            s.site = site.clone()
+            s.site_typed = true
+        }
+        p.site_shown = move site
+    }
+    let draft = exact_text(p.draft)
+    if draft != p.draft_shown {
+        // Too long to read. Painting brings the last good text back.
+        if draft == "\n" { guest_desk_say(mut s, "This message is too long. / El mensaje es demasiado largo.") } else { s.draft = draft.clone() }
+        p.draft_shown = move draft
+    }
+}
+
+priv fn paint_guest_desk_line(mut line: GuestDeskLine, title: str, spoken: str, name: str, text: str) needs { OutputKit } {
+    OutputKit.hide(line.button, title.is_empty())
+    if !title.is_empty() && line.spoken != "${title} ${spoken}" {
+        line.spoken = "${title} ${spoken}"
+        OutputKit.title(line.button, words(title))
+        OutputKit.speak(line.button, words(spoken))
+    }
+    tool_line(mut line.name, name)
+    tool_line(mut line.text, text)
+}
+
+priv fn paint_guest_desk_people(mut p: GuestDeskPane, s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+    let rows = guest_desk_people_shown(s)
+    put(mut p.people_pages, title_desk_range(s.people_page, GD_PERSON_ROWS, guest_desk_people(s).len()))
+    for i in 0..p.people.len() {
+        if i >= rows.len() {
+            paint_guest_desk_line(mut p.people[i], "", "", "", "")
+            continue
+        }
+        let place = guest_desk_place(rows[i])
+        let name = "#${rows[i].guest} ${rows[i].name}"
+        paint_guest_desk_line(mut p.people[i], "${if rows[i].guest == s.guest { "▸ " } else { "" }}${s.people_page * GD_PERSON_ROWS + i + 1}",
+            "Choose / Elegir ${name}, ${place}", name, place)
+    }
+    let person = guest_desk_person(s, s.guest)
+    let picture: freemix.protocol.GuestReturnPicture = .None
+    let sound: freemix.protocol.GuestReturnSound = .Master
+    if person is .Some(who) {
+        let (devices, stats) = guest_desk_stats(who)
+        tool_line(mut p.chosen, "Chosen: #${who.guest} ${who.name}   ·   ${guest_desk_place(who)}")
+        tool_line(mut p.devices, devices)
+        tool_line(mut p.stats, stats)
+        picture = s.picture ?? who.video
+        sound = s.sound ?? who.audio
+    } else {
+        tool_line(mut p.chosen, "No guest chosen. / Ningún invitado elegido.")
+        tool_line(mut p.devices, "")
+        tool_line(mut p.stats, "")
+    }
+    let pictures = guest_desk_pictures(data)
+    // The guest may see an input that is no longer in the show.
+    if !(pictures.any { row => row.0 == picture }) && picture is .Input { input } { pictures.push((picture, "${input.value}   (gone)")) }
+    fill_picker(mut p.picture, pictures)
+    pick_value(p.picture, picture)
+    p.picture_shown = selected(p.picture)
+    fill_picker(mut p.sound, guest_desk_sounds())
+    pick_value(p.sound, sound)
+    p.sound_shown = selected(p.sound)
+    let live = guest_desk_admitted(s, s.guest)
+    OutputKit.enable(p.picture.view, live)
+    OutputKit.enable(p.sound.view, live)
+    tool_line(mut p.marked, guest_desk_marked(s))
+}
+
+priv fn paint_guest_desk_invites(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit } {
+    pick_value(p.slot, s.slot)
+    pick_value(p.lifetime, s.lifetime_ms)
+    pick_value(p.language, s.spanish)
+    put_field(p.label, s.label)
+    p.label_shown = exact_text(p.label)
+    put_field(p.site, s.site)
+    p.site_shown = exact_text(p.site)
+    let admin = s.role == .Some(.Admin)
+    for view in [p.label, p.site, p.slot.view, p.lifetime.view, p.language.view] { OutputKit.enable(view, admin) }
+    tool_line(mut p.site_hint, guest_desk_site_hint(s.site))
+    let (link, pin) = guest_desk_secret_text(s)
+    tool_line(mut p.secret_name, if s.secret is .Some(secret) { "New link for ${secret.label}" } else { "" })
+    put(mut p.link, link)
+    put(mut p.pin, pin)
+    let rows = guest_desk_invites_shown(s)
+    let count = if s.status is .Some(status) { status.invites.len() } else { 0 }
+    put(mut p.invites_pages, "Open invitations: ${title_desk_range(s.invites_page, GD_INVITE_ROWS, count)}")
+    for i in 0..p.invites.len() {
+        if i >= rows.len() {
+            paint_guest_desk_line(mut p.invites[i], "", "", "", "")
+            continue
+        }
+        let text = guest_desk_invite_text(s, rows[i])
+        paint_guest_desk_line(mut p.invites[i], "${if rows[i].invite == s.invite { "▸ " } else { "" }}${s.invites_page * GD_INVITE_ROWS + i + 1}",
+            "Choose / Elegir ${rows[i].label}, ${text}", rows[i].label, text)
+    }
+}
+
+priv fn paint_guest_desk_chat(mut p: GuestDeskPane, s: GuestDeskState) needs { OutputKit } {
+    put(mut p.chat_pages, guest_desk_chat_range(s))
+    let rows = guest_desk_chat_shown(s)
+    for i in 0..p.chat.len() {
+        if i >= rows.len() {
+            paint_guest_desk_line(mut p.chat[i], "", "", "", "")
+            continue
+        }
+        let from = guest_desk_from(rows[i])
+        let body = guest_desk_body(s, rows[i])
+        paint_guest_desk_line(mut p.chat[i], if rows[i].id == s.message { "▸" } else { "·" }, "Choose / Elegir ${from}: ${body}", from, body)
+    }
+    tool_line(mut p.message, if guest_desk_message(s, s.message) is .Some(row) { "Chosen: ${guest_desk_from(row)}: ${guest_desk_body(s, row)}" } else { "" })
+    fill_picker(mut p.to, guest_desk_targets(s))
+    pick_value(p.to, s.to)
+    p.to_shown = selected(p.to) ?? .None
+    put_field(p.draft, s.draft)
+    p.draft_shown = exact_text(p.draft)
+    OutputKit.enable(p.to.view, guest_desk_lobby(s) != 0)
+}
+
+priv fn paint_guest_desk(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+    tool_line(mut p.summary, guest_desk_header(s))
+    for row in p.sections { OutputKit.hide(row.1, row.0 != s.tab) }
+    // All of them, so that nothing private stays in a hidden section.
+    paint_guest_desk_people(mut p, s, data)
+    paint_guest_desk_invites(mut p, s)
+    paint_guest_desk_chat(mut p, s)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        // `paint_producer` paints these.
+        if producer_panel_tag(tag) { continue }
+        OutputKit.enable(p.buttons[i].view, guest_desk_enabled(s, data, tag))
+        let title = guest_desk_title(s, tag)
+        if !title.is_empty() && title != p.buttons[i].title {
+            OutputKit.title(p.buttons[i].view, words(title))
+            OutputKit.speak(p.buttons[i].view, words("${title}. ${p.buttons[i].spoken}"))
+            p.buttons[i].title = title
+        }
+    }
+    tool_line(mut p.hint, guest_desk_hint(s, data))
+    p.seen = guest_desk_seen(s)
+    guest_desk_looked(mut s)
+}
+
+priv fn guest_desk_clip(mut s: GuestDeskState, closing: bool = false) needs { GuestClipboard } {
+    if guest_desk_clearing(mut s, closing) is .Some(count) { GuestClipboard.clear_own(count) }
+    if guest_desk_copying(mut s) is .Some(text) { guest_desk_copied(mut s, GuestClipboard.put_secret(text)) }
+}
+
+/// One pass of the page: takes what was changed, follows the session,
+/// repaints and returns the next query. `now` is in nanoseconds.
+priv fn guest_desk_frame(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData, now: u64) -> Option<GuestDeskOperation>
+    needs { OutputKit, GuestClipboard } {
+    guest_desk_collect(mut p, mut s)
+    guest_desk_sync(mut s, data, now / 1_000_000)
+    guest_desk_clip(mut s)
+    let next = guest_desk_next(mut s)
+    paint_guest_desk(mut p, mut s, data)
+    next
+}
+
+/// One pass while another page is on screen. Asks for nothing.
+priv fn guest_desk_hidden(mut s: GuestDeskState, data: GuestDeskData, now: u64) needs { GuestClipboard } {
+    guest_desk_sync(mut s, data, now / 1_000_000)
+    guest_desk_clip(mut s)
+}
+
+/// Call once as the operator leaves the page.
+priv fn guest_desk_left_page(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData) needs { OutputKit } {
+    guest_desk_collect(mut p, mut s)
+    guest_desk_leave(mut s)
+    paint_guest_desk(mut p, mut s, data)
+}
+
+/// Call once before the window closes.
+priv fn guest_desk_closing(mut s: GuestDeskState) needs { GuestClipboard } {
+    guest_desk_forget(mut s)
+    guest_desk_clip(mut s, true)
+}
+
+/// Handles the tag of a pressed control or menu item from GD_FIRST to GD_LAST.
+/// Send a returned command now: it was planned for this very picture.
+priv fn guest_desk_pressed(mut p: GuestDeskPane, mut s: GuestDeskState, data: GuestDeskData, tag: i64, now: u64) -> Option<GuestDeskOperation>
+    needs { OutputKit, GuestClipboard } {
+    guest_desk_collect(mut p, mut s)
+    guest_desk_sync(mut s, data, now / 1_000_000)
+    let next = guest_desk_press(mut s, data, tag, p.seen)
+    guest_desk_clip(mut s)
+    next
+}

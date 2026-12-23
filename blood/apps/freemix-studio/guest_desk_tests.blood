@@ -1,0 +1,470 @@
+namespace freemix_studio_main
+
+priv const GDT_CODE: str = "fmg1_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn gdt_data(role: freemix.protocol.Role) -> GuestDeskData {
+    GuestDeskData { online: true, epoch: 1, role: .Some(role), site: "https://mix.example:8443", inputs: [(3u64, "Wide")].to_vec() }
+}
+
+priv fn gdt_person(guest: u64, slot: Option<u8>) -> freemix.protocol.GuestPerson {
+    freemix.protocol.GuestPerson {
+        guest, name: "Guest ${guest}", slot, connected: true, grant: freemix.protocol.GuestGrantSet {}, talkback: false, video: .Program, audio: .Master,
+        report: .Some(freemix.protocol.GuestDeviceReport { camera: .Disabled, microphone: .Ready, speaker: .Ready, audio_on: true, video_on: false }),
+        report_age_ms: .Some(100), lag_ms: .Some(40), media: false,
+    }
+}
+
+priv fn gdt_row(id: u64, sender: u64, to: freemix.protocol.GuestAddress, body: str) -> freemix.protocol.GuestChatRow {
+    freemix.protocol.GuestChatRow { id, sender, sender_name: "Guest ${sender}", to, sent_at_ms: id, body: .Some(body.clone()) }
+}
+
+/// Guest 2 is on air at place 1. Guest 3 waits.
+priv fn gdt_status(lobby: u64) -> freemix.protocol.GuestLobbyStatus {
+    freemix.protocol.GuestLobbyStatus {
+        lobby: .Some(lobby), people: [gdt_person(2, .Some(1)), gdt_person(3, .None)].to_vec(),
+        invites: [freemix.protocol.GuestInviteRow { invite: 7, label: "Bo", slot: .None, pin: true, locked: false, expires_in_ms: 600_000 }].to_vec(),
+        groups: [freemix.protocol.GuestGroupRow { group: 1, members: [1u64, 2u64].to_vec() }].to_vec(),
+        chat: freemix.protocol.GuestChatPage { rows: [], cursor: 5, more: false, gap: false },
+    }
+}
+
+priv fn gdt_closed() -> freemix.protocol.GuestLobbyStatus {
+    freemix.protocol.GuestLobbyStatus { lobby: .None, people: [], invites: [], groups: [],
+        chat: freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false } }
+}
+
+priv fn gdt_reply(reply: freemix.protocol.GuestLobbyReply) -> GuestDeskOutcome { .Reply { reply: reply.clone() } }
+
+/// Moves on in time, asks for a status and answers it.
+priv fn gdt_read(mut s: GuestDeskState, data: GuestDeskData, now: u64, status: freemix.protocol.GuestLobbyStatus) {
+    guest_desk_sync(mut s, data, now)
+    let .Some(ask) = guest_desk_next(mut s) else { assert false; return }
+    assert ask.action is .Status { .. }
+    assert guest_desk_answer(mut s, ask.token, gdt_reply(.Status { status: status.clone() }))
+}
+
+priv fn gdt_open(data: GuestDeskData) -> GuestDeskState {
+    let s = GuestDeskState {}
+    gdt_read(mut s, data, 10_000, gdt_status(9))
+    s
+}
+
+priv fn gdt_press(mut s: GuestDeskState, data: GuestDeskData, tag: i64) -> Option<GuestDeskOperation> {
+    let seen = guest_desk_seen(s)
+    guest_desk_press(mut s, data, tag, seen)
+}
+
+priv fn gdt_why(s: GuestDeskState, data: GuestDeskData, tag: i64) -> str {
+    match guest_desk_plan(s, data, tag) { .Ok(_) => "", .Err(why) => why }
+}
+
+/// Presses a control that must send, and returns its command.
+priv fn gdt_sent(mut s: GuestDeskState, data: GuestDeskData, tag: i64) -> (u64, Option<freemix.protocol.GuestLobbyCommand>) {
+    match gdt_press(mut s, data, tag) {
+        .Some(op) => match op.action { .Run { lobby, command } => { assert lobby == 9; (op.token, .Some(command.clone())) }, _ => (op.token, .None) },
+        .None => (0, .None),
+    }
+}
+
+/// Creates an invitation with a PIN and takes the answer.
+priv fn gdt_invited(mut s: GuestDeskState, data: GuestDeskData) {
+    s.label = " Ana "
+    let (token, command) = gdt_sent(mut s, data, GD_CREATE)
+    assert command == .Some(.Invite { label: "Ana", slot: .None, lifetime_ms: 3_600_000, pin: true })
+    assert guest_desk_answer(mut s, token, gdt_reply(.Invited { secret: freemix.protocol.GuestInviteSecret {
+        invite: 8, code: GDT_CODE, pin: .Some("482913"), expires_in_ms: 3_600_000 } }))
+    assert s.secret.is_some()
+}
+
+priv fn gdt_with_invite() -> freemix.protocol.GuestLobbyStatus {
+    let status = gdt_status(9)
+    status.invites.push(freemix.protocol.GuestInviteRow { invite: 8, label: "Ana", slot: .None, pin: true, locked: false, expires_in_ms: 3_600_000 })
+    status
+}
+
+test "guest studio: status is asked for one at a time, slows down when unanswered and then stops" {
+    let data = gdt_data(.Operator)
+    let s = GuestDeskState {}
+    assert guest_desk_next(mut s).is_none()
+    guest_desk_sync(mut s, data, 10_000)
+    assert guest_desk_next(mut s) == .Some(GuestDeskOperation { token: 1, action: .Status { after: 0 } }) && guest_desk_next(mut s).is_none()
+    // Unanswered for five seconds each, with 2, 4 and 8 seconds of rest.
+    let now = 10_000u64
+    for rest in [2_000u64, 4_000u64, 8_000u64] {
+        now += 5_000
+        guest_desk_sync(mut s, data, now)
+        assert guest_desk_next(mut s).is_none()
+        now += rest
+        guest_desk_sync(mut s, data, now)
+        assert guest_desk_next(mut s).is_some()
+    }
+    now += 5_000
+    guest_desk_sync(mut s, data, now)
+    guest_desk_sync(mut s, data, now + 3_600_000)
+    assert guest_desk_next(mut s).is_none() && guest_desk_hint(s, data).contains("Refresh")
+    assert gdt_press(mut s, data, GD_REFRESH).is_none() && guest_desk_next(mut s).is_some()
+
+    // Answered ones keep a second apart, but a longer chat is read at once.
+    let t = GuestDeskState {}
+    let status = gdt_status(9)
+    status.chat.more = true
+    gdt_read(mut t, data, 10_000, status)
+    assert guest_desk_next(mut t) == .Some(GuestDeskOperation { token: 2, action: .Status { after: 5 } })
+    assert guest_desk_answer(mut t, 2, gdt_reply(.Status { status: gdt_status(9) })) && guest_desk_next(mut t).is_none()
+    // Late and unknown answers change nothing.
+    assert !guest_desk_answer(mut t, 2, gdt_reply(.Done)) && !guest_desk_answer(mut t, 99, .Lost)
+}
+
+test "guest studio: a refused session stops asking and shows nothing old" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    guest_desk_sync(mut s, data, 11_000)
+    let .Some(ask) = guest_desk_next(mut s) else { assert false; return }
+    assert guest_desk_answer(mut s, ask.token, gdt_reply(.Refused { refusal: .PermissionDenied }))
+    guest_desk_sync(mut s, data, 99_000)
+    assert guest_desk_next(mut s).is_none() && s.status.is_none() && guest_desk_people(s).is_empty()
+    assert gdt_why(s, data, GD_CLOSE).contains("role")
+    let viewer = gdt_data(.Graphics)
+    let v = GuestDeskState {}
+    guest_desk_sync(mut v, viewer, 10_000)
+    assert guest_desk_next(mut v).is_none() && gdt_why(v, viewer, GD_OPEN).contains("operator") && !guest_desk_enabled(v, viewer, GD_REFRESH)
+}
+
+test "guest studio: admission needs a ready guest and sends the prepared switches once" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    assert gdt_why(s, data, GD_ADMIT).contains("Choose")
+    // The one who waits comes first.
+    assert gdt_press(mut s, data, GD_PERSON_ROW).is_none() && s.guest == 3 && guest_desk_title(s, GD_REMOVE) == "Decline"
+    assert guest_desk_title(s, GD_MIC) == "Mic: off" && gdt_press(mut s, data, GD_MIC).is_none() && guest_desk_title(s, GD_MIC) == "Mic: on"
+    let (token, command) = gdt_sent(mut s, data, GD_ADMIT)
+    assert command == .Some(.Admit { guest: 3, grant: freemix.protocol.GuestGrantSet { audio: true } })
+    assert gdt_press(mut s, data, GD_ADMIT).is_none() && gdt_why(s, data, GD_ADMIT).contains("last change")
+    assert guest_desk_answer(mut s, token, gdt_reply(.Done))
+    // Only a status asked for after the answer shows what it did.
+    assert gdt_why(s, data, GD_ADMIT).contains("current list")
+    let next = gdt_status(9)
+    next.people[1].slot = .Some(2)
+    gdt_read(mut s, data, 10_100, next)
+    assert gdt_why(s, data, GD_ADMIT).contains("Already") && gdt_why(s, data, GD_MIC).is_empty()
+
+    for (part, word) in [(0u64, "microphone"), (1u64, "speaker"), (2u64, "slow"), (3u64, "echo"), (4u64, "lost"), (5u64, "device check")] {
+        let p = gdt_person(3, .None)
+        let r = p.report ?? freemix.protocol.GuestDeviceReport { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, audio_on: false, video_on: false }
+        if part == 0 { r.microphone = .Disabled }
+        if part == 1 { r.speaker = .Unknown }
+        if part == 2 { r.round_trip_ms = .Some(301) }
+        if part == 3 { r.echo_loss_db10 = .Some(199) }
+        p.report = if part == 5 { .None } else { .Some(r) }
+        if part == 4 { p.connected = false }
+        assert guest_desk_unready(p).contains(word)
+    }
+}
+
+test "guest studio: a press on a picture that changed sends nothing" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    guest_desk_choose(mut s, 2)
+    let seen = guest_desk_seen(s)
+    // Someone else allowed the microphone in between.
+    let other = gdt_status(9)
+    other.people[0].grant.audio = true
+    gdt_read(mut s, data, 11_000, other)
+    assert guest_desk_press(mut s, data, GD_MIC, seen).is_none() && s.note.contains("changed")
+    let (_, command) = gdt_sent(mut s, data, GD_MIC)
+    assert command == .Some(.Allow { guest: 2, grant: freemix.protocol.GuestGrantSet { audio: false } })
+    // An old picture is not acted on.
+    let t = gdt_open(data)
+    guest_desk_choose(mut t, 2)
+    guest_desk_sync(mut t, data, 15_001)
+    assert gdt_press(mut t, data, GD_MIC).is_none() && guest_desk_header(t).contains("OUT OF DATE")
+    // Rows choose who was painted there, or nobody.
+    let u = gdt_open(data)
+    let rows = guest_desk_seen(u)
+    let gone = gdt_status(9)
+    let _ = gone.people.try_remove(1)
+    gdt_read(mut u, data, 11_000, gone)
+    assert guest_desk_press(mut u, data, GD_PERSON_ROW, rows).is_none() && u.guest == 0 && u.note.contains("changed")
+}
+
+test "guest studio: ending something takes a second press on the same thing in time" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    guest_desk_choose(mut s, 2)
+    assert gdt_press(mut s, data, GD_REMOVE).is_none() && guest_desk_title(s, GD_REMOVE) == "Press again" && guest_desk_hint(s, data).contains("Guest 2")
+    // Another guest needs two presses of their own.
+    guest_desk_choose(mut s, 3)
+    assert gdt_press(mut s, data, GD_REMOVE).is_none()
+    guest_desk_sync(mut s, data, 14_000)
+    assert s.again == 0 && gdt_press(mut s, data, GD_REMOVE).is_none()
+    let (_, command) = gdt_sent(mut s, data, GD_REMOVE)
+    assert command == .Some(.Remove { guest: 3 })
+
+    let t = gdt_open(data)
+    assert gdt_press(mut t, data, GD_CLOSE).is_none() && gdt_press(mut t, data, GD_REVOKE).is_none()
+    assert t.note.contains("Choose") && gdt_press(mut t, data, GD_CLOSE).is_none()
+    let (_, close) = gdt_sent(mut t, data, GD_CLOSE)
+    assert close == .Some(.Close)
+}
+
+test "guest studio: only an administrator opens, invites and revokes" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    s.label = "Ana"
+    s.invite = 7
+    for tag in [GD_OPEN, GD_CLOSE, GD_CREATE, GD_REVOKE] { assert gdt_why(s, data, tag).contains("administrator") && !guest_desk_enabled(s, data, tag) }
+    let admin = gdt_data(.Admin)
+    let t = GuestDeskState {}
+    gdt_read(mut t, admin, 10_000, gdt_closed())
+    assert gdt_why(t, admin, GD_CREATE).contains("closed")
+    let .Some(op) = gdt_press(mut t, admin, GD_OPEN) else { assert false; return }
+    assert op.action == .Open && guest_desk_answer(mut t, op.token, gdt_reply(.Opened { lobby: 9 })) && t.note.contains("open")
+}
+
+test "guest studio: a link is hidden, built for HTTPS only and forgotten in time" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    gdt_invited(mut s, data)
+    let (link, pin) = guest_desk_secret_text(s)
+    assert !link.contains("fmg1_") && !pin.contains("482913") && !s.note.contains("fmg1_") && !guest_desk_hint(s, data).contains("482913")
+    assert gdt_press(mut s, data, GD_REVEAL).is_none()
+    let shown = guest_desk_secret_text(s)
+    assert shown.0 == "https://mix.example:8443/guest#invite=${GDT_CODE}" && shown.1 == "PIN 482913"
+    guest_desk_sync(mut s, data, 30_000)
+    assert !guest_desk_secret_text(s).0.contains("fmg1_")
+    // Leaving the page hides it at once.
+    let _ = gdt_press(mut s, data, GD_REVEAL)
+    guest_desk_leave(mut s)
+    assert !guest_desk_revealed(s)
+    s.spanish = true
+    assert guest_desk_link(s) == .Ok("https://mix.example:8443/guest?lang=es#invite=${GDT_CODE}")
+    for bad in ["http://mix.example", "https://a@mix.example", "https://mix.example/path", "https://mix.example#x", "mix.example", ""] {
+        assert guest_desk_site(bad).is_err()
+    }
+    assert guest_desk_site(" https://mix.example/ ") == .Ok("https://mix.example")
+    assert guest_desk_site_hint("https://127.0.0.1:8443").contains("ONLY") && !guest_desk_site_hint("https://mix.example").contains("ONLY")
+    // A second link would replace one that nobody has yet.
+    gdt_read(mut s, data, 31_000, gdt_with_invite())
+    s.label = "Cy"
+    assert s.secret.is_some() && gdt_why(s, data, GD_CREATE).contains("last link")
+    guest_desk_sync(mut s, data, 10_000 + GUEST_DESK_SECRET_MS)
+    assert s.secret.is_none()
+}
+
+test "guest studio: the clipboard gets one secret on request and is cleared later" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    gdt_invited(mut s, data)
+    assert guest_desk_copying(mut s).is_none()
+    let _ = gdt_press(mut s, data, GD_COPY_LINK)
+    assert guest_desk_copying(mut s) == .Some("https://mix.example:8443/guest#invite=${GDT_CODE}") && guest_desk_copying(mut s).is_none()
+    guest_desk_copied(mut s, .Some(41))
+    let _ = gdt_press(mut s, data, GD_COPY_PIN)
+    assert guest_desk_copying(mut s) == .Some("482913")
+    guest_desk_copied(mut s, .Some(42))
+    assert guest_desk_clearing(mut s).is_none()
+    guest_desk_sync(mut s, data, 70_000)
+    assert guest_desk_clearing(mut s) == .Some(42) && guest_desk_clearing(mut s).is_none()
+    guest_desk_copied(mut s, .Some(43))
+    let _ = gdt_press(mut s, data, GD_FORGET)
+    assert s.secret.is_none() && guest_desk_clearing(mut s) == .Some(43)
+    guest_desk_copied(mut s, .Some(44))
+    assert guest_desk_clearing(mut s, true) == .Some(44)
+    guest_desk_copied(mut s, .None)
+    assert s.warn && s.clip.is_none()
+}
+
+test "guest studio: a used invitation drops its link, but not before the list caught up" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    guest_desk_sync(mut s, data, 11_000)
+    // This query left before the invitation existed.
+    let .Some(early) = guest_desk_next(mut s) else { assert false; return }
+    gdt_invited(mut s, data)
+    assert guest_desk_answer(mut s, early.token, gdt_reply(.Status { status: gdt_status(9) })) && s.secret.is_some() && !guest_desk_fresh(s)
+    gdt_read(mut s, data, 12_000, gdt_with_invite())
+    assert s.secret.is_some() && guest_desk_fresh(s)
+    gdt_read(mut s, data, 13_000, gdt_status(9))
+    assert s.secret.is_none() && s.note.contains("used")
+}
+
+test "guest studio: a broken connection forgets private things and repeats no command" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    gdt_invited(mut s, data)
+    gdt_read(mut s, data, 11_000, gdt_with_invite())
+    s.to = .Some(.Guest { guest: 2 })
+    s.draft = "Two minutes"
+    let (token, _) = gdt_sent(mut s, data, GD_SEND)
+    assert token > 0
+    // It broke and came back between two passes.
+    data.epoch = 2
+    guest_desk_sync(mut s, data, 11_100)
+    assert s.secret.is_none() && s.status.is_none() && s.chat.is_empty() && s.flight.is_none() && s.note.contains("Connection lost")
+    assert !guest_desk_answer(mut s, token, gdt_reply(.Done))
+    assert guest_desk_next(mut s) == .Some(GuestDeskOperation { token: token + 1, action: .Status { after: 0 } })
+    assert guest_desk_answer(mut s, token + 1, gdt_reply(.Status { status: gdt_status(9) }))
+    // The same lobby keeps the unsent text for the operator to decide.
+    assert s.draft == "Two minutes" && s.to == .Some(.Guest { guest: 2 }) && s.flight.is_none()
+    // Another lobby does not.
+    guest_desk_sync(mut s, data, 13_000)
+    let .Some(ask) = guest_desk_next(mut s) else { assert false; return }
+    assert guest_desk_answer(mut s, ask.token, gdt_reply(.Status { status: gdt_status(10) }))
+    assert s.draft.is_empty() && s.to.is_none() && s.status.is_none()
+    assert guest_desk_next(mut s) == .Some(GuestDeskOperation { token: ask.token + 1, action: .Status { after: 0 } })
+}
+
+test "guest studio: losing the role drops the link, and the rest when it may not read" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    gdt_invited(mut s, data)
+    s.draft = "Private words"
+    data.role = .Some(.Operator)
+    guest_desk_sync(mut s, data, 10_500)
+    assert s.secret.is_none() && s.status.is_none() && s.draft == "Private words" && guest_desk_next(mut s).is_some()
+    data.role = .Some(.Viewer)
+    guest_desk_sync(mut s, data, 10_600)
+    assert s.draft.is_empty() && guest_desk_next(mut s).is_none() && !guest_desk_hint(s, data).contains("Private words")
+}
+
+test "guest studio: a command without an answer is reported and not sent again" {
+    let data = gdt_data(.Admin)
+    let s = gdt_open(data)
+    s.label = "Ana"
+    let (token, _) = gdt_sent(mut s, data, GD_CREATE)
+    guest_desk_sync(mut s, data, 20_000)
+    assert s.flight.is_none() && s.note.contains("revoke") && s.label == "Ana"
+    // The late link is not taken. The list still has the invitation.
+    assert !guest_desk_answer(mut s, token, gdt_reply(.Invited { secret: freemix.protocol.GuestInviteSecret { invite: 8, code: GDT_CODE, pin: .None, expires_in_ms: 60_000 } }))
+    assert s.secret.is_none() && gdt_why(s, data, GD_CREATE).contains("current list")
+    let t = gdt_open(data)
+    guest_desk_choose(mut t, 2)
+    let (talk, _) = gdt_sent(mut t, data, GD_MIC)
+    assert guest_desk_answer(mut t, talk, .Unsent) && t.note.contains("Nothing was done") && gdt_why(t, data, GD_MIC).is_empty()
+    let (more, _) = gdt_sent(mut t, data, GD_MIC)
+    // An answer that does not fit the command proves nothing.
+    assert guest_desk_answer(mut t, more, gdt_reply(.Invited { secret: freemix.protocol.GuestInviteSecret { invite: 8, code: GDT_CODE, pin: .None, expires_in_ms: 60_000 } }))
+    assert t.secret.is_none() && t.note.contains("No answer")
+}
+
+test "guest studio: chat goes only to a chosen address and keeps text that was not sent" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    s.draft = "Stand by"
+    assert gdt_why(s, data, GD_SEND).contains("who gets") && guest_desk_targets(s)[0].0.is_none()
+    s.to = .Some(.Guest { guest: 3 })
+    let (token, command) = gdt_sent(mut s, data, GD_SEND)
+    assert command == .Some(.Say { to: .Guest { guest: 3 }, body: "Stand by" })
+    assert guest_desk_answer(mut s, token, gdt_reply(.Refused { refusal: .RateLimited })) && s.draft == "Stand by"
+    gdt_read(mut s, data, 10_100, gdt_status(9))
+    let (second, _) = gdt_sent(mut s, data, GD_SEND)
+    s.draft = "Stand by, Ana"
+    assert guest_desk_answer(mut s, second, gdt_reply(.Done)) && s.draft == "Stand by, Ana"
+    // The guest left. The text must not go to anyone else.
+    let gone = gdt_status(9)
+    let _ = gone.people.try_remove(1)
+    gdt_read(mut s, data, 10_200, gone)
+    assert s.to.is_none() && gdt_press(mut s, data, GD_SEND).is_none() && s.draft == "Stand by, Ana"
+}
+
+test "guest studio: private messages stay hidden until asked for, and withdrawn ones vanish" {
+    let data = gdt_data(.Operator)
+    let s = GuestDeskState {}
+    let status = gdt_status(9)
+    status.chat.rows = [gdt_row(1, 2, .Group { group: 1 }, "Hello\nall"), gdt_row(2, 3, .Guest { guest: 1 }, "My number"), gdt_row(3, 2, .Group { group: 4 }, "Among us")].to_vec()
+    gdt_read(mut s, data, 10_000, status)
+    assert guest_desk_body(s, s.chat[0]) == "Hello ⏎ all" && guest_desk_from(s.chat[0]) == "#2 Guest 2 → everyone"
+    assert !guest_desk_body(s, s.chat[1]).contains("number") && !guest_desk_body(s, s.chat[2]).contains("Among")
+    assert guest_desk_unread(s) == 3 && guest_desk_title(s, GD_CHAT) == "Chat (3 new)"
+    let _ = gdt_press(mut s, data, GD_CHAT)
+    let _ = gdt_press(mut s, data, GD_PRIVATE)
+    assert guest_desk_body(s, s.chat[1]) == "My number"
+    guest_desk_looked(mut s)
+    assert guest_desk_unread(s) == 0
+    guest_desk_leave(mut s)
+    assert !guest_desk_body(s, s.chat[1]).contains("number")
+
+    let withdrawn = gdt_status(9)
+    let row = gdt_row(1, 2, .Group { group: 1 }, "x")
+    row.body = .None
+    withdrawn.chat.rows = [row].to_vec()
+    gdt_read(mut s, data, 11_000, withdrawn)
+    assert s.chat.len() == 3 && s.chat[0].body.is_none() && guest_desk_body(s, s.chat[0]).contains("Withdrawn")
+    s.message = 1
+    assert gdt_why(s, data, GD_WITHDRAW).contains("Already")
+}
+
+test "guest studio: older messages hold still while new ones arrive" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    let rows: Vec<freemix.protocol.GuestChatRow> = []
+    for id in 1..=25u64 { rows.push(gdt_row(id, 2, .Group { group: 1 }, "Line ${id}")) }
+    guest_desk_hear(mut s, rows)
+    assert guest_desk_chat_shown(s)[0].id == 16 && guest_desk_chat_shown(s).len() == 10
+    let _ = gdt_press(mut s, data, GD_OLDER)
+    assert guest_desk_chat_shown(s)[0].id == 6
+    guest_desk_hear(mut s, [gdt_row(26, 2, .Group { group: 1 }, "New")].to_vec())
+    assert guest_desk_chat_shown(s)[0].id == 6 && guest_desk_chat_range(s).contains("11 newer")
+    let _ = gdt_press(mut s, data, GD_OLDER)
+    assert guest_desk_chat_shown(s)[0].id == 1 && guest_desk_chat_shown(s).len() == 10 && !guest_desk_enabled(s, data, GD_OLDER)
+    for _ in 0..3 { let _ = gdt_press(mut s, data, GD_NEWER) }
+    assert s.chat_end.is_none() && guest_desk_chat_shown(s)[9].id == 26
+    let many: Vec<freemix.protocol.GuestChatRow> = []
+    for id in 27..=300u64 { many.push(gdt_row(id, 2, .Group { group: 1 }, "Line")) }
+    guest_desk_hear(mut s, many)
+    assert s.chat.len() == GUEST_DESK_KEPT && s.chat[0].id == 101
+}
+
+test "guest studio: people and invitations are paged, and groups take admitted guests" {
+    let data = gdt_data(.Admin)
+    let s = GuestDeskState {}
+    let status = gdt_status(9)
+    status.people = []
+    for n in 1..=8u8 { status.people.push(gdt_person(20 - n.to_u64(), .Some(n))) }
+    for id in 30..=33u64 { status.people.push(gdt_person(id, .None)) }
+    for id in 10..=16u64 { status.invites.push(freemix.protocol.GuestInviteRow { invite: id, label: "Bo", slot: .Some(2), pin: true, locked: id == 16, expires_in_ms: 90_000 }) }
+    gdt_read(mut s, data, 10_000, status)
+    assert guest_desk_people_shown(s).len() == 8 && guest_desk_people_shown(s)[0].guest == 30 && guest_desk_people_shown(s)[4].slot == .Some(1)
+    for _ in 0..3 { let _ = gdt_press(mut s, data, GD_PEOPLE_NEXT) }
+    assert s.people_page == 1 && guest_desk_people_shown(s).len() == 4 && guest_desk_header(s).contains("8 of 8 places")
+    let _ = gdt_press(mut s, data, GD_INVITES_NEXT)
+    assert guest_desk_invites_shown(s).len() == 2 && guest_desk_invite_text(s, guest_desk_invites_shown(s)[1]).contains("LOCKED")
+
+    guest_desk_choose(mut s, 30)
+    let _ = gdt_press(mut s, data, GD_MARK)
+    assert s.marked.is_empty() && gdt_why(s, data, GD_GROUP).contains("Add guests")
+    for id in [19u64, 18u64, 17u64, 18u64] {
+        guest_desk_choose(mut s, id)
+        let _ = gdt_press(mut s, data, GD_MARK)
+    }
+    let (token, command) = gdt_sent(mut s, data, GD_GROUP)
+    assert command == .Some(.MakeGroup { members: [19u64, 17u64].to_vec() }) && guest_desk_answer(mut s, token, gdt_reply(.Done)) && s.marked.is_empty()
+    // A lobby with fewer people brings the page back.
+    gdt_read(mut s, data, 10_100, gdt_status(9))
+    assert s.people_page == 0 && s.invites_page == 0 && s.guest == 0
+}
+
+test "guest studio: a return is applied only when it was changed" {
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    guest_desk_choose(mut s, 2)
+    assert gdt_why(s, data, GD_RETURN).contains("unchanged")
+    s.picture = .Some(.Input { input: input_wire(3) })
+    let (token, command) = gdt_sent(mut s, data, GD_RETURN)
+    assert command == .Some(.Return { guest: 2, video: .Input { input: input_wire(3) }, audio: .Master })
+    assert guest_desk_answer(mut s, token, gdt_reply(.Done)) && s.picture.is_none()
+    assert guest_desk_pictures(data).len() == 4 && guest_desk_sounds().len() == 13
+}
+
+test "guest studio: every tag is in the reserved range and used once" {
+    let tags = [GD_OPEN, GD_CLOSE, GD_REFRESH, GD_PEOPLE, GD_INVITES, GD_CHAT, GD_PEOPLE_BACK, GD_PEOPLE_NEXT, GD_ADMIT, GD_REMOVE, GD_MIC, GD_CAMERA,
+        GD_MAY_CHAT, GD_TALK, GD_RETURN, GD_MARK, GD_GROUP, GD_CREATE, GD_PIN, GD_REVOKE, GD_REVEAL, GD_COPY_LINK, GD_COPY_PIN, GD_FORGET, GD_INVITES_BACK,
+        GD_INVITES_NEXT, GD_SEND, GD_WITHDRAW, GD_PRIVATE, GD_OLDER, GD_NEWER, GD_UNGROUP, GD_VOICE]
+    for i in 0..tags.len() {
+        assert tags[i] >= GD_FIRST && tags[i] < GD_PERSON_ROW
+        for j in 0..i { assert tags[i] != tags[j] }
+    }
+    assert GD_FIRST == 1301 && GD_LAST == 1399 && GD_PERSON_ROW + GD_PERSON_ROWS.to_i64() <= GD_INVITE_ROW
+    assert GD_INVITE_ROW + GD_INVITE_ROWS.to_i64() <= GD_CHAT_ROW && GD_CHAT_ROW + GD_CHAT_ROWS.to_i64() <= GD_LAST
+    for row in guest_desk_menu() { assert row.key.is_empty() }
+}

@@ -1,0 +1,405 @@
+namespace freemix_studio_main
+
+// The control session of the Guests page. It has a connection of its own, so
+// that invitation codes and private chat never pass through the session and
+// the frames of the other pages.
+//
+// Every operation is sent at most once, on the connection it was made for.
+// Nothing here says or keeps a line, a code or the credential: problems are
+// fixed texts, and a broken connection drops all that was out.
+
+priv const GUEST_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const GUEST_LINK_SILENCE_MS: u64 = 16_000
+// Shorter than the page's own limits, so that the page hears it from here.
+priv const GUEST_LINK_QUERY_MS: u64 = 4_000
+priv const GUEST_LINK_COMMAND_MS: u64 = 8_000
+/// The page has given up on an answer that is older than this.
+priv const GUEST_LINK_HOLD_MS: u64 = 10_000
+/// Connecting stops after this many failures, until the page is opened again.
+priv const GUEST_LINK_ATTEMPTS: u64 = 8
+priv const GUEST_LINK_LINES: u64 = 256
+
+@derive(Copy, Eq, Show)
+priv enum GuestLinkPhase { Idle, Greeting, Live }
+
+/// From the window to the worker. Not Show: an operation can hold chat.
+@derive(Eq)
+priv enum GuestLinkJob {
+    /// Whether the page is on screen. Only then is a connection made.
+    Show { visible: bool }
+    /// `epoch` is that of the picture the operation was made on.
+    Send { epoch: u64, operation: GuestDeskOperation }
+}
+
+/// Not Show: an outcome can hold an invitation.
+@derive(Eq)
+priv struct GuestLinkAnswer { token: u64, outcome: GuestDeskOutcome, at_ms: u64 }
+
+/// From the worker to the window. The answers belong to `epoch`.
+@derive(Eq)
+priv struct GuestLinkFrame {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: str = ""
+    answers: Vec<GuestLinkAnswer> = []
+}
+
+priv struct GuestLinkSent { token: u64, id: str, query: bool, until_ms: u64 }
+
+priv struct GuestLink {
+    nonce: str
+    phase: GuestLinkPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: str = ""
+    wanted: bool = false
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: Option<u64> = .None
+    // At most one query and one command.
+    sent: Vec<GuestLinkSent> = []
+    last_token: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<GuestLinkAnswer> = []
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process.
+priv fn new_guest_link(nonce: str) -> GuestLink { GuestLink { nonce: nonce.clone() } }
+
+priv fn guest_link_report(mut s: GuestLink, token: u64, outcome: GuestDeskOutcome, now_ms: u64) {
+    s.answers.push(GuestLinkAnswer { token, outcome: outcome.clone(), at_ms: now_ms })
+}
+
+priv fn guest_link_refusal(refusal: freemix.protocol.GuestRefusal) -> GuestDeskOutcome { .Reply { reply: .Refused { refusal } } }
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn guest_link_write(mut s: GuestLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn guest_link_offline(mut s: GuestLink, problem: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.revision = .None
+    // The new epoch tells the page that these are uncertain.
+    s.sent = []
+    s.answers = []
+    s.problem = problem.clone()
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= GUEST_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    if s.stopped && !stop { s.problem.push(" Open this page again to retry. / Vuelve a abrir esta página para reintentar.") }
+}
+
+priv fn guest_link_greet(mut s: GuestLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.revision = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return guest_link_offline(mut s, "Guests work only over local control. / Solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return guest_link_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return guest_link_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !guest_link_write(mut s, "Bearer ${target.token}\n") || !guest_link_write(mut s, hello) {
+        guest_link_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+    }
+}
+
+/// Advances the session without blocking on answers. Call it every few
+/// milliseconds.
+priv fn guest_link_step(mut s: GuestLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    guest_link_expire(mut s, now_ms)
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        guest_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..GUEST_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch {
+            _ => return guest_link_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+        }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            guest_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return guest_link_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return guest_link_offline(mut s, "The server closed the guest session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= GUEST_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= GUEST_LINK_GREET_MS) {
+        guest_link_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+}
+
+/// Ends the session and forgets what it held. A command still out may run.
+priv fn guest_link_close(mut s: GuestLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.sent = []
+    s.answers = []
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn guest_link_accept(mut s: GuestLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return guest_link_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms)
+    }
+    let .Server(message) = move frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } {
+                return guest_link_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+            }
+            if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                return guest_link_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+            }
+            let role = response.granted_role
+            if !guest_desk_operator(.Some(role)) {
+                guest_link_offline(mut s, "Guests need the operator or admin role. / Requiere el rol operador o administrador.", now_ms, true)
+                // The page then drops what an earlier role let it show.
+                s.role = .Some(role)
+                return
+            }
+            s.role = .Some(role)
+            s.server = .Some(response.server.clone())
+            s.revision = .Some(response.current_revision)
+        }
+        .Snapshot(snapshot) => {
+            // The show itself is the other session's business.
+            if s.phase == .Live { return }
+            let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+            if !known || s.revision != .Some(snapshot.revision) {
+                return guest_link_offline(mut s, "Unexpected show state. / Estado inesperado.", now_ms)
+            }
+            s.phase = .Live
+            s.problem = ""
+        }
+        .Heartbeat(beat) => {
+            if s.server != .Some(beat.server.clone()) {
+                return guest_link_offline(mut s, "The server changed. / El servidor cambió.", now_ms)
+            }
+            // A connection that lasted this long starts counting again.
+            if s.phase == .Live { s.attempts = 0 }
+            let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+            if !guest_link_write(mut s, answer) {
+                guest_link_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+            }
+        }
+        .GuestLobby(answer) => {
+            // Late or unknown answers are dropped with whatever they hold.
+            let .Some(sent) = guest_link_claim(mut s, answer.request_id) else { return }
+            let secret = answer.reply is .Invited { .. }
+            if secret && s.role != .Some(.Admin) { return guest_link_report(mut s, sent.token, .Lost, now_ms) }
+            guest_link_report(mut s, sent.token, .Reply { reply: answer.reply.clone() }, now_ms)
+        }
+        .Error(error) => {
+            if s.phase == .Greeting {
+                return guest_link_offline(mut s, "The server refused the guest session. / El servidor rechazó la sesión.", now_ms, true)
+            }
+            let .Some(id) = error.request_id else { return }
+            let .Some(sent) = guest_link_claim(mut s, id) else { return }
+            // Only these are refused before the lobby is asked.
+            let outcome: GuestDeskOutcome = match error.error.code {
+                "permission_denied" => guest_link_refusal(.PermissionDenied),
+                "unavailable" => guest_link_refusal(.Unavailable),
+                "resource_exhausted" => guest_link_refusal(.RateLimited),
+                _ => .Lost,
+            }
+            guest_link_report(mut s, sent.token, outcome, now_ms)
+        }
+        _ => {}
+    }
+}
+
+// Takes what waits for this answer.
+priv fn guest_link_claim(mut s: GuestLink, id: str) -> Option<GuestLinkSent> {
+    if s.phase != .Live { return .None }
+    for i in 0..s.sent.len() { if s.sent[i].id == id { return s.sent.try_remove(i) } }
+    .None
+}
+
+priv fn guest_link_expire(mut s: GuestLink, now_ms: u64) {
+    let late: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.sent.len() {
+        if now_ms < s.sent[i].until_ms {
+            i += 1
+            continue
+        }
+        late.push(s.sent[i].token)
+        let _ = s.sent.try_remove(i)
+    }
+    for token in late { guest_link_report(mut s, token, .Lost, now_ms) }
+    // A window that takes nothing must not keep an invitation alive here.
+    let at: u64 = 0
+    while at < s.answers.len() {
+        if now_ms.saturating_sub(s.answers[at].at_ms) < GUEST_LINK_HOLD_MS { at += 1 } else { let _ = s.answers.try_remove(at) }
+    }
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn guest_link_send(mut s: GuestLink, epoch: u64, operation: GuestDeskOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has given it up.
+    if epoch != s.epoch || operation.token <= s.last_token { return }
+    let token = operation.token
+    s.last_token = token
+    let query = operation.action is .Status { .. }
+    let busy = false
+    for row in s.sent { if row.query == query { busy = true } }
+    if s.phase != .Live || busy { return guest_link_report(mut s, token, .Unsent, now_ms) }
+    let admin = s.role == .Some(.Admin)
+    if !admin && operation.action.role() == .Admin { return guest_link_report(mut s, token, guest_link_refusal(.PermissionDenied), now_ms) }
+    let id = "${s.nonce}-guest-${epoch}-${token}"
+    let line = freemix.protocol.encode_client_line(.GuestLobby(freemix.protocol.GuestLobbyRequest {
+        request_id: id.clone(), action: operation.action.clone(),
+    })) catch { _ => return guest_link_report(mut s, token, .Unsent, now_ms) }
+    s.sent.push(GuestLinkSent { token, id, query, until_ms: now_ms.saturating_add(if query { GUEST_LINK_QUERY_MS } else { GUEST_LINK_COMMAND_MS }) })
+    if !guest_link_write(mut s, line) {
+        // Part of it may have left.
+        guest_link_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+    }
+}
+
+priv fn guest_link_job(mut s: GuestLink, job: GuestLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            // A live session outlives the page, or a link not yet copied
+            // would be lost by looking elsewhere.
+            s.wanted = visible
+            if visible && s.phase == .Idle {
+                s.stopped = false
+                s.attempts = 0
+                s.retry_at = now_ms
+                s.problem = ""
+            }
+        }
+        .Send { epoch, operation } => guest_link_send(mut s, epoch, operation, now_ms),
+    }
+}
+
+priv fn guest_link_frame(s: GuestLink) -> GuestLinkFrame {
+    GuestLinkFrame { online: s.phase == .Live, epoch: s.epoch, role: if s.phase == .Greeting { .None } else { s.role },
+        problem: s.problem.clone(), answers: s.answers.clone() }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+priv fn guest_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GuestLinkJob>, frames: std.sync.Channel<GuestLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_guest_link(nonce)
+        defer guest_link_close(mut s)
+        let shown = GuestLinkFrame {}
+        loop {
+            // What still waits when the window closes is not sent.
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..8 {
+                match jobs.try_recv() {
+                    .Ok(job) => guest_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            guest_link_step(mut s, target, now)
+            let frame = guest_link_frame(s)
+            if frame != shown && frames.try_send(frame.clone()) is .Ok(_) {
+                shown = move frame
+                // Each answer is delivered once.
+                shown.answers.clear()
+                s.answers.clear()
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Guests page and what it knows of its session. Main thread.
+priv struct GuestMount {
+    desk: GuestDeskState = GuestDeskState {}
+    data: GuestDeskData = GuestDeskData {}
+    // What the worker was told about the page.
+    told: bool = false
+}
+
+priv fn guest_mount_take(mut m: GuestMount, frame: GuestLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.epoch == m.data.epoch {
+        for answer in frame.answers { let _ = guest_desk_answer(mut m.desk, answer.token, answer.outcome) }
+    }
+    m.data.online = frame.online
+    m.data.epoch = frame.epoch
+    m.data.role = frame.role
+    m.data.problem = frame.problem.clone()
+}
+
+/// Call once per pass, before the page's own functions. `visible` is whether
+/// the Guests page is on screen.
+priv fn guest_mount_pull(mut m: GuestMount, view: freemix.studio_admin.OutputView, visible: bool,
+    jobs: std.sync.Channel<GuestLinkJob>, frames: std.sync.Channel<GuestLinkFrame>) {
+    if visible != m.told && jobs.try_send(.Show { visible }) is .Ok(_) { m.told = visible }
+    while frames.try_recv() is .Ok(frame) { guest_mount_take(mut m, frame) }
+    m.data.inputs = view.catalogue.map { row => (row.input.value, row.name.clone()) }
+}
+
+/// Hands over what the page returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn guest_mount_send(mut m: GuestMount, operation: Option<GuestDeskOperation>, jobs: std.sync.Channel<GuestLinkJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = guest_desk_answer(mut m.desk, token, .Unsent)
+    }
+}
+
+/// Call after the worker has ended: drops answers nobody took.
+priv fn guest_mount_end(mut m: GuestMount, frames: std.sync.Channel<GuestLinkFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.data.online = false
+    m.data.role = .None
+    guest_desk_forget(mut m.desk)
+}

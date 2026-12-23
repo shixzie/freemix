@@ -1,0 +1,56 @@
+namespace freemix_studio_main
+
+// The Mac's clipboard for the Guests page. Main thread only, like `OutputKit`.
+// It writes one link or PIN when the operator asks, and later clears only
+// that. It never reads what is on the clipboard.
+//
+// Needs these symbols in the package's `ffi`: NSPasteboard, generalPasteboard,
+// clearContents, setString:forType:, changeCount.
+
+@target(os: "macos")
+pub extern service GuestBoardKit {
+    @objc_class("NSPasteboard")
+    priv fn board_class() -> Ref;
+    /// None when there is no pasteboard server, as in a session without a desktop.
+    @objc("generalPasteboard")
+    priv fn board(cls: Ref) -> Option<Ref>;
+    /// Returns the new change count.
+    @objc("clearContents")
+    priv fn clear(board: Ref) -> i64;
+    @objc("setString:forType:")
+    priv fn put(board: Ref, text: Ref, kind: Ref) -> bool;
+    @objc("changeCount")
+    priv fn changes(board: Ref) -> i64;
+}
+
+/// Does what `GuestClipboard.Off` does on another system, off the main thread
+/// or without a pasteboard: the page then says that it could not copy.
+pub layer GuestClipboard.Mac: GuestClipboard needs { OutputKit, GuestBoardKit } {
+    fn put_secret(text: str) -> Option<i64> {
+        if std.os.target() is .MacOs {
+            if text.is_empty() || OutputKit.main_thread() == 0 { return .None }
+            let .Some(board) = GuestBoardKit.board(GuestBoardKit.board_class()) else { return .None }
+            let owned = GuestBoardKit.clear(board)
+            // Clipboard managers leave out what has this type. It goes first,
+            // so that the secret is never there without it.
+            let marked = GuestBoardKit.put(board, words("1"), words("org.nspasteboard.ConcealedType"))
+            let written = marked && GuestBoardKit.put(board, words(text), words("public.utf8-plain-text"))
+            // Writing keeps the count. Another one means that some other
+            // application has the clipboard now, and it is not ours to clear.
+            if GuestBoardKit.changes(board) != owned { return .None }
+            if !written {
+                let _ = GuestBoardKit.clear(board)
+                return .None
+            }
+            .Some(owned)
+        } else { .None }
+    }
+
+    fn clear_own(count: i64) {
+        if std.os.target() is .MacOs {
+            if OutputKit.main_thread() == 0 { return }
+            let .Some(board) = GuestBoardKit.board(GuestBoardKit.board_class()) else { return }
+            if GuestBoardKit.changes(board) == count { let _ = GuestBoardKit.clear(board) }
+        }
+    }
+}

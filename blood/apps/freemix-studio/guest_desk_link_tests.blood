@@ -1,0 +1,342 @@
+namespace freemix_studio_main
+
+// Everything here runs over the scripted in-memory transport. `td_*` are the
+// daemon's records from the replay session's tests.
+
+priv const GLT_CODE: str = "fmg1_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+/// Every line that was sent since the last call.
+priv fn glt_lines() -> Vec<str> needs { freemix.client.ClientTransport } {
+    let out: Vec<str> = []
+    while freemix.client.ClientTransport.outbound_take() is .Some(line) { out.push(line) }
+    out
+}
+
+priv fn glt_open() -> GuestLink needs { freemix.client.ClientTransport } {
+    let s = new_guest_link("n")
+    s.scrub = false
+    guest_link_job(mut s, .Show { visible: true }, 1_000)
+    s
+}
+
+/// A live session at 1000 ms, with nothing left to read from its greeting.
+priv fn glt_live(role: freemix.protocol.Role) -> GuestLink needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError, freemix.studio_admin.AdminError } {
+    let s = glt_open()
+    td_hello(role)?
+    guest_link_step(mut s, td_target()?, 1_000)
+    let _ = glt_lines()
+    s
+}
+
+priv fn glt_send(mut s: GuestLink, token: u64, action: freemix.protocol.GuestLobbyAction, now: u64) needs { freemix.client.ClientTransport } {
+    let epoch = s.epoch
+    guest_link_job(mut s, .Send { epoch, operation: GuestDeskOperation { token, action: action.clone() } }, now)
+}
+
+priv fn glt_talk() -> freemix.protocol.GuestLobbyAction { .Run { lobby: 9, command: .Talkback { guest: 2, on: true } } }
+
+priv fn glt_invite() -> freemix.protocol.GuestLobbyAction {
+    .Run { lobby: 9, command: .Invite { label: "Ana", slot: .None, lifetime_ms: 3_600_000, pin: false } }
+}
+
+priv fn glt_reply(id: str, reply: freemix.protocol.GuestLobbyReply) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: id.clone(), reply: reply.clone() }))?
+}
+
+priv fn glt_invited() -> freemix.protocol.GuestLobbyReply {
+    .Invited { secret: freemix.protocol.GuestInviteSecret { invite: 8, code: GLT_CODE, pin: .None, expires_in_ms: 3_600_000 } }
+}
+
+priv fn glt_error(id: str, code: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(id.clone()), current_revision: .None,
+        error: freemix.protocol.StructuredError.new(code, "local-secret detail", false) }))?
+}
+
+test "guest studio link: it connects only for the open page and drops the credential from the transport" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = new_guest_link("n")
+        guest_link_step(mut s, target, 1_000)
+        assert !freemix.client.ClientTransport.is_connected() && !guest_link_frame(s).online
+        guest_link_job(mut s, .Show { visible: true }, 2_000)
+        td_hello(.Admin)?
+        guest_link_step(mut s, target, 2_000)
+        let frame = guest_link_frame(s)
+        assert frame.online && frame.role == .Some(.Admin) && frame.epoch == 1 && frame.problem.is_empty()
+        assert freemix.client.ClientTransport.outbound_len() == 0
+
+        // Looking at another page keeps the session, and closing ends it.
+        guest_link_job(mut s, .Show { visible: false }, 3_000)
+        guest_link_step(mut s, target, 3_000)
+        assert s.phase == .Live
+        guest_link_close(mut s)
+        assert !freemix.client.ClientTransport.is_connected() && s.phase == .Idle && s.role.is_none()
+        guest_link_step(mut s, target, 60_000)
+        assert !freemix.client.ClientTransport.is_connected()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = glt_open()
+        guest_link_step(mut s, td_target()?, 1_000)
+        let lines = glt_lines()
+        assert lines.len() == 2 && lines[0] == "Bearer local-secret\n" && !lines[1].contains("local-secret")
+        assert !guest_link_frame(s).online && guest_link_frame(s).role.is_none()
+    }
+}
+
+test "guest studio link: only a loopback address gets the credential" {
+    for bad in ["192.168.1.5:9100", "mix.example:9100", "0.0.0.0:9100", "127.0.0.1", ""] { assert (try DeckTarget.open(bad, "local-secret")).is_err() }
+    provide { freemix.client.ClientTransport.Memory } {
+        // Not even when the target was made some other way.
+        let s = glt_open()
+        guest_link_step(mut s, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1_000)
+        assert glt_lines().is_empty() && !freemix.client.ClientTransport.is_connected() && s.stopped
+        assert !s.problem.contains("192.168") && !s.problem.contains("local-secret")
+    }
+}
+
+test "guest studio link: an operation is sent once and answered by its own request" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_live(.Admin)?
+        glt_send(mut s, 1, glt_invite(), 1_000)
+        glt_send(mut s, 1, glt_invite(), 1_000)
+        let lines = glt_lines()
+        assert lines.len() == 1 && lines[0].contains("\"n-guest-1-1\"")
+        // Another request's answer, and one that names none of ours.
+        glt_reply("n-guest-1-9", glt_invited())?
+        glt_error("n-guest-1-8", "unavailable")?
+        guest_link_step(mut s, target, 1_100)
+        assert s.answers.is_empty() && s.sent.len() == 1
+        glt_reply("n-guest-1-1", glt_invited())?
+        glt_reply("n-guest-1-1", .Done)?
+        guest_link_step(mut s, target, 1_200)
+        assert s.sent.is_empty() && s.answers.len() == 1 && s.answers[0].token == 1
+        assert s.answers[0].outcome == .Reply { reply: glt_invited() }
+        // An older token is an operation that was sent already.
+        s.answers.clear()
+        glt_send(mut s, 1, glt_talk(), 1_300)
+        assert glt_lines().is_empty() && s.answers.is_empty()
+    }
+}
+
+test "guest studio link: one query and one command are out at a time" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = glt_live(.Operator)?
+        glt_send(mut s, 1, .Status { after: 0 }, 1_000)
+        glt_send(mut s, 2, glt_talk(), 1_000)
+        assert glt_lines().len() == 2 && s.sent.len() == 2
+        glt_send(mut s, 3, glt_talk(), 1_000)
+        glt_send(mut s, 4, .Status { after: 0 }, 1_000)
+        assert glt_lines().is_empty() && s.sent.len() == 2 && s.answers.len() == 2
+        for answer in s.answers { assert answer.outcome == .Unsent }
+        // An operator's invitation does not even leave.
+        s.sent = []
+        s.answers = []
+        glt_send(mut s, 5, glt_invite(), 1_000)
+        assert glt_lines().is_empty() && s.answers[0].outcome == guest_link_refusal(.PermissionDenied)
+        // Neither does a request that is not well formed.
+        glt_send(mut s, 6, .Run { lobby: 0, command: .Remove { guest: 2 } }, 1_000)
+        assert glt_lines().is_empty() && s.answers[1].outcome == .Unsent
+    }
+}
+
+test "guest studio link: a broken connection drops what was out and never sends it again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_live(.Admin)?
+        glt_send(mut s, 1, glt_invite(), 1_000)
+        glt_reply("n-guest-1-1", glt_invited())?
+        guest_link_step(mut s, target, 1_100)
+        glt_send(mut s, 2, glt_talk(), 1_200)
+        let _ = glt_lines()
+        assert s.answers.len() == 1 && s.sent.len() == 1
+        freemix.client.ClientTransport.close()
+        guest_link_step(mut s, target, 2_000)
+        let frame = guest_link_frame(s)
+        assert !frame.online && frame.epoch == 2 && frame.answers.is_empty() && frame.role.is_none() && s.sent.is_empty()
+        assert !frame.problem.is_empty() && !frame.problem.contains("fmg1_") && !frame.problem.contains("local-secret")
+
+        // It waits, connects again and sends only the greeting.
+        guest_link_step(mut s, target, 2_500)
+        assert !freemix.client.ClientTransport.is_connected()
+        td_hello(.Admin)?
+        guest_link_step(mut s, target, 3_000)
+        assert s.phase == .Live && glt_lines().len() == 2
+        // An operation made on the old picture is not sent on the new one.
+        guest_link_job(mut s, .Send { epoch: 1, operation: GuestDeskOperation { token: 3, action: glt_talk() } }, 3_100)
+        // Nor does an answer to the old one count.
+        glt_reply("n-guest-1-2", .Done)?
+        guest_link_step(mut s, target, 3_200)
+        assert glt_lines().is_empty() && s.sent.is_empty() && s.answers.is_empty()
+        glt_send(mut s, 4, glt_talk(), 3_300)
+        assert glt_lines()[0].contains("n-guest-2-4")
+    }
+}
+
+test "guest studio link: refusals before the lobby are certain, others are not, and no text is passed on" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_live(.Admin)?
+        let token = 0u64
+        for (code, want) in [("permission_denied", guest_link_refusal(.PermissionDenied)), ("unavailable", guest_link_refusal(.Unavailable)),
+            ("resource_exhausted", guest_link_refusal(.RateLimited)), ("internal", GuestDeskOutcome.Lost), ("session_invalid", GuestDeskOutcome.Lost)] {
+            token += 1
+            glt_send(mut s, token, glt_talk(), 1_000)
+            glt_error("n-guest-1-${token}", code)?
+            guest_link_step(mut s, target, 1_000)
+            assert s.answers.len() == 1 && s.answers[0].outcome == want && s.phase == .Live && s.problem.is_empty()
+            s.answers.clear()
+        }
+    }
+}
+
+test "guest studio link: unanswered operations end in time without ending the session" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_live(.Admin)?
+        glt_send(mut s, 1, .Status { after: 0 }, 1_000)
+        glt_send(mut s, 2, glt_invite(), 1_000)
+        guest_link_step(mut s, target, 1_000 + GUEST_LINK_QUERY_MS)
+        assert s.answers.len() == 1 && s.answers[0].token == 1 && s.answers[0].outcome == .Lost && s.sent.len() == 1
+        guest_link_step(mut s, target, 1_000 + GUEST_LINK_COMMAND_MS)
+        assert s.answers.len() == 2 && s.answers[1].token == 2 && s.sent.is_empty() && s.phase == .Live
+        // The link that comes too late is dropped here.
+        s.answers.clear()
+        glt_reply("n-guest-1-2", glt_invited())?
+        guest_link_step(mut s, target, 9_100)
+        assert s.answers.is_empty()
+        // One that the window never takes is not kept for good.
+        glt_send(mut s, 3, glt_invite(), 9_200)
+        glt_reply("n-guest-1-3", glt_invited())?
+        guest_link_step(mut s, target, 9_200)
+        assert s.answers.len() == 1
+        guest_link_step(mut s, target, 9_200 + GUEST_LINK_HOLD_MS)
+        assert s.answers.is_empty() && s.phase == .Live
+        // Both limits are shorter than the page's own.
+        assert GUEST_LINK_QUERY_MS < GUEST_DESK_QUERY_MS && GUEST_LINK_COMMAND_MS < GUEST_DESK_COMMAND_MS
+    }
+}
+
+test "guest studio link: heartbeats are acknowledged, and silence or another server ends the session" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_live(.Operator)?
+        s.attempts = 3
+        td_inject(.Heartbeat(freemix.protocol.HeartbeatMessage { server: td_server(), sequence: 7, sent_at_ms: 1, last_applied: .None }))?
+        guest_link_step(mut s, target, 10_000)
+        let lines = glt_lines()
+        assert lines.len() == 1 && lines[0].contains("\"heartbeat_sequence\":7") && s.attempts == 0
+        guest_link_step(mut s, target, 9_999 + GUEST_LINK_SILENCE_MS)
+        assert s.phase == .Live
+        guest_link_step(mut s, target, 10_000 + GUEST_LINK_SILENCE_MS)
+        assert s.phase == .Idle && s.epoch == 2
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = glt_live(.Operator)?
+        let other = td_server()
+        other.state_epoch = 2
+        td_inject(.Heartbeat(freemix.protocol.HeartbeatMessage { server: other, sequence: 1, sent_at_ms: 1, last_applied: .None }))?
+        guest_link_step(mut s, td_target()?, 1_100)
+        assert s.phase == .Idle && glt_lines().is_empty()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = glt_live(.Operator)?
+        freemix.client.ClientTransport.inject_inbound("{\"code\":\"${GLT_CODE}\"}\n")?
+        guest_link_step(mut s, td_target()?, 1_100)
+        assert s.phase == .Idle && !s.problem.contains("fmg1_")
+    }
+}
+
+test "guest studio link: a refused credential or role is not tried again by itself" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_open()
+        guest_link_step(mut s, target, 1_000)
+        assert glt_lines().len() == 2
+        freemix.client.ClientTransport.close()
+        guest_link_step(mut s, target, 1_100)
+        guest_link_step(mut s, target, 3_600_000)
+        assert s.stopped && glt_lines().is_empty() && s.problem.contains("credential") && !s.problem.contains("local-secret")
+        // Opening the page again is the operator's own try.
+        guest_link_job(mut s, .Show { visible: false }, 3_600_100)
+        guest_link_job(mut s, .Show { visible: true }, 3_600_200)
+        guest_link_step(mut s, target, 3_600_200)
+        assert glt_lines().len() == 2
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = glt_open()
+        td_hello(.Graphics)?
+        guest_link_step(mut s, td_target()?, 1_000)
+        let frame = guest_link_frame(s)
+        assert !frame.online && frame.role == .Some(.Graphics) && frame.problem.contains("role") && s.stopped
+        assert !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "guest studio link: a server that never greets is tried a limited number of times" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let target = td_target()?
+        let s = glt_open()
+        let now = 1_000u64
+        let greeted = 0u64
+        for _ in 0..20 {
+            guest_link_step(mut s, target, now)
+            greeted += glt_lines().len() / 2
+            now += GUEST_LINK_GREET_MS
+            guest_link_step(mut s, target, now)
+            now += 20_000
+        }
+        assert greeted == GUEST_LINK_ATTEMPTS && s.stopped && s.epoch == 1 && s.problem.contains("again")
+    }
+}
+
+test "guest studio link: the window tells the page, and reports what found no room" {
+    let jobs = std.sync.Channel.new<GuestLinkJob>(1)
+    let frames = std.sync.Channel.new<GuestLinkFrame>(2)
+    let m = GuestMount {}
+    let view = input_check_view()
+    guest_mount_pull(mut m, view, true, jobs, frames)
+    assert m.told && m.data.inputs.len() == view.catalogue.len() && !m.data.online
+    assert jobs.try_recv() is .Ok(first) && first == .Show { visible: true }
+    assert frames.try_send(GuestLinkFrame { online: true, epoch: 1, role: .Some(.Operator) }) is .Ok(_)
+    guest_mount_pull(mut m, view, true, jobs, frames)
+    assert m.data.online && m.data.role == .Some(.Operator) && jobs.len() == 0
+
+    guest_desk_sync(mut m.desk, m.data, 10_000)
+    let ask = guest_desk_next(mut m.desk)
+    assert ask.is_some() && m.desk.asked.is_some()
+    guest_mount_send(mut m, ask, jobs)
+    assert jobs.len() == 1 && m.desk.asked.is_some()
+    // An answer brings the status.
+    let status = gdt_status(9)
+    status.invites = []
+    let answers = [GuestLinkAnswer { token: 1, outcome: .Reply { reply: .Status { status } }, at_ms: 1 }].to_vec()
+    guest_mount_take(mut m, GuestLinkFrame { online: true, epoch: 1, role: .Some(.Operator), answers })
+    assert m.desk.asked.is_none() && guest_desk_lobby(m.desk) == 9
+
+    // The queue still holds the query, so this press goes nowhere.
+    guest_desk_choose(mut m.desk, 2)
+    let seen = guest_desk_seen(m.desk)
+    let press = guest_desk_press(mut m.desk, m.data, GD_MIC, seen)
+    assert press.is_some()
+    guest_mount_send(mut m, press, jobs)
+    assert jobs.len() == 1 && m.desk.flight.is_none() && m.desk.note.contains("Nothing was done")
+
+    // An answer of a connection the page did not know is not taken.
+    let again = guest_desk_press(mut m.desk, m.data, GD_MIC, seen)
+    assert again is .Some(op) && op.token == 3
+    let stray = [GuestLinkAnswer { token: 3, outcome: .Reply { reply: .Done }, at_ms: 1 }].to_vec()
+    guest_mount_take(mut m, GuestLinkFrame { online: true, epoch: 2, role: .Some(.Operator), answers: stray })
+    assert m.desk.flight.is_some()
+    guest_desk_sync(mut m.desk, m.data, 10_100)
+    assert m.desk.flight.is_none() && m.desk.note.contains("Connection lost") && m.desk.status.is_none()
+
+    assert frames.try_send(GuestLinkFrame { epoch: 2 }) is .Ok(_)
+    guest_mount_end(mut m, frames)
+    assert frames.len() == 0 && !m.data.online && m.desk.secret.is_none()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+}

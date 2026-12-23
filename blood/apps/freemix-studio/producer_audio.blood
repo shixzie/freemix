@@ -1,0 +1,341 @@
+namespace freemix_studio_main
+
+// Producer talkback for the Guests page, main thread (AU-008): what the
+// operator chose, and what the worker reports. No AppKit, device or socket.
+//
+//   page --> ProducerPort --ProducerJob--> producer_worker --> devices, daemon
+//   page <-- ProducerView <-- ProducerPort <--ProducerFrame-- producer_worker
+//
+// Every pass sends the whole wish again. The worker takes a wish that stops
+// coming as a key that went up, so a hung window cannot leave the microphone
+// open. A microphone that was closed for any reason has to be armed again.
+
+/// Without a pass for this long, every talk key is up.
+priv const PRODUCER_PULSE_MS: u64 = 400
+/// The microphone is closed after this long without focus.
+priv const PRODUCER_AWAY_MS: u64 = 30_000
+/// Room in the channels between the page and its worker.
+priv const PRODUCER_JOB_ROOM: u64 = 8
+priv const PRODUCER_FRAME_ROOM: u64 = 2
+
+/// A device the operator switched on. Every time has its own serial, so one
+/// that ended is never opened again by itself.
+@derive(Eq, Show)
+priv struct ProducerPick { key: str, serial: u64 }
+
+@derive(Eq, Show)
+priv struct ProducerWish {
+    /// The page is on screen.
+    shown: bool = false
+    /// Its window has the keyboard.
+    focused: bool = false
+    mic: Option<ProducerPick> = .None
+    monitor: Option<ProducerPick> = .None
+    talk: Vec<freemix.protocol.TalkGuest> = []
+    listen: Vec<freemix.protocol.TalkGuest> = []
+}
+
+@derive(Eq, Show)
+priv enum ProducerJob {
+    Wish(ProducerWish)
+    /// The operator pressed the button that asks macOS for the microphone.
+    AllowMic
+    /// Bind or Levels, made on the connection `epoch`.
+    Act { epoch: u64, action: freemix.protocol.TalkbackAction }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProducerStage { Off, Opening, On }
+
+/// From the worker to the page.
+@derive(Eq, Show)
+priv struct ProducerFrame {
+    online: bool = false
+    /// Counts broken connections. Guests of another one are not talked to.
+    epoch: u64 = 0
+    /// The server's state epoch.
+    authority: u64 = 0
+    problem: str = ""
+    status: Option<freemix.protocol.TalkDeskStatus> = .None
+    access: freemix.devices.ProducerAccess = freemix.devices.ProducerAccess.Unsupported
+    devices: Vec<freemix.devices.ProducerDevice> = []
+    mic: ProducerStage = .Off
+    monitor: ProducerStage = .Off
+    /// The last picks that ended, and why.
+    mic_ended: u64 = 0
+    mic_why: str = ""
+    monitor_ended: u64 = 0
+    monitor_why: str = ""
+    /// Microphone sound goes to a guest now.
+    live: bool = false
+    /// 0 to 10, while the microphone is on.
+    level: u8 = 0
+    /// What became of the last request that was refused.
+    note: str = ""
+}
+
+priv struct ProducerPort {
+    wish: ProducerWish = ProducerWish {}
+    frame: ProducerFrame = ProducerFrame {}
+    serials: u64 = 0
+    turned_ms: Option<u64> = .None
+    away_ms: Option<u64> = .None
+    /// Waits for room in the channel.
+    jobs: Vec<ProducerJob> = []
+    note: str = ""
+}
+
+/// One guest who has an open line.
+@derive(Eq, Show)
+priv struct ProducerLine {
+    guest: u64
+    slot: u8
+    name: str
+    input: Option<u64>
+    /// The operator's choice, and whether the daemon has it.
+    talk: bool
+    talking: bool
+    listen: bool
+    listening: bool
+    /// The guest's microphone may be used.
+    microphone: bool
+    levels: freemix.protocol.TalkLevels
+}
+
+/// All the page needs to paint.
+@derive(Eq, Show)
+priv struct ProducerView {
+    online: bool
+    access: freemix.devices.ProducerAccess
+    devices: Vec<freemix.devices.ProducerDevice>
+    mic: ProducerStage
+    mic_key: Option<str>
+    monitor: ProducerStage
+    monitor_key: Option<str>
+    /// Paint this so that nobody can miss it.
+    live: bool
+    level: u8
+    /// Another producer has the talkback.
+    busy: bool
+    lines: Vec<ProducerLine>
+    /// Inputs that may carry a voice, and the slot each carries.
+    inputs: Vec<freemix.protocol.TalkInputRow>
+    /// The newest problem in both languages, or "".
+    text: str
+}
+
+priv fn new_producer_port() -> ProducerPort { ProducerPort {} }
+
+priv fn producer_say(mut p: ProducerPort, text: str) { p.note = text.clone() }
+
+/// Every talk key goes up.
+priv fn producer_hush(mut p: ProducerPort) { p.wish.talk.clear() }
+
+priv fn producer_line(p: ProducerPort, guest: u64) -> Option<freemix.protocol.TalkGuest> {
+    let .Some(status) = p.frame.status else { return .None }
+    for line in status.lines { if line.guest.guest == guest { return .Some(line.guest) } }
+    .None
+}
+
+/// Asks macOS for the microphone. The only thing here that does: call it for
+/// a button that says so.
+priv fn producer_allow_mic(mut p: ProducerPort) {
+    producer_say(mut p, "")
+    if p.frame.access == .NotAsked { producer_queue(mut p, .AllowMic) }
+}
+
+priv fn producer_queue(mut p: ProducerPort, job: ProducerJob) {
+    if p.jobs.len() < PRODUCER_JOB_ROOM { p.jobs.push(job.clone()) } else { producer_say(mut p, "Too many requests. Wait a moment. / Demasiadas solicitudes. Espera.") }
+}
+
+/// Switches the microphone on, or off with None. It is captured from now on,
+/// but heard by nobody until `producer_talk`.
+priv fn producer_arm(mut p: ProducerPort, key: Option<str>) {
+    producer_hush(mut p)
+    p.wish.mic = .None
+    producer_say(mut p, "")
+    let .Some(chosen) = key else { return }
+    if p.frame.access != .Granted { return producer_say(mut p, producer_access_text(p.frame.access)) }
+    if !p.frame.online { return producer_say(mut p, "Waiting for the server. / Esperando al servidor.") }
+    if (try freemix.devices.producer_find(p.frame.devices, .Microphone, chosen)) is .Err(why) { return producer_say(mut p, producer_device_text(why)) }
+    p.serials += 1
+    p.wish.mic = .Some(ProducerPick { key: chosen.clone(), serial: p.serials })
+}
+
+/// Switches the monitor on, or off with None. `confirmed`: the operator said
+/// that this device is not a loudspeaker near the microphone.
+priv fn producer_monitor(mut p: ProducerPort, key: Option<str>, confirmed: bool) {
+    p.wish.monitor = .None
+    p.wish.listen.clear()
+    producer_say(mut p, "")
+    let .Some(chosen) = key else { return }
+    match (try freemix.devices.producer_find(p.frame.devices, .Monitor, chosen)) {
+        .Err(why) => producer_say(mut p, producer_device_text(why)),
+        .Ok(device) => {
+            if !device.headphones && !confirmed {
+                return producer_say(mut p, "This may be a loudspeaker. Confirm that it is headphones. / Puede ser un altavoz. Confirma que son auriculares.")
+            }
+            p.serials += 1
+            p.wish.monitor = .Some(ProducerPick { key: chosen.clone(), serial: p.serials })
+        },
+    }
+}
+
+/// Presses or releases the talk key for one guest.
+priv fn producer_talk(mut p: ProducerPort, guest: u64, on: bool) {
+    p.wish.talk.retain { g => g.guest != guest }
+    if !on { return }
+    producer_say(mut p, "")
+    if !p.wish.focused || !p.wish.shown { return producer_say(mut p, "Click this window first. / Haz clic antes en esta ventana.") }
+    if p.wish.mic.is_none() || p.frame.mic != .On { return producer_say(mut p, "Switch the microphone on first. / Activa antes el micrófono.") }
+    let .Some(line) = producer_line(p, guest) else { return producer_say(mut p, PRODUCER_NO_LINE) }
+    p.wish.talk.push(line)
+}
+
+/// Listens to one guest off air.
+priv fn producer_listen(mut p: ProducerPort, guest: u64, on: bool) {
+    p.wish.listen.retain { g => g.guest != guest }
+    if !on { return }
+    producer_say(mut p, "")
+    if p.wish.monitor.is_none() { return producer_say(mut p, "Choose headphones first. / Elige antes los auriculares.") }
+    let .Some(line) = producer_line(p, guest) else { return producer_say(mut p, PRODUCER_NO_LINE) }
+    p.wish.listen.push(line)
+}
+
+/// Bind, gain, mute and dim, for a public slot. A binding can put the guest
+/// on air.
+priv fn producer_board(mut p: ProducerPort, action: freemix.routing.TalkBoardAction) {
+    producer_say(mut p, "")
+    let .Some(status) = p.frame.status else { return producer_say(mut p, PRODUCER_NO_LINE) }
+    match freemix.routing.bind_talk_board(status, p.frame.authority, action) {
+        .Err(why) => producer_say(mut p, producer_fault_text(why)),
+        .Ok(made) => {
+            // Talking and listening have functions of their own.
+            if made is .Bind { .. } || made is .Levels { .. } { producer_queue(mut p, .Act { epoch: p.frame.epoch, action: made }) }
+        },
+    }
+}
+
+priv const PRODUCER_NO_LINE: str = "This guest has no open line. / Este invitado no tiene línea abierta."
+
+priv fn producer_take(mut p: ProducerPort, frame: ProducerFrame) {
+    if frame.epoch != p.frame.epoch || !frame.online {
+        producer_hush(mut p)
+        p.wish.listen.clear()
+        p.jobs.retain { job => !(job is .Act { .. }) }
+    }
+    if p.wish.mic is .Some(pick) && pick.serial == frame.mic_ended {
+        p.wish.mic = .None
+        producer_hush(mut p)
+        producer_say(mut p, frame.mic_why)
+    }
+    if p.wish.monitor is .Some(pick) && pick.serial == frame.monitor_ended {
+        p.wish.monitor = .None
+        p.wish.listen.clear()
+        producer_say(mut p, frame.monitor_why)
+    }
+    // A guest who connected again is another line: press again.
+    if frame.status is .Some(status) {
+        p.wish.talk.retain { g => status.lines.any { l => l.guest == g } }
+        p.wish.listen.retain { g => status.lines.any { l => l.guest == g } }
+    }
+    if !frame.note.is_empty() && frame.note != p.frame.note { producer_say(mut p, frame.note) }
+    p.frame = frame.clone()
+}
+
+/// Once per pass of the window's loop, on every page. `shown`: the Guests
+/// page is on screen. `focused`: its window is the key window of the active
+/// application. `now_ms` is monotonic.
+priv fn producer_turn(mut p: ProducerPort, shown: bool, focused: bool, now_ms: u64,
+    jobs: std.sync.Channel<ProducerJob>, frames: std.sync.Channel<ProducerFrame>) {
+    while frames.try_recv() is .Ok(frame) { producer_take(mut p, frame) }
+    producer_attend(mut p, shown, focused, now_ms)
+    while !p.jobs.is_empty() {
+        if jobs.try_send(p.jobs[0].clone()) is .Err(_) { break }
+        let _ = p.jobs.try_remove(0)
+    }
+    // Without room the worker misses a pulse, which only closes things.
+    let _ = jobs.try_send(.Wish(p.wish.clone()))
+}
+
+priv fn producer_attend(mut p: ProducerPort, shown: bool, focused: bool, now_ms: u64) {
+    // Also after a menu or a dialog held up the loop.
+    let late = p.turned_ms is .Some(last) && now_ms.saturating_sub(last) >= PRODUCER_PULSE_MS
+    p.turned_ms = .Some(now_ms)
+    p.wish.shown = shown
+    p.wish.focused = focused
+    if !shown || !focused || late { producer_hush(mut p) }
+    if !shown { p.wish.mic = .None }
+    if focused { p.away_ms = .None } else if p.away_ms is .Some(since) {
+        if now_ms.saturating_sub(since) >= PRODUCER_AWAY_MS && p.wish.mic.is_some() {
+            p.wish.mic = .None
+            producer_say(mut p, "The microphone was switched off while you were away. / El micrófono se apagó en tu ausencia.")
+        }
+    } else { p.away_ms = .Some(now_ms) }
+}
+
+priv fn producer_view(p: ProducerPort) -> ProducerView {
+    let f = p.frame
+    let lines: Vec<ProducerLine> = []
+    let inputs: Vec<freemix.protocol.TalkInputRow> = []
+    let busy = false
+    if f.status is .Some(status) {
+        busy = status.held && status.lease.is_none()
+        inputs = status.inputs.clone()
+        for l in status.lines {
+            lines.push(ProducerLine {
+                guest: l.guest.guest, slot: l.guest.slot, name: l.name.clone(), input: match l.input { .Some(row) => .Some(row.input.value), .None => .None },
+                talk: p.wish.talk.contains(l.guest), talking: l.talking && status.lease.is_some(), listen: p.wish.listen.contains(l.guest),
+                listening: l.listening && status.lease.is_some(), microphone: l.microphone, levels: l.levels,
+            })
+        }
+    }
+    let text = if !p.note.is_empty() { p.note.clone() } else if !f.problem.is_empty() { f.problem.clone() }
+        else if busy { producer_fault_text(.Busy) } else { "" }
+    ProducerView {
+        online: f.online, access: f.access, devices: f.devices.clone(),
+        mic: if p.wish.mic.is_some() { f.mic } else { .Off }, mic_key: match p.wish.mic { .Some(pick) => .Some(pick.key.clone()), .None => .None },
+        monitor: if p.wish.monitor.is_some() { f.monitor } else { .Off },
+        monitor_key: match p.wish.monitor { .Some(pick) => .Some(pick.key.clone()), .None => .None },
+        // Until the worker says otherwise, the last report stands.
+        live: f.live, level: f.level, busy, lines, inputs, text,
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn producer_access_text(access: freemix.devices.ProducerAccess) -> str {
+    match access {
+        .Granted => "",
+        .NotAsked => "Allow the microphone first. / Permite antes el micrófono.",
+        .Denied => "Allow the microphone in System Settings, Privacy. / Permite el micrófono en Ajustes, Privacidad.",
+        .NoPurpose => "This build of Studio cannot ask for the microphone. / Esta versión de Studio no puede pedir el micrófono.",
+        .Unsupported => "There is no microphone support here. / Aquí no se admite el micrófono.",
+    }
+}
+
+priv fn producer_device_text(error: freemix.devices.DeviceError) -> str {
+    match error {
+        .Denied => producer_access_text(.Denied),
+        .Lost => "The audio device is gone. / El dispositivo de audio ya no está.",
+        .Ambiguous => "Two audio devices look the same. Unplug one. / Hay dos dispositivos iguales. Desconecta uno.",
+        .InvalidSelection => "Choose an audio device. / Elige un dispositivo de audio.",
+        .Unsupported => "Audio devices are not supported here. / Aquí no se admiten dispositivos de audio.",
+        .TimedOut => "The audio device stopped. / El dispositivo de audio se detuvo.",
+        _ => "The audio device cannot be used. / No se puede usar el dispositivo de audio.",
+    }
+}
+
+priv fn producer_fault_text(fault: freemix.protocol.TalkFault) -> str {
+    match fault {
+        .Invalid => "The server did not accept this. / El servidor no lo aceptó.",
+        .Forbidden | .NativeOnly => "Talkback needs the operator or admin role. / Requiere el rol operador o administrador.",
+        .Unavailable => "Guests are off. / Los invitados están desactivados.",
+        .Busy => "Another producer has the talkback. / Otro productor usa el intercomunicador.",
+        .Lapsed => "The talkback was interrupted. / Se interrumpió el intercomunicador.",
+        .Stale => "This changed. Look again before pressing. / Esto cambió. Revisa antes de pulsar.",
+        .NotGranted => "This input was not granted for guests at launch. / Esta entrada no se autorizó al iniciar.",
+        .InputBusy => "This input carries another guest. / Esta entrada lleva a otro invitado.",
+        .Closing => "The server is closing. / El servidor se está cerrando.",
+    }
+}

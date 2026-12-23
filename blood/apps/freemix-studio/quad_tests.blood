@@ -1,0 +1,209 @@
+namespace freemix_studio_main
+
+// Pure simulations: scripted answers, no window, socket or daemon.
+
+priv fn qvt_info(sequence: u64) -> QuadInfo {
+    QuadInfo {
+        generation: 4, sequence, live: false, event: .Some(9), target_ns: 700, selected: 2, in_sync: true, skew_ns: 0,
+        angles: [QuadAngleInfo { camera: 1, at_ns: .Some(700), problem: .None }, QuadAngleInfo { camera: 2, at_ns: .None, problem: .Some("NO MEDIA") }],
+    }
+}
+
+priv fn qvt_status(angles: Vec<u64>) -> QuadStatus {
+    let report = QuadReport {
+        state: .Showing, live: false, sequence: 1, in_sync: true, skew_ns: 0, missing: 0, failed_reads: 0, replaced: 0, cached_pictures: 4, cached_bytes: 64,
+    }
+    QuadStatus {
+        a: QuadDeckStatus { mode: .Follow, angles: angles.clone(), report }, b: QuadDeckStatus { mode: .Live, angles: [], report },
+        cameras: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], running: true, healthy: true, recording: [1, 2], lost_frames: 0, storage: "ok",
+        free_bytes: .Some(250_000_000_000), bytes_per_second: 10, remaining_seconds: .Some(7_500),
+    }
+}
+
+priv fn qvt_picture(sequence: u64, w: u32 = 640, h: u32 = 360) -> QuadRaw fails { image.Error } {
+    let pixels = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+    QuadRaw { status: 200, info: std.json.encode(qvt_info(sequence)), body: image.qoi_encode(pixels)? }
+}
+
+priv fn qvt_want() -> QuadWant { QuadWant { second: false, size: .Small } }
+
+// A visible page that has a picture and status, at 1000 ms.
+priv fn qvt_view(angles: Vec<u64>) -> QuadView {
+    let v = QuadView {}
+    quad_view_pass(mut v, true, [(1u64, "Goal"), (2, "Wide")].to_vec(), 1_000)
+    v.out = []
+    quad_view_take(mut v, .Status(qvt_status(angles)), 1_000)
+    quad_view_take(mut v, .Picture(QuadShot { want: qvt_want(), info: qvt_info(1), bitmap: [1u8] }), 1_000)
+    v
+}
+
+test "quad studio: a credential goes only to loopback or over TLS" {
+    for good in ["http://127.0.0.1:8080", "http://localhost:80/", "https://studio.example"] { assert (try QuadTarget.open(good, "operator-key")).is_ok() }
+    for bad in ["http://192.168.1.4:80", "http://127.0.0.1.example:80", "http://127.0.0.1@evil.example", "ftp://127.0.0.1", ""] {
+        assert (try QuadTarget.open(bad, "operator-key")).is_err()
+    }
+    assert (try QuadTarget.open("http://127.0.0.1:80", "")).is_err() && (try QuadTarget.open("http://127.0.0.1:80", "a b")).is_err()
+}
+
+test "quad studio: the link asks for a picture once, confirms it and starts over after a gap" {
+    let l = QuadLink {}
+    assert quad_next(mut l, 0).is_none()
+    quad_order(mut l, .Show(.Some(qvt_want())))
+    assert quad_next(mut l, 10) == .Some(.Status)
+    let .Some(first) = quad_next(mut l, 10) else { assert false; return }
+    assert quad_request(first).0 == "/api/monitor/replay/a?size=small" && quad_next(mut l, 20).is_none()
+    let got = quad_reply(mut l, first, qvt_picture(1)?, 20)
+    assert got.len() == 1 && got[0] is .Picture(shot) && shot.info.sequence == 1 && shot.bitmap.len() > 640 * 360 * 3
+    let .Some(again) = quad_next(mut l, 110) else { assert false; return }
+    assert quad_request(again).0 == "/api/monitor/replay/a?size=small&after=4-1"
+    let kept = quad_reply(mut l, again, QuadRaw { status: 204 }, 120)
+    assert kept.len() == 1 && kept[0] is .Kept(_)
+    // The page has dropped its picture by now, so "unchanged" is no use.
+    assert quad_reply(mut l, again, QuadRaw { status: 204 }, 1_700).is_empty() && l.held.is_none()
+    l.held = .Some((4, 1))
+    // Another size or deck needs its own picture.
+    quad_order(mut l, .Show(.Some(QuadWant { second: true, size: .Large })))
+    let _ = quad_next(mut l, 2_000)
+    let .Some(other) = quad_next(mut l, 2_000) else { assert false; return }
+    assert quad_request(other).0 == "/api/monitor/replay/b?size=large"
+    let ended = quad_reply(mut l, other, QuadRaw { status: 202 }, 2_010)
+    assert ended.len() == 1 && ended[0] is .Cleared { .. }
+    // Nothing is asked for a hidden page.
+    quad_order(mut l, .Show(.None))
+    assert quad_next(mut l, 9_000).is_none()
+}
+
+test "quad studio: wrong pictures are refused, and a denied session stays silent until asked" {
+    let small = qvt_want()
+    assert quad_shot(small, qvt_picture(1, 320, 180)?).is_none()
+    let raw = qvt_picture(1)?
+    raw.info = "{}"
+    assert quad_shot(small, raw).is_none()
+    raw = qvt_picture(1)?
+    raw.body[0] = 0
+    assert quad_shot(small, raw).is_none()
+    let l = QuadLink {}
+    quad_order(mut l, .Show(.Some(small)))
+    let ask = QuadAsk.Picture { want: small, after: .None }
+    let slow = quad_reply(mut l, ask, QuadRaw {}, 0)
+    assert slow.len() == 1 && slow[0] is .Trouble { denied: false, .. }
+    assert quad_next(mut l, 999).is_none() && quad_next(mut l, 1_000).is_some()
+    for status in [401u16, 403] {
+        let no = quad_reply(mut l, ask, QuadRaw { status }, 2_000)
+        assert no.len() == 1 && no[0] is .Trouble { denied: true, .. } && quad_next(mut l, 90_000).is_none()
+        quad_order(mut l, .Retry)
+        assert quad_next(mut l, 90_000) == .Some(.Status)
+    }
+}
+
+test "quad studio: a choice is sent once and its answer ends the old picture" {
+    let l = QuadLink {}
+    quad_order(mut l, .Show(.Some(qvt_want())))
+    l.held = .Some((4, 1))
+    let pick = QuadPick { token: 7, second: false, mode: .Recorded, angles: [3, 1] }
+    quad_order(mut l, .Choose(pick))
+    let .Some(ask) = quad_next(mut l, 0) else { assert false; return }
+    assert quad_request(ask) == ("/api/monitor/replay/a", .Some("{\"mode\":\"Recorded\",\"angles\":[3,1]}"))
+    let done = quad_reply(mut l, ask, QuadRaw { status: 204 }, 5)
+    assert done.len() == 2 && done[0] is .Cleared { .. } && done[1] is .Answer { token: 7, result: .Done } && l.held.is_none()
+    assert quad_next(mut l, 6) == .Some(.Status)
+    // A lost answer is not sent again and is not called a failure.
+    let lost = quad_reply(mut l, ask, QuadRaw {}, 6)
+    assert lost[lost.len() - 1] is .Answer { result: .Unconfirmed, .. } && l.picks.is_empty()
+    let unsent = quad_reply(mut l, ask, QuadRaw { unsent: true }, 7)
+    assert unsent.len() == 1 && unsent[0] is .Answer { result: .Refused(_), .. }
+    assert quad_reply(mut l, ask, QuadRaw { status: 403 }, 8)[0] is .Answer { result: .Refused(_), .. }
+}
+
+test "quad studio: angles are drafted in order and shown only when sent" {
+    let v = qvt_view([])
+    assert quad_row_title(v, 0) == "Goal" && quad_row_title(v, 2) == "Camera 3" && quad_page_count(v) == 2
+    assert !quad_enabled(v, QV_APPLY) && !quad_enabled(v, QV_AUTO) && !quad_enabled(v, QV_FOLLOW) && quad_enabled(v, QV_LIVE)
+    quad_view_press(mut v, QV_ANGLE + 2)
+    quad_view_press(mut v, QV_ANGLE)
+    assert v.out.is_empty() && quad_row_title(v, 2) == "1 · Camera 3" && quad_row_title(v, 0) == "2 · Goal"
+    quad_view_press(mut v, QV_APPLY)
+    assert v.out == [QuadOrder.Choose(QuadPick { token: 1, second: false, mode: .Follow, angles: [3, 1] })].to_vec()
+    // One change at a time.
+    assert !quad_enabled(v, QV_LIVE) && !quad_enabled(v, QV_ANGLE)
+    quad_view_take(mut v, .Answer { token: 9, result: .Done }, 1_010)
+    assert v.sent.is_some()
+    quad_view_take(mut v, .Answer { token: 1, result: .Refused("no.") }, 1_010)
+    assert v.draft.is_some() && quad_hint(v).contains("no.")
+    // Another operator's change wins over an unsent draft.
+    quad_view_take(mut v, .Status(qvt_status([5])), 1_020)
+    assert v.draft.is_none() && quad_row_title(v, 4) == "1 · Camera 5" && quad_hint(v).contains("elsewhere")
+    quad_view_press(mut v, QV_MORE)
+    assert quad_row_title(v, 1) == "Camera 10" && quad_row_title(v, 2) == "" && !quad_enabled(v, QV_ANGLE + 2)
+    let full = qvt_view([1, 2, 3, 4, 5, 6, 7, 8])
+    quad_view_press(mut full, QV_MORE)
+    quad_view_press(mut full, QV_ANGLE)
+    assert full.draft.is_none() && quad_hint(full).contains("At most 8")
+}
+
+test "quad studio: pictures go when stale, ended, denied, hidden or of another deck" {
+    let v = qvt_view([])
+    assert quad_summary(v) == "Replay A: event 9, in sync, on Wide" && quad_caption(v) == "Wide: no media" && quad_cover(v) == ""
+    quad_view_take(mut v, .Kept(qvt_want()), 2_500)
+    quad_view_pass(mut v, true, v.names.clone(), 4_000)
+    assert v.picture.is_some()
+    // A lost answer alone keeps it; silence does not.
+    quad_view_take(mut v, .Trouble { why: "late", denied: false }, 4_100)
+    assert v.picture.is_some()
+    quad_view_pass(mut v, true, v.names.clone(), 4_500)
+    assert v.picture.is_none() && quad_cover(v) == "late" && !quad_enabled(v, QV_LIVE)
+
+    v = qvt_view([])
+    quad_view_press(mut v, QV_DECK_B)
+    quad_view_pass(mut v, true, [], 1_010)
+    let other = QuadWant { second: true, size: .Small }
+    assert v.picture.is_none() && v.out == [QuadOrder.Show(.Some(other))].to_vec()
+    quad_view_take(mut v, .Picture(QuadShot { want: qvt_want(), info: qvt_info(2), bitmap: [1u8] }), 1_020)
+    assert v.picture.is_none()
+
+    v = qvt_view([])
+    quad_view_take(mut v, .Trouble { why: "no", denied: true }, 1_010)
+    assert v.picture.is_none() && v.status.is_none() && quad_enabled(v, QV_RETRY) && quad_health(v).0 == ""
+
+    v = qvt_view([])
+    quad_view_pass(mut v, false, [], 1_010)
+    assert v.picture.is_none() && v.status.is_none() && v.out == [QuadOrder.Show(.None)].to_vec()
+    quad_view_take(mut v, .Status(qvt_status([])), 1_020)
+    assert v.status.is_none()
+}
+
+test "quad studio: disk time and faults are reported while they are fresh" {
+    let v = qvt_view([])
+    assert quad_health(v) == ("Recording 2 cameras, 250 GB free, 2 h 5 min left", false)
+    let low = qvt_status([])
+    low.storage = "critical"
+    low.lost_frames = 3
+    quad_view_take(mut v, .Status(low), 1_010)
+    let (text, warn) = quad_health(v)
+    assert warn && text.contains("disk critical") && text.contains("3 frames lost")
+    v.now_ms = 9_000
+    assert quad_health(v).0 == ""
+    for row in quad_menu() { assert row.tag >= QV_FIRST && row.tag <= QV_LAST }
+}
+
+test "quad studio: the worker sends the bearer, waits for the page and reports a decoded picture" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let raw = qvt_picture(3)?
+        let headers = http.ClientHeaders.new()
+        headers.append("X-FreeMix-Quad", raw.info)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/api/monitor/replay/status" }, 200, http.ClientHeaders.new(),
+            std.bytes.of_str(std.json.encode(qvt_status([]))).view_of().to_vec()))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/api/monitor/replay/a" }, 200, headers, raw.body.clone()))
+        let target = QuadTarget.open("http://127.0.0.1:8080", "operator-key")?
+        let events = std.sync.Channel.new<QuadEvent>(4)
+        let l = QuadLink {}
+        assert !quad_worker_step(mut l, target, events) && http.ClientStubCtrl.request_count() == 0
+        quad_order(mut l, .Show(.Some(qvt_want())))
+        assert quad_worker_step(mut l, target, events) && !quad_worker_step(mut l, target, events)
+        assert events.try_recv() is .Ok(.Status(status)) && status.cameras.len() == 10
+        assert quad_worker_step(mut l, target, events)
+        assert events.try_recv() is .Ok(.Picture(shot)) && shot.info == qvt_info(3)
+        for req in http.ClientStubCtrl.requests() { assert req.headers.get("Authorization") == .Some("Bearer operator-key") }
+        std.sync.Channel.release(move events)
+    }
+}

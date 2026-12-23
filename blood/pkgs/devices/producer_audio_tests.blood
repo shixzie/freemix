@@ -1,0 +1,52 @@
+namespace freemix.devices
+
+// No device is listed or opened here, and macOS is asked nothing.
+
+priv fn pt_device(uid: str, microphone: bool, monitor: bool) -> ProducerDevice {
+    ProducerDevice { key: "coreaudio:${uid}", name: "Device", microphone, monitor, headphones: false }
+}
+
+test "producer audio: only the one device with the chosen key and side is found" {
+    let list = [pt_device("a", true, false), pt_device("b", false, true), pt_device("c", true, true), pt_device("c", true, true)].to_vec()
+    assert producer_find(list, .Microphone, "coreaudio:a")?.key == "coreaudio:a"
+    assert (try producer_find(list, .Monitor, "coreaudio:a")) == .Err(DeviceError.InvalidSelection)
+    assert (try producer_find(list, .Microphone, "coreaudio:gone")) == .Err(DeviceError.Lost)
+    assert (try producer_find(list, .Monitor, "coreaudio:c")) == .Err(DeviceError.Ambiguous)
+    for key in ["", "default", "coreaudio:", "a"] {
+        assert (try producer_find(list, .Microphone, key)) == .Err(DeviceError.InvalidSelection)
+    }
+    assert producer_key("BuiltInMicrophoneDevice") == .Some("coreaudio:BuiltInMicrophoneDevice")
+    assert producer_key("") is .None && producer_key("a\nb") is .None
+}
+
+test "producer audio: macOS is asked only when it may be, and nothing works by default" {
+    assert producer_access(3, false) == .Granted && producer_access(0, true) == .NotAsked && producer_access(0, false) == .NoPurpose
+    assert producer_access(1, true) == .Denied && producer_access(2, true) == .Denied && producer_access(9, true) == .Denied
+    provide { ProducerAudio.Off } {
+        assert ProducerAudio.access() == .Unsupported
+        assert (try ProducerAudio.open(.Microphone, "coreaudio:a")) is .Err(.Unsupported)
+        assert (try ProducerAudio.open(.Monitor, "coreaudio:a")) is .Err(.Unsupported)
+    }
+}
+
+test "producer audio: the stream form is packed 32-bit float at 48 kHz" {
+    let mono = pa_format(1)
+    let stereo = pa_format(2)
+    let rate: f64 = 48_000.0
+    assert mono[0] == rate.to_bits() && mono[1] & 0xFFFF_FFFF == 0x6C70_636D && mono[1] >> 32 == 9
+    // Bytes and frames of a packet, bytes of a frame, channels, bits.
+    assert mono[2] == 4 | (1u64 << 32) && mono[3] == 4 | (1u64 << 32) && mono[4] == 32
+    assert stereo[2] == 8 | (1u64 << 32) && stereo[3] == 8 | (2u64 << 32)
+}
+
+/// Compiles and links the native layer. The test below never enters it.
+priv fn producer_native(enter: bool) -> bool needs { std.Unsafe, KitSys, ProducerSys } {
+    if !enter { return false }
+    provide { ProducerAudio.Mac } { ProducerAudio.access() == .Granted }
+}
+
+test "producer audio: the native layer links without being entered" {
+    provide { std.Unsafe } {
+        provide { KitSys, ProducerSys } { assert !producer_native(false) }
+    }
+}

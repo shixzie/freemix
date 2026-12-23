@@ -1,0 +1,257 @@
+/// Curves of the keyframe editor, and their reduction to what a file can hold.
+namespace freemix.animation
+
+/// The shape between one key and the next. Titles save the first twenty by
+/// name, with these formulas. Scenes save straight lines only.
+@derive(Copy, Eq, Show)
+pub enum KeyCurve {
+    Linear
+    Smoothstep
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    SineIn
+    SineOut
+    SineInOut
+    ExpoIn
+    ExpoOut
+    ExpoInOut
+    BackIn
+    BackOut
+    BackInOut
+    ElasticIn
+    ElasticOut
+    ElasticInOut
+    Hold
+    BounceIn
+    BounceOut
+    BounceInOut
+    Custom(CubicBezier)
+}
+
+/// Every curve with a name. The first `KEY_CURVES_SAVED` are the title names.
+pub const KEY_CURVES: [KeyCurve; 24] = [
+    KeyCurve.Linear, KeyCurve.Smoothstep, KeyCurve.QuadIn, KeyCurve.QuadOut, KeyCurve.QuadInOut,
+    KeyCurve.CubicIn, KeyCurve.CubicOut, KeyCurve.CubicInOut, KeyCurve.SineIn, KeyCurve.SineOut,
+    KeyCurve.SineInOut, KeyCurve.ExpoIn, KeyCurve.ExpoOut, KeyCurve.ExpoInOut, KeyCurve.BackIn,
+    KeyCurve.BackOut, KeyCurve.BackInOut, KeyCurve.ElasticIn, KeyCurve.ElasticOut, KeyCurve.ElasticInOut,
+    KeyCurve.Hold, KeyCurve.BounceIn, KeyCurve.BounceOut, KeyCurve.BounceInOut,
+]
+pub const KEY_CURVES_SAVED: u64 = 20
+
+pub fn KeyCurve.name(c: KeyCurve) -> str {
+    match c {
+        .Linear => "Linear"
+        .Smoothstep => "Smoothstep"
+        .QuadIn => "QuadIn"
+        .QuadOut => "QuadOut"
+        .QuadInOut => "QuadInOut"
+        .CubicIn => "CubicIn"
+        .CubicOut => "CubicOut"
+        .CubicInOut => "CubicInOut"
+        .SineIn => "SineIn"
+        .SineOut => "SineOut"
+        .SineInOut => "SineInOut"
+        .ExpoIn => "ExpoIn"
+        .ExpoOut => "ExpoOut"
+        .ExpoInOut => "ExpoInOut"
+        .BackIn => "BackIn"
+        .BackOut => "BackOut"
+        .BackInOut => "BackInOut"
+        .ElasticIn => "ElasticIn"
+        .ElasticOut => "ElasticOut"
+        .ElasticInOut => "ElasticInOut"
+        .Hold => "Hold"
+        .BounceIn => "BounceIn"
+        .BounceOut => "BounceOut"
+        .BounceInOut => "BounceInOut"
+        .Custom(_) => "Custom"
+    }
+}
+
+/// The curve a title file means by `name`.
+pub fn key_curve_saved(name: str) -> Option<KeyCurve> {
+    for i in 0..KEY_CURVES_SAVED {
+        let c = KEY_CURVES[i]
+        if c.name() == name { return Option.Some(c) }
+    }
+    Option.None
+}
+
+/// Whether files of `kind` can hold this curve as it is.
+pub fn KeyCurve.is_saved(c: KeyCurve, kind: KeyKind) -> bool {
+    if kind == .Scene { return c == .Linear }
+    match c {
+        .Hold | .BounceIn | .BounceOut | .BounceInOut | .Custom(_) => false
+        _ => true
+    }
+}
+
+priv const DESK_BACK: f64 = 1.25
+
+priv fn desk_expo_in(u: f64) -> f64 { (std.f64.pow(2.0, 10.0 * u - 10.0) - 0.000_976_562_5) * 1.000_977_5 }
+
+priv fn desk_expo_out(u: f64) -> f64 { (1.0 - std.f64.pow(2.0, -10.0 * u)) * 1.000_977_5 }
+
+priv fn desk_shared(e: Easing, t: f64) -> f64 {
+    e.apply(std.f64.round(t * 65_536.0).to_u32()).to_f64() / 65_536.0
+}
+
+/// Eased progress at `u`. Outside 0 to 1 the ends hold.
+pub fn KeyCurve.at(c: KeyCurve, u: f64) -> f64 {
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let t = u
+    let w: f64 = 1.0 - t
+    let turn: f64 = std.f64.TAU / 3.0
+    match c {
+        .Linear => t
+        .Smoothstep => t * t * (3.0 - 2.0 * t)
+        .QuadIn => t * t
+        .QuadOut => 1.0 - w * w
+        .QuadInOut => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * w * w }
+        .CubicIn => t * t * t
+        .CubicOut => 1.0 - w * w * w
+        .CubicInOut => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * w * w * w }
+        .SineIn => 1.0 - std.f64.cos(t * std.f64.HALF_PI)
+        .SineOut => std.f64.sin(t * std.f64.HALF_PI)
+        .SineInOut => 0.5 * (1.0 - std.f64.cos(std.f64.PI * t))
+        .ExpoIn => desk_expo_in(t)
+        .ExpoOut => desk_expo_out(t)
+        .ExpoInOut => if t < 0.5 { 0.5 * desk_expo_in(2.0 * t) } else { 0.5 + 0.5 * desk_expo_out(2.0 * t - 1.0) }
+        .BackIn => (DESK_BACK + 1.0) * t * t * t - DESK_BACK * t * t
+        .BackOut => 1.0 - (DESK_BACK + 1.0) * w * w * w + DESK_BACK * w * w
+        .BackInOut => {
+            let c2: f64 = DESK_BACK * 1.525
+            if t < 0.5 {
+                let k: f64 = 2.0 * t
+                k * k * ((c2 + 1.0) * k - c2) / 2.0
+            } else {
+                let k: f64 = 2.0 * t - 2.0
+                (k * k * ((c2 + 1.0) * k + c2) + 2.0) / 2.0
+            }
+        }
+        .ElasticIn => 0.0 - std.f64.pow(2.0, 10.0 * t - 10.0) * std.f64.sin((t * 10.0 - 10.75) * turn)
+        .ElasticOut => std.f64.pow(2.0, -10.0 * t) * std.f64.sin((t * 10.0 - 0.75) * turn) + 1.0
+        .ElasticInOut => {
+            let wave = std.f64.sin((20.0 * t - 11.125) * (std.f64.TAU / 4.5))
+            if t < 0.5 { 0.0 - 0.5 * std.f64.pow(2.0, 20.0 * t - 10.0) * wave }
+            else { 0.5 * std.f64.pow(2.0, 10.0 - 20.0 * t) * wave + 1.0 }
+        }
+        .Hold => 0.0
+        .BounceIn => desk_shared(Easing.BounceIn, t)
+        .BounceOut => desk_shared(Easing.BounceOut, t)
+        .BounceInOut => desk_shared(Easing.BounceInOut, t)
+        .Custom(bezier) => desk_shared(Easing.CubicBezier(bezier), t)
+    }
+}
+
+/// Handles to start editing from, close to this curve.
+pub fn KeyCurve.handles(c: KeyCurve) -> CubicBezier {
+    let near: EasingPreset = match c {
+        .Custom(bezier) => return bezier
+        .QuadIn => EasingPreset.QuadIn
+        .QuadOut => EasingPreset.QuadOut
+        .QuadInOut | .Smoothstep => EasingPreset.QuadInOut
+        .CubicIn | .ExpoIn => EasingPreset.CubicIn
+        .CubicOut | .ExpoOut => EasingPreset.CubicOut
+        .CubicInOut | .ExpoInOut => EasingPreset.CubicInOut
+        .SineIn => EasingPreset.SineIn
+        .SineOut => EasingPreset.SineOut
+        .SineInOut => EasingPreset.SineInOut
+        .BackIn | .ElasticIn => EasingPreset.BackIn
+        .BackOut | .ElasticOut => EasingPreset.BackOut
+        .BackInOut | .ElasticInOut => EasingPreset.BackInOut
+        _ => EasingPreset.Linear
+    }
+    near.to_bezier() ?? key_bezier(0.333, 0.333, 0.667, 0.667)
+}
+
+/// A curve from handle positions, moved into the allowed area: x from 0 to 1,
+/// y from -1 to 2.
+pub fn key_bezier(x1: f64, y1: f64, x2: f64, y2: f64) -> CubicBezier {
+    CubicBezier { x1: desk_unit(x1, 0.0, 1.0).to_u32(), y1: desk_unit(y1, -1.0, 2.0).to_i32(),
+        x2: desk_unit(x2, 0.0, 1.0).to_u32(), y2: desk_unit(y2, -1.0, 2.0).to_i32() }
+}
+
+priv fn desk_unit(v: f64, low: f64, high: f64) -> i64 { std.f64.round(std.f64.clamp(v, low, high) * 65_536.0).to_i64() }
+
+/// The handle positions as fractions.
+pub fn CubicBezier.fractions(c: CubicBezier) -> (f64, f64, f64, f64) {
+    (c.x1.to_f64() / 65_536.0, c.y1.to_f64() / 65_536.0, c.x2.to_f64() / 65_536.0, c.y2.to_f64() / 65_536.0)
+}
+
+// Most samples taken of one curve while it is reduced to straight lines.
+priv const DESK_SAMPLES: u64 = 256
+
+// The whole times and values where straight lines must bend to follow the
+// curve from `a` to `b` within `slack`. Neither end is included.
+priv fn desk_bends(a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
+    let out: Vec<(u32, i64)> = []
+    if b.time <= a.time + 1 { return out }
+    let span = (b.time - a.time).to_u64()
+    if a.curve == .Hold {
+        out.push((b.time - 1, a.value))
+        return out
+    }
+    let steps = if span < DESK_SAMPLES { span } else { DESK_SAMPLES }
+    let times: Vec<u32> = []
+    let values: Vec<f64> = []
+    let keep: Vec<bool> = []
+    for i in 0..=steps {
+        let offset = span * i / steps
+        let eased = a.curve.at(offset.to_f64() / span.to_f64())
+        times.push(a.time + offset.to_u32())
+        values.push(a.value.to_f64() + (b.value - a.value).to_f64() * eased)
+        keep.push(i == 0 || i == steps)
+    }
+    // Split at the worst sample until every sample is close enough.
+    let work: Vec<(u64, u64)> = [(0u64, steps)].to_vec()
+    while work.try_pop() is .Some(part) {
+        let (from, to) = part
+        if to <= from + 1 { continue }
+        let low = std.f64.round(values[from])
+        let high = std.f64.round(values[to])
+        let across = (times[to] - times[from]).to_f64()
+        let worst: f64 = slack
+        let at: u64 = 0
+        for i in from + 1..to {
+            let line = low + (high - low) * (times[i] - times[from]).to_f64() / across
+            let miss = std.f64.max(line - values[i], values[i] - line)
+            if miss > worst {
+                worst = miss
+                at = i
+            }
+        }
+        if at == 0 { continue }
+        keep[at] = true
+        work.push((from, at))
+        work.push((at, to))
+    }
+    for i in 1..steps { if keep[i] { out.push((times[i], std.f64.round(values[i]).to_i64())) } }
+    out
+}
+
+/// This track with only curves its file can hold. Others become short straight
+/// lines, within a pixel or the like of the curve.
+pub fn KeyTrack.plain(t: KeyTrack, kind: KeyKind) -> KeyTrack {
+    let out: Vec<KeyPoint> = Vec.with_capacity(t.keys.len())
+    let count = t.keys.len()
+    for i in 0..count {
+        let k = t.keys[i]
+        // Nothing follows the last key, so its curve means nothing.
+        if k.curve.is_saved(kind) {
+            out.push(k)
+            continue
+        }
+        out.push(KeyPoint { time: k.time, value: k.value, curve: .Linear })
+        if i + 1 == count { continue }
+        for bend in desk_bends(k, t.keys[i + 1], key_slack(t.channel)) {
+            out.push(KeyPoint { time: bend.0, value: t.channel.clamp(bend.1), curve: .Linear })
+        }
+    }
+    KeyTrack { target: t.target, channel: t.channel, keys: out }
+}

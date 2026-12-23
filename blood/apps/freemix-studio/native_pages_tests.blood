@@ -1,6 +1,8 @@
 namespace freemix_studio_main
 
-priv fn npt_state() -> NativeState fails { freemix.desktop.CanvasError } { NativeState { designer: new_designer_state(1_000)? } }
+priv fn npt_state() -> NativeState fails { freemix.desktop.CanvasError } {
+    NativeState { designer: new_designer_state(1_000)?, keys: new_keyframes_port(1) }
+}
 
 priv fn npt_scenes(data: DesignerData) -> NativeFeed {
     NativeFeed { scenes: data.scenes.clone(), scene_total: data.total, layout: data.layout.clone() }
