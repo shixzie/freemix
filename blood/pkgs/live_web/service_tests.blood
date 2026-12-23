@@ -28,6 +28,12 @@ priv fn answer(raw: i32, now: u64) -> std.bytes.Bytes needs { std.sys.Net, LiveW
     got
 }
 
+/// Polls until every connection is gone, for a peer's close can take a moment to arrive.
+priv fn settled(now: u64) -> bool needs { LiveWeb } {
+    for _ in 0..200_000 { if LiveWeb.poll_once(now) == 0 { return true } }
+    false
+}
+
 priv fn ask(at: Option<std.sys.SocketAddr>, text: str, now: u64) -> str
     needs { std.sys.Net, LiveWeb } fails { std.sys.IoError } {
     let got = answer(dial(at, text)?, now)
@@ -120,7 +126,7 @@ test "LiveLAN page, PIN session, media, limits and revocation" {
         assert std.text.ends_with(ask(at, get("/live/index.m3u8", session), 0)?, PLAYLIST)
         assert code(ask(at, get("/live/index.m3u8", ""), 0)?) == "401"
         assert code(ask(at, get("/live/../index.m3u8", session), 0)?) == "404"
-        assert LiveWeb.poll_once(1000) == 0
+        assert settled(1000)
         let live = LiveWeb.status(1000)
         assert live.phase == .Live && live.viewers == 1
         assert live.live_lan_bytes == PLAYLIST.len() && live.egress_kbps == PLAYLIST.len() * 8 / 1000
@@ -166,11 +172,15 @@ test "large segments arrive whole from disk while a stalled reader and revoked t
         assert std.bytes.eq(got.view_range(body, got.len()), media.view_of())
         assert LiveWeb.poll_once(2) >= 1
         for _ in 0..3 { let _ = LiveWeb.poll_once(5_002) }
-        assert LiveWeb.poll_once(6_100) == 0
+        assert settled(6_100)
         close_raw(stalled)
         std.sys.Fs.write("${dir}/seg-000001.ts", media.clone())?
         let cut = dial(at, get("/live/seg-000001.ts", session))?
-        for _ in 0..50 { let _ = LiveWeb.poll_once(6_200) }
+        let before = LiveWeb.status(6_200).live_lan_bytes
+        for _ in 0..200_000 {
+            let _ = LiveWeb.poll_once(6_200)
+            if LiveWeb.status(6_200).live_lan_bytes > before { break }
+        }
         LiveWeb.set_access(.None)?
         assert LiveWeb.poll_once(6_200) == 0
         close_raw(cut)
@@ -183,14 +193,14 @@ test "idle, slow and excess connections are bounded" {
         defer LiveWeb.close()
         let open: Vec<i32> = []
         for i in 0..20 { open.push(dial(at, if i % 2 == 0 { "GET /" } else { "" })?) }
+        // Every connection is waiting before the first poll, which takes 8 at a time.
         for _ in 0..100 { let _ = LiveWeb.poll_once(0) }
         assert LiveWeb.status(0).connections == MAX_PEER_CONNECTIONS
         for _ in 0..3 { let _ = LiveWeb.poll_once(5_000) }
         let got = std.bytes.Bytes.new()
-        let _ = receive(open[0], mut got, 4096)
+        for _ in 0..200_000 { if got.len() > 0 || receive(open[0], mut got, 4096) is .None { break } }
         assert code(std.text.from_utf8_lossy(got.view_of())) == "408"
-        for _ in 0..3 { let _ = LiveWeb.poll_once(6_001) }
-        assert LiveWeb.poll_once(6_001) == 0
+        assert settled(6_001)
         for raw in open { close_raw(raw) }
         LiveWeb.close()
         assert LiveWeb.poll_once(7_000) == 0
