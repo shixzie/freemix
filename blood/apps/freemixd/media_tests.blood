@@ -16,7 +16,7 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
         provide {
             freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
             MediaDriver.Generated, DaemonControlLayer(core, new_media()),
-            freemix.api.TokenAuthenticator.Memory(auth_bindings(options)),
+            StaticTokens(options.keys), PublicTokens,
             freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         } {
             provide { MonitorRoutes } {

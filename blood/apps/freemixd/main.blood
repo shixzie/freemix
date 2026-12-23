@@ -19,7 +19,8 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
-        Result.Ok(resolve_options_with_tokens(args, std.sys.Env.var("FREEMIX_OPERATOR_TOKEN"), std.sys.Env.var("FREEMIX_VIEWER_TOKEN"))?)
+        Result.Ok(resolve_options_with_tokens(args, std.sys.Env.var("FREEMIX_OPERATOR_TOKEN"),
+            std.sys.Env.var("FREEMIX_VIEWER_TOKEN"), std.sys.Env.var("FREEMIX_ADMIN_TOKEN"))?)
     } catch {
         error => Result.Err(error)
     }
@@ -37,14 +38,59 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Serve { options } => provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, freemix.devices.Displays } {
             provide { freemix.process.Processes.Posix } {
                 provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
-                    run_serve(options)
+                    if std.os.target() is .MacOs {
+                        provide { freemix.discovery.BonjourSys, freemix.discovery.Responder.Bonjour,
+                            freemix.discovery.Discovery.Live } { run_with_devices(options) }
+                    } else if std.os.target() is .Linux {
+                        provide { freemix.discovery.Responder.Avahi("avahi-publish-service"),
+                            freemix.discovery.Discovery.Live } { run_with_devices(options) }
+                    } else {
+                        provide { freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
+                            run_with_devices(options)
+                        }
+                    }
                 }
             }
         },
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks } {
+priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
+    std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery,
+} {
+    if options.keys.admin is .None {
+        provide { freemix.web_access.WebAccess.Off } { return run_serve(options) }
+    }
+    let dir = state_path(options.web) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemixd: ${e.message}")
+            return 1
+        }
+    }
+    let lock = freemix.web_access.lock_web_devices(dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemixd: ${e.message()}")
+            return 1
+        }
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let seed = freemix.web_access.open_web_access(.Some(dir)) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemixd: ${e.message()}")
+            return 1
+        }
+    }
+    provide { freemix.web_access.WebAccess.Live(seed), freemix.web_access.WebAccess.Logged } {
+        run_serve(options)
+    }
+}
+
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery,
+} {
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -96,6 +142,12 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             return 1u8
         }
     }
+    let gateway = prepare_gateway(options) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: web error: ${error.message}")
+            return 1
+        }
+    }
     let initial = prepare_media(mut core, options) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
@@ -109,11 +161,12 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
     } {
         provide {
             DaemonControlLayer(core, move initial),
-            freemix.api.TokenAuthenticator.Memory(auth_bindings(options.clone())),
-            freemix.api.ControlApiLive,
-            freemix.api.ControlApi.App,
+            StaticTokens(options.keys),
+            freemix.web_access.DeviceTokens,
+            freemix.web_access.DeviceManager,
+            freemix.web_access.ClientAddress.Shared,
             freemix.session_io.BearerRoles,
-            freemix.server.SessionServer.Memory,
+            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
             freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
         } {
             let served: Result<(), str> = try {
@@ -123,11 +176,16 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
                 start_sockets(options.sessions)?
                 defer { let _ = try freemix.server.SessionServer.begin_draining() }
                 let started_ms = std.sys.Clock.now() / 1_000_000
-                provide { MonitorRoutes, DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
-                    provide { freemix.gateway.Browser, SessionTicker } {
-                        provide { WebBoundary(options.web, options.port) } {
-                            provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                                serve_web(options, watcher)?
+                provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+                    DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
+                    provide { freemix.web_access.PairingApi, SessionTicker } {
+                        provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                            provide { freemix.gateway.PairedBrowser } {
+                                provide { WebBoundary(gateway, options.port) } {
+                                    provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                        serve_web(options, gateway, watcher)?
+                                    }
+                                }
                             }
                         }
                     }

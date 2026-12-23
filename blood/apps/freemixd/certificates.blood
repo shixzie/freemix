@@ -1,0 +1,105 @@
+namespace freemixd_main
+
+priv fn fingerprint(der: [u8]) -> str {
+    let hex = std.text.ascii_upper_str(std.enc.hex_32(std.crypto.sha256(der)))
+    let text = ""
+    for i in 0..32 {
+        if i > 0 { text.push(":") }
+        text.push(hex[i * 2..i * 2 + 2])
+    }
+    text
+}
+
+priv fn covers(der: [u8], san: std.bytes.Span, name: str) -> bool fails { tls.BadDer } {
+    if der.len() > 0xffffffff { return false }
+    let names = tls.DerReader.new(der).over(san)?
+    let ip = try std.sys.IpAddr.parse(name)
+    while !names.done() {
+        let entry = names.next(der)?
+        let off = entry.body.off.to_u64()
+        let body = der[off..off + entry.body.len.to_u64()]
+        if ip is .Ok(.V4(address)) {
+            if entry.tag == 0x87 && std.bytes.eq(body, address.octets()) { return true }
+        } else if ip is .Err(_) && entry.tag == 0x82 && tls.dns_name_matches(body, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn certificate_chain(path: str) -> Vec<u8> needs { std.sys.Fs } fails { WebError } {
+    let pem = std.sys.Fs.read_regular_bounded_nofollow(path, 1024 * 1024) catch {
+        _ => fail WebError { message: "could not read the TLS certificate chain (regular PEM file required)" }
+    }
+    std.bytes.Bytes.into_vec(move pem)
+}
+
+/// Metadata and the TLS server share the exact same leaf bytes. Validate
+/// dates here: static ServerIdentity validation only checks the chain and key.
+priv fn load_chain(mut gateway: Gateway, cert_path: str, key_path: str, ca_path: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { WebError } {
+    let bad = WebError { message: "invalid TLS certificate or subject alternative names" }
+    let pem = certificate_chain(cert_path)?
+    let chain = tls.cfg_chain_pem(pem.view_of()) catch { _ => fail bad }
+    let now = std.sys.Clock.wall()
+    let seconds = now.ns / 1_000_000_000
+    for der in chain {
+        let cert = tls.Cert.parse(der.view_of()) catch { _ => fail bad }
+        if seconds < cert.not_before || seconds >= cert.not_after || seconds < 0 {
+            fail WebError { message: "TLS certificate is outside its validity period" }
+        }
+    }
+    let der = chain[0].view_of()
+    let leaf = tls.Cert.parse(der) catch { _ => fail bad }
+    let .Some(san) = leaf.san else { fail bad }
+    for name in gateway.hosts {
+        if covers(der, san, name) catch { _ => fail bad } { gateway.covered.push(name.clone()) }
+    }
+    gateway.reach.fingerprint = .Some(fingerprint(der))
+    gateway.reach.cert_not_after_ms = .Some(leaf.not_after.to_u64() * 1_000)
+    gateway.reach.trust = .Operator
+    if !gateway.covered.contains(gateway.hosts[0]) {
+        gateway.reach.cert_problem = .Some(.HostMismatch)
+    } else if (leaf.not_after - seconds).to_u64() * 1_000 <= freemix.api.CERT_EXPIRY_WARNING_MS {
+        gateway.reach.cert_problem = .Some(.Expiring)
+    }
+    if ca_path is .Some(path) {
+        let raw = certificate_chain(path)?
+        let roots = tls.cfg_chain_pem(raw.view_of()) catch { _ => fail bad }
+        if roots.len() != 1 || chain.len() != 1 { fail bad }
+        let store = tls.TrustStore.new()
+        let primary = gateway.hosts[0]
+        let span = std.bytes.Span { off: 0, len: der.len().to_u32() }
+        try {
+            store.insert_der(roots[0].view_of())?
+            let _ = tls.verify_server_chain(store, der, [span], tls.ServerName.parse(primary)?, now)?
+        } catch { _ => fail bad }
+        gateway.reach.trust = .LocalCa
+        gateway.reach.ca_fingerprint = .Some(fingerprint(roots[0].view_of()))
+        gateway.ca = roots[0].clone()
+    }
+    gateway.chain = move pem
+    gateway.key_path = key_path.clone()
+}
+
+priv fn read_identity(chain: [u8], key_path: str, hosts: Vec<str>) -> tls.TlsServer
+    needs { std.sys.Fs } fails { WebError } {
+    let invalid = WebError { message: "TLS key must be a private regular file (mode 0600)" }
+    let fd = std.sys.Fs.open(key_path, .ReadNonBlockNoFollow) catch { _ => fail invalid }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) catch { _ => fail invalid }
+    if meta.kind != .File || meta.len == 0 || meta.len > 128 * 1024 || (meta.mode & 0o077) != 0 { fail invalid }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, meta.len) catch { _ => fail invalid }
+    let key = std.bytes.Bytes.from_vec(move bytes)
+    defer key.zeroize()
+    let names: Vec<str> = []
+    for name in hosts {
+        if !freemix.api.gateway_is_ip_literal(name) { names.push(name.clone()) }
+    }
+    let identity = tls.ServerIdentity.from_pem(chain, key.view_of(), move names) catch {
+        _ => fail WebError { message: "invalid TLS certificate chain or private key, or key does not match" }
+    }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity], fallback: .Some(0), alpn: ["http/1.1"],
+    }) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
+}

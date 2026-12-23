@@ -55,6 +55,25 @@ priv fn document(status: u16, es: bool, heading: str, live: bool, body: str) -> 
     http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
 }
 
+/// The public start page has no forms, inline scripts or show information.
+/// Offer the install instructions only when this listener owns a local CA.
+pub fn start_page(ca: bool, es: bool) -> http.Response {
+    let heading = tr(es, "Web console", "Consola web")
+    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link("/", es, false)}</header><h1>${heading}</h1>"
+    body.push("<nav>")
+    for page in ["/operator", "/tally", "/inputs", "/status", "/whoami"] {
+        body.push("<a href='${esc(url(page, es, page == "/tally"))}'>${title(page, es)}</a>")
+    }
+    body.push("</nav>")
+    if ca {
+        body.push(tr(es,
+            "<h2>Trust this computer</h2><p>Compare the certificate’s SHA-256 fingerprint with the one shown in Studio. Install it only if they match.</p><a href='/freemix-ca.crt' download>Download the FreeMix certificate</a><p><b>iPhone and iPad:</b> Open Settings → Profile Downloaded → Install, then General → About → Certificate Trust Settings. Enable full trust for the FreeMix certificate.</p><p><b>Android:</b> In Settings, search for “Install a certificate”, select CA certificate, then choose the download.</p>",
+            "<h2>Confiar en este equipo</h2><p>Compara la huella SHA-256 del certificado con la que muestra Studio. Instálalo solo si coinciden.</p><a href='/freemix-ca.crt' download>Descargar el certificado de FreeMix</a><p><b>iPhone y iPad:</b> Abre Ajustes → Perfil descargado → Instalar. En General → Información → Ajustes de confianza de los certificados, activa la confianza en el certificado de FreeMix.</p><p><b>Android:</b> En Ajustes, busca «Instalar un certificado», elige Certificado de CA y selecciona el archivo descargado.</p>"))
+    }
+    body.push("</main>")
+    protect(document(200, es, heading, false, body), false).with_header("Referrer-Policy", "no-referrer")
+}
+
 priv fn problem(status: u16, es: bool) -> http.Response {
     let msg = match status {
         401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),

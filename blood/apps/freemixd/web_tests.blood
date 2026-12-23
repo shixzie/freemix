@@ -1,0 +1,94 @@
+namespace freemixd_main
+
+/// Deterministic DNS-SD responder: both records register, then the system
+/// renames its host. No network calls or announcements.
+priv layer RenamingResponder: freemix.discovery.Responder {
+    let polls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn local_host() -> str { "MixRoom.local" }
+    fn register(record: freemix.discovery.ServiceRecord) -> u64 fails { freemix.discovery.DiscoveryError } {
+        if record.instance != "booth" || record.port != 8443 || !record.txt.contains("operator=/operator") ||
+            !record.txt.contains("ca=/freemix-ca.crt") { fail freemix.discovery.DiscoveryError.InvalidPort }
+        if record.kind == freemix.discovery.FREEMIX_SERVICE { 1 } else { 2 }
+    }
+    fn poll_once(id: u64) -> freemix.discovery.RecordState {
+        let count = polls.with { mut n => n += 1; n }
+        if id == 1 && count <= 2 { return .Pending }
+        if count <= 4 { return .Registered { host: .None } }
+        .Registered { host: .Some("another.local") }
+    }
+    fn withdraw(id: u64) { let _ = id }
+}
+
+priv fn current_gateway() -> freemix.protocol.WebGatewayStatus needs { freemix.web_access.WebAccess }
+    fails { std.NotFound } {
+    match freemix.web_access.WebAccess.manage(.Status).gateway {
+        .Some(value) => value.clone(),
+        .None => fail std.NotFound {},
+    }
+}
+
+test "web: discovery appears only after both records are live and is withdrawn on a host change" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let seed = freemix.web_access.open_web_access(.None)?
+        provide { RenamingResponder, freemix.discovery.Discovery.Live, freemix.web_access.WebAccess.Live(seed) } {
+            let options = opt_serve(["serve", "example.freemix", "--web-listen", "10.0.0.2:8443",
+                "--web-tls", "--web-mdns-name", "booth", "--token", "00000000000000000000000000000001",
+                "--viewer-token", "00000000000000000000000000000002"])?
+            assert options.advertise
+            let base = freemix.web_access.WebReach {
+                url: "https://10.0.0.2:8443", trust: .LocalCa, cert_not_after_ms: .Some(1_900_000_000_000),
+                fingerprint: .Some(fingerprint(b"leaf")), ca_fingerprint: .Some(fingerprint(b"root")),
+            }
+            freemix.web_access.WebAccess.publish(.Some(base.clone()))?
+            let watch = AdvertWatch {}
+            start_advert(options, "mixroom.local", true)
+            follow_advert(mut watch, 0, base, "mixroom.local")
+            assert current_gateway()?.mdns is .None
+            follow_advert(mut watch, 250, base, "mixroom.local")
+            let active = current_gateway()?
+            assert active.mdns == .Some("mixroom.local")
+            assert active.urls == ["https://mixroom.local:8443"].to_vec()
+            follow_advert(mut watch, 500, base, "mixroom.local")
+            let after = current_gateway()?
+            assert after.mdns is .None && after.urls.is_empty() && after.url == base.url
+            assert freemix.discovery.Discovery.poll_once().state is .Off
+        }
+    }
+}
+
+test "web: the local CA, origin list and served identity agree; operator files never offer a root" {
+    provide { NativeTestHost, std.sys.Random.Live, std.sys.Stdio.Capture,
+        freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
+        let tmp = std.test.TempDir.with_prefix("freemix-gateway")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let options = opt_serve(["serve", "show.freemix", "--web-listen", "127.0.0.1:8443", "--web-tls",
+            "--web-state-dir", dir.clone(), "--web-host", "Booth.Local"])?
+        assert !options.advertise
+        let local = prepare_gateway(options)?
+        assert local.reach.url == "https://booth.local:8443"
+        assert local.reach.urls == ["https://127.0.0.1:8443", "https://localhost:8443"].to_vec()
+        assert local.reach.cert_problem is .None && local.reach.mdns is .None
+        assert local.reach.ca_fingerprint == .Some(fingerprint(local.ca.view_of()))
+        assert local.covered == local.hosts && !local.ca.is_empty()
+        let server = read_identity(local.chain.view_of(), local.key_path, local.covered)?
+        server.close()
+        let files = freemix.local_identity.ensure(dir, options.web.hosts)?
+        options.web.tls = .Files { cert: files.cert.clone(), key: files.key.clone() }
+        options.web.hosts[0] = "other.local"
+        let supplied = prepare_gateway(options)?
+        assert supplied.reach.fingerprint == local.reach.fingerprint && supplied.reach.trust == .Operator
+        assert supplied.reach.cert_problem == .Some(.HostMismatch) && supplied.reach.ca_fingerprint is .None
+        assert supplied.ca.is_empty() && !supplied.covered.contains("other.local")
+        let key_fd = std.sys.Fs.open(files.key, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move key_fd)
+        std.sys.set_file_mode(key_fd, 0o644)?
+        let refused = try {
+            let invalid = read_identity(supplied.chain.view_of(), supplied.key_path, supplied.covered)?
+            invalid.close()
+            false
+        } catch { _ => true }
+        assert refused
+    }
+}

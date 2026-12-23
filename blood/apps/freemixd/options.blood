@@ -21,6 +21,8 @@ pub const DEFAULT_DRAIN_MS: u64 = 200
 pub const OPERATOR_PRINCIPAL_ID: u64 = 1
 /// Authenticated viewer principal/session id (maps to protocol `Viewer`).
 pub const VIEWER_PRINCIPAL_ID: u64 = 2
+/// ID 3 is the opt-in local vMix operator.
+pub const ADMIN_PRINCIPAL_ID: u64 = 4
 
 /// Resolved runtime configuration for one daemon serve invocation.
 @derive(Eq)
@@ -32,8 +34,8 @@ pub struct DaemonRuntimeOptions {
     pub port: u16
     pub sessions: freemix.session_io.Ports
     pub web: freemix.daemon_arguments.WebSettings
-    pub token: str
-    pub viewer_token: str
+    pub keys: StaticDigests
+    pub advertise: bool = false
     pub sim_mode: bool
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     pub headless: bool
@@ -66,57 +68,49 @@ pub fn valid_bearer_token(token: str) -> bool {
     true
 }
 
+priv struct Credentials {
+    operator: Option<str> = .None
+    viewer: Option<str> = .None
+    admin: Option<str> = .None
+}
+
 priv fn extract_extra_tokens(
     args: Vec<str>,
-) -> (Vec<str>, Option<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+) -> (Vec<str>, Credentials) fails { freemix.daemon_arguments.ArgError } {
     let filtered: Vec<str> = Vec.new()
-    let token_out: Option<str> = Option.None
-    let viewer_out: Option<str> = Option.None
+    let secrets = Credentials {}
     let at: u64 = 0u64
     while at < args.len() {
-        let raw: str = args[at].clone()
-        let token_eq = raw.starts_with("--token=")
-        let viewer_eq = raw.starts_with("--viewer-token=")
-        let token_exact = raw == "--token"
-        let viewer_exact = raw == "--viewer-token"
-        if token_eq || viewer_eq || token_exact || viewer_exact {
-            let is_operator = token_eq || token_exact
-            let option_name: str = if is_operator { "--token" } else { "--viewer-token" }
-            let value: str = if token_eq || viewer_eq {
-                let prefix_len = option_name.len + 1u64
-                raw[prefix_len..raw.len()].clone()
-            } else {
-                if at + 1u64 >= args.len() {
-                    fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
-                }
-                let candidate: str = args[at + 1u64].clone()
-                if candidate.len == 0u64 || candidate.starts_with("--") {
-                    fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
-                }
-                candidate
-            }
-            if value.len == 0u64 {
-                fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
-            }
-            if is_operator {
-                if token_out is .Some(_) {
-                    fail freemix.daemon_arguments.ArgError { message: "duplicate option `--token`" }
-                }
-                token_out = Option.Some(value.clone())
-            } else {
-                if viewer_out is .Some(_) {
-                    fail freemix.daemon_arguments.ArgError { message: "duplicate option `--viewer-token`" }
-                }
-                viewer_out = Option.Some(value.clone())
-            }
-            let consumed: u64 = if token_exact || viewer_exact { 2u64 } else { 1u64 }
-            at += consumed
-        } else {
+        let raw = args[at]
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if name != "--token" && name != "--viewer-token" && name != "--admin-token" {
             filtered.push(raw.clone())
+            continue
+        }
+        let value = if split < raw.len() {
+            raw[split + 1..].clone()
+        } else {
+            if at >= args.len() || args[at].starts_with("--") {
+                fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" }
+            }
             at += 1u64
+            args[at - 1].clone()
+        }
+        if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if (name == "--token" && secrets.operator is .Some(_)) ||
+            (name == "--viewer-token" && secrets.viewer is .Some(_)) ||
+            (name == "--admin-token" && secrets.admin is .Some(_)) {
+            fail freemix.daemon_arguments.ArgError { message: "duplicate option `${name}`" }
+        }
+        match name {
+            "--token" => secrets.operator = .Some(move value),
+            "--viewer-token" => secrets.viewer = .Some(move value),
+            _ => secrets.admin = .Some(move value),
         }
     }
-    (filtered, token_out, viewer_out)
+    (filtered, secrets)
 }
 
 pub fn daemon_help_text() -> str {
@@ -125,6 +119,9 @@ pub fn daemon_help_text() -> str {
     out.push("  --token TOKEN                  operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
     out.push("  --viewer-token TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
     out.push("  FREEMIX_OPERATOR_TOKEN and FREEMIX_VIEWER_TOKEN supply defaults without argv.\n")
+    out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
+    out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
+    out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
@@ -169,6 +166,7 @@ priv fn resolve_serve(
     config: freemix.daemon_arguments.DaemonConfig,
     token_opt: Option<str>,
     viewer_opt: Option<str>,
+    admin_opt: Option<str>,
 ) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
     if !freemix.persistence.is_bundle_root(config.project) {
         fail freemix.daemon_arguments.ArgError {
@@ -254,15 +252,28 @@ priv fn resolve_serve(
             message: "--token and --viewer-token must differ"
         }
     }
+    let admin: Option<freemix.auth.TokenDigest> = .None
+    if admin_opt is .Some(key) {
+        if !valid_bearer_token(key) || key.len() < 32 || key == token || key == viewer_token {
+            fail freemix.daemon_arguments.ArgError {
+                message: "--admin-token requires a distinct random token of 32..=256 visible ASCII bytes"
+            }
+        }
+        if sessions.control is .None {
+            fail freemix.daemon_arguments.ArgError { message: "--admin-token requires --control-listen on 127.0.0.1" }
+        }
+        admin = .Some(freemix.auth.TokenDigest.from_token(key))
+    }
+    let prefix = freemix.web_access.DEVICE_TOKEN_PREFIX
+    if token.starts_with(prefix) || viewer_token.starts_with(prefix) || (admin_opt ?? "").starts_with(prefix) {
+        fail freemix.daemon_arguments.ArgError { message: "the fmd1_ prefix is reserved for paired devices" }
+    }
     if !local && (token.len() < 32 || viewer_token.len() < 32) {
         fail freemix.daemon_arguments.ArgError {
             message: "LAN control requires explicit random operator and viewer tokens of at least 32 bytes each"
         }
     }
     let web = config.web.clone()
-    if web.mdns_name is .Some(_) {
-        fail freemix.daemon_arguments.ArgError { message: "mDNS registration is unavailable in this build" }
-    }
     if web.tls == .Off && web.hosts.len() > 0 {
         fail freemix.daemon_arguments.ArgError { message: "--web-host requires TLS" }
     }
@@ -291,8 +302,12 @@ priv fn resolve_serve(
         port
         sessions
         web
-        token
-        viewer_token
+        keys: StaticDigests {
+            operator: freemix.auth.TokenDigest.from_token(token),
+            viewer: freemix.auth.TokenDigest.from_token(viewer_token),
+            admin,
+        }
+        advertise: config.web_listen is .Some(_) && web.advertises(listener_addr)
         sim_mode: !config.native_media
         native: if config.native_media { .Some(config.clone()) } else { .None }
         headless: config.headless
@@ -310,17 +325,18 @@ pub fn resolve_options(
 }
 
 priv fn resolve_options_with_tokens(
-    args: Vec<str>, operator: Option<str>, viewer: Option<str>,
+    args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    let (filtered, token_opt, viewer_opt) = extract_extra_tokens(args)?
+    let (filtered, secrets) = extract_extra_tokens(args)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
         .Help => DaemonCliCommand.Help,
         .Version => DaemonCliCommand.Version,
         .Serve { config } => {
-            if token_opt is .None { token_opt = operator.clone() }
-            if viewer_opt is .None { viewer_opt = viewer.clone() }
-            let options = resolve_serve(config, token_opt, viewer_opt)?
+            if secrets.operator is .None { secrets.operator = operator.clone() }
+            if secrets.viewer is .None { secrets.viewer = viewer.clone() }
+            if secrets.admin is .None { secrets.admin = admin.clone() }
+            let options = resolve_serve(config, secrets.operator, secrets.viewer, secrets.admin)?
             DaemonCliCommand.Serve { options }
         },
     }

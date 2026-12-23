@@ -2,6 +2,18 @@ namespace freemixd_main
 
 priv struct WebError { message: str }
 
+/// Everything that browsers may learn about this listener. The private key
+/// is read once, from a checked descriptor, as the TLS server is mounted.
+priv struct Gateway {
+    hosts: Vec<str>
+    covered: Vec<str> = []
+    reach: freemix.web_access.WebReach
+    advertised_host: Option<str> = .None
+    ca: Vec<u8> = []
+    chain: Vec<u8> = []
+    key_path: str = ""
+}
+
 priv fn allowed_authority(authority: str, names: Vec<str>, port: u16) -> bool {
     let .Some(safe) = freemix.api.sanitized_host(authority) else { return false }
     let host = std.text.ascii_lower_str(safe)
@@ -13,24 +25,44 @@ priv fn allowed_authority(authority: str, names: Vec<str>, port: u16) -> bool {
 
 /// The listener, and never a forwarded header, determines the scheme.
 /// Check before serving even the login form or handing off to the bearer API.
-priv layer WebBoundary(web: freemix.daemon_arguments.WebSettings, port: u16): http.App needs { http.App } {
+priv layer WebBoundary(gateway: Gateway, port: u16): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/freemix-ca.crt", b.len().to_u32())?
+    }
+
     fn handle(mut req: http.Request) -> http.Response {
         let host = req.header("Host") ?? ""
-        if !allowed_authority(host, web.hosts, port) { return http.Response.status(421) }
-        let tls_on = web.tls != .Off
+        if !allowed_authority(host, gateway.hosts, port) { return http.Response.status(421) }
+        let tls_on = gateway.reach.tls()
         if req.header("Origin") is .Some(origin) {
             let scheme = if tls_on { "https" } else { "http" }
             if std.text.ascii_lower_str(origin) != "${scheme}://${std.text.ascii_lower_str(host)}" {
                 return http.Response.status(403)
             }
         }
-        let response = http.App.handle(mut req)
-        if tls_on && freemix.api.strict_transport_host(host) is .Some(_) {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let response = if path == "/" || path == "/freemix-ca.crt" {
+            if req.method() != .Get && req.method() != .Head {
+                http.Response.wrong_method("GET, HEAD")
+            } else if path == "/" {
+                let query = std.bytes.to_str(req.query()) ?? ""
+                freemix.gateway.start_page(!gateway.ca.is_empty(), freemix.api.form_field(query, "lang") == .Some("es"))
+            } else if gateway.ca.is_empty() {
+                http.Response.status(404)
+            } else {
+                http.Response.bytes(200, gateway.ca.clone()).with_content_type("application/x-x509-ca-cert")
+                    .with_header("Content-Disposition", "attachment; filename=\"freemix-ca.crt\"")
+                    .with_header("X-Content-Type-Options", "nosniff")
+                    .with_header("Referrer-Policy", "no-referrer")
+                    .with_header("Cache-Control", "no-store")
+            }
+        } else { http.App.handle(mut req) }
+        if tls_on && allowed_authority(host, gateway.covered, port) && freemix.api.strict_transport_host(host) is .Some(_) {
             return response.with_header("Strict-Transport-Security", "max-age=604800")
         }
         move response
     }
-    ..
 }
 
 priv fn state_path(web: freemix.daemon_arguments.WebSettings) -> str needs { std.sys.Env } fails { WebError } {
@@ -40,63 +72,98 @@ priv fn state_path(web: freemix.daemon_arguments.WebSettings) -> str needs { std
     dir
 }
 
-priv fn read_identity(cert_path: str, key_path: str, names: Vec<str>) -> tls.TlsServer
-    needs { std.sys.Fs } fails { WebError } {
-    let chain = std.sys.Fs.read_regular_bounded_nofollow(cert_path, 1024 * 1024) catch {
-        _ => fail WebError { message: "could not read the TLS certificate chain (regular PEM file required)" }
-    }
-    let key = std.sys.Fs.read_regular_bounded_nofollow(key_path, 128 * 1024) catch {
-        _ => fail WebError { message: "could not read the TLS private key (regular PEM file required)" }
-    }
-    defer key.zeroize()
-    let identity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), names.clone()) catch {
-        _ => fail WebError { message: "invalid TLS certificate chain or private key, or key does not match" }
-    }
-    tls.TlsServer.from_config(tls.ServerConfig {
-        identities: [identity], fallback: .Some(0), alpn: ["http/1.1"],
-    }) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
+priv fn origin(host: str, port: u16, secure: bool) -> str {
+    let scheme = if secure { "https" } else { "http" }
+    if (secure && port == 443) || (!secure && port == 80) { return "${scheme}://${host}" }
+    "${scheme}://${host}:${port}"
 }
 
-priv fn tls_listener(web: freemix.daemon_arguments.WebSettings) -> tls.TlsServer
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+priv fn prepare_gateway(options: DaemonRuntimeOptions) -> Gateway
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, freemix.discovery.Discovery }
     fails { WebError } {
-    match web.tls {
-        .Off => fail WebError { message: "no TLS identity configured" },
-        .Files { cert, key } => {
-            let names: Vec<str> = []
-            for name in web.hosts {
-                if !freemix.api.gateway_is_ip_literal(name) { names.push(name.clone()) }
+    let web = options.web
+    if web.hosts.is_empty() { fail WebError { message: "no listener host" } }
+    let secure = web.tls != .Off
+    let gateway = Gateway {
+        hosts: web.hosts.clone(),
+        reach: freemix.web_access.WebReach { url: origin(web.hosts[0], options.port, secure) },
+    }
+    if options.advertise && secure {
+        if (try freemix.discovery.Discovery.host()) is .Ok(actual) {
+            let host = std.text.ascii_lower_str(actual)
+            if freemix.protocol.valid_web_mdns(host) {
+                gateway.advertised_host = .Some(host.clone())
+                if !gateway.hosts.contains(host) { gateway.hosts.push(move host) }
             }
-            read_identity(cert, key, names)?
-        },
+        }
+        if gateway.advertised_host is .None {
+            std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=host")
+        }
+    }
+    match web.tls {
+        .Off => (),
+        .Files { cert, key } => load_chain(mut gateway, cert, key, .None)?,
         .LocalCa => {
             let dir = state_path(web)?
-            let files = freemix.local_identity.ensure(dir, web.hosts.clone()) catch {
+            let files = freemix.local_identity.ensure(dir, gateway.hosts.clone()) catch {
                 e => fail WebError { message: "could not prepare the local TLS identity: ${std.text.show(e)}" }
             }
+            load_chain(mut gateway, files.cert, files.key, .Some(files.ca.clone()))?
             std.sys.Stdio.eprintln("freemixd: local CA certificate: ${files.ca} (system trust unchanged)")
-            read_identity(files.cert, files.key, files.dns_names)?
         },
     }
+    // Only announce the actual host when it is covered by the served leaf.
+    if gateway.advertised_host is .Some(host) && !gateway.covered.contains(host) {
+        std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=host_mismatch")
+        gateway.hosts = web.hosts.clone()
+        gateway.advertised_host = .None
+    }
+    for name in web.hosts {
+        if gateway.reach.urls.len() >= freemix.protocol.MAX_WEB_URLS { break }
+        if name == web.hosts[0] || (secure && !gateway.covered.contains(name)) { continue }
+        gateway.reach.urls.push(origin(name, options.port, secure))
+    }
+    if !gateway.reach.valid() { fail WebError { message: "invalid listener origins or certificate metadata" } }
+    gateway
 }
 
-priv fn serve_web(options: DaemonRuntimeOptions, watcher: std.sys.SignalWatcher)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio,
+priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.web_access.WebAccess, freemix.discovery.Discovery,
         std.sys.Net, std.sys.Poll, std.sys.Signals, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
     fails { WebError, std.sys.IoError, http.RouteConflict } {
     let (server, handle) = http.BoundServer.bind(serve_options_for(options))?
     defer { handle.release() }
+    defer {
+        let _ = try freemix.web_access.WebAccess.publish(.None)
+        if gateway.advertised_host is .Some(_) { withdraw_advert() }
+    }
     let line = "on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})"
-    if options.web.tls == .Off {
+    if !gateway.reach.tls() {
+        if (try freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))).is_err() {
+            server.close()
+            fail WebError { message: "could not publish gateway metadata" }
+        }
         std.sys.Stdio.eprintln("freemixd: serving HTTP ${line}")
         server.run_on_signals(watcher)?
     } else {
-        let tls_server = try { tls_listener(options.web)? } catch {
+        let tls_server = try { read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)? } catch {
             e => {
                 server.close()
                 fail e
             }
         }
+        if (try freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))).is_err() {
+            tls_server.close()
+            server.close()
+            fail WebError { message: "could not publish gateway metadata" }
+        }
+        let reach = gateway.reach
+        let trust = if reach.trust == .LocalCa { "local_ca" } else { "operator" }
+        let fp = reach.fingerprint ?? ""
+        let record = "FREEMIXD_WEB_TLS\tv=1\turl=${reach.url}\tfingerprint=${fp}\ttrust=${trust}"
+        if reach.ca_fingerprint is .Some(ca) { record.push("\tca_fingerprint=${ca}") }
+        std.sys.Stdio.eprintln(record)
+        if gateway.advertised_host is .Some(host) { start_advert(options, host, !gateway.ca.is_empty()) }
         std.sys.Stdio.eprintln("freemixd: serving HTTPS ${line}")
         server.run_tls_on_signals(move tls_server, watcher)?
     }

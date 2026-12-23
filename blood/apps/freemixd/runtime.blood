@@ -121,29 +121,40 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 }
 
-/// Bearer token bindings for the HTTP control API: the operator token maps to
-/// protocol `Operator` (switching/transitions/audio allowed; project edits
-/// still denied by the inner AuthGate policy) and the viewer token maps to
-/// protocol `Viewer` (read-only; mutations are refused by AuthGate).
-pub fn auth_bindings(options: DaemonRuntimeOptions) -> Vec<freemix.api.TokenBinding> {
-    [
-        freemix.api.TokenBinding {
-            token: options.token.clone()
-            caller: freemix.ingress.CallerContext {
-                principal_id: OPERATOR_PRINCIPAL_ID
-                session_id: OPERATOR_PRINCIPAL_ID
-                role: freemix.protocol.Role.Operator
-            }
-        },
-        freemix.api.TokenBinding {
-            token: options.viewer_token.clone()
-            caller: freemix.ingress.CallerContext {
-                principal_id: VIEWER_PRINCIPAL_ID
-                session_id: VIEWER_PRINCIPAL_ID
-                role: freemix.protocol.Role.Viewer
-            }
-        },
-    ].to_vec()
+@derive(Copy, Eq)
+pub struct StaticDigests {
+    operator: freemix.auth.TokenDigest
+    viewer: freemix.auth.TokenDigest
+    admin: Option<freemix.auth.TokenDigest>
+}
+
+priv layer StaticTokens(keys: StaticDigests): freemix.api.TokenAuthenticator {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        if !valid_bearer_token(token) { return .None }
+        let digest = freemix.auth.TokenDigest.from_token(token)
+        let id = 0u64
+        let role: freemix.protocol.Role = .Viewer
+        if keys.operator.matches(digest) {
+            id = OPERATOR_PRINCIPAL_ID
+            role = .Operator
+        } else if keys.viewer.matches(digest) {
+            id = VIEWER_PRINCIPAL_ID
+        } else if keys.admin is .Some(key) && key.matches(digest) {
+            id = ADMIN_PRINCIPAL_ID
+            role = .Admin
+        } else { return .None }
+        .Some(freemix.ingress.CallerContext { principal_id: id, session_id: id, role })
+    }
+}
+
+/// Only the authenticated control TCP session may negotiate Admin. In
+/// particular the browser sign-in form never accepts an administrator key.
+priv layer PublicTokens: freemix.api.TokenAuthenticator needs { freemix.api.TokenAuthenticator } {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        let caller = freemix.api.TokenAuthenticator.authenticate(token)
+        if caller is .Some(found) && found.role == .Admin { return .None }
+        move caller
+    }
 }
 
 /// HTTP server options for the daemon control listener.

@@ -1,0 +1,81 @@
+namespace freemixd_main
+
+priv fn withdraw_advert() needs { freemix.discovery.Discovery, std.sys.Stdio } {
+    if (try freemix.discovery.Discovery.close()) is .Err(_) {
+        std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=withdraw")
+    }
+}
+
+priv fn start_advert(options: DaemonRuntimeOptions, host: str, ca: bool)
+    needs { freemix.discovery.Discovery, std.sys.Stdio } {
+    let pages: Vec<freemix.discovery.WebPage> = []
+    for page in ["operator", "tally", "titles", "status", "inputs", "replay"] {
+        pages.push(freemix.discovery.WebPage { key: page.clone(), path: "/${page}" })
+    }
+    if ca { pages.push(freemix.discovery.WebPage { key: "ca", path: "/freemix-ca.crt" }) }
+    let request = freemix.discovery.WebAdvert {
+        listen: .V4(std.sys.Ipv4Addr.from_bits(options.bind_addr)), port: options.port,
+        tls: options.web.tls != .Off, lan: options.advertise, instance: options.web.mdns_name.clone(), pages,
+    }
+    match (try freemix.discovery.Discovery.start(request)) {
+        .Ok(status) if std.text.ascii_lower_str(status.host) == host => (),
+        .Ok(_) => {
+            withdraw_advert()
+            std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=host_changed")
+        }
+        .Err(_) => std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=registration"),
+    }
+}
+
+priv struct AdvertWatch {
+    next_ms: u64 = 0
+    announced: bool = false
+    ended: bool = false
+}
+
+/// Keep the address-based origin live on responder failure. Only a confirmed
+/// advertisement for the certificate's host can add a DNS-SD origin.
+priv fn follow_advert(mut watch: AdvertWatch, now_ms: u64, base: freemix.web_access.WebReach, host: str)
+    needs { freemix.discovery.Discovery, std.sys.Stdio, freemix.web_access.WebAccess } {
+    if watch.ended || now_ms < watch.next_ms { return }
+    watch.next_ms = now_ms.saturating_add(250)
+    let status = freemix.discovery.Discovery.poll_once()
+    if status.state is .Failed { .. } || status.state is .Off ||
+        std.text.ascii_lower_str(status.host) != host {
+        watch.ended = true
+        withdraw_advert()
+        if !(status.state is .Off) {
+            std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=unavailable\treason=responder")
+        }
+    }
+    let active = !watch.ended && status.state is .Advertised
+    if watch.announced == active { return }
+    let reach = base.clone()
+    if active {
+        let extra = origin(host, status.port, true)
+        if reach.url != extra && !reach.urls.contains(extra) {
+            reach.urls.truncate(std.num.min(reach.urls.len(), freemix.protocol.MAX_WEB_URLS - 1))
+            reach.urls.push(move extra)
+        }
+        reach.mdns = .Some(host.clone())
+    }
+    if (try freemix.web_access.WebAccess.publish(.Some(move reach))) is .Err(_) {
+        withdraw_advert()
+        watch.ended = true
+        return
+    }
+    if active { std.sys.Stdio.eprintln("FREEMIXD_WEB_MDNS\tv=1\tstate=advertised\tmdns=${host}") }
+    watch.announced = active
+}
+
+priv layer DiscoveryTicker(base: freemix.web_access.WebReach, host: Option<str>): http.Ticker
+    needs { http.Ticker, freemix.discovery.Discovery, std.sys.Stdio, freemix.web_access.WebAccess } {
+    let watch: std.sync.Mutex<AdvertWatch> = std.sync.Mutex.new(AdvertWatch {})
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue && host is .Some(name) {
+            watch.with { mut state => follow_advert(mut state, now_ms, base, name) }
+        }
+        action
+    }
+}

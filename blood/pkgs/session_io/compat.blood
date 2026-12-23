@@ -105,6 +105,9 @@ priv fn http_reply(kind: Kind, head: str, mut sequence: u64, now: u64) -> freemi
     let .Ok(caller) = (try freemix.api.require_caller(auth)) else {
         return freemix.api.vmix_http_response(401, "Unauthorized", "text/plain", "Unauthorized")
     }
+    if caller.role == .Admin {
+        return freemix.api.vmix_http_response(401, "Unauthorized", "text/plain", "Unauthorized")
+    }
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
         return freemix.api.vmix_http_response(503, "Service Unavailable", "text/plain", "Unavailable")
     }

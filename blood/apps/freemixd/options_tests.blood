@@ -31,8 +31,9 @@ test "options: serve resolves default loopback listener and deterministic tokens
     assert opts.port == 8123u16
     assert opts.bind_addr == http.LOOPBACK
     assert opts.listen_text == "127.0.0.1:8123"
-    assert opts.token == DEFAULT_OPERATOR_TOKEN
-    assert opts.viewer_token == DEFAULT_VIEWER_TOKEN
+    assert opts.keys.operator == freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN)
+    assert opts.keys.viewer == freemix.auth.TokenDigest.from_token(DEFAULT_VIEWER_TOKEN)
+    assert opts.keys.admin is .None && !opts.advertise
     assert opts.sim_mode
     assert !opts.headless && !opts.once
     assert opts.stop_after_ms == 0u64
@@ -58,8 +59,8 @@ test "options: sim bind tokens and diagnostic stop flags resolve" {
     assert opts.bind_addr == 0x7f000002u32
     assert opts.listen_text == "127.0.0.2:8123"
     assert opts.port == 8123u16
-    assert opts.token == "ops-secret"
-    assert opts.viewer_token == "ro-secret"
+    assert opts.keys.operator == freemix.auth.TokenDigest.from_token("ops-secret")
+    assert opts.keys.viewer == freemix.auth.TokenDigest.from_token("ro-secret")
     assert opts.sim_mode && opts.headless
     assert !opts.once
     assert opts.stop_after_ms == 250u64
@@ -131,7 +132,7 @@ test "options: LAN needs TLS, explicit credentials, and a concrete Host allowlis
         assert false
         return
     }
-    assert options.web.tls == .LocalCa
+    assert options.web.tls == .LocalCa && options.advertise
     assert options.web.hosts == ["booth.local"].to_vec()
     assert !describe_runtime_options(options).contains(view_key)
     assert !describe_runtime_options(options).contains(op)
@@ -154,7 +155,8 @@ test "web: refuses malformed or missing certificate files without displaying the
         std.sys.Fs.write_atomic("key", b"private data")?
         for key in ["missing", "key"] {
             let caught = try {
-                let s = read_identity("chain", key, [])?
+                let chain = certificate_chain("chain")?
+                let s = read_identity(chain.view_of(), key, [])?
                 s.close()
                 false
             } catch { error => !error.message.contains("private data") }
@@ -285,14 +287,39 @@ test "runtime: auth bindings map operator and viewer tokens to caller roles" {
         "--viewer-token",
         "ro",
     ]))?
-    let bindings = auth_bindings(opts)
-    assert bindings.len() == 2u64
-    assert bindings[0].token == "ops"
-    assert bindings[0].caller.role == freemix.protocol.Role.Operator
-    assert bindings[0].caller.principal_id == OPERATOR_PRINCIPAL_ID
-    assert bindings[1].token == "ro"
-    assert bindings[1].caller.role == freemix.protocol.Role.Viewer
-    assert bindings[1].caller.principal_id == VIEWER_PRINCIPAL_ID
+    provide { StaticTokens(opts.keys), PublicTokens } {
+        assert freemix.api.TokenAuthenticator.authenticate("ops") is .Some(op)
+            && op.role == .Operator && op.principal_id == OPERATOR_PRINCIPAL_ID
+        assert freemix.api.TokenAuthenticator.authenticate("ro") is .Some(ro)
+            && ro.role == .Viewer && ro.principal_id == VIEWER_PRINCIPAL_ID
+        assert freemix.api.TokenAuthenticator.authenticate("wrong") is .None
+    }
+}
+
+test "options: Admin requires separate credentials, is opt-in and never signs in to HTTP" {
+    let secret = "admin-key-never-for-browser-0000000"
+    let args = opt_strings(["serve", "show.freemix", "--port", "8180"])
+    assert (try resolve_options_with_tokens(args, .None, .None, .Some(secret.clone()))) is .Err(e)
+        && e.message.contains("--control-listen")
+    args.push("--control-listen=127.0.0.1:0")
+    for key in ["short", "fmd1_0000000000000000000000000000", "admin with spaces 00000000000000000"] {
+        assert (try resolve_options_with_tokens(args, .None, .None, .Some(key.clone()))).is_err()
+    }
+    assert (try resolve_options_with_tokens(args, .Some(secret.clone()), .None, .Some(secret.clone()))).is_err()
+    args.push("--admin-token=${secret}")
+    let options = opt_serve(args)?
+    assert !describe_runtime_options(options).contains(secret)
+    provide { StaticTokens(options.keys) } {
+        assert freemix.api.TokenAuthenticator.authenticate(secret) is .Some(found)
+            && found.role == .Admin && found.principal_id == ADMIN_PRINCIPAL_ID
+        provide { PublicTokens } {
+            assert freemix.api.TokenAuthenticator.authenticate(secret) is .None
+            assert freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) is .Some(op) && op.role == .Operator
+        }
+    }
+    args.push("--admin-token")
+    args.push(secret.clone())
+    assert opt_error(args).contains("duplicate") && !opt_error(args).contains(secret)
 }
 
 test "runtime: serve options and bounded tick stop helper" {
