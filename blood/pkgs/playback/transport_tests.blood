@@ -1,5 +1,18 @@
 namespace freemix.playback
 
+test "movie clocks reduce full width factors before products and refuse unrepresentable rates" {
+    assert (try PlaybackRate.new(std.u64.MAX, std.u64.MAX - 1)).is_err()
+    assert (try PlaybackRate.new(std.u64.MAX, 1)).is_err()
+    assert (try PlaybackRate.new(1, std.u64.MAX)).is_err()
+    assert PlaybackRate.new(std.u64.MAX, std.u64.MAX)? == PlaybackRate.normal()
+    let huge = freemix.types.FrameRate { num: std.u64.MAX, den: std.u64.MAX - 1 }
+    assert step_fraction(PlaybackRate.new(3, 2)?, huge, huge)? == (3u64, 2u64)
+    let rare = freemix.types.FrameRate { num: 1, den: std.u64.MAX }
+    assert (try step_fraction(PlaybackRate.normal(), huge, rare)).is_err()
+    let zero = freemix.types.FrameRate { num: 0, den: 1 }
+    assert (try step_fraction(PlaybackRate.normal(), zero, rare)).is_err()
+}
+
 priv fn fixture_clip(id: u64, values: Vec<u8>) -> PlaybackClip fails { ClipError } {
     PlaybackClip.fixture(ClipId.new(id), values)?
 }

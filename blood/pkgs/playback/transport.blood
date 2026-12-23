@@ -882,7 +882,7 @@ pub fn MediaPlayback.clear_trim(mut m: MediaPlayback) {
 
 pub fn MediaPlayback.set_rate(mut m: MediaPlayback, rate: PlaybackRate) -> () fails { MediaControlError } {
     let fraction = step_fraction(rate, m.source_rate, m.output_rate)?
-    if m.denominator == 0 || (fraction.1 != 0 && m.units > 18_446_744_073_709_551_615 / fraction.1) {
+    if m.denominator == 0 || m.available > std.u64.MAX / fraction.1 || m.units > std.u64.MAX / fraction.1 {
         fail MediaControlError.TimelineOverflow
     }
     let units = (m.units * fraction.1) / m.denominator
@@ -1200,11 +1200,26 @@ priv fn step_fraction(
     source: freemix.types.FrameRate,
     output: freemix.types.FrameRate,
 ) -> (u64, u64) fails { MediaControlError } {
-    let numerator = rate.numerator * source.num * output.den
-    let denominator = rate.denominator * source.den * output.num
-    let divisor = gcd_u64(numerator, denominator)
-    if divisor == 0 { fail MediaControlError.TimelineOverflow }
-    (numerator / divisor, denominator / divisor)
+    // Reduce across factors before multiplying. Even equal, valid frame
+    // rates can have large numerators and reduce to a tiny exact step.
+    let top = [rate.numerator, source.num, output.den]
+    let bottom = [rate.denominator, source.den, output.num]
+    for i in 0..3 {
+        for j in 0..3 {
+            if top[i] == 0 || bottom[j] == 0 { fail MediaControlError.TimelineOverflow }
+            let divisor = gcd_u64(top[i], bottom[j])
+            top[i] /= divisor
+            bottom[j] /= divisor
+        }
+    }
+    let n = 1u64
+    let d = 1u64
+    for i in 0..3 {
+        if n > std.u64.MAX / top[i] || d > std.u64.MAX / bottom[i] { fail MediaControlError.TimelineOverflow }
+        n *= top[i]
+        d *= bottom[i]
+    }
+    (n, d)
 }
 
 /// Linear resample of one channel plane to exactly `output_len` samples.

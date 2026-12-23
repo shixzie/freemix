@@ -150,9 +150,11 @@ pub fn PlaybackRate.new(numerator: u64, denominator: u64) -> PlaybackRate fails 
     let divisor = gcd_u64(numerator, denominator)
     let n = numerator / divisor
     let d = denominator / divisor
-    if n * MIN_PLAYBACK_RATE_DEN < MIN_PLAYBACK_RATE_NUM * d
+    // Check the reduced operands before either cross product. A command
+    // can carry a full-width integer even when the resulting rate is tiny.
+    if d > MAX_PLAYBACK_RATE_DENOMINATOR || n > MAX_PLAYBACK_RATE_NUM * MAX_PLAYBACK_RATE_DENOMINATOR
+        || n * MIN_PLAYBACK_RATE_DEN < MIN_PLAYBACK_RATE_NUM * d
         || n * MAX_PLAYBACK_RATE_DEN > MAX_PLAYBACK_RATE_NUM * d
-        || d > MAX_PLAYBACK_RATE_DENOMINATOR
     {
         fail MediaControlError.RateOutOfRange { numerator, denominator }
     }
