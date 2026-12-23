@@ -10,6 +10,10 @@ priv struct Extent { priv w: f64, priv h: f64 }
 
 @derive(Copy)
 @repr(C)
+priv struct Spot { priv x: f64, priv y: f64 }
+
+@derive(Copy)
+@repr(C)
 priv struct Box { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
 
 // Standard AppKit controls, so keyboard focus, VoiceOver and secure text entry
@@ -204,4 +208,35 @@ pub extern service OutputKit {
     priv fn encode(rep: Ref, kind: u64, properties: Ref) -> Option<Ref>;
     @objc("writeToFile:atomically:")
     priv fn save(data: Ref, path: Ref, atomic: bool) -> bool;
+    // Pictures and clicks on them.
+    @objc_class("NSImage")
+    priv fn image_class() -> Ref;
+    @objc_class("NSImageView")
+    priv fn picture_class() -> Ref;
+    @objc_class("NSData")
+    priv fn data_class() -> Ref;
+    @objc_class("NSEvent")
+    priv fn event_class() -> Ref;
+    @objc("blackColor")
+    priv fn black(cls: Ref) -> Ref;
+    @objc("dataWithBytes:length:")
+    priv fn data(cls: Ref, @ptr bytes: [u8], count: u64) -> Ref;
+    @objc("initWithData:")
+    priv fn decode(obj: Ref, data: Ref) -> Option<Ref>;
+    @objc("setImage:")
+    priv fn set_image(view: Ref, image: Option<Ref>);
+    @objc("setImageScaling:")
+    priv fn scale(view: Ref, mode: u64);
+    @objc("type")
+    priv fn kind(event: Ref) -> u64;
+    @objc("locationInWindow")
+    priv fn point(event: Ref) -> Spot;
+    @objc("window")
+    priv fn owner(event: Ref) -> Option<Ref>;
+    @objc("windowNumber")
+    priv fn number(win: Ref) -> i64;
+    // Builds a local event value for the offscreen check. Nothing is posted.
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    priv fn mouse(cls: Ref, kind: u64, move pos: Spot, flags: u64, time: f64, number: i64,
+        context: Option<Ref>, serial: i64, count: i64, pressure: f32) -> Option<Ref>;
 }

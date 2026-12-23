@@ -18,6 +18,12 @@ pub enum OutputAction {
     Record { slot: u8, on: bool }
     Stream { target: u64, on: bool }
     LiveLan { settings: freemix.protocol.LiveLanSettings, base: freemix.protocol.LiveLanEntry }
+    /// Saves (or with None clears) one multiview grid. `base` is the saved
+    /// grid the operator started from: the edit is refused if it changed since.
+    Grid { slot: u8, definition: Option<freemix.protocol.WireMultiviewDefinition>, base: Option<freemix.protocol.WireMultiviewDefinition> }
+    /// Selects the input drawn at one pixel of a multiview picture. `grid` is
+    /// the grid that picture was drawn from.
+    Point { target: WallTarget, x: u16, y: u16, grid: freemix.protocol.WireMultiviewDefinition }
     Undo
     Redo
 }
@@ -49,6 +55,7 @@ pub struct OutputSession {
     server: Option<freemix.protocol.ServerIdentity> = .None
     sent: Option<Sent> = .None
     accepted: u64 = 0
+    wall: WallFeed = WallFeed {}
 }
 
 /// `nonce` must be unique per process: the daemon answers a repeated
@@ -89,6 +96,11 @@ pub struct OutputView {
     pub outputs: Vec<OutputChoice> = []
     pub recorders: Vec<RecorderRow> = []
     pub streams: Vec<StreamRow> = []
+    pub inputs: Vec<OutputChoice> = []
+    pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = []
+    /// Why no current multiview picture is available, or empty.
+    pub picture_problem: str = ""
+    pub preview_refusal: Option<str> = .None
     pub run_refusal: Option<str> = .None
     pub edit_refusal: Option<str> = .None
     pub undo_refusal: Option<str> = .None
@@ -117,6 +129,10 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let online = m.connection == .Ready && m.has_view
     let gate = freemix.ui.studio_gate(m)
     let run: Option<str> = match gate.control_refusal(.Transition) {
+        .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
+        .None => .None,
+    }
+    let point: Option<str> = match gate.control_refusal(.SelectPreview) {
         .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
         .None => .None,
     }
@@ -150,6 +166,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         online, link: s.link.clone(), role: s.role.clone(), show: m.show_name.clone(), revision: m.revision,
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
+        inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone() } },
+        multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
         redo_refusal: if history.redo.expected_edit is .Some(_) { .None } else { .Some(history.redo.reason.clone()) },
@@ -175,6 +193,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
         say(mut s, .Bad, text)
     }
     s.sent = .None
+    reset_wall(mut s.wall, "")
     s.phase = .Idle
     s.denied = slow
     s.resync = false
@@ -188,6 +207,8 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
 
 priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.phase = .Greeting
+    let problem = s.wall.problem.clone()
+    reset_wall(mut s.wall, problem)
     s.began_at = now_ms
     s.heard_at = now_ms
     if (try freemix.client.ClientTransport.connect(target.addr.text())).is_err() {
@@ -238,7 +259,9 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         // Batches carry no edit history. A new handshake returns a snapshot.
         freemix.client.ClientTransport.close()
         greet(mut s, target, now_ms)
+        return
     }
+    ask_picture(mut s, now_ms)
 }
 
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
@@ -275,7 +298,12 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
                     })) catch { _ => return }
                 if !deliver(mut s, answer) { offline(mut s, "the control connection was lost", now_ms) }
             }
-            .Error(_) => if s.phase == .Greeting { offline(mut s, "the daemon refused the control session", now_ms, true) },
+            .Error(error) => {
+                if s.phase == .Greeting { return offline(mut s, "the daemon refused the control session", now_ms, true) }
+                refused_request(mut s, error, now_ms)
+            }
+            .MultiviewResponse(answer) => pointed(mut s, answer),
+            .MultiviewFrame(part) => take_part(mut s, part, now_ms),
             .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
             .StreamStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .StreamStatus(status), now_ms).model,
             .RecorderStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .RecorderStatus(status), now_ms).model,
@@ -334,7 +362,7 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
         if is_live_event(event.event_type) { continue }
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
             let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. }
-            if live || payload is .LiveLanChanged { .. } {
+            if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. } {
                 s.model = freemix.ui.apply_server_message(s.model, .Event(freemix.protocol.EventMessage {
                     cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
                     payload, edit_history: s.model.edit_history,
@@ -378,6 +406,8 @@ priv fn label_of(action: OutputAction) -> str {
         .Record { slot, on } => if on { "Start recorder ${slot}" } else { "Stop recorder ${slot}" },
         .Stream { target, on } => if on { "Start stream ${target}" } else { "Stop stream ${target}" },
         .LiveLan { .. } => "LiveLAN settings",
+        .Grid { slot, definition, .. } => if definition is .None { "Clear multiview ${slot}" } else { "Save multiview ${slot}" },
+        .Point { target, .. } => "Preview from multiview ${target.slot}",
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -400,6 +430,8 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         say(mut s, .Warn, "${label}: not sent, the edit history is refreshing; try again")
         return false
     }
+    if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
+    if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let guarded = false
     let msg: freemix.ui.StudioMsg = match action {
         .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
@@ -414,6 +446,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         }
         .Undo => .History(.Undo),
         .Redo => .History(.Redo),
+        .Grid { .. } | .Point { .. } => return false,
     }
     let step = freemix.ui.update(s.model, msg)
     if step.refused || step.commands.len() != 1 {

@@ -118,6 +118,16 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
             }
         }
     }
+    if opts.multiview || opts.multiview_snapshot is .Some(_) {
+        let .Some(target) = control else { return refuse("--multiview requires --control") }
+        return match (try run_wall_window(target, opts.multiview_snapshot)) {
+            .Ok(()) => 0u8,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("freemix-studio: multiview window failed: ${error}")
+                1u8
+            }
+        }
+    }
     provide { freemix.client.ClientTransport.Tcp } {
         provide { SecretInput.Terminal } {
             if admin is .Some(target) {

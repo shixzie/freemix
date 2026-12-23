@@ -1,0 +1,100 @@
+namespace freemix.studio_admin
+
+priv fn t_grid() -> freemix.protocol.WireMultiviewDefinition {
+    freemix.protocol.WireMultiviewDefinition {
+        name: "Main", columns: 2, rows: 1, sources: [.Program, .Preview], confidence: .None, confidence_display: .Separate,
+        overlays: freemix.protocol.WireMultiviewOverlays.none(), audio_meters: [],
+    }
+}
+
+priv fn t_saved(mut s: OutputSession, revision: u64, now: u64) needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    inject(batch(revision, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: t_grid() }] }))?
+    s.step(target()?, now)
+}
+
+priv fn t_sent() -> Option<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError } {
+    let .Some(line) = freemix.client.ClientTransport.outbound_take() else { return .None }
+    .Some(freemix.protocol.decode_client_line(line)?)
+}
+
+test "wall: a grid edit is guarded by its base and revision, and roles refuse locally" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        assert !s.act(.Grid { slot: 1, definition: .Some(t_grid()), base: .None }, 3) && s.view().preview_refusal is .None
+        assert t_sent()? is .None
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        assert !s.act(.Grid { slot: 1, definition: .None, base: .None }, 3)
+        let unknown = t_grid()
+        unknown.sources[1] = .Input(freemix.protocol.WireInputId { value: 99 })
+        assert !s.act(.Grid { slot: 1, definition: .Some(unknown), base: .None }, 3)
+        assert s.act(.Grid { slot: 1, definition: .Some(t_grid()), base: .None }, 3)
+        let command = last_command()?
+        assert command.expected_revision == .Some(5) && command.id == command.idempotency_key
+        assert command.payload == .MultiviewSet { slot: 1, definition: .Some(t_grid()) }
+        answer(.Accepted { id: command.id.clone(), revision: 6, scheduled_frame: .None })?
+        t_saved(mut s, 6, 4)?
+        assert s.view().grid(1) == .Some(t_grid()) && s.view().tone == .Good && !s.view().busy
+        assert !s.act(.Grid { slot: 1, definition: .None, base: .None }, 5) && s.view().note.contains("changed")
+        // Graphics edits the project but does not switch.
+        assert !s.act(.Point { target: WallTarget { slot: 1, view: .Multiview }, x: 1, y: 1, grid: t_grid() }, 5)
+    }
+}
+
+test "wall: a click is resolved by the daemon and its refusal is shown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        t_saved(mut s, 6, 3)?
+        let old = t_grid()
+        old.name = "Old"
+        assert !s.act(.Point { target: WallTarget { slot: 1, view: .Multiview }, x: 600, y: 10, grid: old }, 4)
+        for refuse in [false, true] {
+            assert s.act(.Point { target: WallTarget { slot: 1, view: .Multiview }, x: 600, y: 10, grid: t_grid() }, 4)
+            let .Some(.MultiviewRequest(request)) = t_sent()? else { assert false; return }
+            assert request.operation == .Preview { slot: 1, view: .Multiview, x: 600, y: 10, width: 640, height: 360 }
+            inject(.MultiviewResponse(freemix.protocol.MultiviewResponse {
+                protocol: request.protocol, request_id: request.request_id.clone(), slots: [],
+                selected: if refuse { .None } else { .Some(freemix.protocol.WireInputId { value: 2 }) },
+                error: if refuse { .Some("only input cells can select Preview") } else { .None },
+            }))?
+            s.step(target()?, 5)
+            assert !s.view().busy && s.view().note.contains(if refuse { "only input cells" } else { "Preview is now input 2" })
+        }
+    }
+}
+
+test "wall: one picture is outstanding, parts are strict and failures back off" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        let main = WallTarget { slot: 1, view: .Multiview }
+        // No grid and no confidence view: nothing to request.
+        s.watch([main, WallTarget { slot: 1, view: .Confidence }].to_vec())
+        s.step(target()?, 3)
+        assert t_sent()? is .None
+        t_saved(mut s, 6, 4)?
+        let .Some(.MultiviewFrameRequest(first)) = t_sent()? else { assert false; return }
+        s.step(target()?, 900)
+        assert t_sent()? is .None
+        let part = freemix.protocol.MultiviewFrameMessage {
+            server: identity(), request_id: first.request_id.clone(), slot: 1, view: .Multiview, frame: 9,
+            width: 640, height: 360, part: 0, parts: 2, data: freemix.protocol.MonitorBytes { raw: [1u8, 2] },
+        }
+        let last = part.clone()
+        last.part = 1
+        inject(.MultiviewFrame(part.clone()))?
+        inject(.MultiviewFrame(last.clone()))?
+        s.step(target()?, 901)
+        let .Some(picture) = s.picture() else { assert false; return }
+        assert picture.qoi == [1u8, 2, 1, 2].to_vec() && picture.frame == 9 && picture.grid == t_grid() && s.picture() is .None
+        let .Some(.MultiviewFrameRequest(second)) = t_sent()? else { assert false; return }
+        assert second.request_id != first.request_id
+        // A part of the answered request is ignored; a gap drops the picture.
+        inject(.MultiviewFrame(part))?
+        last.request_id = second.request_id.clone()
+        inject(.MultiviewFrame(last))?
+        s.step(target()?, 1_000)
+        assert s.picture() is .None && s.view().picture_problem.contains("invalid") && t_sent()? is .None
+    }
+}

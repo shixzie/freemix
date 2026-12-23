@@ -1,0 +1,223 @@
+namespace freemix.studio_admin
+
+// Multiview grids and live multiview pictures over the same control session.
+// Pictures are pulled: one request is outstanding at a time, below the
+// daemon's per-session rate, and only for the views a surface is showing.
+
+pub const PICTURE_W: u16 = 640
+pub const PICTURE_H: u16 = 360
+
+priv const PICTURE_GAP_MS: u64 = 100
+priv const PICTURE_RETRY_MS: u64 = 1_000
+priv const PICTURE_WAIT_MS: u64 = 3_000
+
+@derive(Copy, Eq, Show)
+pub struct WallTarget {
+    pub slot: u8
+    pub view: freemix.protocol.WireMultiviewView
+    pub width: u16 = PICTURE_W
+    pub height: u16 = PICTURE_H
+}
+
+/// One complete QOI picture from the daemon, not yet decoded. `grid` is the
+/// saved grid it was requested for.
+pub struct WallPicture {
+    pub target: WallTarget
+    pub grid: freemix.protocol.WireMultiviewDefinition
+    pub frame: u64
+    pub qoi: Vec<u8>
+}
+
+priv struct Asked { id: str, target: WallTarget, grid: freemix.protocol.WireMultiviewDefinition, at: u64 }
+
+priv struct WallFeed {
+    watch: Vec<WallTarget> = []
+    turn: u64 = 0
+    serial: u64 = 0
+    next_at: u64 = 0
+    asked: Option<Asked> = .None
+    reader: freemix.protocol.MultiviewAssembler = freemix.protocol.MultiviewAssembler.new()
+    ready: Option<WallPicture> = .None
+    problem: str = ""
+}
+
+// Answers never cross connections.
+priv fn reset_wall(mut feed: WallFeed, problem: str) {
+    feed.asked = .None
+    feed.ready = .None
+    feed.reader = freemix.protocol.MultiviewAssembler.new()
+    feed.problem = problem.clone()
+}
+
+/// The saved grid of one slot.
+pub fn OutputView.grid(view: OutputView, slot: u8) -> Option<freemix.protocol.WireMultiviewDefinition> {
+    for row in view.multiviews { if row.slot == slot { return .Some(row.definition.clone()) } }
+    .None
+}
+
+priv fn saved_grid(s: OutputSession, slot: u8) -> Option<freemix.protocol.WireMultiviewDefinition> {
+    for row in s.model.multiviews { if row.slot == slot { return .Some(row.definition.clone()) } }
+    .None
+}
+
+/// Chooses the pictures to request in turn. An empty list requests none.
+pub fn OutputSession.watch(mut s: OutputSession, targets: Vec<WallTarget>) {
+    if s.wall.watch == targets { return }
+    s.wall.watch = targets.clone()
+    s.wall.problem = ""
+    s.wall.ready = .None
+}
+
+/// The newest complete picture, once.
+pub fn OutputSession.picture(mut s: OutputSession) -> Option<WallPicture> { s.wall.ready.take() }
+
+priv fn ask_picture(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return }
+    if s.wall.asked is .Some(asked) {
+        if now_ms < asked.at + PICTURE_WAIT_MS { return }
+        reset_wall(mut s.wall, "The daemon did not send the picture in time")
+        s.wall.next_at = now_ms + PICTURE_RETRY_MS
+    }
+    if now_ms < s.wall.next_at || s.wall.watch.is_empty() { return }
+    // A view without a grid is not requested: the daemon has no picture of it.
+    for _ in 0..s.wall.watch.len() {
+        let target = s.wall.watch[s.wall.turn % s.wall.watch.len()]
+        s.wall.turn += 1
+        let .Some(grid) = saved_grid(s, target.slot) else { continue }
+        if target.view == .Confidence && grid.confidence == .None { continue }
+        s.wall.serial += 1
+        let id = "${s.nonce}-p${s.wall.serial}"
+        let line = freemix.protocol.encode_client_line(.MultiviewFrameRequest(freemix.protocol.MultiviewFrameRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(),
+            slot: target.slot, view: target.view, width: target.width, height: target.height,
+        })) catch { _ => return s.wall.problem = "Invalid picture request" }
+        s.wall.asked = .Some(Asked { id, target, grid, at: now_ms })
+        s.wall.next_at = now_ms + PICTURE_GAP_MS
+        if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
+        return
+    }
+}
+
+priv fn take_part(mut s: OutputSession, part: freemix.protocol.MultiviewFrameMessage, now_ms: u64) {
+    let .Some(asked) = s.wall.asked.clone() else { return }
+    if part.request_id != asked.id { return }
+    let want = asked.target
+    let ours = s.server == .Some(part.server.clone()) && part.slot == want.slot && part.view == want.view
+        && part.width == want.width && part.height == want.height
+    if !ours { return drop_picture(mut s, now_ms) }
+    let image = s.wall.reader.push(part.clone()) catch { _ => return drop_picture(mut s, now_ms) }
+    let .Some(whole) = move image else { return }
+    s.wall.asked = .None
+    s.wall.problem = ""
+    if s.wall.watch.contains(want) {
+        s.wall.ready = .Some(WallPicture { target: want, grid: asked.grid.clone(), frame: whole.frame, qoi: whole.data.clone() })
+    }
+}
+
+priv fn drop_picture(mut s: OutputSession, now_ms: u64) {
+    reset_wall(mut s.wall, "The daemon sent an invalid picture")
+    s.wall.next_at = now_ms + PICTURE_RETRY_MS
+}
+
+priv fn pointed(mut s: OutputSession, answer: freemix.protocol.MultiviewResponse) {
+    let .Some(sent) = s.sent else { return }
+    if answer.request_id != sent.id { return }
+    let label = sent.label.clone()
+    s.sent = .None
+    if answer.error is .Some(why) {
+        let reason = if why.contains("preview_equals_program") { "that input is already on Program" } else { why.clone() }
+        return say(mut s, .Warn, "${label}: refused, ${reason}")
+    }
+    let .Some(id) = answer.selected else { return say(mut s, .Warn, "${label}: the daemon selected no input") }
+    let name = "input ${id.value}"
+    for row in s.model.inputs { if row.input.value == id.value { name = "input ${id.value} \"${row.name}\"" } }
+    say(mut s, .Good, "Preview is now ${name}")
+}
+
+// An error names its request. One without a name belongs to no request here.
+priv fn refused_request(mut s: OutputSession, message: freemix.protocol.ErrorMessage, now_ms: u64) {
+    let .Some(id) = message.request_id.clone() else { return }
+    let why = match message.error.code {
+        "permission_denied" => "this role is not permitted",
+        "resource_exhausted" => "the daemon is limiting requests",
+        "unavailable" => "the daemon has no picture of this view",
+        _ => "the daemon could not process it",
+    }
+    if s.wall.asked is .Some(asked) && asked.id == id {
+        reset_wall(mut s.wall, "Picture unavailable: ${why}")
+        s.wall.next_at = now_ms + PICTURE_RETRY_MS
+        return
+    }
+    if s.sent is .Some(sent) && sent.id == id {
+        let label = sent.label.clone()
+        s.sent = .None
+        // The reducer may show a requested state. Restore the daemon's.
+        s.resync = true
+        say(mut s, .Warn, "${label}: refused, ${why}")
+    }
+}
+
+priv fn transmit(mut s: OutputSession, label: str, id: str, message: freemix.protocol.ClientMessage, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    let line = freemix.protocol.encode_client_line(message) catch {
+        _ => {
+            say(mut s, .Warn, "${label}: not sent, the request is invalid")
+            return false
+        }
+    }
+    s.sent = .Some(Sent { id: id.clone(), label: label.clone(), at: now_ms })
+    say(mut s, .Quiet, "${label}: sending")
+    if deliver(mut s, line) { return true }
+    offline(mut s, "the control connection was lost", now_ms)
+    false
+}
+
+// A grid edit is a durable command for exactly the revision on screen, so a
+// concurrent edit cannot be overwritten and undo covers it.
+priv fn send_grid(
+    mut s: OutputSession, label: str, slot: u8, definition: Option<freemix.protocol.WireMultiviewDefinition>,
+    base: Option<freemix.protocol.WireMultiviewDefinition>, now_ms: u64,
+) -> bool needs { freemix.client.ClientTransport } {
+    let view = s.view()
+    let why = ""
+    if view.edit_refusal is .Some(reason) { why = reason.clone() }
+    else if saved_grid(s, slot) != base { why = "this grid changed; review it and try again" }
+    else if definition is .None && base is .None { why = "this grid is already empty" }
+    else if definition is .Some(grid) {
+        for source in grid.sources {
+            if source is .Input(id) && !(view.inputs.any { row => row.id == id.value }) { why = "input ${id.value} is not in this show" }
+        }
+        if !grid.is_valid() { why = "the grid is invalid" }
+    }
+    if why.len() > 0 {
+        say(mut s, .Warn, "${label}: not sent, ${why}")
+        return false
+    }
+    s.wall.serial += 1
+    let id = "${s.nonce}-g${s.wall.serial}"
+    transmit(mut s, label, id, .Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .Some(s.model.revision), deadline_ms: .None, payload: .MultiviewSet { slot, definition: definition.clone() },
+    }), now_ms)
+}
+
+// The daemon resolves the pixel. The operator chose it from `grid`, so a
+// changed grid refuses the click instead of selecting another input.
+priv fn send_point(
+    mut s: OutputSession, label: str, target: WallTarget, x: u16, y: u16,
+    grid: freemix.protocol.WireMultiviewDefinition, now_ms: u64,
+) -> bool needs { freemix.client.ClientTransport } {
+    let why = ""
+    if s.view().preview_refusal is .Some(reason) { why = reason.clone() }
+    else if saved_grid(s, target.slot) != .Some(grid.clone()) { why = "the grid changed; look again" }
+    if why.len() > 0 {
+        say(mut s, .Warn, "${label}: not sent, ${why}")
+        return false
+    }
+    s.wall.serial += 1
+    let id = "${s.nonce}-c${s.wall.serial}"
+    transmit(mut s, label, id, .MultiviewRequest(freemix.protocol.MultiviewRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(),
+        operation: .Preview { slot: target.slot, view: target.view, x, y, width: target.width, height: target.height },
+    }), now_ms)
+}

@@ -39,6 +39,9 @@ pub struct StudioCliOptions {
     pub control: Option<str> = .None,
     pub outputs: bool = false,
     pub outputs_snapshot: Option<str> = .None,
+    /// The Multiview window, over the same control session.
+    pub multiview: bool = false,
+    pub multiview_snapshot: Option<str> = .None,
     /// Start and supervise a local daemon for this `.freemix` bundle.
     pub project: Option<str> = .None,
     pub daemon: Option<str> = .None,
@@ -192,6 +195,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let control: Option<str> = .None
     let outputs = false
     let outputs_snapshot: Option<str> = .None
+    let multiview = false
+    let multiview_snapshot: Option<str> = .None
     let project: Option<str> = .None
     let daemon: Option<str> = .None
     let grants = freemix.studio.StudioDaemonGrants {}
@@ -250,7 +255,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             admin_control = .Some(args[at + 1].clone())
             at += 2
-        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--project" || arg == "--daemon" {
+        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--multiview-snapshot" || arg == "--project" || arg == "--daemon" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
                 fail StudioUsageError { message: "missing value for ${arg}" }
             }
@@ -258,12 +263,16 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             match arg {
                 "--control" => control = .Some(value),
                 "--outputs-snapshot" => outputs_snapshot = .Some(value),
+                "--multiview-snapshot" => multiview_snapshot = .Some(value),
                 "--project" => project = .Some(value),
                 _ => daemon = .Some(value),
             }
             at += 2
         } else if arg == "--outputs" {
             outputs = true
+            at += 1
+        } else if arg == "--multiview" {
+            multiview = true
             at += 1
         } else if arg == "--devices" {
             devices = true
@@ -320,9 +329,11 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if native && (demo || once is .Some(_)) {
         fail StudioUsageError { message: "--window requires a live interactive session" }
     }
-    let console = outputs || outputs_snapshot is .Some(_)
-    if console && (native || demo || once is .Some(_) || (outputs && outputs_snapshot is .Some(_))) {
-        fail StudioUsageError { message: "--outputs and --outputs-snapshot open one window and cannot be combined with other modes" }
+    let panels: u64 = 0
+    for chosen in [outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_)] { if chosen { panels += 1 } }
+    let console = panels > 0
+    if panels > 1 || (console && (native || demo || once is .Some(_))) {
+        fail StudioUsageError { message: "--outputs, --multiview and their snapshots open one window and cannot be combined with other modes" }
     }
     if project is .Some(path) {
         if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
@@ -337,7 +348,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             fail StudioUsageError { message: "daemon options such as --daemon, --native-media, --live-lan-listen and --record-program require --project" }
         }
         if console && control is .None && admin_control is .None {
-            fail StudioUsageError { message: "--outputs requires --control 127.0.0.1:PORT or --project" }
+            fail StudioUsageError { message: "--outputs and --multiview require --control 127.0.0.1:PORT or --project" }
         }
     }
     let supervised = project is .Some(_)
@@ -352,7 +363,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, multiview, multiview_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -388,10 +399,15 @@ pub fn help_text() -> str {
     out.push("  --outputs          Open the macOS Outputs window\n")
     out.push("  --outputs-snapshot <png>\n")
     out.push("                     Write the live Outputs view as a PNG without opening a window\n\n")
+    out.push("Multiview and confidence monitoring (needs --control or --project):\n")
+    out.push("  --multiview        Open the macOS Multiview window: live pictures, click an input\n")
+    out.push("                     cell for Preview, and edit the two saved grids\n")
+    out.push("  --multiview-snapshot <png>\n")
+    out.push("                     Write the live Multiview window as a PNG without opening it\n\n")
     out.push("Local daemon (stops when Studio exits; restarts after a crash):\n")
     out.push("  --project <show.freemix>\n")
     out.push("                     Start freemixd for this bundle with new random keys. Add\n")
-    out.push("                     --outputs, --window or --once, or use the prompt\n")
+    out.push("                     --outputs, --multiview, --window or --once, or use the prompt\n")
     out.push("  --daemon <path>    freemixd program [default: next to freemix-studio]\n")
     out.push("  Nothing below is allowed unless named. Any of them except --web-state-dir\n")
     out.push("  starts native media. See freemixd --help for each option:\n")
@@ -441,6 +457,7 @@ pub fn help_text() -> str {
     out.push("  lan <on|off>, lan source <program|output>, lan viewers <1-32>,\n")
     out.push("  lan pin <set|clear>\n")
     out.push("                     Change LiveLAN; `pin set` asks for the PIN without echo\n")
+    out.push("  multiview          Show both saved grids; `multiview help` lists its commands\n")
     out.push("  undo, redo         Undo or redo the last show edit\n")
     out.push("  help               Show operator command help\n")
     out.push("  quit, exit         Exit cleanly (EOF on stdin also exits 0)\n")
@@ -468,6 +485,7 @@ pub fn operator_help_text() -> str {
     out.push("  record <start|stop> [1|2]          control a program recorder\n")
     out.push("  stream <start|stop> <target>       control a stream target\n")
     out.push("  lan <on|off> | lan source <program|output> | lan viewers <1-32> | lan pin <set|clear>\n")
+    out.push(WALL_USAGE)
     out.push("  undo | redo                        undo or redo the last show edit\n")
     out.push("  help                               this help\n")
     out.push("  quit | exit                        leave the console\n")

@@ -70,11 +70,11 @@ priv fn select_name(name: str) -> Ref needs { OutputKit } {
 }
 
 // `top` is the distance from the top edge of the window.
-priv fn spot(x: f64, top: f64, w: f64, h: f64) -> Box { Box { x, y: OUT_H - top - h, w, h } }
+priv fn spot(x: f64, top: f64, w: f64, h: f64, tall: f64 = OUT_H) -> Box { Box { x, y: tall - top - h, w, h } }
 
-priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false) -> TextLine needs { OutputKit } {
+priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false, tall: f64 = OUT_H) -> TextLine needs { OutputKit } {
     let view = OutputKit.label(OutputKit.field_class(), words(""))
-    OutputKit.frame(view, spot(x, top, w, 18.0))
+    OutputKit.frame(view, spot(x, top, w, 18.0, tall))
     OutputKit.truncate(view, 4)
     if bold { OutputKit.set_font(view, OutputKit.bold(OutputKit.font_class(), 13.0)) }
     OutputKit.add(root, view)
@@ -507,8 +507,8 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
     }
 }
 
-priv fn capture_board(b: Board, path: str) -> bool needs { OutputKit } {
-    let root = OutputKit.content(b.win)
+priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
+    let root = OutputKit.content(win)
     let area = OutputKit.bounds(root)
     let .Some(rep) = OutputKit.bitmap(root, area) else { return false }
     OutputKit.cache(root, OutputKit.bounds(root), rep)
@@ -579,7 +579,7 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         let last = scope {
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
             let view = drive_board(mut b, app, offscreen, jobs, views)
-            if picture is .Some(path) { saved = capture_board(b, path) }
+            if picture is .Some(path) { saved = capture_window(b.win, path) }
             OutputKit.close(b.win)
             jobs.close()
             work.join_ok()

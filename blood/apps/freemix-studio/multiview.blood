@@ -1,0 +1,320 @@
+namespace freemix_studio_main
+
+// Multiview grids and confidence pictures for the console and the window. Both
+// use the authenticated control session; the daemon draws every picture and
+// resolves every click.
+
+pub enum WallMeters { Off, All, Cells(Vec<freemix.protocol.WireMultiviewSource>) }
+
+/// One `multiview set` line. An omitted option keeps the saved value.
+pub struct WallEdit {
+    pub columns: u8
+    pub rows: u8
+    pub sources: Vec<freemix.protocol.WireMultiviewSource>
+    pub labels: Option<bool> = .None
+    pub tally: Option<bool> = .None
+    pub clocks: Option<bool> = .None
+    pub meters: Option<WallMeters> = .None
+    pub confidence: Option<freemix.protocol.WireMultiviewConfidence> = .None
+    pub display: Option<freemix.protocol.WireMultiviewConfidenceDisplay> = .None
+    pub name: Option<str> = .None
+}
+
+pub enum WallCommand {
+    List
+    Set { slot: u8, edit: WallEdit }
+    Clear { slot: u8, confirmed: bool }
+    Select { slot: u8, cell: u64 }
+    Save { slot: u8, view: freemix.protocol.WireMultiviewView, path: str }
+    Usage(str)
+}
+
+pub const WALL_USAGE: str = "  multiview                          show both saved grids (needs --control)\n  multiview set <1|2> <C>x<R> <cells> [option=value ...]\n                                     save a grid, up to 4x4. Cells, left to right and top to\n                                     bottom: program,preview,mix2,<input>\n                                     options: labels, tally, clocks=<on|off>; meters=<all|off|cells>;\n                                     confidence=<none|inputs|input>; display=<inline|separate>;\n                                     name=<rest of the line>\n  multiview select <1|2> <cell>      send an input cell to Preview\n  multiview picture <1|2> <grid|confidence> <file.png>\n                                     write the current picture to a new file\n  multiview clear <1|2> confirm      clear a grid (undo restores it)\n"
+
+priv fn wall_source(word: str) -> Option<freemix.protocol.WireMultiviewSource> {
+    if word == "program" { return .Some(.Program) }
+    if word == "preview" { return .Some(.Preview) }
+    if word.starts_with("mix") {
+        let number = std.num.parse_u64(word[3..]) ?? 0
+        return if number >= 1 && number <= 16 { .Some(.Mix(number.to_u8())) } else { .None }
+    }
+    let id = std.num.parse_u64(word) ?? 0
+    if id > 0 { .Some(.Input(freemix.protocol.WireInputId { value: id })) } else { .None }
+}
+
+priv fn wall_sources(text: str) -> Option<Vec<freemix.protocol.WireMultiviewSource>> {
+    let out: Vec<freemix.protocol.WireMultiviewSource> = []
+    for word in text.split(",") {
+        let .Some(source) = wall_source(word) else { return .None }
+        out.push(source)
+    }
+    .Some(out)
+}
+
+priv fn wall_option(mut edit: WallEdit, key: str, value: str) -> bool {
+    let flag: Option<bool> = match value { "on" => .Some(true), "off" => .Some(false), _ => .None }
+    match key {
+        "labels" => edit.labels = flag,
+        "tally" => edit.tally = flag,
+        "clocks" => edit.clocks = flag,
+        "meters" => {
+            if value == "all" { edit.meters = .Some(.All) }
+            else if value == "off" { edit.meters = .Some(.Off) }
+            else {
+                let .Some(cells) = wall_sources(value) else { return false }
+                edit.meters = .Some(.Cells(cells))
+            }
+            return true
+        }
+        "confidence" => {
+            if value == "none" { edit.confidence = .Some(.None) }
+            else if value == "inputs" { edit.confidence = .Some(.InputsOnly) }
+            else {
+                let .Some(.Input(id)) = wall_source(value) else { return false }
+                edit.confidence = .Some(.SingleInput(id))
+            }
+            return true
+        }
+        "display" => {
+            if value != "inline" && value != "separate" { return false }
+            edit.display = .Some(if value == "inline" { .Inline } else { .Separate })
+            return true
+        }
+        _ => return false,
+    }
+    flag is .Some(_)
+}
+
+priv fn parse_wall_set(line: str, words: Vec<str>, slot: u8) -> WallCommand {
+    let usage = WallCommand.Usage("usage: multiview set <1|2> <C>x<R> <cell,cell,...> [option=value ...]; see `multiview help`")
+    if words.len() < 5 { return usage }
+    let size = words[3].split("x")
+    if size.len() != 2 { return usage }
+    let columns = std.num.parse_u64(size[0]) ?? 0
+    let rows = std.num.parse_u64(size[1]) ?? 0
+    if columns < 1 || columns > 4 || rows < 1 || rows > 4 { return .Usage("a grid has 1 to 4 columns and 1 to 4 rows") }
+    let .Some(sources) = wall_sources(words[4]) else { return .Usage("cells are program, preview, mix1 to mix16 or input numbers, separated by commas") }
+    let edit = WallEdit { columns: columns.to_u8(), rows: rows.to_u8(), sources }
+    for i in 5..words.len() {
+        if words[i].starts_with("name=") {
+            let at = std.text.find(line, " name=") ?? 0
+            edit.name = .Some(std.text.trim(line[at + 6..].clone()))
+            break
+        }
+        let parts = words[i].split("=")
+        if parts.len() != 2 || !wall_option(mut edit, parts[0], parts[1]) { return .Usage("unknown option `${words[i]}`; see `multiview help`") }
+    }
+    .Set { slot, edit }
+}
+
+/// `None` means the line is not a multiview command.
+pub fn parse_wall_line(line: str) -> Option<WallCommand> {
+    let words = std.text.split_whitespace(line.trim())
+    if words.is_empty() || words[0] != "multiview" { return .None }
+    let count = words.len()
+    if count == 1 { return .Some(.List) }
+    if count == 2 && words[1] == "help" { return .Some(.Usage("")) }
+    let number = if count > 2 { std.num.parse_u64(words[2]) ?? 0 } else { 0 }
+    if number < 1 || number > 2 { return .Some(.Usage("usage: multiview <set|select|picture|clear> <1|2> ...; see `multiview help`")) }
+    let slot = number.to_u8()
+    .Some(match words[1] {
+        "set" => parse_wall_set(line.trim(), words, slot),
+        "select" => {
+            let cell = if count == 4 { std.num.parse_u64(words[3]) ?? 0 } else { 0 }
+            if cell >= 1 && cell <= 16 { .Select { slot, cell } } else { .Usage("usage: multiview select <1|2> <cell 1-16>") }
+        }
+        "picture" => {
+            if count == 5 && (words[3] == "grid" || words[3] == "confidence") {
+                .Save { slot, view: if words[3] == "grid" { .Multiview } else { .Confidence }, path: words[4].clone() }
+            } else { .Usage("usage: multiview picture <1|2> <grid|confidence> <file.png>") }
+        }
+        "clear" => {
+            if count == 3 || (count == 4 && words[3] == "confirm") { .Clear { slot, confirmed: count == 4 } }
+            else { .Usage("usage: multiview clear <1|2> confirm") }
+        }
+        _ => .Usage("usage: multiview <set|select|picture|clear> <1|2> ...; see `multiview help`"),
+    })
+}
+
+/// The grid offered for an empty slot.
+priv fn new_grid(slot: u8) -> freemix.protocol.WireMultiviewDefinition {
+    freemix.protocol.WireMultiviewDefinition {
+        name: "Multiview ${slot}", columns: 2, rows: 1, sources: [.Program, .Preview], confidence: .None, confidence_display: .Separate,
+        overlays: freemix.protocol.WireMultiviewOverlays { labels: true, tally: true, clocks: false, meters: false }, audio_meters: [],
+    }
+}
+
+priv fn apply_wall_edit(saved: Option<freemix.protocol.WireMultiviewDefinition>, slot: u8, edit: WallEdit) -> freemix.protocol.WireMultiviewDefinition {
+    let next = saved.clone() ?? new_grid(slot)
+    next.columns = edit.columns
+    next.rows = edit.rows
+    next.sources = edit.sources.clone()
+    if edit.name is .Some(name) { next.name = name.clone() }
+    if edit.labels is .Some(on) { next.overlays.labels = on }
+    if edit.tally is .Some(on) { next.overlays.tally = on }
+    if edit.clocks is .Some(on) { next.overlays.clocks = on }
+    if edit.confidence is .Some(value) { next.confidence = value }
+    if edit.display is .Some(value) { next.confidence_display = value }
+    if edit.meters is .Some(meters) {
+        match meters {
+            .Off => next.audio_meters = [],
+            .All => next.audio_meters = next.sources.clone(),
+            .Cells(cells) => next.audio_meters = cells.clone(),
+        }
+    } else {
+        // Meters of removed cells go with them.
+        let kept: Vec<freemix.protocol.WireMultiviewSource> = []
+        for source in next.audio_meters { if next.sources.contains(source) { kept.push(source) } }
+        next.audio_meters = kept
+    }
+    next.overlays.meters = next.audio_meters.len() > 0
+    next
+}
+
+/// Why this grid cannot be saved, or empty text.
+priv fn grid_problem(d: freemix.protocol.WireMultiviewDefinition) -> str {
+    let cells = d.columns.to_u64() * d.rows.to_u64()
+    if d.sources.len() != cells { return "This grid needs ${cells} cells, not ${d.sources.len()}" }
+    if d.name.trim().is_empty() { return "Enter a name" }
+    if d.name.len() > 128 { return "The name is too long" }
+    for i in 0..d.sources.len() {
+        for k in 0..i { if d.sources[k] == d.sources[i] { return "Cells ${k + 1} and ${i + 1} show the same source" } }
+    }
+    if d.confidence is .SingleInput(id) && !d.sources.contains(.Input(id)) { return "The confidence input ${id.value} must be one of the cells" }
+    if d.confidence == .InputsOnly && !(d.sources.any { source => source is .Input(_) }) { return "Confidence needs at least one input cell" }
+    for source in d.audio_meters { if !d.sources.contains(source) { return "Meters can only be shown on this grid's cells" } }
+    if !d.is_valid() { return "Check the name and cells" }
+    ""
+}
+
+priv fn source_text(view: freemix.studio_admin.OutputView, source: freemix.protocol.WireMultiviewSource) -> str {
+    match source {
+        .Program => "Program",
+        .Preview => "Preview",
+        .Mix(1) => "Main mix",
+        .Mix(number) => "Mix ${number}",
+        .Input(id) => {
+            for row in view.inputs { if row.id == id.value { return "${id.value}: ${row.name}" } }
+            "${id.value}: missing input"
+        }
+    }
+}
+
+pub fn walls_text(view: freemix.studio_admin.OutputView) -> str {
+    let out = "Multiviews of \"${view.show}\", revision ${view.revision}, role ${view.role}\n"
+    for slot in [1u8, 2] {
+        let .Some(d) = view.grid(slot) else {
+            out.push("Multiview ${slot}: not configured\n")
+            continue
+        }
+        out.push("Multiview ${slot} \"${d.name}\": ${d.columns}x${d.rows}\n")
+        for i in 0..d.sources.len() {
+            let meter = if d.audio_meters.contains(d.sources[i]) { ", meters" } else { "" }
+            out.push("  cell ${i + 1}  ${source_text(view, d.sources[i])}${meter}\n")
+        }
+        let confidence = match d.confidence {
+            .None => "none",
+            .InputsOnly => "input cells only",
+            .SingleInput(id) => source_text(view, .Input(id)),
+        }
+        let place = if d.confidence == .None { "" } else if d.confidence_display == .Inline { ", replaces the grid" } else { ", separate view" }
+        out.push("  confidence ${confidence}${place}; labels ${d.overlays.labels}, tally ${d.overlays.tally}, clocks ${d.overlays.clocks}\n")
+    }
+    out
+}
+
+/// The middle of one cell of the full-size picture. Fails with the reason when
+/// that cell cannot be sent to Preview.
+priv fn cell_point(d: freemix.protocol.WireMultiviewDefinition, cell: u64) -> Result<(u16, u16), str> {
+    if cell < 1 || cell > d.sources.len() { return .Err("this grid has ${d.sources.len()} cells") }
+    let .Input(id) = d.sources[cell - 1] else { return .Err("cell ${cell} is not an input") }
+    if d.confidence_display == .Inline && d.confidence is .SingleInput(only) && only != id {
+        return .Err("this grid is showing only its confidence input ${only.value}")
+    }
+    let columns = d.columns.to_u64()
+    let x = (2 * ((cell - 1) % columns) + 1) * freemix.studio_admin.PICTURE_W.to_u64() / (2 * columns)
+    let y = (2 * ((cell - 1) / columns) + 1) * freemix.studio_admin.PICTURE_H.to_u64() / (2 * d.rows.to_u64())
+    .Ok((x.to_u16(), y.to_u16()))
+}
+
+/// Decodes one QOI picture and checks that it has the requested size.
+priv fn decode_picture(picture: freemix.studio_admin.WallPicture) -> Option<image.Image> {
+    if picture.qoi.len() < 14 || picture.qoi[0] != 'q' || picture.qoi[1] != 'o' || picture.qoi[2] != 'i' || picture.qoi[3] != 'f' { return .None }
+    let w = picture.target.width.to_u32()
+    let h = picture.target.height.to_u32()
+    let pixels = image.decode(picture.qoi, image.Caps { max_pixels: w.to_u64() * h.to_u64() }) catch { _ => return .None }
+    if pixels.w != w || pixels.h != h { return .None }
+    .Some(pixels)
+}
+
+priv fn save_picture(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget,
+    want: freemix.studio_admin.WallTarget, path: str) -> StudioRunResult
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if std.sys.Fs.exists(path) ?? true { return failed(1, "${path} already exists or cannot be checked; choose a new file") }
+    s.watch([want].to_vec())
+    let until = std.sys.Clock.now() / 1_000_000 + 6_000
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        s.step(target, now)
+        if s.picture() is .Some(picture) {
+            let .Some(pixels) = decode_picture(picture) else { return failed(1, "the daemon sent an invalid picture") }
+            let png = image.png_encode(pixels) catch { _ => return failed(1, "the picture could not be encoded") }
+            std.sys.Fs.write_atomic(path, png) catch { _ => return failed(1, "could not write ${path}") }
+            return StudioRunResult { exit_code: 0, stdout: "Wrote ${path}: ${pixels.w}x${pixels.h}, frame ${picture.frame}\n", stderr: "" }
+        }
+        if now >= until || s.refused() {
+            let v = s.view()
+            let why = if !v.online { v.link.clone() } else if v.picture_problem.len() > 0 { v.picture_problem.clone() } else { "no picture arrived" }
+            return failed(1, why)
+        }
+        std.tasks.sleep(std.time.millis(3)) catch { _ => return failed(1, "cancelled") }
+    }
+}
+
+/// Runs one command over its own control session. Exit codes match `--once`.
+pub fn run_wall_command(command: WallCommand, control: Option<freemix.studio_admin.AdminTarget>) -> StudioRunResult
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    if command is .Usage(text) {
+        if text.len() == 0 { return StudioRunResult { exit_code: 0, stdout: WALL_USAGE.clone(), stderr: "" } }
+        return failed(2, text)
+    }
+    if command is .Clear { slot, confirmed } && !confirmed {
+        return failed(1, "nothing was changed; use `multiview clear ${slot} confirm`")
+    }
+    let .Some(target) = control else {
+        return failed(1, "multiview needs --control 127.0.0.1:PORT and FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN")
+    }
+    let nonce = std.Uuid.v4() catch { _ => return failed(1, "no random numbers available") }
+    let s = freemix.studio_admin.OutputSession.new(nonce.text())
+    defer s.close()
+    if !run_until(mut s, target, 5_000, |s| s.settled()) { return failed(1, s.view().link) }
+    let view = s.view()
+    let action: freemix.studio_admin.OutputAction = match command {
+        .Set { slot, edit } => {
+            let base = view.grid(slot)
+            let next = apply_wall_edit(base.clone(), slot, edit)
+            let problem = grid_problem(next)
+            if problem.len() > 0 { return failed(1, "${problem}; nothing was changed") }
+            .Grid { slot, definition: .Some(next), base }
+        }
+        .Clear { slot, .. } => .Grid { slot, definition: .None, base: view.grid(slot) },
+        .Select { slot, cell } => {
+            let .Some(grid) = view.grid(slot) else { return failed(1, "multiview ${slot} is not configured") }
+            match cell_point(grid, cell) {
+                .Ok((x, y)) => .Point { target: freemix.studio_admin.WallTarget { slot, view: .Multiview }, x, y, grid },
+                .Err(why) => return failed(1, why),
+            }
+        }
+        .Save { slot, view: which, path } => {
+            let .Some(grid) = view.grid(slot) else { return failed(1, "multiview ${slot} is not configured") }
+            if which == .Confidence && grid.confidence == .None { return failed(1, "multiview ${slot} has no confidence view") }
+            return save_picture(mut s, target, freemix.studio_admin.WallTarget { slot, view: which }, path)
+        }
+        _ => return StudioRunResult { exit_code: 0, stdout: walls_text(view), stderr: "" },
+    }
+    if s.act(action, std.sys.Clock.now() / 1_000_000) {
+        let _ = run_until(mut s, target, 7_000, |s| !s.view().busy)
+    }
+    let done = s.view()
+    StudioRunResult { exit_code: if done.tone == .Good { 0 } else { 1 }, stdout: "${done.note}\n", stderr: "" }
+}

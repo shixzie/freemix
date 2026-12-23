@@ -1,0 +1,70 @@
+namespace freemix_studio_main
+
+priv fn t_set(line: str, saved: Option<freemix.protocol.WireMultiviewDefinition>) -> Option<freemix.protocol.WireMultiviewDefinition> {
+    let .Some(.Set { slot, edit }) = parse_wall_line(line) else { return .None }
+    .Some(apply_wall_edit(saved, slot, edit))
+}
+
+test "multiview: set lines keep omitted settings and explain invalid grids" {
+    let .Some(grid) = t_set("multiview set 2 2x2 program,preview,3,mix2 tally=off meters=program,3 confidence=3 display=inline name=Main  desk", .None) else { assert false; return }
+    assert grid_problem(grid) == "" && grid.name == "Main  desk" && !grid.overlays.tally && grid.overlays.labels && grid.overlays.meters
+    assert grid.confidence_display == .Inline && grid.audio_meters.len() == 2
+    let .Some(next) = t_set("multiview set 2 2x1 3,preview", .Some(grid.clone())) else { assert false; return }
+    assert next.name == grid.name && next.confidence == grid.confidence && next.audio_meters.len() == 1 && grid_problem(next) == ""
+    for bad in ["multiview set 1 2x2 program,preview", "multiview set 1 2x1 3,3", "multiview set 1 2x1 program,preview confidence=3",
+        "multiview set 1 2x1 program,preview confidence=inputs", "multiview set 1 2x1 program,preview meters=4"] {
+        let .Some(d) = t_set(bad, .None) else { assert false; return }
+        assert grid_problem(d).len() > 0
+    }
+    for bad in ["multiview all", "multiview set 3 1x1 program", "multiview set 1 5x1 program", "multiview set 1 1x1 cam", "multiview set 1 1x1 mix17",
+        "multiview set 1 1x1 program size=9", "multiview set 1 1x1 program labels=maybe", "multiview select 1 17", "multiview clear 1 yes",
+        "multiview picture 1 all a.png"] { assert parse_wall_line(bad) is .Some(.Usage(_)) }
+    assert parse_wall_line("preview 2") is .None && parse_wall_line("multiview") is .Some(.List)
+}
+
+test "multiview: a cell number points at the middle of an input cell" {
+    let grid = new_grid(1)
+    grid.columns = 3
+    grid.sources = [.Program, .Preview, .Input(freemix.protocol.WireInputId { value: 4 })]
+    assert cell_point(grid, 3) == .Ok((533, 180))
+    assert cell_point(grid, 1) is .Err(_) && cell_point(grid, 4) is .Err(_)
+    grid.sources[0] = .Input(freemix.protocol.WireInputId { value: 5 })
+    grid.confidence = .SingleInput(freemix.protocol.WireInputId { value: 4 })
+    grid.confidence_display = .Inline
+    assert cell_point(grid, 1) is .Err(_) && cell_point(grid, 3) is .Ok(_)
+    assert pixel_at(0, Spot { x: 20.0, y: WALL_H - 96.0 }) == .Some((0, 0))
+    assert pixel_at(1, Spot { x: 999.5, y: WALL_H - 297.5 }) == .Some((319, 179))
+    assert pixel_at(0, Spot { x: 660.0, y: WALL_H - 100.0 }) is .None
+}
+
+test "multiview: only a QOI picture of the requested size is decoded" {
+    let pixels = image.Image { w: 2, h: 1, pixels: [1u8, 2, 3, 255, 9, 8, 7, 255].to_vec() }
+    let picture = freemix.studio_admin.WallPicture {
+        target: freemix.studio_admin.WallTarget { slot: 1, view: .Multiview, width: 2, height: 1 },
+        grid: new_grid(1), frame: 1, qoi: image.qoi_encode(pixels)?,
+    }
+    let .Some(decoded) = decode_picture(picture) else { assert false; return }
+    assert decoded.pixels == pixels.pixels
+    picture.target.width = 3
+    assert decode_picture(picture) is .None
+    picture.target.width = 2
+    picture.qoi = image.png_encode(pixels)?
+    assert decode_picture(picture) is .None
+}
+
+test "multiview: clearing needs confirmation and commands need a credential" {
+    provide { std.sys.Host, std.tasks.PoolTasks, freemix.client.ClientTransport.Memory } {
+        let .Some(first) = parse_wall_line("multiview clear 1") else { assert false; return }
+        let target = freemix.studio_admin.AdminTarget.session("127.0.0.1:9", "key")?
+        assert run_wall_command(first, .Some(target)).stdout.contains("nothing was changed")
+        assert run_wall_command(.List, .None).stdout.contains("--control")
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "multiview: options open one window with a control endpoint" {
+    assert t_options(["--multiview", "--control", "127.0.0.1:9100"].to_vec())?.multiview
+    assert t_options(["--project", "a.freemix", "--multiview-snapshot", "a.png"].to_vec())?.multiview_snapshot is .Some(_)
+    for bad in [["--multiview"].to_vec(), ["--multiview", "--outputs", "--control", "127.0.0.1:1"].to_vec(),
+        ["--multiview", "--control", "127.0.0.1:1", "--once", "cut"].to_vec()] { assert (try parse_args(bad)).is_err() }
+}
