@@ -298,6 +298,20 @@ test "native Stinger: only an absent optional bundle file can start in fallback,
                     desired_program: p.inputs[2].id, desired_preview: p.inputs[1].id })
                 let active = freemix.control.ControlCore.from_project(config, on_air)?
                 assert (try prepare_media(mut active, options)).is_err()
+                let key = p.inputs[2].id
+                let secondary = p.clone()
+                secondary.secondary_mixes[0].preview = .Some(.Input { input: key })
+                let bank = freemix.control.ControlCore.from_project(config, secondary)?
+                assert (try prepare_media(mut bank, options)).is_err()
+                secondary.secondary_mixes[0].preview = p.secondary_mixes[0].preview
+                secondary.secondary_mixes[0].program = .Input { input: key }
+                let program = freemix.control.ControlCore.from_project(config, secondary)?
+                assert (try prepare_media(mut program, options)).is_err()
+                let routed = p.clone()
+                routed.add_starter_outputs()
+                routed.logical_outputs[0].source = .Input { input: key }
+                let output = freemix.control.ControlCore.from_project(config, routed)?
+                assert (try prepare_media(mut output, options)).is_err()
                 std.sys.Fs.symlink("${root}/other", "${root}/assets/key.mkv")?
                 let linked = freemix.control.ControlCore.from_project(config, p)?
                 assert (try prepare_media(mut linked, options)).is_err()

@@ -313,7 +313,7 @@ priv fn prepare_inputs(
                         error => {
                             // A missing optional clip has an explicit fallback. Bad
                             // paths, symlinks and unreadable decoders still fail.
-                            if !error.absent_asset || !(p.stingers.any { s => s.media_input == id }) ||
+                            if !error.absent_asset || !(p.stingers.any { s => s.media_input == id }) || p.needs_source(id) ||
                                 show.current_program() == .Some(id) || show.current_preview() == .Some(id) {
                                 fail error
                             }

@@ -381,6 +381,31 @@ test "add and remove inputs preserve strip invariants and references" {
     assert p.input_audio_strips[0].input == iid(1)
 }
 
+test "a Stinger file only becomes optional when no bank, scene, route, replay or automation needs its source" {
+    let id = iid(3)
+    let p = Project { stingers: [StingerConfig { slot: 2, media_input: id }] }
+    assert p.input_is_referenced(id) && !p.needs_source(id)
+    p.logical_outputs = [LogicalOutputConfig { slot: 1, source: .MultiView { cells: [.Preview, .Input { input: id }] } }]
+    assert p.needs_source(id)
+    p.logical_outputs.clear()
+    p.secondary_mixes = [SecondaryMixConfig { number: 16, preview: .Some(.Input { input: id }) }]
+    assert p.needs_source(id)
+    p.secondary_mixes.clear()
+    p.scenes = [Scene { layers: [Layer { source: .Input { id } }] }]
+    assert p.needs_source(id)
+    p.scenes.clear()
+    p.replay.sources = [id]
+    assert p.needs_source(id)
+    p.replay.sources.clear()
+    let actions = [CueAction.Take { input: .Fixed { input: id } }].to_vec()
+    p.cue_lists = [CueList { cues: [Cue { actions: actions.clone() }] }]
+    assert p.needs_source(id)
+    p.cue_lists.clear()
+    p.shortcuts = [Shortcut { action: .Actions { actions } }]
+    assert p.needs_source(id)
+    assert !p.needs_source(iid(4))
+}
+
 test "input lifecycle transitions follow the state machine" {
     let active = InputLifecycle {}
     assert active.state() == LifecycleState.Active

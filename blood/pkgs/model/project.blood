@@ -374,10 +374,28 @@ pub fn Project.add_input(mut project: Project, input: Input) -> () fails { Model
     }
 }
 
-/// Whether any project collection references `id` (used to refuse remove).
-pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) -> bool {
+/// Consumers that need the ordinary source, independently of any Stinger
+/// slots using it. Even an off-air scene or cue can be selected after open.
+pub fn Project.needs_source(project: Project, id: freemix.types.InputId) -> bool {
     if project.main_mix is .Some(mix) {
         if mix.desired_program == id || mix.desired_preview == id { return true }
+    }
+    for mix in project.secondary_mixes {
+        if mix.program is .Input { input } && input == id { return true }
+        if mix.preview == .Some(.Input { input: id }) { return true }
+    }
+    for route in project.logical_outputs {
+        if route.source is .Input { input } && input == id { return true }
+        if route.source is .MultiView { cells } && cells.contains(.Input { input: id }) { return true }
+    }
+    if project.replay.sources.contains(id) { return true }
+    for list in project.cue_lists {
+        for cue in list.cues {
+            if (cue.actions.any { action => action.input() == .Some(id) }) { return true }
+        }
+    }
+    for shortcut in project.shortcuts {
+        if shortcut.action is .Actions { actions } && (actions.any { action => action.input() == .Some(id) }) { return true }
     }
     for scene in project.scenes {
         for layer in scene.layers {
@@ -395,9 +413,6 @@ pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) 
     for entry in project.playlist.entries {
         if entry.input == id { return true }
     }
-    for stub in project.stingers {
-        if stub.media_input == id { return true }
-    }
     for input in project.inputs {
         match input.kind {
             .Scene { audio_source, .. } => if audio_source is .Some(source) {
@@ -407,15 +422,27 @@ pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) 
             _ => {},
         }
     }
-    for geodesic in project.output_mix_minus {
-        if geodesic.input == id { return true }
-    }
-    for grading in project.grading.inputs {
-        if grading.input == id { return true }
-    }
     for entry in project.multiviews {
         if entry.definition.uses_input(id) { return true }
     }
+    false
+}
+
+/// Whether a saved consumer or retained setting would dangle after removal.
+pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) -> bool {
+    if project.needs_source(id) { return true }
+    for stub in project.stingers {
+        if stub.media_input == id { return true }
+    }
+    for row in project.output_mix_minus { if row.input == id { return true } }
+    for grading in project.grading.inputs {
+        if grading.input == id { return true }
+    }
+    for row in project.title_timelines { if row.input == id { return true } }
+    for row in project.screen_capture_restore_tokens { if row.input == id { return true } }
+    for row in project.scoreboards { if row.input == id { return true } }
+    for row in project.previews { if row.input == id { return true } }
+    for row in project.crawls { if row.input == id { return true } }
     false
 }
 
