@@ -607,6 +607,7 @@ pub enum EngineCommand {
 
     // --- input catalogue and strips ---
     AddInput { input: freemix.types.InputId, name: str, source: EngineInputSource }
+    Catalogue { edit: CatalogueEdit }
     RemoveInput { input: freemix.types.InputId }
     RenameInput { input: freemix.types.InputId, name: str }
     ReorderInputs { inputs: Vec<freemix.types.InputId> }
@@ -706,6 +707,7 @@ pub enum EngineEvent {
     InputRenamed { input: freemix.types.InputId, name: str }
     InputsReordered
     InputLifecycleChanged { input: freemix.types.InputId, paused: bool, closed: bool }
+    CatalogueChanged { operation: CatalogueOperation, inputs: Vec<freemix.types.InputId>, refused: Vec<ImportRefusal> }
     InputVideoDelayChanged { input: freemix.types.InputId, frames: u32 }
     InputFrozenChanged { input: freemix.types.InputId, frozen: bool }
     LockChanged { scope: EditLockScope, locked: bool }
@@ -800,6 +802,7 @@ pub enum EngineLoadError {
 pub struct ShowState {
     pub name: str
     pub frame_rate: freemix.types.FrameRate
+    pub canvas: freemix.types.VideoDimensions = freemix.types.VideoDimensions { width: 1920, height: 1080 }
     pub inputs: Vec<ShowInput>
     pub input_generation: u64 = 0
     pub categories: Vec<freemix.model.InputCategory>

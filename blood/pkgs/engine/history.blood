@@ -20,6 +20,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         .RenameInput { .. }
         | .ReorderInputs { .. }
         | .AddInput { .. }
+        | .Catalogue { .. }
         | .RemoveInput { .. }
         | .SetInputLifecycle { .. }
         | .SetInputVideoDelay { .. }
@@ -67,6 +68,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .SetMediaPlayback { input: id, .. }
         | .SetInputVideoDelay { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => edit.names_input(input),
+        .Catalogue { edit } => edit.names_input(input),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
         .SetShortcut { shortcut } => shortcut_names_input(shortcut, input),
         .AddTitle { input: id, .. } => id == input,
@@ -151,6 +153,10 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             .Some(EngineCommand.ReorderInputs { inputs: old })
         }
         .AddInput { input, .. } => .Some(EngineCommand.RemoveInput { input }),
+        .Catalogue { edit: .Replace { input, .. } | .Restore { input, .. } } => {
+            let .Some(i) = show.input_index(input) else { return .None }
+            .Some(.Catalogue { edit: .Restore { input, definition: source_definition(show.inputs[i]) } })
+        }
         .AddTitle { input, .. } => .Some(EngineCommand.RemoveInput { input }),
         .SetInputLifecycle { edit } => match edit {
             .SetCategory { input, .. } => match show.input_by_id(input) {
@@ -395,6 +401,10 @@ pub fn record_edit(mut show: ShowState, command: EngineCommand, inverse: Option<
                 .RemoveInput { input } => {
                     show.history = ShowHistory { undo: show.history.undo.clone(), redo: [] }
                     forget_input_entries(mut show, input)
+                }
+                .Catalogue { edit: .Remove { inputs } } => {
+                    show.history.redo.clear()
+                    for input in inputs { forget_input_entries(mut show, input) }
                 }
                 _ => {
                     show.history = ShowHistory { undo: show.history.undo.clone(), redo: [] }

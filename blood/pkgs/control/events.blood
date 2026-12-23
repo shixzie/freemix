@@ -84,6 +84,7 @@ pub fn engine_event_to_payload(
         .InputAdded { .. }
         | .InputsReordered
         | .InputLifecycleChanged { .. }
+        | .CatalogueChanged { .. }
         | .InputVideoDelayChanged { .. }
         | .InputFrozenChanged { .. }
         | .LockChanged { .. }
@@ -272,6 +273,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .InputRenamed { .. } => "input_renamed".clone(),
         .InputsReordered => "inputs_reordered".clone(),
         .InputLifecycleChanged { .. } => "input_lifecycle_changed".clone(),
+        .CatalogueChanged { .. } => "catalogue_changed".clone(),
         .InputVideoDelayChanged { .. } => "input_video_delay_changed".clone(),
         .InputFrozenChanged { .. } => "input_frozen_changed".clone(),
         .LockChanged { .. } => "lock_changed".clone(),

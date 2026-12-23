@@ -420,6 +420,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     let show = ShowState {
         name: project.name.clone()
         frame_rate: project.settings.frame_rate
+        canvas: project.settings.video.dims
         inputs
         categories: project.input_categories.clone()
         switcher

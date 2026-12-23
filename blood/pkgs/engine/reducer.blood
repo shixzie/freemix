@@ -87,9 +87,14 @@ pub fn reduce_command(
     } else {
         .None
     }
+    let old_count = show.inputs.len()
     let scheduled = apply_command_body(mut show, command.clone(), mut events)?
     if record_history && class == .ProjectEdit {
-        let _ = record_edit(mut show, command.clone(), inverse)
+        if command is .Catalogue { edit } && show.inputs.len() > old_count {
+            record_appended(mut show, edit, old_count)
+        } else {
+            let _ = record_edit(mut show, command.clone(), inverse)
+        }
     }
     .Ok(ApplyMeta { class, scheduled_frame: scheduled })
 }
@@ -110,6 +115,9 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             }
             .SetInputLifecycle { edit } => {
                 if edit.names_input(input.id) { return .Err(reject_input_locked(input.id)) }
+            }
+            .Catalogue { edit } => {
+                if edit.edits_existing(input.id) { return .Err(reject_input_locked(input.id)) }
             }
             .Grade { target, .. } => match target {
                 .Input(id) => if id == input.id { return .Err(reject_input_locked(input.id)) },
@@ -331,6 +339,7 @@ fn title_index_required(show: ShowState, input: freemix.types.InputId) -> Result
 fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.name = source.name.clone()
     target.frame_rate = source.frame_rate
+    target.canvas = source.canvas
     target.inputs = source.inputs.clone()
     target.input_generation = target.input_generation.wrapping_add(1)
     for row in mut target.inputs { row.generation = target.input_generation }
@@ -717,6 +726,10 @@ fn apply_command_body(
         }
 
         // ------------------------- input catalogue -------------------------
+        .Catalogue { edit } => {
+            apply_catalogue(mut show, edit, mut events)?
+            .Ok(.None)
+        }
         .AddInput { input, name, source } => {
             add_input_impl(mut show, input, name, source, mut events)?
             .Ok(.None)
@@ -1495,6 +1508,7 @@ fn apply_lifecycle_edit(
                 }
             }
             show.categories = categories.clone()
+            events.push(.CatalogueChanged { operation: .Categories, inputs: [], refused: [] })
         }
     }
     .Ok(())

@@ -184,16 +184,7 @@ pub fn url_scheme(url: str) -> str {
 
 pub fn find_substring(haystack: str, needle: str) -> Option<u64> {
     if needle.len() == 0 { return Option.Some(0) }
-    if haystack.len() < needle.len() { return Option.None }
-    let limit = haystack.len() - needle.len()
-    let i = 0
-    while i <= limit {
-        if haystack[i..i + needle.len()] == needle {
-            return Option.Some(i)
-        }
-        i += 1
-    }
-    Option.None
+    try { .Some(std.text.find(haystack, needle)?) } catch { _ => .None }
 }
 
 pub fn NetworkStreamConfig.validate(config: NetworkStreamConfig) -> () fails { ModelError } {
@@ -356,14 +347,15 @@ pub fn has_extension_in(path: str, allowed: [str]) -> bool {
 pub fn validate_asset_uri(uri: str, maximum: u64) -> bool {
     if uri.len() > maximum { return false }
     let prefix = "asset://"
-    if uri.len() <= prefix.len() || uri[0..prefix.len()] != prefix { return false }
+    if uri.len() <= prefix.len() || !uri.starts_with(prefix) { return false }
     let key = uri[prefix.len()..uri.len()].clone()
-    if key.len() == 0 || key[0..1] == "/" { return false }
+    if key.starts_with("/") { return false }
     for ch in key.chars() {
         if ch == 92 || ch == 63 || ch == 35 || ch == 37 || ch == 58 || ch < 32 || ch == 127 {
             return false
         }
     }
+    if key.ends_with("/") || key.contains("//") { return false }
     for segment in std.text.split(key, "/") {
         if segment.is_empty() || segment == "." || segment == ".." { return false }
     }
@@ -991,8 +983,22 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
             if stable_key.trim().is_empty() || stable_key.len() > MAX_INPUT_SOURCE_BYTES {
                 fail ModelError.OutOfRange { field: "source.stable_key" }
             }
+            for ch in stable_key.chars() {
+                if ch < 32 || ch == 127 { fail ModelError.FormatMismatch { field: "source.stable_key" } }
+            }
         },
-        .Network { config } => { config.validate()? },
+        .Network { config } => {
+            config.validate()?
+            let host = url_scheme(config.url).len() + 3
+            if config.url.len() <= host || config.url.byte(host) == '/' || config.url.contains("@") ||
+                config.url.contains("?") || config.url.contains("#") || config.url.contains("\\") ||
+                config.stream_key.is_some() || config.passphrase.is_some() || config.stream_id.is_some() {
+                fail ModelError.FormatMismatch { field: "source.network" }
+            }
+            for ch in config.url.chars() {
+                if ch <= 32 || ch == 127 { fail ModelError.FormatMismatch { field: "source.network" } }
+            }
+        },
         .SystemAudio { config } => { config.validate()? },
         .Image { config } => {
             if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) || !is_image_file_name(config.asset_uri) {

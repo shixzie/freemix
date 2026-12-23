@@ -389,6 +389,10 @@ pub fn Project.needs_source(project: Project, id: freemix.types.InputId) -> bool
         if route.source is .MultiView { cells } && cells.contains(.Input { input: id }) { return true }
     }
     if project.replay.sources.contains(id) { return true }
+    if project.scope_monitor.point is .Input { input } && input == id { return true }
+    for clock in project.production_clocks {
+        if clock.kind is .MediaRemaining { input } && input == .Some(id) { return true }
+    }
     for list in project.cue_lists {
         for cue in list.cues {
             if (cue.actions.any { action => action.input() == .Some(id) }) { return true }
@@ -435,6 +439,7 @@ pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) 
         if stub.media_input == id { return true }
     }
     for row in project.output_mix_minus { if row.input == id { return true } }
+    for reel in project.reels { if (reel.clips.any { clip => clip.angle == id }) { return true } }
     for grading in project.grading.inputs {
         if grading.input == id { return true }
     }

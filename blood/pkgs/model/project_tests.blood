@@ -409,6 +409,24 @@ test "a Stinger file only becomes optional when no bank, scene, route, replay or
     assert !p.needs_source(iid(4))
 }
 
+test "input lifecycle refuses contradictory, duplicate and invalid category assignments" {
+    let p = Project {}
+    p.add_input(color_input(1, "One"))?
+    assert p.validate().is_valid()
+    for lifecycle in [InputLifecycle { category: .Some(0) }, InputLifecycle { paused: true, closed: true }] {
+        assert (try p.set_input_lifecycle_entry(iid(1), lifecycle)).is_err()
+        let bad = p.clone()
+        bad.input_lifecycle = [InputLifecycleEntry { input: iid(1), lifecycle }]
+        assert !bad.validate().is_valid()
+    }
+    p.input_lifecycle = [InputLifecycleEntry { input: iid(1) }, InputLifecycleEntry { input: iid(1) }]
+    assert !p.validate().is_valid()
+    assert validate_asset_uri("asset://日本語/épisode.mkv", 1024)
+    for bad in ["🚫🚫🚫", "asset://本//episode.mp4", "asset://path/", "asset://.//bad", "asset://../outside"] {
+        assert !validate_asset_uri(bad, 1024)
+    }
+}
+
 test "input lifecycle transitions follow the state machine" {
     let active = InputLifecycle {}
     assert active.state() == LifecycleState.Active

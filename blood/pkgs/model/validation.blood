@@ -533,13 +533,20 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
         }
     }
     try { validate_input_categories(project.input_categories.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "input_categories")) }
+    let assigned: Vec<freemix.types.InputId> = []
     for entry in project.input_lifecycle {
         let entity = Option.Some(EntityRef.input(entry.input))
+        if assigned.contains(entry.input) {
+            errors.push(ValidationError { entity, field: "input_lifecycle.input", kind: .DuplicateReference })
+        } else { assigned.push(entry.input) }
+        if entry.lifecycle.paused && entry.lifecycle.closed {
+            errors.push(ValidationError { entity, field: "input_lifecycle", kind: .FormatMismatch })
+        }
         if !has_input(project, entry.input) {
             errors.push(ValidationError { entity, field: "input_lifecycle.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(entry.input) } })
         }
         if entry.lifecycle.category is .Some(category) {
-            if !has_category(project, InputCategoryId(category)) {
+            if category == 0 || !has_category(project, InputCategoryId(category)) {
                 errors.push(ValidationError { entity, field: "input_lifecycle.category", kind: ValidationErrorKind.OutOfRange })
             }
         }

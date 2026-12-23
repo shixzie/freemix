@@ -1,0 +1,292 @@
+namespace freemix.engine
+
+/// An import is ordered. Refusals use the original zero-based item index;
+/// neither the event nor a refusal ever includes an asset path.
+@derive(Eq, Show)
+pub struct ImportItem {
+    pub input: freemix.types.InputId
+    pub name: Option<str> = .None
+    pub uri: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImportIssue {
+    InvalidUri
+    UnsupportedType
+    Unavailable
+    DuplicateSource
+    InvalidInput
+    DuplicateInput
+    InvalidName
+    DuplicateName
+    TooManyInputs
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImportRefusal {
+    pub index: u64
+    pub issue: ImportIssue
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CatalogueOperation { Create, Duplicate, Replace, Import, Remove, Categories }
+
+/// Only source configuration belongs in a replacement inverse. Fader moves,
+/// live switcher state and decoder cursors must never be rolled back with it.
+@derive(Eq, Show)
+pub struct SourceDefinition {
+    pub source: EngineInputSource
+    pub kind: Option<freemix.model.InputKind>
+    pub requirements: Vec<str>
+    pub playback: Option<freemix.model.MediaPlaybackSettings>
+}
+
+@derive(Eq, Show)
+pub struct InputCopy {
+    pub row: ShowInput
+    pub list: Option<freemix.model.MediaList> = .None
+    pub title: Option<ShowTitle> = .None
+}
+
+@derive(Eq, Show)
+pub enum CatalogueEdit {
+    Create { input: freemix.types.InputId, name: str, source: freemix.model.InputSourceSpec }
+    Duplicate { source: freemix.types.InputId, input: freemix.types.InputId, name: Option<str> }
+    Replace { input: freemix.types.InputId, source: freemix.model.InputSourceSpec }
+    Import { items: Vec<ImportItem> }
+    Remove { inputs: Vec<freemix.types.InputId> }
+    /// Internal history operations. These are deliberately absent on the wire.
+    Restore { input: freemix.types.InputId, definition: SourceDefinition }
+    RestoreCopy { source: freemix.types.InputId, copy: InputCopy }
+}
+
+fn CatalogueEdit.edits_existing(edit: CatalogueEdit, id: freemix.types.InputId) -> bool {
+    match edit {
+        .Duplicate { source, .. } | .RestoreCopy { source, .. } => source == id,
+        .Replace { input, .. } | .Restore { input, .. } => input == id,
+        .Remove { inputs } => inputs.contains(id),
+        _ => false,
+    }
+}
+
+fn CatalogueEdit.names_input(edit: CatalogueEdit, id: freemix.types.InputId) -> bool {
+    if edit.edits_existing(id) { return true }
+    match edit {
+        .Create { input, .. } | .Duplicate { input, .. } => input == id,
+        .RestoreCopy { copy, .. } => copy.row.id == id,
+        .Import { items } => items.any { item => item.input == id },
+        _ => false,
+    }
+}
+
+priv fn source_definition(row: ShowInput) -> SourceDefinition {
+    SourceDefinition {
+        source: row.source.clone(), kind: row.saved_kind.clone(),
+        requirements: row.required_capabilities.clone(), playback: row.playback,
+    }
+}
+
+priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
+    -> Result<SourceDefinition, freemix.command.Rejection> {
+    if (try spec.validate()).is_err() {
+        return .Err(reject_invalid("source", "invalid_source", "check the source type, format and bundle asset URI"))
+    }
+    let kind: freemix.model.InputKind = match spec {
+        .Generator { video, tone_hz } => .Simulated {
+            video, audio: if tone_hz is .Some(hz) { .Sine { frequency_hz: hz } } else { .Silence },
+            video_format: freemix.model.SimulatedVideoFormat {
+                width: show.canvas.width, height: show.canvas.height, frame_rate: show.frame_rate,
+            },
+        },
+        .Media { asset_uri } => .Media { asset_uri: asset_uri.clone(), playback: freemix.model.MediaPlaybackSettings {} },
+        .Device { stable_key } => .Device { stable_key: stable_key.clone(), capture: freemix.model.CaptureConfig {} },
+        .Network { config } => .NetworkStream { config: config.clone() },
+        .Image { config } => .Image { config: config.clone() },
+        .SystemAudio { config } => .SystemAudio { config: config.clone() },
+        .Replay => .Replay,
+        _ => return .Err(reject_unavailable("source", "runtime_unsupported", "this input type cannot be created live")),
+    }
+    let source = source_from_kind(kind)
+    let playback: Option<freemix.model.MediaPlaybackSettings> = if kind is .Media { playback, .. } { .Some(playback) } else { .None }
+    .Ok(SourceDefinition { source, kind: .Some(move kind), requirements: [], playback })
+}
+
+priv fn set_definition(mut row: ShowInput, definition: SourceDefinition) {
+    row.source = definition.source.clone()
+    row.saved_kind = definition.kind.clone()
+    row.required_capabilities = definition.requirements.clone()
+    row.playback = definition.playback
+}
+
+priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, definition: SourceDefinition,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let i = require_input_index(show, input)?
+    if input_on_air(show, input) {
+        return .Err(reject_conflict("input", "input_in_use", "take the source off air and clear its active assignments before replacing it"))
+    }
+    if show.media_list_index(input).is_some() || show.inputs[i].source is .Replay | .Scene { .. } | .Title ||
+        definition.source is .Replay | .Scene { .. } | .Title {
+        return .Err(reject_invalid("source", "not_replaceable", "a list, deck, scene or title needs its own settings"))
+    }
+    match show.inputs[i].saved_kind {
+        .None | .Some(.Color) | .Some(.Simulated { .. }) | .Some(.Media { .. }) | .Some(.Image { .. })
+        | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. }) => {},
+        _ => return .Err(reject_invalid("source", "not_replaceable", "this source needs its own settings")),
+    }
+    if definition.playback.is_none() && (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {
+        return .Err(reject_conflict("input", "playlist_reference", "a media-follow entry requires a movie"))
+    }
+    drop_transport(mut show, input, mut events)
+    show.input_generation = show.input_generation.wrapping_add(1)
+    show.inputs[i].generation = show.input_generation
+    show.inputs[i].frozen = false
+    set_definition(mut show.inputs[i], definition)
+    events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: str) -> InputCopy {
+    let copy = InputCopy { row: show.inputs[i].clone() }
+    let source = copy.row.id
+    copy.row.id = input
+    copy.row.name = name.clone()
+    copy.row.lifecycle.paused = false
+    copy.row.lifecycle.closed = false
+    copy.row.frozen = false
+    copy.row.locked = false
+    if copy.row.saved_strip is .Some(strip) {
+        let saved = strip.clone()
+        saved.input = input
+        copy.row.saved_strip = .Some(move saved)
+    }
+    if show.media_list_index(source) is .Some(k) { copy.list = .Some(show.media_lists[k].list.clone()) }
+    if show.title_index(source) is .Some(k) {
+        let scene = show.titles[k].runtime.scene.clone()
+        scene.id = freemix.titles.TitleId.new(input.value)
+        copy.title = .Some(ShowTitle { input, runtime: freemix.titles.TitleRuntime.from_scene(scene),
+            template_id: show.titles[k].template_id, on_air_channel: .None })
+    }
+    move copy
+}
+
+priv fn append_copy(mut show: ShowState, copy: InputCopy, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let input = copy.row.id
+    let ignored: Vec<EngineEvent> = []
+    add_input_impl(mut show, input, copy.row.name, copy.row.source, mut ignored)?
+    let i = show.inputs.len() - 1
+    let row = copy.row.clone()
+    row.generation = show.inputs[i].generation
+    show.inputs[i] = move row
+    if copy.list is .Some(list) { show.media_lists.push(ShowMediaList { input, list: list.clone() }) }
+    if copy.title is .Some(title) { show.titles.push(title.clone()) }
+    events.push(.CatalogueChanged { operation: .Duplicate, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+priv fn import_name(show: ShowState, item: ImportItem) -> Result<str, ImportIssue> {
+    if item.uri.is_empty() || item.uri.len() > freemix.model.MAX_INPUT_SOURCE_BYTES { return .Err(.InvalidUri) }
+    if !item.uri.starts_with("asset://") { return .Err(.Unavailable) }
+    if !freemix.model.validate_asset_uri(item.uri, freemix.model.MAX_INPUT_SOURCE_BYTES) { return .Err(.InvalidUri) }
+    if !freemix.model.is_media_file_name(item.uri) { return .Err(.UnsupportedType) }
+    if item.input.value == 0 { return .Err(.InvalidInput) }
+    if show.has_input(item.input) { return .Err(.DuplicateInput) }
+    for row in show.inputs {
+        if row.source is .Media { asset_uri } && asset_uri == item.uri { return .Err(.DuplicateSource) }
+        if row.saved_kind is .Some(.Image { config }) && config.asset_uri == item.uri { return .Err(.DuplicateSource) }
+    }
+    for list in show.media_lists {
+        if (list.list.items.any { other => other.asset_uri == item.uri }) { return .Err(.DuplicateSource) }
+    }
+    let name = if item.name is .Some(explicit) { explicit.clone() } else {
+        freemix.model.unique_input_name(freemix.model.media_input_name(item.uri), show.inputs.map { row => row.name.clone() })
+    }
+    if (try freemix.model.validate_input_name(name)).is_err() { return .Err(.InvalidName) }
+    if show.input_by_name(name).is_some() { return .Err(.DuplicateName) }
+    if show.inputs.len() >= MAX_SHOW_INPUTS { return .Err(.TooManyInputs) }
+    .Ok(move name)
+}
+
+priv fn check_batch_size(count: u64) -> Result<(), freemix.command.Rejection> {
+    if count == 0 || count > freemix.model.MAX_BATCH_IMPORT_ITEMS {
+        return .Err(reject_invalid("inputs", "bounds_exceeded", "choose between one and 64 inputs"))
+    }
+    .Ok(())
+}
+
+priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let ignored: Vec<EngineEvent> = []
+    match edit {
+        .Create { input, name, source } => {
+            let definition = checked_source(show, source)?
+            add_input_impl(mut show, input, name, definition.source, mut ignored)?
+            let i = show.inputs.len() - 1
+            set_definition(mut show.inputs[i], definition)
+            events.push(.CatalogueChanged { operation: .Create, inputs: [input], refused: [] })
+        },
+        .Duplicate { source, input, name } => {
+            let i = require_input_index(show, source)?
+            let label = name.clone() ?? freemix.model.unique_input_name(show.inputs[i].name, show.inputs.map { row => row.name.clone() })
+            let copy = copy_input(show, i, input, label)
+            append_copy(mut show, copy, mut events)?
+        },
+        .RestoreCopy { source, copy } => {
+            require_input_index(show, source)?
+            append_copy(mut show, copy, mut events)?
+        },
+        .Replace { input, source } => {
+            let definition = checked_source(show, source)?
+            replace_definition(mut show, input, definition, mut events)?
+        },
+        .Restore { input, definition } => replace_definition(mut show, input, definition, mut events)?,
+        .Import { items } => {
+            check_batch_size(items.len())?
+            let inputs: Vec<freemix.types.InputId> = []
+            let refused: Vec<ImportRefusal> = []
+            for i in 0..items.len() {
+                match import_name(show, items[i]) {
+                    .Ok(name) => {
+                        let input = items[i].input
+                        add_input_impl(mut show, input, name, .Media { asset_uri: items[i].uri.clone() }, mut ignored)?
+                        inputs.push(input)
+                    },
+                    .Err(issue) => refused.push(ImportRefusal { index: i, issue }),
+                }
+            }
+            if inputs.is_empty() {
+                return .Err(reject_invalid("items", "no_accepted_items", "none of the requested assets can be imported: ${std.json.encode(refused)}"))
+            }
+            events.push(.CatalogueChanged { operation: .Import, inputs: move inputs, refused: move refused })
+        },
+        .Remove { inputs } => {
+            check_batch_size(inputs.len())?
+            for input in inputs { let _ = apply_command_body(mut show, .RemoveInput { input }, mut ignored)? }
+            events.push(.CatalogueChanged { operation: .Remove, inputs: inputs.clone(), refused: [] })
+        },
+    }
+    .Ok(())
+}
+
+/// Only accepted items enter history. Replaying a partial import must never
+/// retry a previously refused path or silently pick a different name.
+priv fn record_appended(mut show: ShowState, edit: CatalogueEdit, first: u64) {
+    let ids: Vec<freemix.types.InputId> = []
+    for i in first..show.inputs.len() { ids.push(show.inputs[i].id) }
+    let forward = match edit {
+        .Import { .. } => {
+            let items: Vec<ImportItem> = []
+            for i in first..show.inputs.len() {
+                if show.inputs[i].source is .Media { asset_uri } {
+                    items.push(ImportItem { input: show.inputs[i].id, name: .Some(show.inputs[i].name.clone()), uri: asset_uri.clone() })
+                }
+            }
+            CatalogueEdit.Import { items: move items }
+        },
+        .Duplicate { source, .. } => CatalogueEdit.RestoreCopy {
+            source, copy: copy_input(show, first, show.inputs[first].id, show.inputs[first].name),
+        },
+        _ => edit.clone(),
+    }
+    let _ = record_edit(mut show, .Catalogue { edit: move forward }, .Some(.Catalogue { edit: .Remove { inputs: move ids } }))
+}

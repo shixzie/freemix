@@ -286,8 +286,11 @@ pub fn Project.set_input_lifecycle_entry(
     if !has_input(project, id) {
         fail ModelError.UnknownInput { id: id.value }
     }
+    if lifecycle.paused && lifecycle.closed {
+        fail ModelError.Invalid { field: "input_lifecycle", detail: "closed inputs cannot be paused" }
+    }
     if lifecycle.category is .Some(category) {
-        if !has_category(project, InputCategoryId(category)) {
+        if category == 0 || !has_category(project, InputCategoryId(category)) {
             fail ModelError.UnknownCategory { id: category }
         }
     }

@@ -1,0 +1,136 @@
+namespace freemix.engine
+
+priv fn import_row(id: u64, uri: str) -> ImportItem {
+    ImportItem { input: freemix.switcher.input(id), uri: uri.clone() }
+}
+
+test "catalogue: import screens each entry in order and undo and redo touch exactly the accepted IDs" {
+    let show = ShowState.demo()
+    let items = [
+        import_row(5, "asset://news/Pré-roll.mkv"),
+        import_row(6, "asset://news/Pré-roll.mkv"),
+        import_row(5, "asset://news/other.mkv"),
+        import_row(6, "asset://..//outside.mkv"),
+        import_row(6, "file:///private/live.mkv"),
+        import_row(0, "asset://lead.mov"),
+        import_row(6, "asset://folder/text.md"),
+        ImportItem { input: input6(), name: .Some(""), uri: "asset://news/other.mkv" },
+        ImportItem { input: input6(), name: .Some("Camera 3"), uri: "asset://other.mkv" },
+        import_row(6, "asset://studio/Pré-roll.mkv"),
+    ].to_vec()
+    let result = ok(show, .Catalogue { edit: .Import { items: items.clone() } })
+    assert result.events.len() == 1
+    let .CatalogueChanged { operation: .Import, inputs, refused: issues } = result.events[0] else { assert false; return }
+    assert inputs == [input5(), input6()].to_vec()
+    let expected = [ImportIssue.DuplicateSource, .DuplicateInput, .InvalidUri, .Unavailable,
+        .InvalidInput, .UnsupportedType, .InvalidName, .DuplicateName]
+    assert expected.len() == issues.len()
+    for i in 0..expected.len() { assert issues[i] == ImportRefusal { index: i + 1, issue: expected[i] } }
+    let after = result.show
+    assert after.inputs[4].name == "Pré-roll" && after.inputs[5].name == "Pré-roll 2"
+    assert after.history.undo.len() == 1 && after.inputs[5].playback.is_some()
+    assert !std.json.encode(result.events).contains("asset://")
+    let duplicate = refused(after, .Catalogue { edit: .Import { items } })
+    assert duplicate.show == after
+    let preview = ok(after, .SelectPreview { input: input6() }).show
+    let failed = refused(preview, .Undo { expected_edit: .Some(1) })
+    assert failed.show == preview
+    let undone = ok(after, .Undo { expected_edit: .Some(1) }).show
+    assert undone.inputs == show.inputs && undone.switcher.inputs == show.switcher.inputs
+    let redo = ok(undone, .Redo { expected_edit: .Some(1) })
+    assert redo.show.inputs.len() == 6 && redo.show.inputs[5].name == "Pré-roll 2"
+    assert redo.show.inputs[4].generation > after.inputs[4].generation
+    assert redo.events[0] is .CatalogueChanged { operation: .Import, refused: empty, .. } && empty.is_empty()
+    let gone = ok(redo.show, .Catalogue { edit: .Remove { inputs: [input6(), input5()] } }).show
+    assert gone.history.undo.is_empty() && gone.history.redo.is_empty()
+    assert gone.inputs == show.inputs
+}
+
+test "catalogue: duplicate copies saved settings and strip, clears runtime, and redo retains the original copy" {
+    let show = movie()
+    show.categories = [freemix.model.InputCategory { id: 7, name: "News" }]
+    show.inputs[4].lifecycle = freemix.model.InputLifecycle { color: .Some(.Pink), category: .Some(7), paused: true }
+    show.inputs[4].frozen = true
+    show.inputs[4].strip.gain_millidb = -4500
+    show.inputs[4].video_delay_frames = 5
+    show.inputs[4].playback = .Some(freemix.model.MediaPlaybackSettings { trim_in: 5, start_frame: 7 })
+    show.inputs[4].saved_strip = .Some(freemix.model.InputAudioStrip { input: input5(), label: "Guest" })
+    let cmd = EngineCommand.Catalogue { edit: .Duplicate { source: input5(), input: input6(), name: .None } }
+    let copy = ok(show, cmd).show
+    let row = copy.inputs[5]
+    assert row.name == "Movie 2" && row.playback == show.inputs[4].playback
+    assert row.strip == show.inputs[4].strip && row.video_delay_frames == 5
+    assert row.saved_strip is .Some(strip) && strip.input == input6() && strip.label == "Guest"
+    assert row.lifecycle.category == .Some(7) && row.lifecycle.color == .Some(.Pink)
+    assert !row.lifecycle.paused && !row.lifecycle.closed && !row.frozen && !row.locked
+    assert copy.media_index(input6()).is_none()
+    let undone = ok(copy, .Undo { expected_edit: .None }).show
+    let adjusted = ok(undone, .SetStripGain { input: input5(), gain_millidb: -6000 }).show
+    let redo = ok(adjusted, .Redo { expected_edit: .None }).show
+    assert redo.inputs[5].strip == row.strip && redo.inputs[4].strip.gain_millidb == -6000
+    let locked = ok(show, .SetEditLock { scope: .Input(input5()), locked: true }).show
+    let _ = refused(locked, cmd)
+    let _ = refused(locked, .Catalogue { edit: .Remove { inputs: [input3(), input5()] } })
+    let _ = refused(locked, .Catalogue { edit: .Replace { input: input5(), source: .Generator {} } })
+    let _ = refused(show, .Catalogue { edit: .Remove { inputs: [input3(), input3()] } })
+    let _ = refused(show, .Catalogue { edit: .Remove { inputs: [] } })
+}
+
+test "catalogue: duplicate title gets an independent off-air runtime and a list copy never reuses its reader" {
+    let show = ok(ShowState.demo(), .AddTitle { input: input6(), name: "Score", template: score_template() }).show
+    let live = ok(show, .TitleTake { input: input6(), channel: 1 }).show
+    let copy = ok(live, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .Some("Score B") } }).show
+    assert copy.titles.len() == 2 && copy.titles[1].runtime.id().value == 5
+    assert copy.titles[1].runtime.scene.fields == copy.titles[0].runtime.scene.fields
+    assert copy.titles[1].on_air_channel.is_none() && copy.titles[0].on_air_channel == .Some(1)
+    let show = movie()
+    show.media.clear()
+    show.media_lists = [ShowMediaList { input: input5(), provider: true, cue_generation: 89,
+        list: freemix.model.MediaList { items: [freemix.model.MediaListItem { id: 1, asset_uri: "asset://m.mp4" }] } }]
+    let next = ok(show, .Catalogue { edit: .Duplicate { source: input5(), input: input6(), name: .None } }).show
+    assert next.media_lists[0].list == next.media_lists[1].list
+    assert !next.media_lists[1].provider && next.media_lists[1].cue_generation == 0
+    let _ = refused(next, .Catalogue { edit: .Replace { input: input6(), source: .Generator {} } })
+}
+
+test "catalogue: replacement retains live faders and guards assignments, private settings and movie eligibility" {
+    let show = movie()
+    let input = input5()
+    show.inputs[4].playback = .Some(freemix.model.MediaPlaybackSettings { trim_in: 7, start_frame: 9 })
+    show.inputs[4].required_capabilities = ["video.decode"]
+    let replacement = EngineCommand.Catalogue { edit: .Replace { input, source: .Generator {
+        video: .Solid { red: 12, green: 34, blue: 56, alpha: 77 }, tone_hz: .Some(525) } } }
+    let next = ok(show, replacement).show
+    assert next.media.is_empty() && next.inputs[4].playback.is_none()
+    assert next.inputs[4].source == EngineInputSource.Color { r: 12, g: 34, b: 56, a: 77 }
+    assert next.inputs[4].required_capabilities.is_empty()
+    let live = ok(next, .SetStripMute { input, muted: true }).show
+    let undo = ok(live, .Undo { expected_edit: .None }).show
+    assert undo.inputs[4].strip.muted && undo.media.is_empty()
+    assert source_definition(undo.inputs[4]) == source_definition(show.inputs[4])
+    let redo = ok(undo, .Redo { expected_edit: .None }).show
+    assert source_definition(redo.inputs[4]) == source_definition(next.inputs[4])
+    let played = ok(show, .TakeInput { input }).show
+    let _ = refused(played, replacement)
+    let sheet = ok(show, .SetPlaylist { entries: [freemix.model.PlaylistEntry { id: 1, input,
+        follow_media: true, duration_frames: 5 }], loop_mode: .Off }).show
+    let _ = refused(sheet, replacement)
+    for source in [freemix.model.InputSourceSpec.Media { asset_uri: "/private/movie.mkv" },
+        .Media { asset_uri: "asset://../x.mkv" }, .Media { asset_uri: "asset://a.bin" },
+        .Device { stable_key: "bad\ncamera" }, .Network { config: freemix.model.NetworkStreamConfig { url: "rtsp://u:p@host/live" } },
+        .Generator { tone_hz: .Some(0) }, .Generator { tone_hz: .Some(20_001) }] {
+        let _ = refused(show, .Catalogue { edit: .Replace { input, source: source.clone() } })
+    }
+}
+
+test "catalogue: import and removal bounds and history obey one transaction per batch" {
+    let items: Vec<ImportItem> = []
+    for n in 1..=64 { items.push(import_row(n + 10, "asset://c${n}.mov")) }
+    let show = ok(ShowState.demo(), .Catalogue { edit: .Import { items: items.clone() } }).show
+    assert show.history.undo.len() == 1 && show.inputs.len() == 68
+    let undone = ok(show, .Undo { expected_edit: .None }).show
+    assert undone.inputs.len() == 4
+    items.push(import_row(88, "asset://extra.mov"))
+    let _ = refused(undone, .Catalogue { edit: .Import { items } })
+    let _ = refused(undone, .Catalogue { edit: .Import { items: [] } })
+}
