@@ -1,0 +1,30 @@
+namespace freemix.audio
+
+test "source sync emits a partial pull once and re-primes on fresh samples only" {
+    let cfg = sync_cfg()
+    cfg.drift_limit_ppm = 0
+    let s = SourceSyncState.new(cfg, 5)?
+    let _ = s.push_stamped(Vec.filled(64, 1.0f32), 0)
+    let out = Vec.filled(80, 10.0f32)
+    let a = s.pull_block(mut out)
+    assert a.underrun && a.rendered_frames == 63 && a.fade_frames_applied == 16
+    assert out[0] == 0.0 && out[8] == 1.0 && out[54] == 1.0 && out[55] == 0.875
+    for i in 62..out.len() { assert out[i] == 0.0 }
+    assert !s.is_primed() && s.fill_frames() == 0
+    let _ = s.push_stamped(Vec.filled(63, -1.0f32), 64)
+    assert s.pull_block(mut out).rendered_frames == 0
+    for sample in out { assert sample == 0.0 }
+    let _ = s.push_stamped([-1.0f32], 127)
+    let b = s.pull_block(mut out[0..32])
+    assert b.rendered_frames == 32 && !b.underrun
+    assert out[8] == -1.0 && out[31] == -1.0
+    for sample in out { assert sample <= 0.0 }
+    assert s.telemetry().underruns == 1
+}
+
+test "source sync tracks a discontinuity at the end of the source clock without unsigned wrap" {
+    let s = SourceSyncState.new(sync_cfg(), 7)?
+    assert s.push_stamped([1.0f32, 1.0f32], std.u64.MAX - 1).pushed_frames == 2
+    assert s.push_block([1.0f32]).pushed_frames == 1
+    assert s.push_stamped([0.0f32], 3).spliced && s.fill_frames() == 1
+}

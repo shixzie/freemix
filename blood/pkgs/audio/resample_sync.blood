@@ -325,7 +325,7 @@ pub fn SourceSyncState.push_block(mut s: SourceSyncState, samples: [f32]) -> Syn
         s.next_source_index = pushed
         s.has_index = true
     } else {
-        s.next_source_index += pushed
+        s.next_source_index = s.next_source_index.saturating_add(pushed)
     }
     let (trimmed, concealed) = enforce_latency_window(mut s)
     SyncPushReport {
@@ -387,7 +387,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
     let body = samples[start..samples.len()]
     let pushed = s.ring.push_frames(body)
-    s.next_source_index += pushed
+    s.next_source_index = s.next_source_index.saturating_add(pushed)
     s.pushes += 1
     let (win_trim, win_conceal) = enforce_latency_window(mut s)
     trimmed += win_trim
@@ -438,6 +438,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     let step_q24 = step.to_u64()
 
     let underrun = false
+    let rendered = render_n
     let fade_applied: u64 = 0
     let f: u64 = 0
     if !s.primed {
@@ -465,6 +466,17 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         if avail < s.cursor + 2 {
             underrun = true
             s.underruns += 1
+            rendered = f
+            // A partial pull still reached the speakers. Never re-prime
+            // from the samples we have already played. Taper the played
+            // prefix to zero so that recovery can start with a clean ramp.
+            let fade = min_u64(s.config.declick_frames, f)
+            for j in 0..fade {
+                let index = f - fade + j
+                out[index] *= (fade - 1 - j).to_f32() / fade.to_f32()
+            }
+            fade_applied = min_u64(f, fade_applied + fade)
+            s.ring.clear()
             s.primed = false
             s.cursor = 0
             s.phase_q24 = 0
@@ -499,7 +511,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     let fill_after = s.ring.len_frames()
     SyncPullReport {
         requested_frames: requested,
-        rendered_frames: if underrun { 0 } else { render_n },
+        rendered_frames: rendered,
         underrun: underrun,
         fade_frames_applied: fade_applied,
         fill_frames: fill_after,

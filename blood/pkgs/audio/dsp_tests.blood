@@ -333,7 +333,7 @@ test "source sync primes pulls, underruns, trims overruns and bounds drift" {
     let starve = dzeros(128)
     let p2 = SourceSyncState.pull_block(mut s, mut starve)
     assert p2.underrun
-    assert p2.rendered_frames == 0
+    assert p2.rendered_frames > 0 && p2.rendered_frames < 128 && s.fill_frames() == 0
     assert SourceSyncState.telemetry(s).underruns == 1
     // Re-prime: pushing to target fill allows playback with a declick fade.
     let more: Vec<f32> = ramp[0..128].to_vec()
