@@ -91,12 +91,19 @@ priv struct TestWall {
     samples: Vec<Option<DisplaySample>> = [.None, .None]
 }
 
-priv fn rgb(pixels: [u8], at: u64) -> u32 {
-    (pixels[at].to_u32() << 16) | (pixels[at + 1].to_u32() << 8) | pixels[at + 2].to_u32()
+priv fn probe_rgb(frame: freemix.types.RawVideo, mode: freemix.io.DisplayMode,
+    scaling: freemix.types.OutputScaling, x: u64, y: u64) -> u32 fails { freemix.presenter.PresenterError } {
+    let dims = frame.format.dims
+    let p = freemix.video.sample_fit_rgba8(frame.data, dims.width.to_u32(), dims.height.to_u32(),
+        dims.width * 4, mode.width.to_u32(), mode.height.to_u32(), scaling, x.to_u32(), y.to_u32()) catch {
+        _ => fail freemix.presenter.PresenterError.ImageFailed
+    }
+    (p.r.to_u32() << 16) | (p.g.to_u32() << 8) | p.b.to_u32()
 }
 
 /// Exercise the real output tracker and raster scaling without opening a
-/// window. Keep only two sample points per output after presenting a frame.
+/// window. Evaluate the two probe points directly to keep CPU downsampling
+/// of a high-resolution picture off the recording path.
 priv layer DiagnosticStage(path: str): freemix.presenter.Stage, DisplayProbe needs { std.sys.Fs } {
     let state: std.sync.Mutex<TestWall> = std.sync.Mutex.new(TestWall {})
     fn begin() {}
@@ -128,15 +135,10 @@ priv layer DiagnosticStage(path: str): freemix.presenter.Stage, DisplayProbe nee
         let .Some(mode) = (state.with { wall => wall.modes[output] }) else {
             fail freemix.presenter.PresenterError.NotAttached
         }
-        let dims = frame.format.dims
-        let pixels = freemix.video.fit_rgba8(frame.data, dims.width.to_u32(), dims.height.to_u32(),
-            dims.width * 4, mode.width.to_u32(), mode.height.to_u32(), scaling) catch {
-            _ => fail freemix.presenter.PresenterError.ImageFailed
-        }
-        let at = (mode.height / 2 * mode.width + mode.width / 2) * 4
         let value = DisplaySample {
             width: mode.width, height: mode.height,
-            center_rgb: rgb(pixels, at), corner_rgb: rgb(pixels, 0),
+            center_rgb: probe_rgb(frame, mode, scaling, mode.width / 2, mode.height / 2)?,
+            corner_rgb: probe_rgb(frame, mode, scaling, 0, 0)?,
         }
         state.with { mut wall => wall.samples[output] = .Some(value) }
     }

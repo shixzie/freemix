@@ -174,6 +174,27 @@ test "fit maps full bounds one-to-one and never reads out of bounds" (seed: u64,
     }
 }
 
+test "fit probes match every output pixel for clipped, scaled and strided alpha pictures" {
+    for (sw, sh, ow, oh) in [(13u32, 9u32, 5u32, 7u32), (7, 3, 13, 8), (4, 6, 4, 6), (47, 25, 2, 1)] {
+        let stride = sw.to_u64() * 4 + 7
+        let pixels = Vec.zeroed_u8(stride * sh.to_u64())
+        for i in 0..pixels.len() { pixels[i] = ((i * 349 + i / 5) % 256).to_u8() }
+        for mode in [freemix.types.OutputScaling.Stretch, .Fit, .Fill, .OneToOne] {
+            let raster = fit_rgba8(pixels, sw, sh, stride, ow, oh, mode)?
+            for y in 0..oh.to_u64() {
+                for x in 0..ow.to_u64() {
+                    let p = sample_fit_rgba8(pixels, sw, sh, stride, ow, oh, mode, x.to_u32(), y.to_u32())?
+                    let i = (y * ow.to_u64() + x) * 4
+                    assert p == Rgba8.new(raster[i], raster[i+1], raster[i+2], raster[i+3])
+                }
+            }
+            assert (try sample_fit_rgba8(pixels, sw, sh, stride, ow, oh, mode, ow, 0)).is_err()
+        }
+    }
+    assert (try sample_fit_rgba8([], 1, 2, 0xffff_ffff_ffff_ffff, 1, 1, .Fit, 0, 0)).is_err()
+    assert (try fit_rgba8([0u8; 4], 1, 1, 4, 0xffff_ffff, 0xffff_ffff, .Fit)).is_err()
+}
+
 test "fit one-to-one identical dimensions copies pixels exactly" (seed: u64, mut t: std.Tape) {
     let _ = seed
     for _ in 0..40 {

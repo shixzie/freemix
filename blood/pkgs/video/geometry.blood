@@ -524,6 +524,65 @@ fn resample_into(
     }
 }
 
+priv fn fit_viewport(
+    source: [u8],
+    source_width: u32,
+    source_height: u32,
+    stride: u64,
+    out_width: u32,
+    out_height: u32,
+    scaling: freemix.types.OutputScaling,
+) -> ScaledViewport fails { VideoError } {
+    if source_width == 0 || out_width == 0 { fail VideoError.ZeroWidth }
+    if source_height == 0 || out_height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = source_width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: stride }
+    }
+    let src_total = stride.saturating_mul(source_height.to_u64())
+    if source.len() < src_total {
+        fail VideoError.BufferLengthMismatch { expected: src_total, actual: source.len() }
+    }
+    let out_len = (out_width.to_u64() * out_height.to_u64()).saturating_mul(4)
+    if out_len > MAX_FRAME_BYTES {
+        fail VideoError.FrameTooLarge { required: out_len, maximum: MAX_FRAME_BYTES }
+    }
+    let .Some(viewport) = output_scaling_viewport(scaling, source_width.to_u64(), source_height.to_u64(), out_width.to_u64(), out_height.to_u64()) else {
+        fail VideoError.InvalidDimensions { width: source_width.to_u64(), height: source_height.to_u64() }
+    }
+    if viewport.width > 0xffff_ffff || viewport.height > 0xffff_ffff {
+        fail VideoError.LayoutOverflow
+    }
+    viewport
+}
+
+/// Sample one target pixel with exactly the placement, filter taps and alpha
+/// math of `fit_rgba8`. A probe need only visit the source pixels contributing
+/// to the requested point, even when the output is much smaller than the input.
+pub fn sample_fit_rgba8(
+    source: [u8], source_width: u32, source_height: u32, stride: u64,
+    out_width: u32, out_height: u32, scaling: freemix.types.OutputScaling, x: u32, y: u32,
+) -> Rgba8 fails { VideoError } {
+    let viewport = fit_viewport(source, source_width, source_height, stride, out_width, out_height, scaling)?
+    if x >= out_width || y >= out_height {
+        fail VideoError.CropOutOfBounds { frame_width: out_width.to_u64(), frame_height: out_height.to_u64() }
+    }
+    let sx = x.to_i64() - viewport.x
+    let sy = y.to_i64() - viewport.y
+    if sx < 0 || sy < 0 || sx >= viewport.width.to_i64() || sy >= viewport.height.to_i64() {
+        return Rgba8.transparent()
+    }
+    if viewport.width == source_width.to_u64() && viewport.height == source_height.to_u64() {
+        let at = sy.to_u64() * stride + sx.to_u64() * 4
+        return Rgba8.new(source[at], source[at+1], source[at+2], source[at+3])
+    }
+    let columns = Span { output_start: 0, count: 1, local_start: sx.to_u64() }
+    let rows = Span { output_start: 0, count: 1, local_start: sy.to_u64() }
+    let out = Vec.zeroed_u8(4)
+    resample_into(source, source_width, source_height, stride, viewport, columns, rows, 1, mut out)
+    Rgba8.new(out[0], out[1], out[2], out[3])
+}
+
 /// Places a strided straight-alpha RGBA8 source into an `out_width` x
 /// `out_height` packed raster according to `scaling` (port of
 /// `fm-codec-image/fit.rs`, single-threaded). Equal-size placements copy
@@ -539,26 +598,8 @@ pub fn fit_rgba8(
     out_height: u32,
     scaling: freemix.types.OutputScaling,
 ) -> Vec<u8> fails { VideoError } {
-    if source_width == 0 || out_width == 0 { fail VideoError.ZeroWidth }
-    if source_height == 0 || out_height == 0 { fail VideoError.ZeroHeight }
-    let row_bytes = source_width.to_u64() * 4
-    if stride < row_bytes {
-        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: stride }
-    }
-    let src_total = stride * source_height.to_u64()
-    if source.len() < src_total {
-        fail VideoError.BufferLengthMismatch { expected: src_total, actual: source.len() }
-    }
+    let viewport = fit_viewport(source, source_width, source_height, stride, out_width, out_height, scaling)?
     let out_len = out_width.to_u64() * out_height.to_u64() * 4
-    if out_len > MAX_FRAME_BYTES {
-        fail VideoError.FrameTooLarge { required: out_len, maximum: MAX_FRAME_BYTES }
-    }
-    let .Some(viewport) = output_scaling_viewport(scaling, source_width.to_u64(), source_height.to_u64(), out_width.to_u64(), out_height.to_u64()) else {
-        fail VideoError.InvalidDimensions { width: source_width.to_u64(), height: source_height.to_u64() }
-    }
-    if viewport.width > 0xffff_ffff || viewport.height > 0xffff_ffff {
-        fail VideoError.LayoutOverflow
-    }
     let out: Vec<u8> = Vec.filled(out_len, 0u8)
     let .Some(columns) = visible_span(viewport.x, viewport.width, out_width) else {
         return out
@@ -570,17 +611,9 @@ pub fn fit_rgba8(
         let row: u64 = 0
         while row < rows.count {
             let sy = rows.local_start + row
-            let col: u64 = 0
-            while col < columns.count {
-                let sx = columns.local_start + col
-                let src_at = sy * stride + sx * 4
-                let dst_at = ((rows.output_start + row) * out_width.to_u64() + columns.output_start + col) * 4
-                out[dst_at] = source[src_at]
-                out[dst_at + 1] = source[src_at + 1]
-                out[dst_at + 2] = source[src_at + 2]
-                out[dst_at + 3] = source[src_at + 3]
-                col += 1
-            }
+            let src_at = sy * stride + columns.local_start * 4
+            let dst_at = ((rows.output_start + row) * out_width.to_u64() + columns.output_start) * 4
+            out.copy_from_slice(dst_at, source, src_at, columns.count * 4)
             row += 1
         }
         return out
