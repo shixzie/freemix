@@ -19,7 +19,7 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
-        Result.Ok(resolve_options(args)?)
+        Result.Ok(resolve_options_with_tokens(args, std.sys.Env.var("FREEMIX_OPERATOR_TOKEN"), std.sys.Env.var("FREEMIX_VIEWER_TOKEN"))?)
     } catch {
         error => Result.Err(error)
     }
@@ -38,7 +38,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Env } {
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -103,26 +103,25 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             freemix.server.SessionServer.Memory,
             freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
         } {
-            let serve_options = serve_options_for(options.clone())
             let served: Result<(), str> = try {
                 let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
                 defer { watcher.close() ?? () }
                 defer freemix.session_io.SessionIo.close()
                 start_sockets(options.sessions)?
                 defer { let _ = try freemix.server.SessionServer.begin_draining() }
-                let (server, handle) = http.BoundServer.bind(move serve_options)?
-                defer { handle.release() }
-                std.sys.Stdio.eprintln("freemixd: serving HTTP on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
                 let started_ms = std.sys.Clock.now() / 1_000_000
                 provide { MonitorRoutes, DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
                     provide { freemix.gateway.Browser, SessionTicker } {
-                        provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                            server.run_on_signals(watcher)?
+                        provide { WebBoundary(options.web, options.port) } {
+                            provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                serve_web(options, watcher)?
+                            }
                         }
                     }
                 }
                 Result.Ok(())
             } catch {
+                WebError { message } => Result.Err(message),
                 std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
                 freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
                 freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),

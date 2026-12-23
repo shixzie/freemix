@@ -12,6 +12,7 @@ Package {
         Dep { name: "freemix.live_video", allow_ffi: true }
         Dep { name: "freemix.live_audio", caps: [.Fs] }
         Dep { name: "freemix.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.local_identity", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.auth" }
         Dep { name: "freemix.server" }

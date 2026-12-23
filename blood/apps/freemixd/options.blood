@@ -23,7 +23,7 @@ pub const OPERATOR_PRINCIPAL_ID: u64 = 1
 pub const VIEWER_PRINCIPAL_ID: u64 = 2
 
 /// Resolved runtime configuration for one daemon serve invocation.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct DaemonRuntimeOptions {
     pub bundle: str
     pub listen_text: str
@@ -31,6 +31,7 @@ pub struct DaemonRuntimeOptions {
     pub bind_addr: u32
     pub port: u16
     pub sessions: freemix.session_io.Ports
+    pub web: freemix.daemon_arguments.WebSettings
     pub token: str
     pub viewer_token: str
     pub sim_mode: bool
@@ -42,7 +43,7 @@ pub struct DaemonRuntimeOptions {
 }
 
 /// Top-level resolved daemon command.
-@derive(Eq, Show)
+@derive(Eq)
 pub enum DaemonCliCommand {
     Help
     Version
@@ -122,6 +123,9 @@ pub fn daemon_help_text() -> str {
     out.push("\nPure-Blood daemon additions:\n")
     out.push("  --token TOKEN                  operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
     out.push("  --viewer-token TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
+    out.push("  FREEMIX_OPERATOR_TOKEN and FREEMIX_VIEWER_TOKEN supply defaults without argv.\n")
+    out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
+    out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -180,11 +184,6 @@ priv fn resolve_serve(
             message: "--recover-to-checkpoint is not supported by the pure-Blood control daemon; recovery replays the committed journal prefix"
         }
     }
-    if config.web != freemix.daemon_arguments.WebSettings.default_settings() {
-        fail freemix.daemon_arguments.ArgError {
-            message: "web gateway options (--web-tls/--web-host/--web-state-dir/--web-mdns-name/--no-web-mdns) are not mounted by the pure-Blood HTTP control daemon"
-        }
-    }
     let listen_port = std.sys.SocketAddr.port(config.listen.clone())
     let web_port: u16 = match config.web_listen.clone() {
         .Some(web) => std.sys.SocketAddr.port(web),
@@ -207,7 +206,8 @@ priv fn resolve_serve(
         }
     }
     let port = std.sys.SocketAddr.port(listener_addr.clone())
-    if !freemix.daemon_arguments.addr_is_loopback(listener_addr) {
+    let local = freemix.daemon_arguments.addr_is_loopback(listener_addr)
+    if !local && config.web.tls == .Off {
         fail freemix.daemon_arguments.ArgError {
             message: "plain HTTP control is loopback-only; use --web-listen with TLS for LAN access"
         }
@@ -248,6 +248,32 @@ priv fn resolve_serve(
             message: "--token and --viewer-token must differ"
         }
     }
+    if !local && (token.len() < 32 || viewer_token.len() < 32) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "LAN control requires explicit random operator and viewer tokens of at least 32 bytes each"
+        }
+    }
+    let web = config.web.clone()
+    if web.mdns_name is .Some(_) {
+        fail freemix.daemon_arguments.ArgError { message: "mDNS registration is unavailable in this build" }
+    }
+    if web.tls == .Off && web.hosts.len() > 0 {
+        fail freemix.daemon_arguments.ArgError { message: "--web-host requires TLS" }
+    }
+    if freemix.daemon_arguments.addr_is_unspecified(listener_addr) {
+        if web.hosts.len() == 0 {
+            fail freemix.daemon_arguments.ArgError { message: "a wildcard listener requires at least one --web-host" }
+        }
+    } else {
+        let ip = std.sys.SocketAddr.ip(listener_addr).text()
+        if !web.hosts.contains(ip) { web.hosts.push(ip) }
+    }
+    if local && !web.hosts.contains("localhost") { web.hosts.push("localhost") }
+    for name in web.hosts {
+        if name == "0.0.0.0" || name.contains(":") {
+            fail freemix.daemon_arguments.ArgError { message: "use a concrete IPv4 address or DNS name with --web-host" }
+        }
+    }
     let stop_after_ms: u64 = match config.diagnostic_stop_after_ms {
         .Some(ms) => ms,
         .None => if config.once { ONCE_SERVE_MS } else { 0u64 },
@@ -258,6 +284,7 @@ priv fn resolve_serve(
         bind_addr
         port
         sessions
+        web
         token
         viewer_token
         sim_mode: true
@@ -272,12 +299,20 @@ priv fn resolve_serve(
 pub fn resolve_options(
     args: Vec<str>,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
+    resolve_options_with_tokens(args, .None, .None)?
+}
+
+priv fn resolve_options_with_tokens(
+    args: Vec<str>, operator: Option<str>, viewer: Option<str>,
+) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
     let (filtered, token_opt, viewer_opt) = extract_extra_tokens(args)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
         .Help => DaemonCliCommand.Help,
         .Version => DaemonCliCommand.Version,
         .Serve { config } => {
+            if token_opt is .None { token_opt = operator.clone() }
+            if viewer_opt is .None { viewer_opt = viewer.clone() }
             let options = resolve_serve(config, token_opt, viewer_opt)?
             DaemonCliCommand.Serve { options }
         },

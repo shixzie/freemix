@@ -106,14 +106,61 @@ test "options: web-listen supplies the HTTP listener when no --port is given" {
         "127.0.0.1:8099",
     ]))
     assert std.text.contains(both, "choose one HTTP listener")
-    let gateway = opt_error(opt_strings([
+    let gateway = opt_serve(opt_strings([
         "serve",
         "show.freemix",
         "--web-listen",
         "127.0.0.1:8099",
         "--no-web-mdns",
-    ]))
-    assert std.text.contains(gateway, "web gateway options")
+    ]))?
+    assert gateway.web.no_mdns
+    assert gateway.web.hosts.contains("localhost")
+    assert gateway.web.hosts.contains("127.0.0.1")
+}
+
+test "options: LAN needs TLS, explicit credentials, and a concrete Host allowlist" {
+    let args = opt_strings(["serve", "show.freemix", "--web-listen", "0.0.0.0:8443", "--web-tls"])
+    assert opt_error(args).contains("operator and viewer")
+    let op = "aabbccddaabbccddaabbccddaabbccdd"
+    let view_key = "0123456789abcdef0123456789abcdef"
+    let missing = try resolve_options_with_tokens(args, .Some(op.clone()), .Some(view_key.clone()))
+    assert missing is .Err(e) && e.message.contains("wildcard")
+    args.push("--web-host")
+    args.push("Booth.local")
+    let .Serve { options } = resolve_options_with_tokens(args, .Some(op.clone()), .Some(view_key.clone()))? else {
+        assert false
+        return
+    }
+    assert options.web.tls == .LocalCa
+    assert options.web.hosts == ["booth.local"].to_vec()
+    assert !describe_runtime_options(options).contains(view_key)
+    assert !describe_runtime_options(options).contains(op)
+    args.push("--token=short")
+    assert (try resolve_options_with_tokens(args, .Some(op), .Some(view_key))).is_err()
+}
+
+test "web: listener Host binds explicit names and ports" {
+    let names = ["localhost", "127.0.0.1", "booth.local"].to_vec()
+    assert allowed_authority("127.0.0.1:8443", names, 8443)
+    assert allowed_authority("BOOTH.Local", names, 8443)
+    for h in ["", "booth.local:8444", "booth.local.bad.test", "127.0.0.3", "user@localhost", "[localhost]", "127.0.0.1:443:8443"] {
+        assert !allowed_authority(h, names, 8443)
+    }
+}
+
+test "web: refuses malformed or missing certificate files without displaying their contents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("chain", b"not a chain")?
+        std.sys.Fs.write_atomic("key", b"private data")?
+        for key in ["missing", "key"] {
+            let caught = try {
+                let s = read_identity("chain", key, [])?
+                s.close()
+                false
+            } catch { error => !error.message.contains("private data") }
+            assert caught
+        }
+    }
 }
 
 test "options: help and version resolve without a serve command" {

@@ -1,0 +1,103 @@
+namespace freemixd_main
+
+priv struct WebError { message: str }
+
+priv fn allowed_authority(authority: str, names: Vec<str>, port: u16) -> bool {
+    let .Some(safe) = freemix.api.sanitized_host(authority) else { return false }
+    let host = std.text.ascii_lower_str(safe)
+    for name in names {
+        if host == name || host == "${name}:${port}" { return true }
+    }
+    false
+}
+
+/// The listener, and never a forwarded header, determines the scheme.
+/// Check before serving even the login form or handing off to the bearer API.
+priv layer WebBoundary(web: freemix.daemon_arguments.WebSettings, port: u16): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let host = req.header("Host") ?? ""
+        if !allowed_authority(host, web.hosts, port) { return http.Response.status(421) }
+        let tls_on = web.tls != .Off
+        if req.header("Origin") is .Some(origin) {
+            let scheme = if tls_on { "https" } else { "http" }
+            if std.text.ascii_lower_str(origin) != "${scheme}://${std.text.ascii_lower_str(host)}" {
+                return http.Response.status(403)
+            }
+        }
+        let response = http.App.handle(mut req)
+        if tls_on && freemix.api.strict_transport_host(host) is .Some(_) {
+            return response.with_header("Strict-Transport-Security", "max-age=604800")
+        }
+        move response
+    }
+    ..
+}
+
+priv fn state_path(web: freemix.daemon_arguments.WebSettings) -> str needs { std.sys.Env } fails { WebError } {
+    let .Some(dir) = web.resolved_state_dir(std.sys.Env.var("HOME"), std.sys.Env.var("XDG_STATE_HOME")) else {
+        fail WebError { message: "set --web-state-dir to a private directory" }
+    }
+    dir
+}
+
+priv fn read_identity(cert_path: str, key_path: str, names: Vec<str>) -> tls.TlsServer
+    needs { std.sys.Fs } fails { WebError } {
+    let chain = std.sys.Fs.read_regular_bounded_nofollow(cert_path, 1024 * 1024) catch {
+        _ => fail WebError { message: "could not read the TLS certificate chain (regular PEM file required)" }
+    }
+    let key = std.sys.Fs.read_regular_bounded_nofollow(key_path, 128 * 1024) catch {
+        _ => fail WebError { message: "could not read the TLS private key (regular PEM file required)" }
+    }
+    defer key.zeroize()
+    let identity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), names.clone()) catch {
+        _ => fail WebError { message: "invalid TLS certificate chain or private key, or key does not match" }
+    }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [identity], fallback: .Some(0), alpn: ["http/1.1"],
+    }) catch { _ => fail WebError { message: "invalid TLS identity or server name" } }
+}
+
+priv fn tls_listener(web: freemix.daemon_arguments.WebSettings) -> tls.TlsServer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { WebError } {
+    match web.tls {
+        .Off => fail WebError { message: "no TLS identity configured" },
+        .Files { cert, key } => {
+            let names: Vec<str> = []
+            for name in web.hosts {
+                if !freemix.api.gateway_is_ip_literal(name) { names.push(name.clone()) }
+            }
+            read_identity(cert, key, names)?
+        },
+        .LocalCa => {
+            let dir = state_path(web)?
+            let files = freemix.local_identity.ensure(dir, web.hosts.clone()) catch {
+                e => fail WebError { message: "could not prepare the local TLS identity: ${std.text.show(e)}" }
+            }
+            std.sys.Stdio.eprintln("freemixd: local CA certificate: ${files.ca} (system trust unchanged)")
+            read_identity(files.cert, files.key, files.dns_names)?
+        },
+    }
+}
+
+priv fn serve_web(options: DaemonRuntimeOptions, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        std.sys.Net, std.sys.Poll, std.sys.Signals, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
+    fails { WebError, std.sys.IoError, http.RouteConflict } {
+    let (server, handle) = http.BoundServer.bind(serve_options_for(options))?
+    defer { handle.release() }
+    let line = "on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})"
+    if options.web.tls == .Off {
+        std.sys.Stdio.eprintln("freemixd: serving HTTP ${line}")
+        server.run_on_signals(watcher)?
+    } else {
+        let tls_server = try { tls_listener(options.web)? } catch {
+            e => {
+                server.close()
+                fail e
+            }
+        }
+        std.sys.Stdio.eprintln("freemixd: serving HTTPS ${line}")
+        server.run_tls_on_signals(move tls_server, watcher)?
+    }
+}
