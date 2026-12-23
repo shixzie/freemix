@@ -13,6 +13,8 @@ priv struct MixPictures {
     tick: Option<u64> = .None
     previous: Vec<HeldMix> = []
     current: Vec<HeldMix> = []
+    /// Program and Preview, captured on the same clock and byte budget.
+    buses: BusPictures = BusPictures {}
 }
 
 priv fn prior_frame(bank: MixPictures, frame: u64) -> [HeldMix] from { bank } {
@@ -55,7 +57,11 @@ priv fn keep_mixes(
     sources: [freemix.render.SourceFrame],
 ) needs { Raster } {
     if show.switcher.mixes.len() < 2 {
-        if cache.mixes.tick.is_some() { cache.mixes = MixPictures {} }
+        if cache.mixes.tick.is_some() {
+            cache.mixes.tick = .None
+            cache.mixes.previous = []
+            cache.mixes.current = []
+        }
         return
     }
     let tick = show.current_frame
@@ -68,10 +74,11 @@ priv fn keep_mixes(
     cache.mixes.tick = .Some(tick)
     let paths = freemix.switcher.mix_paths(show.switcher)
     let d = project.settings.video.dims
-    // Retain at most 128 MiB per generation (all sixteen 1080p pictures).
+    // Retain at most 128 MiB per generation (all sixteen 1080p pictures),
+    // less whatever the Program and Preview feeds hold.
     // Give active upstream banks priority over speculative reads for cuts.
     let bytes = d.width.saturating_mul(d.height).saturating_mul(4)
-    let left = 134_217_728u64
+    let left = HELD_PICTURE_LIMIT.saturating_sub(bus_bytes(cache.mixes.buses))
     for needed in [true, false] {
         for mix in show.switcher.mixes {
             if cache.mixes.current.len() >= freemix.switcher.MIX_BANK_CAPACITY { break }
@@ -98,16 +105,24 @@ priv fn keep_mixes(
 
 /// Call exactly once after acquiring the inputs of each show frame. Errors
 /// belong to the individual feed and surface only when its picture is read.
+/// Also captures Program and Preview for inputs that show them; those read as
+/// black instead of failing.
 pub fn advance_mixes(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
 ) {
-    provide { Raster.Cpu } { keep_mixes(mut cache, show, project, sources) }
+    provide { Raster.Cpu } {
+        keep_buses(mut cache, show, project, sources)
+        keep_mixes(mut cache, show, project, sources)
+    }
 }
 
 pub fn advance_mixes_local(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame],
 ) needs { freemix.metal.MetalCompositor } {
-    provide { Raster.Cpu, Raster.Accelerated } { keep_mixes(mut cache, show, project, sources) }
+    provide { Raster.Cpu, Raster.Accelerated } {
+        keep_buses(mut cache, show, project, sources)
+        keep_mixes(mut cache, show, project, sources)
+    }
 }

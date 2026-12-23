@@ -1,0 +1,199 @@
+namespace freemix.live_video
+
+priv const BLACK: (u8, u8, u8) = (0, 0, 0)
+priv const RED: (u8, u8, u8) = (200, 40, 40)
+
+/// The usual rig (1 black on Program, 2 red on Preview, 3 blue here) with
+/// input 30 showing Program and input 31 showing Preview.
+priv fn feed_rig(layers: Vec<freemix.model.Layer>) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig(layers)
+    show.inputs[2].source = .Color { r: 0, g: 0, b: 90, a: 255 }
+    show.current_frame = 0
+    add_alias(mut show, 30, .MixFeed(.Program))
+    add_alias(mut show, 31, .MixFeed(.Preview))
+    (show, project)
+}
+
+priv fn tick(mut cache: Cache, mut show: freemix.engine.ShowState, project: freemix.model.Project, frame: u64) {
+    show.current_frame = frame
+    cache.reconcile_holds(show, project, [])
+    advance_mixes(mut cache, show, project, [])
+}
+
+priv fn shown(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, id: u64)
+    -> (u8, u8, u8) fails { VideoError } {
+    rgb(render(mut cache, show, project, [], .Input(vid(id)), W, H)?, 4, 4)
+}
+
+priv fn take(mut show: freemix.engine.ShowState, id: u64) { show.switcher.mixes[0].program = .Input(vid(id)) }
+
+test "bus input: cold start is black, then every reader sees the previous picture exactly once" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    let small = Cache.new()
+    take(mut show, 2)
+    assert shown(mut cache, show, project, 30)? == BLACK
+    tick(mut cache, mut show, project, 0)
+    let cold = render(mut cache, show, project, [], .Input(vid(30)), W, H)?
+    assert rgb(cold, 4, 4) == BLACK && cold.data[3] == 255
+    take(mut show, 3)
+    for _ in 0..3 {
+        // Repeated advances and reads at any size leave the clock alone.
+        tick(mut cache, mut show, project, 1)
+        assert shown(mut cache, show, project, 30)? == RED
+        cache.swap_rasters(mut small)
+        assert rgb(render(mut cache, show, project, [], .Input(vid(30)), 8, 4)?, 1, 1) == RED
+        cache.swap_rasters(mut small)
+    }
+    let f = render(mut cache, show, project, [], .Input(vid(30)), W, H)?
+    assert f.pts_ns == show.frame_rate.pts_ns(1)
+    // Dropped ticks keep the last picture; a clock moving back starts cold.
+    tick(mut cache, mut show, project, 6)
+    assert shown(mut cache, show, project, 30)? == (0u8, 0u8, 90u8)
+    tick(mut cache, mut show, project, 2)
+    assert shown(mut cache, show, project, 30)? == BLACK
+    // Nothing is captured once no open input shows a bus.
+    show.inputs[at(show, 30)].lifecycle.closed = true
+    show.inputs[at(show, 31)].lifecycle.closed = true
+    tick(mut cache, mut show, project, 3)
+    assert cache.mixes.buses.tick is .None && cache.mixes.buses.previous.is_empty() && cache.mixes.buses.current.is_empty()
+}
+
+test "bus input: a scene holding its own Program feed gains one level per picture" {
+    let inset = box(32, 0, 32, 16)
+    inset.source = .Input { id: vid(30) }
+    inset.z_order = 1
+    let (show, project) = feed_rig([box(0, 0, 64, 32), inset])
+    add_alias(mut show, 40, .Scene { scene_id: freemix.types.SceneId { value: 1 }, audio_source: .None })
+    show.inputs[at(show, 40)].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    let cache = Cache.new()
+    take(mut show, 40)
+    for frame in 0u64..12u64 {
+        tick(mut cache, mut show, project, frame)
+        let f = render(mut cache, show, project, [], .Program, W, H)?
+        assert rgb(f, 4, 4) == RED
+        // Level one, then level two inside it.
+        assert rgb(f, 34, 14) == (if frame == 0 { BLACK } else { RED })
+        assert rgb(f, 50, 6) == (if frame < 2 { BLACK } else { RED })
+        assert cache.mixes.buses.current.len() == 2 && cache.mixes.buses.previous.len() <= 2
+        assert bus_bytes(cache.mixes.buses) == 2 * W * H * 4
+    }
+}
+
+test "bus input: Program showing itself holds its picture, and neither grade nor fade compounds" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { exposure_millistops: -1000 } })
+    take(mut show, 2)
+    let graded = render(mut cache, show, project, [], .Program, W, H)?
+    assert rgb(graded, 4, 4) != RED
+    tick(mut cache, mut show, project, 0)
+    take(mut show, 30)
+    for frame in 1u64..6u64 {
+        tick(mut cache, mut show, project, frame)
+        assert render(mut cache, show, project, [], .Program, W, H)?.data == graded.data
+    }
+    show.switcher.mixes[0].fade_to_black.position = freemix.switcher.FADE_TO_BLACK_DENOMINATOR
+    for frame in 6u64..9u64 {
+        tick(mut cache, mut show, project, frame)
+        assert rgb(render(mut cache, show, project, [], .Program, W, H)?, 4, 4) == BLACK
+    }
+    show.switcher.mixes[0].fade_to_black.position = 0
+    tick(mut cache, mut show, project, 9)
+    assert render(mut cache, show, project, [], .Program, W, H)?.data == graded.data
+}
+
+test "bus input: Program taps overlays and transitions, Preview its source, and faults recover from black" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(vid(1)), .Input(vid(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    show.switcher.overlays[0].take(vid(3))
+    show.switcher.overlays[0].position = .BottomRight
+    show.switcher.mixes.push(chain_mix(2, .Input(vid(30))))
+    let program = render(mut cache, show, project, [], .Program, W, H)?
+    tick(mut cache, mut show, project, 0)
+    show.switcher.mixes[0].transition = .None
+    show.switcher.mixes[0].preview = .Some(.Input(vid(77)))
+    tick(mut cache, mut show, project, 1)
+    assert render(mut cache, show, project, [], .Input(vid(30)), W, H)?.data == program.data
+    assert render(mut cache, show, project, [], .Mix(2), W, H)?.data == program.data
+    assert shown(mut cache, show, project, 31)? == RED
+    // The unknown Preview source is the bus's own fault, not its reader's.
+    show.switcher.mixes[0].preview = .None
+    tick(mut cache, mut show, project, 2)
+    assert shown(mut cache, show, project, 31)? == BLACK
+    show.switcher.mixes[0].preview = .Some(.Input(vid(3)))
+    tick(mut cache, mut show, project, 3)
+    assert shown(mut cache, show, project, 31)? == BLACK
+    // A stale provider picture never replaces the bus.
+    tick(mut cache, mut show, project, 4)
+    let stale = [camera(31, 7)].to_vec()
+    assert rgb(render(mut cache, show, project, stale, .Input(vid(31)), W, H)?, 4, 4) == (0u8, 0u8, 90u8)
+}
+
+test "bus input: pause, freeze, close and aliases act on the row, not on the shared bus" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    add_alias(mut show, 32, alias_kind(30))
+    add_alias(mut show, 33, .MixFeed(.Program))
+    take(mut show, 2)
+    tick(mut cache, mut show, project, 0)
+    tick(mut cache, mut show, project, 1)
+    let row = at(show, 30)
+    show.inputs[row].lifecycle.paused = true
+    show.inputs[row].held_at = 1
+    show.inputs[at(show, 33)].frozen = true
+    cache.reconcile_holds(show, project, [])
+    take(mut show, 3)
+    for frame in 2u64..5u64 { tick(mut cache, mut show, project, frame) }
+    assert shown(mut cache, show, project, 30)? == RED && shown(mut cache, show, project, 33)? == RED
+    assert shown(mut cache, show, project, 32)? == (0u8, 0u8, 90u8)
+    show.inputs[row].lifecycle.paused = false
+    show.inputs[at(show, 33)].frozen = false
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+    assert shown(mut cache, show, project, 30)? == (0u8, 0u8, 90u8) && shown(mut cache, show, project, 33)? == (0u8, 0u8, 90u8)
+    show.inputs[row].lifecycle.closed = true
+    assert shown(mut cache, show, project, 30)? == BLACK && shown(mut cache, show, project, 32)? == BLACK
+    assert shown(mut cache, show, project, 33)? == (0u8, 0u8, 90u8)
+}
+
+test "bus input: a stinger reads the bus at show time, not at its own ordinal" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    take(mut show, 2)
+    tick(mut cache, mut show, project, 40)
+    tick(mut cache, mut show, project, 41)
+    let c = begin(mut cache, show, project, W, H)?
+    provide { Raster.Cpu } {
+        assert rgb(stinger_frame(mut cache, c, show, project, [], vid(30), 3, 10, 0)?, 4, 4) == RED
+    }
+}
+
+test "bus input: tally follows a feed to its sources and forgets one that left a loop" {
+    let (show, project) = feed_rig([])
+    let cache = Cache.new()
+    show.switcher.mixes.push(chain_mix(2, .Input(vid(30))))
+    show.switcher.overlays[0].take(vid(30))
+    show.switcher.overlays[0].position = .TopLeft
+    take(mut show, 2)
+    tick(mut cache, mut show, project, 0)
+    tick(mut cache, mut show, project, 1)
+    let c = begin(mut cache, show, project, W, H)?
+    let feeds: Vec<freemix.switcher.MixSource> = [.Mix(2)]
+    mark_bus_feeds(cache.mixes, c, show, mut feeds)
+    assert feeds.contains(.Input(vid(30))) && feeds.contains(.Input(vid(2))) && !feeds.contains(.Input(vid(3)))
+    // Program also carries mix 2, which carries Program.
+    show.switcher.mixes[0].program = .Mix(2)
+    tick(mut cache, mut show, project, 2)
+    tick(mut cache, mut show, project, 3)
+    c = begin(mut cache, show, project, W, H)?
+    feeds = [.Input(vid(30))]
+    mark_bus_feeds(cache.mixes, c, show, mut feeds)
+    assert feeds.contains(.Mix(2)) && !feeds.contains(.Input(vid(2)))
+    feeds = [.Input(vid(31))]
+    mark_bus_feeds(cache.mixes, c, show, mut feeds)
+    assert feeds.contains(.Input(vid(2)))
+}

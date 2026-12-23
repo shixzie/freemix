@@ -262,6 +262,8 @@ priv fn overlay_state(
     if main.preview is .Some(source) { mark_feed(source, mut ready) }
     complete_tally(bank, c, show, mut on_air)
     complete_tally(bank, c, show, mut ready)
+    mark_bus_feeds(bank, c, show, mut on_air)
+    mark_bus_feeds(bank, c, show, mut ready)
     mark_feed(.Mix(1), mut on_air)
     let state = freemix.compositor.MultiviewOverlayState.new()
     for cell in plan.cells {

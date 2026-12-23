@@ -1,0 +1,148 @@
+namespace freemix.live_video
+
+// Program and Preview as inputs (IN-024). A feed input shows the last picture
+// captured from its bus before the frame being drawn, never the bus itself, so
+// a bus that contains its own feed deepens by one level per picture and costs
+// one capture, whatever the graph looks like.
+//
+// The tap includes transitions and overlays. It precedes the project grade and
+// Fade to Black, which belong to each output and would compound around a loop.
+// A bus with no picture reads as opaque black: before the first capture, after
+// the clock moves back, or when the bus could not be drawn. Errors are not
+// kept, since a loop would then read its own failure forever.
+
+priv struct HeldBus {
+    feed: freemix.model.MixFeed
+    picture: freemix.types.RawVideo
+    /// What the bus drew itself. Feeds and mixes in it are left unresolved, so
+    /// a source that left a looping bus cannot keep its own tally lit.
+    tally: Vec<freemix.switcher.MixSource>
+}
+
+priv struct BusPictures {
+    tick: Option<u64> = .None
+    previous: Vec<HeldBus> = []
+    current: Vec<HeldBus> = []
+}
+
+/// One generation of captured buses and secondary mixes together.
+priv const HELD_PICTURE_LIMIT: u64 = 134_217_728
+
+priv fn bus_feed(row: freemix.engine.ShowInput) -> Option<freemix.model.MixFeed> {
+    if row.saved_kind is .Some(.MixFeed(feed)) { .Some(feed) } else { .None }
+}
+
+// A dropped tick keeps the last picture; only a clock moving back is cold.
+priv fn prior_bus(bank: BusPictures, frame: u64) -> [HeldBus] from { bank } {
+    let .Some(tick) = bank.tick else { return bank.current[0..0] }
+    if frame > tick { return bank.current.view_of() }
+    if frame == tick { return bank.previous.view_of() }
+    bank.current[0..0]
+}
+
+priv fn bus_picture(bank: BusPictures, c: Canvas, feed: freemix.model.MixFeed) -> freemix.types.RawVideo fails { VideoError } {
+    for held in prior_bus(bank, c.frame) {
+        if held.feed == feed { return scaled(c, held.picture)? }
+    }
+    solid(c, 0, 0, 0, 255)
+}
+
+priv fn bus_bytes(bank: BusPictures) -> u64 {
+    let bytes = 0u64
+    for held in bank.current { bytes += held.picture.data.len() }
+    bytes
+}
+
+priv fn capture_bus(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], feed: freemix.model.MixFeed,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let d = project.settings.video.dims
+    let c = begin(mut cache, show, project, d.width, d.height)?
+    let .Some(main) = show.switcher.mix(1) else { fail VideoError.MissingBus }
+    let out = match feed {
+        .Program => {
+            let base = switched(mut cache, c, show, project, sources, main, 0)?
+            keyed(mut cache, c, show, project, sources, main, .None, move base, 0)?
+        }
+        .Preview => {
+            let .Some(source) = main.preview else { fail VideoError.MissingBus }
+            bus_source(mut cache, c, show, project, sources, source, 0)?
+        }
+    }
+    stamp(c, mut out)
+    move out
+}
+
+priv fn bus_tally(c: Canvas, show: freemix.engine.ShowState, feed: freemix.model.MixFeed) -> Vec<freemix.switcher.MixSource> {
+    let out: Vec<freemix.switcher.MixSource> = []
+    let .Some(main) = show.switcher.mix(1) else { return move out }
+    match feed {
+        .Program => mark_program(show, main, mut out)
+        .Preview => { if main.preview is .Some(source) { mark_feed(source, mut out) } }
+    }
+    mark_scenes(c, show, mut out)
+    move out
+}
+
+/// Add what the visible Program and Preview feeds are showing. Call after
+/// `complete_tally`. Every source is visited once, so loops end.
+priv fn mark_bus_feeds(
+    bank: MixPictures, c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>,
+) {
+    let at = 0u64
+    while at < feeds.len() {
+        let source = feeds[at]
+        at += 1
+        if source is .Mix(number) {
+            for held in prior_frame(bank, c.frame) {
+                if held.number != number { continue }
+                for shown in held.tally { mark_feed(shown, mut feeds) }
+            }
+        }
+        if source is .Input(id) && show.input_index(id) is .Some(i) && !show.inputs[i].lifecycle.closed &&
+            bus_feed(show.inputs[i]) is .Some(feed) {
+            for held in prior_bus(bank.buses, c.frame) {
+                if held.feed != feed { continue }
+                for shown in held.tally { mark_feed(shown, mut feeds) }
+            }
+        }
+    }
+}
+
+/// Capture each bus an open feed input names, once per show frame. Any number
+/// of inputs, aliases, outputs and monitors then share that picture. A paused
+/// feed still counts, so resuming it does not start from black.
+priv fn keep_buses(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame],
+) needs { Raster } {
+    let wanted: Vec<freemix.model.MixFeed> = []
+    for row in show.inputs {
+        if row.lifecycle.closed { continue }
+        if bus_feed(row) is .Some(feed) && !wanted.contains(feed) { wanted.push(feed) }
+    }
+    if wanted.is_empty() {
+        if cache.mixes.buses.tick.is_some() { cache.mixes.buses = BusPictures {} }
+        return
+    }
+    let tick = show.current_frame
+    let last = cache.mixes.buses.tick
+    if last == .Some(tick) { return }
+    cache.mixes.buses.previous.clear()
+    if last is .Some(before) && before < tick {
+        std.mem.swap(mut cache.mixes.buses.previous, mut cache.mixes.buses.current)
+    }
+    cache.mixes.buses.current.clear()
+    // From here on, reads at this frame see the previous generation only.
+    cache.mixes.buses.tick = .Some(tick)
+    let d = project.settings.video.dims
+    let bytes = d.width.saturating_mul(d.height).saturating_mul(4)
+    for feed in wanted {
+        // Every canvas `begin` accepts fits twice; this only stops bad sizes.
+        if bytes > HELD_PICTURE_LIMIT - bus_bytes(cache.mixes.buses) { continue }
+        let .Ok(picture) = (try capture_bus(mut cache, show, project, sources, feed)) else { continue }
+        let c = Canvas { width: d.width, height: d.height, design: d, rate: show.frame_rate, frame: tick, tick }
+        cache.mixes.buses.current.push(HeldBus { feed, picture: move picture, tally: bus_tally(c, show, feed) })
+    }
+}

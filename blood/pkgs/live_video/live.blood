@@ -111,6 +111,8 @@ priv struct Canvas {
     design: freemix.types.VideoDimensions
     rate: freemix.types.FrameRate
     frame: u64
+    /// The show frame, even where `frame` holds or follows a clip.
+    tick: u64 = 0
     clip_local: bool = false
     /// Read a source on behalf of an alias: not its hold, nor its grade.
     shared: bool = false
@@ -145,7 +147,7 @@ priv fn begin(
         frame == 0xffff_ffff_ffff_ffffu64 || frame + 1 > (9_223_372_035u64 * rate.num) / rate.den {
         fail VideoError.InvalidTime
     }
-    let c = Canvas { width, height, design, rate, frame }
+    let c = Canvas { width, height, design, rate, frame, tick: frame }
     cache.diagnostics.clear()
     // Bound recursive scene expansion, including acyclic graphs with shared
     // subtrees. Count visits, not only depth, to bound retained layer buffers.
@@ -337,7 +339,11 @@ priv fn source_frame(
         return grade_source(mut cache, show, id, alias_look(c, row, move picture)?)?
     }
     if held.take() is .Some(frame) { return grade_source(mut cache, show, id, move frame)? }
-    let raw = if provided_index(sources, id)? is .Some(i) {
+    let raw = if bus_feed(row) is .Some(feed) {
+        // A bus has no clip to start: a stinger reads it like anything else.
+        if c.clip_local { local.frame = c.tick }
+        bus_picture(cache.mixes.buses, local, feed)?
+    } else if provided_index(sources, id)? is .Some(i) {
         scaled(c, sources[i].frame)?
     } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
         return solid(c, 0, 0, 0, 0)
