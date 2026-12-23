@@ -1,0 +1,295 @@
+namespace freemix_cli_main
+
+// A small guest lobby and talk desk with the daemon's rules for roles, stale
+// lobbies and stale connections. Nobody is invited and no sound is made.
+
+priv const GT_CODE: str = "fmg1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv struct GtState {
+    /// Closed without one.
+    lobby: Option<freemix.protocol.GuestLobbyStatus> = .None
+    talk: Option<freemix.protocol.TalkDeskStatus> = .None
+    asked: Vec<freemix.protocol.GuestLobbyAction> = []
+    talked: Vec<freemix.protocol.TalkbackAction> = []
+    /// Carry the next change out but lose the answer.
+    lose: bool = false
+    /// The lobby or the guest is another one just before the next change.
+    race: bool = false
+    /// Answer the next change with an error that leaves it open.
+    broken: bool = false
+    /// Talk changes are accepted but do nothing.
+    deaf: bool = false
+}
+
+priv enum GtSet { Lobby(freemix.protocol.GuestLobbyStatus), Talk(freemix.protocol.TalkDeskStatus), Lose, Race, Broken, Deaf(bool) }
+
+priv fn gt_set(mut g: GtState, edit: GtSet) {
+    match edit {
+        .Lobby(status) => g.lobby = .Some(status.clone()),
+        .Talk(status) => g.talk = .Some(status.clone()),
+        .Lose => g.lose = true,
+        .Race => g.race = true,
+        .Broken => g.broken = true,
+        .Deaf(on) => g.deaf = on,
+    }
+}
+
+priv fn gt_closed() -> freemix.protocol.GuestLobbyStatus {
+    freemix.protocol.GuestLobbyStatus { lobby: .None, people: [], invites: [], groups: [], chat: freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false } }
+}
+
+/// Guest 3 waits. Two private messages come on two pages.
+priv fn gt_open() -> freemix.protocol.GuestLobbyStatus {
+    let status = gt_closed()
+    status.lobby = .Some(77)
+    status.people = [freemix.protocol.GuestPerson { guest: 3, name: "Ana", slot: .None, connected: true,
+        grant: freemix.protocol.GuestGrantSet { audio: false, video: true, chat: true }, talkback: false, video: .Program, audio: .Master,
+        report: .None, report_age_ms: .None, lag_ms: .Some(40), media: false }]
+    status.invites = [freemix.protocol.GuestInviteRow { invite: 2, label: "Bo", slot: .Some(4), pin: true, locked: false, expires_in_ms: 125_000 }]
+    for id in [5u64, 6] {
+        status.chat.rows.push(freemix.protocol.GuestChatRow { id, sender: 3, sender_name: "Ana", to: .Guest { guest: 1 }, sent_at_ms: id, body: .Some("private ${id}") })
+    }
+    status
+}
+
+priv fn gt_reply(mut g: GtState, action: freemix.protocol.GuestLobbyAction, admin: bool) -> freemix.protocol.GuestLobbyReply {
+    match action {
+        .Open => {
+            let status = gt_closed()
+            status.lobby = .Some(78)
+            g.lobby = .Some(status)
+            .Opened { lobby: 78 }
+        }
+        .Status { after } => {
+            let status = g.lobby.clone() ?? gt_closed()
+            if !admin { status.invites = [] }
+            let all = status.chat.rows.clone()
+            status.chat.rows = []
+            if after < all.len() {
+                status.chat.rows.push(all[after].clone())
+                status.chat.cursor = after + 1
+                status.chat.more = after + 1 < all.len()
+            }
+            .Status { status }
+        }
+        .Run { lobby, command } => {
+            let .Some(now) = g.lobby.clone() else { return .Refused { refusal: .Closed } }
+            if now.lobby != .Some(lobby) { return .Refused { refusal: .StaleLobby } }
+            if command is .Invite { pin, lifetime_ms, .. } {
+                let code: Option<str> = if pin { .Some("482913") } else { .None }
+                return .Invited { secret: freemix.protocol.GuestInviteSecret { invite: 9, code: GT_CODE, pin: code, expires_in_ms: lifetime_ms } }
+            }
+            .Done
+        }
+    }
+}
+
+priv fn gt_lobby(mut s: DtState, req: freemix.protocol.GuestLobbyRequest) -> str {
+    s.guests.asked.push(req.action.clone())
+    let admin = s.role == .Admin
+    if !s.role.allows_transition() || (req.action.role() == .Admin && !admin) { return dt_error(req.request_id, "permission_denied") }
+    let changes = !(req.action is .Status { .. })
+    if changes && s.guests.race {
+        s.guests.race = false
+        let next = gt_open()
+        next.lobby = .Some(99)
+        s.guests.lobby = .Some(next)
+    }
+    let reply = gt_reply(mut s.guests, req.action, admin)
+    if changes && s.guests.lose {
+        s.guests.lose = false
+        s.ended = true
+        return ""
+    }
+    if changes && s.guests.broken {
+        s.guests.broken = false
+        return dt_error(req.request_id, "internal")
+    }
+    dt_line(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: req.request_id.clone(), reply }))
+}
+
+/// Guest 5 is in slot 2. Input 6 is closed and input 8 has another guest.
+priv fn gt_desk() -> freemix.protocol.TalkDeskStatus {
+    let line = freemix.protocol.TalkLine {
+        guest: freemix.protocol.TalkGuest { slot: 2, guest: 5, generation: 3 }, name: "Ana", input: .None, microphone: true, talking: false, listening: false,
+        levels: freemix.protocol.TalkLevels { gain_millidb: 0, muted: false, talk_gain_millidb: -3_000, dim: true },
+        fault: .None, delay_ms: .Some(40), delay: .Healthy, echo: .Unknown }
+    let row = freemix.protocol.TalkInputRow { input: freemix.protocol.WireInputId { value: 4 }, generation: .Some(11), slot: .None }
+    let closed = freemix.protocol.TalkInputRow { input: freemix.protocol.WireInputId { value: 6 }, generation: .None, slot: .None }
+    let taken = freemix.protocol.TalkInputRow { input: freemix.protocol.WireInputId { value: 8 }, generation: .Some(2), slot: .Some(1) }
+    freemix.protocol.TalkDeskStatus { run: 7, held: false, lease: .None, expires_in_ms: 0, key: 1, lines: [line], inputs: [row, closed, taken] }
+}
+
+priv fn gt_talk_answer(mut g: GtState, authority: u64, action: freemix.protocol.TalkbackAction) -> freemix.protocol.TalkbackAnswer {
+    let .Some(desk) = g.talk.clone() else { return .Refused(.Unavailable) }
+    match action {
+        .Status => return .Status(desk),
+        .Bind { run, authority: named, guest, input } => {
+            if run != desk.run || named != authority || desk.lines[0].guest != guest { return .Refused(.Stale) }
+            if !g.deaf { desk.lines[0].input = input }
+        }
+        .Levels { run, guest, levels } => {
+            if run != desk.run || desk.lines[0].guest != guest { return .Refused(.Stale) }
+            if !g.deaf { desk.lines[0].levels = levels }
+        }
+        _ => return .Refused(.Invalid),
+    }
+    g.talk = .Some(desk.clone())
+    .Status(desk)
+}
+
+priv fn gt_talk(mut s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.TalkbackRequest) -> str {
+    s.guests.talked.push(req.action.clone())
+    if !s.role.allows_transition() { return dt_error(req.request_id, "permission_denied") }
+    let changes = !(req.action is .Status)
+    if changes && s.guests.race {
+        s.guests.race = false
+        if s.guests.talk is .Some(now) {
+            let next = now.clone()
+            next.lines[0].guest.generation += 1
+            s.guests.talk = .Some(next)
+        }
+    }
+    let answer = gt_talk_answer(mut s.guests, server.state_epoch, req.action)
+    if changes && s.guests.lose {
+        s.guests.lose = false
+        s.ended = true
+        return ""
+    }
+    dt_line(.Talkback(freemix.protocol.TalkbackMessage { request_id: req.request_id.clone(), server: server.clone(), answer }))
+}
+
+/// The changes among what the lobby was asked.
+priv fn gt_runs() -> Vec<freemix.protocol.GuestLobbyAction> needs { DtDaemon } {
+    DtDaemon.guests().asked.filter { a => !(a is .Status { .. }) }
+}
+
+priv fn gt_moves() -> Vec<freemix.protocol.TalkbackAction> needs { DtDaemon } {
+    DtDaemon.guests().talked.filter { a => !(a is .Status) }
+}
+
+test "remote production: guest and talk grammar, least roles and options" {
+    let look = remote_parsed("127.0.0.1:9 guests --details --as-admin --json --timeout-ms 900")?
+    assert look.action == .Guest { action: .Status, details: true, admin: true } && look.json && look.timeout_ms == 900 && remote_role(look.action) == .Admin
+    for line in ["guests", "guest admit 3 mic", "guest mic 3 on", "guest remove 3", "guest say 3 hi", "guest talk 3 off", "talk", "talk gain 2 -6",
+        "talk bind 2 none", "talk bind 2 4 --guest 5"] { assert pt_role(line)? == .Operator }
+    for line in ["guest open", "guest close", "guest invite name:Ana", "guest revoke 2"] { assert pt_role(line)? == .Admin }
+    assert remote_parsed("127.0.0.1:9 talk bind 2 4 --guest 5")?.action == .Talk { action: .Bind { slot: 2, input: .Some(4) }, guest: .Some(5) }
+    // A session that ends at once may not open a microphone to anybody.
+    for line in ["talk claim", "talk release", "talk to 2 on", "talk to 2 off", "talk hear 2 on", "guest talk 3 on"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert e.message == TALK_NEEDS_STUDIO
+    }
+    for bad in ["guest", "guest help", "guests 1", "guest open --details", "guest close --as-admin", "guests --key a", "guest admit 3 mic --expect 5",
+        "guest admit 3 mic --key a", "guest remove 3 --repeat 1", "guests --guest 3", "talk help", "talk bind 2 4", "talk bind 2 4 --guest 1", "talk bind 9 none",
+        "talk status --guest 5", "talk --details", "talk mute 2 on --as-admin", "talk mute 2 on --key a", "talk gain 2 13", "talk gain 2 0 --expect 5"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    for line in ["guest 00987654", "guest admit 3 00987654", "talk 00987654", "talk mute 2 00987654", "guests --token=00987654"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+    assert remote_help().contains(freemix.routing.GUEST_BOARD_USAGE) && remote_help().contains(TALK_CLI_USAGE)
+}
+
+test "remote production: guest commands name the lobby just read and are sent once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("guests")?.stdout.contains("Guest lobby closed") && DtDaemon.role() == .Operator
+            assert dt_run("guest admit 3 mic")?.stderr.contains("closed") && gt_runs().is_empty()
+            assert dt_run("guest open")?.stdout.contains("guest_open accepted lobby=78") && DtDaemon.role() == .Admin && gt_runs().len() == 1
+
+            DtDaemon.set(.Guests(.Lobby(gt_open())))
+            let plain = dt_run("guests")?.stdout
+            assert plain.contains("guest 3 name=\"Ana\" waiting") && !plain.contains("private") && !plain.contains("invite 2")
+            assert !dt_run("guests --json")?.stdout.contains("private")
+            let full = dt_run("guests --details")?.stdout
+            assert full.contains("private 5") && full.contains("private 6")
+            assert dt_run("guests --as-admin")?.stdout.contains("invite 2 name=\"Bo\"")
+
+            assert dt_run("guest mic 3 on")?.stdout == "guest_allow accepted\n"
+            let grant = freemix.protocol.GuestGrantSet { audio: true, video: true, chat: true }
+            assert gt_runs()[1] == .Run { lobby: 77, command: .Allow { guest: 3, grant } }
+            let said = dt_run("guest say 3 secret words")?
+            assert said.exit_code == 0 && !said.stdout.contains("secret") && gt_runs().len() == 3
+            assert dt_run("guest mic 9 on")?.exit_code == 1 && gt_runs().len() == 3
+
+            // Another lobby was opened after the look at this one.
+            DtDaemon.set(.Guests(.Race))
+            let stale = dt_run("guest remove 3")?
+            assert stale.exit_code == 1 && stale.stderr.contains("opened again") && gt_runs().len() == 4
+            let dials = DtDaemon.counts().0
+            DtDaemon.set(.Guests(.Lose))
+            let lost = dt_run("guest remove 3")?
+            assert lost.exit_code == 3 && lost.stderr.contains("Read `guests`") && gt_runs().len() == 5 && DtDaemon.counts().0 == dials + 1
+            DtDaemon.set(.Guests(.Broken))
+            assert dt_run("guest remove 3")?.exit_code == 3 && gt_runs().len() == 6
+
+            DtDaemon.set(.Max(.Operator))
+            assert dt_run("guest close")?.stderr.contains("needs admin access") && dt_run("guest invite name:Bo")?.stderr.contains("needs admin access")
+            DtDaemon.set(.Max(.Audio))
+            assert dt_run("guests")?.stderr.contains("needs operator access") && gt_runs().len() == 6
+        }
+    }
+}
+
+test "remote production: an invitation's code is shown once, and a lost one is revoked by hand" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Guests(.Lobby(gt_open())))
+            let made = dt_run("guest invite pin for:30m name:Bo")?
+            assert made.exit_code == 0 && made.stderr.is_empty() && made.stdout.split(GT_CODE).len() == 2 && made.stdout.split("482913").len() == 2
+            assert made.stdout.contains("invite=9 minutes=30") && !dt_run("guests --as-admin --details --json")?.stdout.contains("fmg1_")
+            let receipt = std.json.decode<GuestReceipt>(dt_run("guest invite name:Bo --json")?.stdout)?
+            assert receipt.lobby == 77 && receipt.invitation is .Some(secret) && secret.code == GT_CODE && secret.pin.is_none()
+            let before = gt_runs().len()
+            DtDaemon.set(.Guests(.Lose))
+            let lost = dt_run("guest invite name:Bo")?
+            assert lost.exit_code == 3 && lost.stderr.contains("guests --as-admin") && lost.stderr.contains("revoke")
+            assert !lost.stderr.contains("fmg1_") && gt_runs().len() == before + 1
+        }
+    }
+}
+
+test "remote production: a voice goes only to the named guest and connection" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("talk")?.stderr.contains("switched off")
+            DtDaemon.set(.Guests(.Talk(gt_desk())))
+            let status = dt_run("talk")?.stdout
+            assert status.contains("talk slot 2 guest=5 input=none") && status.contains("voice input 6 closed") && DtDaemon.role() == .Operator
+
+            // Refused before anything is sent.
+            for line in ["bind 2 4 --guest 6", "bind 2 5 --guest 5", "bind 2 6 --guest 5", "bind 2 8 --guest 5", "bind 3 none", "mute 1 on"] {
+                assert dt_run("talk ${line}")?.exit_code == 1 && gt_moves().is_empty()
+            }
+            let bound = std.json.decode<TalkReceipt>(dt_run("talk bind 2 4 --guest 5 --json")?.stdout)?
+            assert bound.command == "talk_bind" && bound.guest == 5 && bound.slot == 2 && bound.input == .Some(4)
+            let guest = freemix.protocol.TalkGuest { slot: 2, guest: 5, generation: 3 }
+            let input = freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: 4 }, generation: 11 }
+            let authority = freemix.control.ControlConfig.default_server().state_epoch
+            assert gt_moves() == [freemix.protocol.TalkbackAction.Bind { run: 7, authority, guest, input: .Some(input) }].to_vec()
+            assert dt_run("talk gain 2 -6")?.stdout.contains("talk_levels accepted slot=2 guest=5") && dt_run("talk mute 2 on")?.exit_code == 0
+            let levels = freemix.protocol.TalkLevels { gain_millidb: -6_000, muted: true, talk_gain_millidb: -3_000, dim: true }
+            assert gt_moves()[2] == .Levels { run: 7, guest, levels }
+
+            // The guest connected again between the look and the change.
+            DtDaemon.set(.Guests(.Race))
+            let stale = dt_run("talk bind 2 none")?
+            assert stale.exit_code == 1 && stale.stderr.contains("changed") && gt_moves().len() == 4
+            DtDaemon.set(.Guests(.Deaf(true)))
+            assert dt_run("talk mute 2 off")?.exit_code == 3 && gt_moves().len() == 5
+            DtDaemon.set(.Guests(.Deaf(false)))
+            let dials = DtDaemon.counts().0
+            DtDaemon.set(.Guests(.Lose))
+            let lost = dt_run("talk mute 2 off")?
+            assert lost.exit_code == 3 && lost.stderr.contains("Read `talk`") && gt_moves().len() == 6 && DtDaemon.counts().0 == dials + 1
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("talk mute 2 on")?.stderr.contains("another show") && gt_moves().len() == 6
+            DtDaemon.set(.Foreign(false))
+            DtDaemon.set(.Max(.Audio))
+            assert dt_run("talk")?.stderr.contains("needs operator access")
+            for action in gt_moves() { assert action is .Bind { .. } | .Levels { .. } }
+        }
+    }
+}

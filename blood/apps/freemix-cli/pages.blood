@@ -1,0 +1,89 @@
+namespace freemix_cli_main
+
+// Slide pages and DVD navigation. Both act live and leave the project alone.
+// The daemon remembers each key, so an exact repeat never turns two pages.
+
+@derive(Eq, Show)
+pub enum PageAction {
+    Turn { input: u64, navigation: freemix.protocol.PagedNavigation }
+    /// In the daemon's own form, such as `title:2:5`.
+    Disc { input: u64, operation: str }
+}
+
+pub const PAGE_USAGE: str = "page INPUT next|previous|first|last|NUMBER"
+pub const DISC_USAGE: str = "disc INPUT play|pause|stop|next|previous|resume|up|press|skip-still | disc INPUT title N [CHAPTER] | disc INPUT chapter|button N | disc INPUT menu title|root|subtitles|audio|angle|chapters | disc INPUT move up|down|left|right | disc INPUT point X Y | disc INPUT audio|subtitles N|off"
+
+/// `title 2 5` and the daemon's `title:2:5` are the same, and so are `title 2`
+/// and `title 2 1`. `None` for what no disc command says.
+priv fn disc_operation(words: Vec<str>) -> Option<str> {
+    let text = std.text.join(words, ":")
+    if text.starts_with("title:") && text.ends_with(":1") && text.split(":").len() == 3 { text = text[0..text.len() - 2].clone() }
+    if freemix.protocol.valid_disc_operation(text) { .Some(text) } else { .None }
+}
+
+priv fn page_action(words: Vec<str>) -> PageAction fails { CliUsageError } {
+    let disc = words[0] == "disc"
+    let usage = if disc { DISC_USAGE } else { PAGE_USAGE }
+    if words.len() < 3 { fail remote_usage(usage) }
+    let input = remote_number(words[1], "input", 1, MAX_ID)?
+    if disc {
+        let .Some(operation) = disc_operation(words[2..].to_vec()) else { fail remote_usage(usage) }
+        return .Disc { input, operation }
+    }
+    if words.len() != 3 { fail remote_usage(usage) }
+    let navigation: freemix.protocol.PagedNavigation = match words[2] {
+        "next" => .Next, "previous" => .Previous, "first" => .First, "last" => .Last,
+        _ => .Goto((remote_number(words[2], "page", 1, freemix.protocol.MAX_PAGED_PAGES.to_u64())? - 1).to_u32()),
+    }
+    .Turn { input, navigation }
+}
+
+priv fn parse_page(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = page_action(o.words)?
+    if o.repeat.is_some() { fail remote_usage("pages and discs take no --repeat; the --key alone repeats a command") }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Page { action }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: o.expected, retry_key: o.key.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PageReceipt {
+    pub command: str
+    pub input: u64
+    pub revision: u64
+}
+
+priv fn page_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: PageAction, snapshot: freemix.protocol.SnapshotMessage, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id: u64 = match action { .Turn { input, .. } => input, .Disc { input, .. } => input }
+    let input = freemix.protocol.WireInputId { value: id }
+    if call.retry_key.is_none() { desk_known(snapshot, input)? }
+    let payload: freemix.protocol.CommandPayload = match action {
+        .Turn { navigation, .. } => .PageNavigate { input, navigation },
+        .Disc { operation, .. } => .Disc { input, operation: operation.clone() },
+    }
+    let command = if action is .Disc { .. } { "disc" } else { "page_navigate" }
+    let key = call.retry_key.clone() ?? remote_id()?
+    // Like the other live switches, it stands alone unless a revision is asked for.
+    let revision = remote_submit(fd, mut w, payload, call.expect_revision, until, .Some(key.clone())) catch {
+        error => {
+            if error.code != 3 { fail error.clone() }
+            fail CliFailure { code: 3, message: "${error.message}. To repeat exactly this, and only once, run the same command with: --key ${key}" }
+        }
+    }
+    if call.json { return "${std.json.encode(PageReceipt { command, input: id, revision })}\n" }
+    "${command} accepted input=${id} revision=${revision}\n"
+}
+
+priv fn page_remote_help() -> str {
+    let out: str = "\nSlides and DVDs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${PAGE_USAGE}\n  R ${DISC_USAGE}\n")
+    out.push("  Both need operator access. Pages count from 1 and stop at both ends. On a DVD they are the chapters of the\n")
+    out.push("  title on air. Accepted means taken: the daemon does not report the page or place here.\n")
+    out.push("  After exit code 3 it prints the --key that repeats the command without turning twice, as long as the\n")
+    out.push("  daemon was not restarted.\n")
+    out
+}

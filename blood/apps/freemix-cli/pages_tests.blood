@@ -1,0 +1,94 @@
+namespace freemix_cli_main
+
+// Slide pages and discs. The daemon here only checks and remembers the order,
+// as the real one does for each key. Neither moves the revision.
+
+priv fn nt_owns(payload: freemix.protocol.CommandPayload) -> bool { payload is .PageNavigate { .. } | .Disc { .. } }
+
+priv fn nt_command(mut s: DtState, c: freemix.protocol.CommandMessage) -> str {
+    s.commands.push(c.clone())
+    if !s.role.allows_transition() { return pt_result(dt_refused(c.id, s.revision, "forbidden", "no")) }
+    for row in s.prod.done { if row.0 == c.idempotency_key { return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }) } }
+    if c.expected_revision is .Some(n) && n != s.revision { return pt_result(dt_refused(c.id, s.revision, "revision_conflict", "stale")) }
+    if c.payload is .Disc { operation, .. } && operation == "menu:angle" {
+        return pt_result(dt_refused(c.id, s.revision, "unavailable", "the disc does not allow this here"))
+    }
+    s.prod.done.push((c.idempotency_key.clone(), c.id.clone(), s.revision))
+    if s.prod.lose {
+        s.prod.lose = false
+        s.ended = true
+        return ""
+    }
+    pt_result(.Accepted { id: c.id.clone(), revision: s.revision, scheduled_frame: .None })
+}
+
+priv fn nt_disc(line: str) -> str fails { CliUsageError } {
+    let .Page { action: .Disc { input: 2, operation } } = remote_parsed("127.0.0.1:9 disc 2 ${line}")?.action else { fail remote_usage("no disc") }
+    operation.clone()
+}
+
+test "remote production: page and disc grammar" {
+    let turns: Vec<(str, freemix.protocol.PagedNavigation)> = [("next", .Next), ("previous", .Previous), ("first", .First), ("last", .Last), ("1", .Goto(0)), ("12", .Goto(11))]
+    for row in turns { assert remote_parsed("127.0.0.1:9 page 2 ${row.0}")?.action == .Page { action: .Turn { input: 2, navigation: row.1 } } }
+    let discs: Vec<(str, str)> = [("play", "play"), ("skip-still", "skip-still"), ("title 2", "title:2"), ("title 2 5", "title:2:5"), ("title:2:5", "title:2:5"),
+        ("title 2 1", "title:2"), ("chapter 5", "chapter:5"), ("menu root", "menu:root"), ("move left", "move:left"), ("button 3", "button:3"),
+        ("point 360 240", "point:360:240"), ("audio 1", "audio:1"), ("subtitles off", "subtitles:off")]
+    for row in discs { assert nt_disc(row.0)? == row.1 }
+    let call = remote_parsed("127.0.0.1:9 disc 2 play --key a --expect 7 --json --timeout-ms 900")?
+    assert call.retry_key == .Some("a") && call.expect_revision == .Some(7) && call.json && call.timeout_ms == 900
+    assert pt_role("page 2 next")? == .Operator && pt_role("disc 2 stop")? == .Operator
+    for bad in ["page", "page 2", "page 0 next", "page 2 0", "page 2 99999999", "page 2 Next", "page 2 next 1", "page 2 next --repeat 1", "disc", "disc 2",
+        "disc 2 eject", "disc 2 Play", "disc 2 title", "disc 2 title 0", "disc 2 title 100", "disc 2 title 02", "disc 2 title 2 0", "disc 2 title 2 5 6", "disc 2 title 1:1:1",
+        "disc 2 button 37", "disc 2 point 720 0", "disc 2 menu left", "disc 2 move root", "disc 2 audio 9", "disc 2 play --as-admin"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    for line in ["page 2 00987654x", "disc 2 title 00987654", "disc 00987654x play"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+    assert remote_help().contains(PAGE_USAGE) && remote_help().contains(DISC_USAGE)
+}
+
+test "remote production: pages and discs act once, also when the answer is lost" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            let input = freemix.protocol.WireInputId { value: 2 }
+            let turn = std.json.decode<PageReceipt>(dt_run("page 2 next --json")?.stdout)?
+            assert turn == PageReceipt { command: "page_navigate", input: 2, revision: 5 } && DtDaemon.role() == .Operator
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && sent[0].expected_revision.is_none() && sent[0].payload == .PageNavigate { input, navigation: .Next }
+            assert dt_run("disc 2 title 2 5")?.stdout.contains("disc accepted input=2")
+            assert DtDaemon.commands()[0].payload == .Disc { input, operation: "title:2:5" }
+            let barred = dt_run("disc 2 menu angle")?
+            assert barred.exit_code == 1 && barred.stderr.contains("does not allow this")
+            for line in ["page 99 next", "disc 99 play", "disc 2 play --expect 4"] { assert dt_run(line)?.exit_code == 1 && DtDaemon.commands().is_empty() }
+
+            for line in ["page 2 next", "disc 2 press"] {
+                let dials = DtDaemon.counts().0
+                DtDaemon.set(.Prod(.Lose))
+                let lost = dt_run(line)?
+                assert lost.exit_code == 3 && DtDaemon.commands().len() == 1 && DtDaemon.counts().0 == dials + 1
+                let parts = lost.stderr.split("command with: ")
+                assert parts.len() == 2
+                let repeat = "${parts[1].trim()}"
+                assert repeat.starts_with("--key ") && dt_run("${line} ${repeat}")?.exit_code == 0
+                // The key belongs to that turn only.
+                assert dt_run("page 2 last ${repeat}")?.stderr.contains("different change")
+            }
+            DtDaemon.set(.Max(.Audio))
+            assert dt_run("page 2 next")?.stderr.contains("needs operator access") && dt_run("disc 2 play")?.stderr.contains("needs operator access")
+        }
+    }
+}
+
+test "remote production: the short remote-VERB forms are the same commands" {
+    let pairs: Vec<(str, str)> = [("remote-plugins A", "plugins"), ("remote-plugin-show A 2 1", "plugin show 2 1"), ("remote-plugin A restart 2 1", "plugin restart 2 1"),
+        ("remote-guests A --details", "guests --details"), ("remote-guest-admit A 3 mic", "guest admit 3 mic"), ("remote-talk A", "talk"),
+        ("remote-talk-mute A 2 on", "talk mute 2 on"), ("remote-page A 2 next", "page 2 next"), ("remote-disc A 2 menu root", "disc 2 menu root")]
+    for row in pairs {
+        let args: Vec<str> = []
+        for word in row.0.split(" ") { args.push(if word == "A" { "127.0.0.1:9" } else { word.clone() }) }
+        let .Some(line) = remote_command_line(args) else { assert false; return }
+        assert parse_remote(line)? == remote_parsed("127.0.0.1:9 ${row.1}")?
+    }
+}

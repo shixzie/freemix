@@ -1,0 +1,276 @@
+namespace freemix_cli_main
+
+// The guest lobby, and the inputs and levels of guests' voices. A guest
+// command names the lobby just read, a voice command the daemon run, the
+// guest's connection and the input's generation. Each is sent once.
+//
+// The right to talk ends with its session, and this one ends at once. So
+// nothing here claims the talkback or opens a microphone to a guest.
+
+/// Pages of chat that one look reads at most.
+priv const GUEST_CHAT_PAGES: u64 = 64
+
+/// Holds an invitation's code, so it has no `Show`. It goes to standard
+/// output once, for the operator who asked.
+@derive(Eq, std.Json)
+pub struct GuestReceipt {
+    pub command: str
+    pub lobby: u64
+    pub invitation: Option<freemix.protocol.GuestInviteSecret> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TalkReceipt {
+    pub command: str
+    pub guest: u64
+    pub slot: u8
+    pub input: Option<u64>
+    pub levels: freemix.protocol.TalkLevels
+}
+
+priv const TALK_NEEDS_STUDIO: str = "talking and listening need a session that stays open; use the Guests page of FreeMix Studio"
+
+// ---- Arguments -----------------------------------------------------------
+
+priv fn parse_guest(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args, true)?
+    let action = freemix.routing.parse_guest_board(o.words) catch { e => fail remote_usage(e.message) }
+    if action is .Help { fail remote_usage("${freemix.routing.GUEST_BOARD_USAGE}\n${freemix.routing.GUEST_BOARD_VALUES}") }
+    if action is .Run(.Talkback { on: true, .. }) { fail remote_usage(TALK_NEEDS_STUDIO) }
+    if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("guest commands are tied to the open lobby and take no --expect, --key or --repeat")
+    }
+    if o.guest.is_some() { fail remote_usage("--guest applies only to talk bind, gain, mute and dim") }
+    if (o.details || o.admin) && !(action is .Status) { fail remote_usage("--details and --as-admin apply only to guests") }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Guest { action, details: o.details, admin: o.admin }, json: o.json, timeout_ms: o.timeout_ms,
+    }
+}
+
+priv fn guest_role(action: freemix.routing.GuestBoardAction, admin: bool) -> freemix.protocol.Role {
+    if admin { .Admin } else { action.role() }
+}
+
+priv fn parse_talk(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args, true)?
+    let action = freemix.routing.parse_talk_board(o.words) catch { e => fail remote_usage(e.message) }
+    match action {
+        .Help => fail remote_usage(TALK_CLI_USAGE),
+        .Claim | .Release | .To { .. } | .Hear { .. } => fail remote_usage(TALK_NEEDS_STUDIO),
+        .Bind { input: .Some(_), .. } => if o.guest.is_none() {
+            fail remote_usage("this can put a voice on air, so name the guest you mean with --guest ID, as `talk` shows it")
+        },
+        _ => (),
+    }
+    if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("talk commands are tied to the guest's connection and take no --expect, --key or --repeat")
+    }
+    if o.details || o.admin || (o.guest.is_some() && action is .Status) { fail remote_usage("this option does not apply to this talk command") }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Talk { action, guest: o.guest }, json: o.json, timeout_ms: o.timeout_ms,
+    }
+}
+
+pub const TALK_CLI_USAGE: str = "talk | talk bind SLOT INPUT|none [--guest ID] | talk gain SLOT DB | talk mute|dim SLOT on|off"
+
+// ---- Lobby ---------------------------------------------------------------
+
+priv fn guest_token(command: freemix.protocol.GuestLobbyCommand) -> str {
+    match command {
+        .Close => "guest_close", .Invite { .. } => "guest_invite", .Revoke { .. } => "guest_revoke", .Admit { .. } => "guest_admit",
+        .Remove { .. } => "guest_remove", .Allow { .. } => "guest_allow", .Return { .. } => "guest_return", .Talkback { .. } => "guest_talk",
+        .Say { .. } => "guest_say", .MakeGroup { .. } => "guest_group", .DropGroup { .. } => "guest_ungroup", .Withdraw { .. } => "guest_withdraw",
+    }
+}
+
+/// The error that answers `id`, when it did nothing. `internal` comes after
+/// the desk was asked, so it leaves a change open.
+priv fn guest_error(w: RemoteWire, frame: freemix.client.InboundFrame, id: str, changes: bool, lost: CliFailure) fails { CliFailure } {
+    let .Server(.Error(e)) = frame else { return }
+    if e.request_id.is_some() && e.request_id != .Some(id.clone()) { return }
+    if changes && (e.request_id.is_none() || e.error.code == "internal") { fail lost.clone() }
+    fail CliFailure.domain(match e.error.code {
+        "permission_denied" => "the token's role may not do this"
+        "unavailable" => "this daemon has no guests or no talkback"
+        _ => "the daemon refused (${remote_text(w, e.error.code)}); nothing was changed"
+    })
+}
+
+/// `lost` is the failure when a change gets no answer.
+priv fn guest_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.GuestLobbyAction, lost: CliFailure, until: u64)
+    -> freemix.protocol.GuestLobbyReply needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let changes = !(action is .Status { .. })
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: action.clone() })) catch {
+        _ => fail CliFailure.domain("invalid guest command")
+    }
+    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        if frame is .Server(.GuestLobby(msg)) && msg.request_id == id {
+            if msg.reply is .Refused { refusal } { fail CliFailure.domain(freemix.routing.guest_board_words(refusal).0) }
+            return msg.reply.clone()
+        }
+        guest_error(w, frame, id, changes, lost)?
+    }
+}
+
+/// The lobby now. With `chat`, every message the daemon still has.
+priv fn guest_read(fd: std.os.Fd, mut w: RemoteWire, chat: bool, until: u64) -> freemix.protocol.GuestLobbyStatus
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let silent = CliFailure.domain("the daemon did not report its guests in time; nothing was changed")
+    let .Status { status } = guest_ask(fd, mut w, .Status { after: 0 }, silent, until)? else { fail CliFailure.domain("the daemon answered another guest query") }
+    let out = status.clone()
+    if !chat {
+        // Private messages are shown only when asked for.
+        out.chat.rows = []
+        return out
+    }
+    for _ in 1..GUEST_CHAT_PAGES {
+        if !out.chat.more { break }
+        let .Status { status: page } = guest_ask(fd, mut w, .Status { after: out.chat.cursor }, silent, until)? else {
+            fail CliFailure.domain("the daemon answered another guest query")
+        }
+        if page.lobby != out.lobby { fail CliFailure.domain("the guest lobby changed while it was read; look again") }
+        for row in page.chat.rows {
+            // A withdrawn message comes again without its text.
+            out.chat.rows.retain { old => old.id != row.id }
+            out.chat.rows.push(row.clone())
+        }
+        out.chat.cursor = page.chat.cursor
+        out.chat.more = page.chat.more
+        out.chat.gap = out.chat.gap || page.chat.gap
+    }
+    out
+}
+
+priv fn guest_invite_text(secret: freemix.protocol.GuestInviteSecret) -> str {
+    let out = "invite=${secret.invite} minutes=${secret.expires_in_ms / 60_000}\ncode: ${secret.code}\n"
+    if secret.pin is .Some(pin) { out.push("pin: ${pin}\nSend the PIN separately from the code.\n") }
+    out.push("The code goes behind # in the guest page's address. It is shown only now.\n")
+    out
+}
+
+priv fn guest_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.GuestBoardAction, details: bool, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let lost = CliFailure { code: 3, message: "the guest command was sent but not answered. Read `guests` before another one" }
+    if action is .Open {
+        let .Opened { lobby } = guest_ask(fd, mut w, .Open, lost, until)? else { fail lost.clone() }
+        if call.json { return "${std.json.encode(GuestReceipt { command: "guest_open", lobby })}\n" }
+        return "guest_open accepted lobby=${lobby}\n"
+    }
+    let status = guest_read(fd, mut w, details, until)?
+    if action is .Status {
+        if call.json { return "${std.json.encode(status)}\n" }
+        let out = desk_lines(freemix.routing.guest_board_text(status))
+        if details && status.chat.gap { out.push("Older messages are gone.\n") }
+        return out
+    }
+    let request = freemix.routing.guest_board_request(action, .Some(status)) catch {
+        why => fail CliFailure.domain("${freemix.routing.guest_board_words(why).0} Nothing was changed")
+    }
+    let .Run { lobby, command } = request else { fail CliFailure.domain("not a guest command") }
+    if command is .Invite { .. } {
+        lost.message = "the invitation was sent but not answered. If it was made, its code is lost: read `guests --as-admin` and revoke it"
+    }
+    let reply = guest_ask(fd, mut w, request, lost, until)?
+    let receipt = GuestReceipt { command: guest_token(command), lobby }
+    match reply {
+        .Done => (),
+        .Invited { secret } => receipt.invitation = .Some(secret.clone()),
+        _ => fail lost.clone(),
+    }
+    if call.json { return "${std.json.encode(receipt)}\n" }
+    let out = "${receipt.command} accepted\n"
+    if receipt.invitation is .Some(secret) { out.push(guest_invite_text(secret)) }
+    out
+}
+
+// ---- Voices --------------------------------------------------------------
+
+priv fn talk_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.TalkbackAction, lost: CliFailure, until: u64)
+    -> freemix.protocol.TalkDeskStatus needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let changes = !(action is .Status)
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.Talkback(freemix.protocol.TalkbackRequest { request_id: id.clone(), action: action.clone() })) catch {
+        _ => fail CliFailure.domain("invalid talk command")
+    }
+    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        if frame is .Server(.Talkback(msg)) && msg.request_id == id {
+            if w.server != .Some(msg.server.clone()) {
+                if changes { fail lost.clone() }
+                fail CliFailure.domain("the daemon answered for another show")
+            }
+            match msg.answer {
+                .Status(status) => return status.clone(),
+                .Refused(why) => fail CliFailure.domain("${why.message()}; nothing was changed"),
+                .Sound(_) => fail lost.clone(),
+            }
+        }
+        guest_error(w, frame, id, changes, lost)?
+    }
+}
+
+priv fn talk_line(status: freemix.protocol.TalkDeskStatus, slot: u8) -> Option<freemix.protocol.TalkLine> {
+    for line in status.lines { if line.guest.slot == slot { return .Some(line.clone()) } }
+    .None
+}
+
+priv fn talk_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.TalkBoardAction, guest: Option<u64>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let silent = CliFailure.domain("the daemon did not report the guests' voices in time; nothing was changed")
+    let status = talk_ask(fd, mut w, .Status, silent, until)?
+    let slot: u8 = match action {
+        .Bind { slot, .. } => slot,
+        .Gain { slot, .. } => slot,
+        .Mute { slot, .. } => slot,
+        .Dim { slot, .. } => slot,
+        .Status => return if call.json { "${std.json.encode(status)}\n" } else { desk_lines(freemix.routing.talk_board_text(status)) },
+        // Refused with the arguments already. No session here may hold a microphone.
+        _ => fail CliFailure.domain(TALK_NEEDS_STUDIO),
+    }
+    let .Some(before) = talk_line(status, slot) else { fail CliFailure.domain("no guest is connected in this slot; nothing was changed") }
+    if guest is .Some(meant) && before.guest.guest != meant {
+        fail CliFailure.domain("slot ${slot} has guest ${before.guest.guest} now, not the one you named; nothing was changed")
+    }
+    let .Some(server) = w.server.clone() else { fail CliFailure.domain("the daemon skipped the handshake") }
+    let request = match freemix.routing.bind_talk_board(status, server.state_epoch, action) {
+        .Ok(bound) => bound.clone(),
+        .Err(why) => fail CliFailure.domain("${why.message()}; nothing was changed"),
+    }
+    let lost = CliFailure { code: 3, message: "the talk command was sent but not answered. Read `talk` before another one" }
+    let now = talk_ask(fd, mut w, request, lost, until)?
+    let unsure = CliFailure { code: 3, message: "the daemon took the talk command, but the guest's line does not show it. Read `talk`" }
+    let .Some(line) = talk_line(now, slot) else { fail unsure.clone() }
+    let shown = line.guest == before.guest && match request {
+        .Bind { input, .. } => line.input == input,
+        .Levels { levels, .. } => line.levels == levels,
+        _ => false,
+    }
+    if !shown { fail unsure.clone() }
+    let command = if request is .Bind { .. } { "talk_bind" } else { "talk_levels" }
+    if call.json {
+        let input: Option<u64> = if line.input is .Some(row) { .Some(row.input.value) } else { .None }
+        return "${std.json.encode(TalkReceipt { command, guest: line.guest.guest, slot, input, levels: line.levels })}\n"
+    }
+    "${command} accepted slot=${slot} guest=${line.guest.guest}\n${desk_lines(freemix.routing.talk_board_text(now))}"
+}
+
+priv fn guest_remote_help() -> str {
+    let out: str = "\nGuests of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${freemix.routing.GUEST_BOARD_USAGE}\n  ${freemix.routing.GUEST_BOARD_VALUES}\n")
+    out.push("  R ${TALK_CLI_USAGE}\n")
+    out.push("  Opening, closing, inviting and revoking need admin, the rest operator. guests --details also shows the\n")
+    out.push("  private messages, and guests --as-admin the invitations. An invitation's code is shown only once.\n")
+    out.push("  talk bind puts a guest's voice on an input that was granted at launch. It is heard on air if the input is,\n")
+    out.push("  so it needs --guest ID and is refused if somebody else has the slot by then.\n")
+    out.push("  Talking to guests and listening to them need FreeMix Studio, and so does guest talk ID on.\n")
+    out.push("  Each command is sent once. After exit code 3 read guests or talk first.\n")
+    out
+}

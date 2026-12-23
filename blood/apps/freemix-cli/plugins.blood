@@ -1,0 +1,368 @@
+namespace freemix_cli_main
+
+// Audio plugins of an input on the daemon. Slots count from 1, as in the
+// daemon's own labels. An edit carries the input's generation, the chain's
+// fingerprint and the revision just read, and is sent once. Nothing here
+// prints a plugin's state, or repeats a name, value or path that was typed.
+
+@derive(Eq, Show)
+pub enum PluginAction {
+    List
+    /// `slot` counts from 0, as on the wire.
+    Show { input: u64, slot: Option<u32> }
+    Edit { input: u64, slot: u32, operation: freemix.protocol.PluginDeskOperation }
+    /// Becomes an `Edit` when the file has been read.
+    LoadState { input: u64, slot: u32, path: str }
+    Restart { input: u64, slot: u32 }
+}
+
+/// What an unanswered edit named.
+@derive(Copy, Eq, Show)
+pub struct PluginRepeat {
+    pub revision: u64
+    pub generation: u64
+    pub fingerprint: u32
+}
+
+pub const PLUGIN_USAGE: str = "plugins | plugin show INPUT [SLOT] | plugin bypass INPUT SLOT on|off | plugin set INPUT SLOT NAME VALUE | plugin default INPUT SLOT NAME | plugin state INPUT SLOT file:PATH|clear | plugin move INPUT SLOT TO | plugin restart INPUT SLOT"
+
+/// The largest state whose code fits in one command.
+priv const PLUGIN_STATE_BYTES: u64 = freemix.protocol.MAX_PLUGIN_DESK_STATE_BYTES / 4 * 3
+
+@derive(Eq, Show, std.Json)
+pub struct PluginValue {
+    pub name: str
+    /// Absent for a saved value that is not a number.
+    pub value: Option<f32>
+    pub value_bits: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginView {
+    pub revision: u64
+    pub chains: Vec<freemix.protocol.PluginDeskChain>
+    /// The saved parameters of the slot asked for. Others play at the plugin's default.
+    pub parameters: Option<Vec<PluginValue>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginReceipt {
+    pub command: str
+    pub input: u64
+    /// Counts from 1. After a move, the new place.
+    pub slot: u32
+    pub revision: u64
+    pub read_revision: Option<u64> = .None
+    pub now: Option<freemix.protocol.PluginDeskSlot> = .None
+}
+
+// ---- Arguments -----------------------------------------------------------
+
+priv fn plugin_slot(text: str) -> u32 fails { CliUsageError } {
+    (remote_number(text, "slot", 1, freemix.protocol.MAX_PLUGIN_DESK_SLOTS)? - 1).to_u32()
+}
+
+priv fn plugin_value(text: str) -> u32 fails { CliUsageError } {
+    let value = std.num.parse_f32(text) catch { _ => fail remote_usage("a parameter value must be a number") }
+    if !std.f32.is_finite(value) { fail remote_usage("a parameter value must be a finite number") }
+    std.f32.to_bits(value)
+}
+
+priv fn plugin_edit(verb: str, rest: [str]) -> freemix.protocol.PluginDeskOperation fails { CliUsageError } {
+    let n = rest.len()
+    match verb {
+        "bypass" if n == 1 && (rest[0] == "on" || rest[0] == "off") => .Bypass { bypassed: rest[0] == "on" },
+        "set" if n == 2 => .SetParameter { name: rest[0].clone(), value_bits: plugin_value(rest[1])? },
+        "default" if n == 1 => .ClearParameter { name: rest[0].clone() },
+        "state" if n == 1 && rest[0] == "clear" => .SetState { state: freemix.protocol.PluginStateCode { code: "" } },
+        "move" if n == 1 => .Move { to: plugin_slot(rest[0])? },
+        _ => fail remote_usage(PLUGIN_USAGE),
+    }
+}
+
+priv fn plugin_action(words: Vec<str>) -> PluginAction fails { CliUsageError } {
+    let n = words.len()
+    if words[0] == "plugins" {
+        if n != 1 { fail remote_usage(PLUGIN_USAGE) }
+        return .List
+    }
+    if n < 3 { fail remote_usage(PLUGIN_USAGE) }
+    let input = remote_number(words[2], "input", 1, MAX_ID)?
+    if words[1] == "show" {
+        if n > 4 { fail remote_usage(PLUGIN_USAGE) }
+        let slot: Option<u32> = .None
+        if n == 4 { slot = .Some(plugin_slot(words[3])?) }
+        return .Show { input, slot }
+    }
+    if n < 4 { fail remote_usage(PLUGIN_USAGE) }
+    let slot = plugin_slot(words[3])?
+    if words[1] == "restart" && n == 4 { return .Restart { input, slot } }
+    if words[1] == "state" && n == 5 && words[4].starts_with("file:") {
+        let path = words[4][5..].clone()
+        if path.is_empty() { fail remote_usage(PLUGIN_USAGE) }
+        return .LoadState { input, slot, path }
+    }
+    let operation = plugin_edit(words[1], words[4..])?
+    let probe = freemix.protocol.PluginDeskCommand {
+        input: freemix.protocol.WireInputId { value: input }, generation: 0, fingerprint: 0, slot, operation: operation.clone(),
+    }
+    if (try probe.validate()).is_err() { fail remote_usage("a parameter name has 1 to ${freemix.protocol.MAX_PLUGIN_DESK_NAME_BYTES} bytes") }
+    .Edit { input, slot, operation }
+}
+
+/// `REVISION:GENERATION:FINGERPRINT`, as the unanswered edit printed it.
+priv fn plugin_repeat(text: str) -> PluginRepeat fails { CliUsageError } {
+    let parts = text.split(":")
+    if parts.len() != 3 { fail remote_usage("--repeat is what the unanswered command printed") }
+    PluginRepeat {
+        revision: remote_number(parts[0], "repeat", 0, MAX_ID)?, generation: remote_number(parts[1], "repeat", 0, MAX_ID)?,
+        fingerprint: remote_number(parts[2], "repeat", 0, 4_294_967_295)?.to_u32(),
+    }
+}
+
+priv fn parse_plugin(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = plugin_action(o.words)?
+    let edits = action is .Edit { .. } | .LoadState { .. }
+    if !edits && (o.expected.is_some() || o.key.is_some() || o.repeat.is_some()) {
+        fail remote_usage(if action is .Restart { .. } { "a plugin restart is no project change and takes no --expect, --key or --repeat" }
+            else { "only plugin edits take --expect, --key or --repeat" })
+    }
+    let repeat: Option<PluginRepeat> = .None
+    if o.repeat is .Some(text) {
+        if o.key.is_none() || o.expected.is_some() { fail remote_usage("--repeat needs the --key of the earlier command and takes no --expect") }
+        repeat = .Some(plugin_repeat(text)?)
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Plugin { action, repeat }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: o.expected, retry_key: o.key.clone(),
+    }
+}
+
+/// Audio may read and edit. Starting a process again takes an operator.
+pub fn PluginAction.role(action: PluginAction) -> freemix.protocol.Role { if action is .Restart { .. } { .Operator } else { .Audio } }
+
+/// The edit with the bytes of its state file.
+priv fn plugin_load(input: u64, slot: u32, path: str) -> PluginAction needs { std.sys.Fs } fails { CliFailure } {
+    let bytes = read_remote_file(path, PLUGIN_STATE_BYTES, "plugin state file")?
+    let state = freemix.protocol.PluginStateCode { code: std.enc.base64_str(bytes.view_of(), .UrlNoPad) }
+    .Edit { input, slot, operation: .SetState { state } }
+}
+
+// ---- Text ----------------------------------------------------------------
+
+priv fn plugin_phase(phase: freemix.protocol.PluginDeskPhase) -> str {
+    match phase {
+        .BuiltIn => "built-in", .NotGranted => "not-granted", .Starting => "starting", .Running => "running",
+        .Restarting => "restarting", .Quarantined => "quarantined", .Refused => "refused",
+    }
+}
+
+priv fn plugin_slot_text(slot: freemix.protocol.PluginDeskSlot, at: u64) -> str {
+    let out = "  slot ${at + 1} ${std.json.encode(slot.label)} ${if slot.bypassed { "bypassed" } else { "on" }}"
+    out.push(" parameters=${slot.parameters} state=${if slot.has_state { "saved" } else { "default" }}")
+    if slot.live is .Some(live) {
+        out.push(" ${plugin_phase(live.phase)} latency=${live.latency_frames} starts=${live.starts} dropped=${live.dropped_blocks}")
+        if live.edit_refused { out.push(" settings=refused") }
+        if live.fault is .Some(word) { out.push(" fault=${word}") }
+    } else { out.push(" not running") }
+    out.push("\n")
+    out
+}
+
+priv fn plugin_view_text(view: PluginView, only: Option<u32>) -> str {
+    let out = "revision=${view.revision}\n"
+    if view.chains.is_empty() { out.push("No input has audio plugins\n") }
+    for chain in view.chains {
+        out.push("input ${chain.input.value} ${std.json.encode(chain.name)}\n")
+        for i in 0..chain.slots.len() {
+            if only is .Some(slot) && slot.to_u64() != i { continue }
+            out.push(plugin_slot_text(chain.slots[i], i))
+        }
+    }
+    if view.parameters is .Some(rows) {
+        for row in rows { out.push("    ${std.json.encode(row.name)} = ${if row.value is .Some(v) { "${v}" } else { "not a number" }}\n") }
+        if rows.is_empty() { out.push("    every parameter is at the plugin's default\n") }
+    }
+    desk_lines(out)
+}
+
+// ---- The daemon ----------------------------------------------------------
+
+priv fn plugin_ask(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.PluginDeskQuery, until: u64) -> freemix.protocol.PluginDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.PluginDeskRequest(freemix.protocol.PluginDeskRequest { request_id: id.clone(), query })) catch {
+        _ => fail CliFailure.domain("invalid plugin query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.PluginDesk(msg)) && msg.request_id == id {
+            let fits = match (query, msg.reply) {
+                (.Chains { offset }, .Chains { offset: got, total, .. }) => got == std.num.min<u32>(offset, total),
+                (.Parameters { input, slot }, .Parameters { input: got, slot: place, .. }) => got == input && place == slot,
+                _ => false,
+            }
+            if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another plugin query") }
+            return msg.clone()
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its plugins in time; nothing was changed")
+}
+
+/// Every chain at one revision.
+priv fn plugin_read(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> PluginView
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    while remote_now() < until {
+        let chains: Vec<freemix.protocol.PluginDeskChain> = []
+        let revision: Option<u64> = .None
+        let more = true
+        while more {
+            let page = plugin_ask(fd, mut w, .Chains { offset: chains.len().to_u32() }, until)?
+            let .Chains { total, chains: rows, .. } = page.reply else { fail CliFailure.domain("the daemon answered another plugin query") }
+            // Pages of two revisions do not join, so the reading starts over.
+            if revision is .Some(first) && first != page.revision { break }
+            revision = .Some(page.revision)
+            for row in rows { chains.push(row.clone()) }
+            more = chains.len() < total.to_u64()
+        }
+        if !more { return PluginView { revision: revision ?? 0, chains } }
+    }
+    fail CliFailure.domain("the plugins are changing too quickly to read; nothing was changed")
+}
+
+priv fn plugin_chain(view: PluginView, input: u64, slot: Option<u32>) -> freemix.protocol.PluginDeskChain fails { CliFailure } {
+    for chain in view.chains {
+        if chain.input.value != input { continue }
+        if slot is .Some(at) && at.to_u64() >= chain.slots.len() {
+            fail CliFailure.domain("this input has only ${chain.slots.len()} plugin slots; nothing was changed")
+        }
+        return chain.clone()
+    }
+    fail CliFailure.domain("this input is not in the show or has no audio plugins; nothing was changed")
+}
+
+/// Reads the slot after an accepted command. Not seeing it is no failure.
+priv fn plugin_after(fd: std.os.Fd, mut w: RemoteWire, mut receipt: PluginReceipt)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let view = plugin_read(fd, mut w, remote_now() + DESK_READBACK_MS) catch { _ => return }
+    let chain = plugin_chain(view, receipt.input, .Some(receipt.slot - 1)) catch { _ => return }
+    receipt.read_revision = .Some(view.revision)
+    receipt.now = .Some(chain.slots[(receipt.slot - 1).to_u64()].clone())
+}
+
+priv fn plugin_receipt_out(r: PluginReceipt, json: bool) -> str {
+    if json { return "${std.json.encode(r)}\n" }
+    let out = "${r.command} accepted input=${r.input} slot=${r.slot} revision=${r.revision}\n"
+    if r.now is .Some(slot) { out.push(desk_lines(plugin_slot_text(slot, (r.slot - 1).to_u64()))) }
+    else { out.push("The new state was not read back. The command was taken; check `plugins` before going on.\n") }
+    out
+}
+
+/// Sends the restart once. It has no key, so nothing may repeat it unseen.
+priv fn plugin_restart_send(fd: std.os.Fd, mut w: RemoteWire, chain: freemix.protocol.PluginDeskChain, slot: u32, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.PluginRestartRequest(freemix.protocol.PluginRestartRequest {
+        request_id: id.clone(), input: chain.input, generation: chain.generation, fingerprint: chain.fingerprint, slot,
+    })) catch { _ => fail CliFailure.domain("invalid plugin restart") }
+    let lost = CliFailure { code: 3, message: "the restart was sent but not answered. Read `plugins` before you restart it again" }
+    w.sent = true
+    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        match frame {
+            .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(id.clone()) => fail lost.clone(),
+            _ => (),
+        }
+    }
+}
+
+priv fn plugin_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: PluginAction, repeat: Option<PluginRepeat>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    match action {
+        .List => {
+            let view = plugin_read(fd, mut w, until)?
+            if call.json { "${std.json.encode(view)}\n" } else { plugin_view_text(view, .None) }
+        }
+        .Show { input, slot } => {
+            let view = plugin_read(fd, mut w, until)?
+            let chain = plugin_chain(view, input, slot)?
+            view.chains = [chain.clone()]
+            if slot is .Some(at) {
+                let page = plugin_ask(fd, mut w, .Parameters { input: chain.input, slot: at }, until)?
+                let .Parameters { generation, fingerprint, parameters, .. } = page.reply else { fail CliFailure.domain("the daemon answered another plugin query") }
+                if page.revision != view.revision || generation != chain.generation || fingerprint != chain.fingerprint {
+                    fail CliFailure.domain("the plugins changed while they were read; look again")
+                }
+                view.parameters = .Some(parameters.map { p =>
+                    let value = std.f32.from_bits(p.value_bits)
+                    PluginValue { name: p.name.clone(), value: if std.f32.is_finite(value) { .Some(value) } else { .None }, value_bits: p.value_bits }
+                })
+            }
+            if call.json { "${std.json.encode(view)}\n" } else { plugin_view_text(view, slot) }
+        }
+        .Edit { input, slot, operation } => {
+            let base = repeat
+            if base.is_none() {
+                let view = plugin_read(fd, mut w, until)?
+                let expected = desk_guard(call, view.revision)?
+                let chain = plugin_chain(view, input, .Some(slot))?
+                if operation is .Move { to } && to.to_u64() >= chain.slots.len() {
+                    fail CliFailure.domain("this input has only ${chain.slots.len()} plugin slots; nothing was changed")
+                }
+                base = .Some(PluginRepeat { revision: expected, generation: chain.generation, fingerprint: chain.fingerprint })
+            }
+            let .Some(seen) = base else { fail CliFailure.domain("read the plugins first") }
+            let cmd = freemix.protocol.PluginDeskCommand {
+                input: freemix.protocol.WireInputId { value: input }, generation: seen.generation, fingerprint: seen.fingerprint, slot,
+                operation: operation.clone(),
+            }
+            let key = call.retry_key.clone() ?? remote_id()?
+            let revision = remote_submit(fd, mut w, .Plugins { operation: cmd.clone() }, .Some(seen.revision), until, .Some(key.clone())) catch {
+                error => {
+                    if error.code != 3 { fail error.clone() }
+                    let file = if operation is .SetState { .. } { ", the same file" } else { "" }
+                    fail CliFailure { code: 3, message: "${error.message}. To repeat exactly this change, run the same command${file} without --expect and with: --repeat ${seen.revision}:${seen.generation}:${seen.fingerprint} --key ${key}" }
+                }
+            }
+            let place = if operation is .Move { to } { to } else { slot }
+            let receipt = PluginReceipt { command: cmd.token(), input, slot: place + 1, revision }
+            plugin_after(fd, mut w, mut receipt)
+            plugin_receipt_out(receipt, call.json)
+        }
+        .Restart { input, slot } => {
+            let view = plugin_read(fd, mut w, until)?
+            let chain = plugin_chain(view, input, .Some(slot))?
+            let revision = plugin_restart_send(fd, mut w, chain, slot, until)?
+            let receipt = PluginReceipt { command: "plugin_restart", input, slot: slot + 1, revision }
+            plugin_after(fd, mut w, mut receipt)
+            plugin_receipt_out(receipt, call.json)
+        }
+        .LoadState { .. } => fail CliFailure.domain("the plugin state file was not read; nothing was sent"),
+    }
+}
+
+priv fn plugin_remote_help() -> str {
+    let out: str = "\nAudio plugins of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${PLUGIN_USAGE}\n")
+    out.push("  Reading and editing need audio or operator access, a restart operator. Slots count from 1.\n")
+    out.push("  A state is only reported as saved or default. It is never shown, and it is given in a file of at most\n")
+    out.push("  ${PLUGIN_STATE_BYTES} bytes, not as an argument. plugin show INPUT SLOT lists the saved parameter values.\n")
+    out.push("  settings=refused means the plugin did not take the saved settings and plays with earlier ones. The daemon\n")
+    out.push("  cannot check parameter names, so look there after you set a new one.\n")
+    out.push("  After exit code 3 an edit prints the --repeat and --key that repeat exactly it, which the daemon applies\n")
+    out.push("  only once. A restart has none: read plugins first.\n")
+    out
+}

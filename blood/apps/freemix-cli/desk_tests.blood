@@ -32,6 +32,8 @@ priv struct DtState {
     mic_live: bool = false
     ptz: ZtState = ZtState {}
     delay: LtState = LtState {}
+    plugins: PnState = PnState {}
+    guests: GtState = GtState {}
 }
 
 priv struct DtIso {
@@ -64,9 +66,11 @@ priv shareable service DtDaemon {
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder>
     fn ptz() -> ZtState
     fn delay() -> LtState
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest>
+    fn guests() -> GtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet), RestartLose, Guests(GtSet) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -107,6 +111,7 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
             .Cue { operation } => freemix.control.cue_desk_plan(s.show, operation, s.show.current_frame),
             .Mixer { operation } => freemix.control.mixer_plan(operation, s.show),
             .MicAutomix { operation } => mt_plan(s.show, operation),
+            .Plugins { operation } => pn_plan(s.show, s.role, operation),
             _ => .Err(freemix.control.ControlRefusal.invalid("payload", "unexpected", "unexpected")),
         }
         match plan {
@@ -221,7 +226,11 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .PtzControlRequest(req) => zt_order(mut s, req),
         .LiveDelayStatusRequest(req) => lt_read(mut s, s.server(), req.request_id),
         .LiveDelayRequest(req) => lt_order(mut s, req),
-        .Command(c) => if pt_owns(c.payload) { pt_command(mut s, c) } else { s.command(c) },
+        .PluginDeskRequest(req) => if muted { "" } else { pn_read(s, s.server(), req) },
+        .PluginRestartRequest(req) => pn_restart(mut s, req),
+        .GuestLobby(req) => gt_lobby(mut s, req),
+        .Talkback(req) => gt_talk(mut s, s.server(), req),
+        .Command(c) => if pt_owns(c.payload) { pt_command(mut s, c) } else if nt_owns(c.payload) { nt_command(mut s, c) } else { s.command(c) },
         _ => "",
     }
 }
@@ -280,6 +289,8 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .MicLive(on) => s.mic_live = on,
                 .Ptz(edit) => zt_set(mut s.ptz, edit),
                 .Delay(edit) => lt_set(mut s.delay, edit),
+                .RestartLose => s.plugins.lose = true,
+                .Guests(edit) => gt_set(mut s.guests, edit),
             }
         }
     }
@@ -291,6 +302,8 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { state.with { s => s.prod.orders.clone() } }
     fn ptz() -> ZtState { state.with { s => s.ptz.clone() } }
     fn delay() -> LtState { state.with { s => s.delay.clone() } }
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { state.with { s => s.plugins.restarts.clone() } }
+    fn guests() -> GtState { state.with { s => s.guests.clone() } }
     fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
 }
 

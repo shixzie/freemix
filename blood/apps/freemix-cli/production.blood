@@ -139,30 +139,39 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
 // ---- Script files --------------------------------------------------------
 
 /// Reads exactly the named file: never through a final link, never more than
-/// a script may hold, and only if it stays the same from open to last byte.
-priv fn read_script_file(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
-    let maximum = freemix.protocol.MAX_SCRIPT_SOURCE_BYTES
-    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the script file; nothing was sent") }
+/// `maximum` bytes, and only if it stays the same from open to last byte. No
+/// failure repeats the path. `what` names the file for people.
+priv fn read_remote_file(path: str, maximum: u64, what: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CliFailure } {
+    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the ${what}; nothing was sent") }
     if first.kind != .File || first.file_id().is_none() {
-        fail CliFailure.domain("the script source must be a regular file, not a link or folder; nothing was sent")
+        fail CliFailure.domain("the ${what} must be a regular file, not a link or folder; nothing was sent")
     }
-    if first.len == 0 || first.len > maximum { fail CliFailure.domain("a script file has 1 to ${maximum} bytes; nothing was sent") }
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the script file; nothing was sent") }
+    if first.len == 0 || first.len > maximum { fail CliFailure.domain("a ${what} has 1 to ${maximum} bytes; nothing was sent") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the ${what}; nothing was sent") }
     defer std.sys.Fs.close_quiet(move fd)
-    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the script file changed while it was opened; nothing was sent") }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the ${what} changed while it was opened; nothing was sent") }
     let bytes = std.bytes.Bytes.with_capacity(first.len)
-    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the script file; nothing was sent") }
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the ${what}; nothing was sent") }
     if count != first.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(first) {
-        fail CliFailure.domain("the script file changed while it was read; nothing was sent")
+        fail CliFailure.domain("the ${what} changed while it was read; nothing was sent")
     }
+    move bytes
+}
+
+priv fn read_script_file(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let bytes = read_remote_file(path, freemix.protocol.MAX_SCRIPT_SOURCE_BYTES, "script file")?
     let text = bytes.to_str() catch { _ => fail CliFailure.domain("the script file is not UTF-8 text; nothing was sent") }
     if !freemix.protocol.script_source_is_valid(text) { fail CliFailure.domain("the script file has control characters; nothing was sent") }
     text
 }
 
-/// The same call with the text of its script file in it.
+/// The same call with the content of its script or plugin state file in it.
 priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
     let out = call.clone()
+    if call.action is .Plugin { action: .LoadState { input, slot, path }, repeat } {
+        out.action = .Plugin { action: plugin_load(input, slot, path)?, repeat }
+        return out
+    }
     let .Production { call: production } = call.action else { return out }
     let .Script(action) = production.action else { return out }
     let .Some(path) = action.file() else { return out }
@@ -176,7 +185,7 @@ priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.
     out
 }
 
-/// `run_remote`, which has no disk, after reading a script file named in it.
+/// `run_remote`, which has no disk, after reading the file named in it.
 pub fn run_remote_files(args: Vec<str>) -> CliOutcome needs {
     std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
 } {

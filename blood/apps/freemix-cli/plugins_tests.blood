@@ -1,0 +1,217 @@
+namespace freemix_cli_main
+
+// Plugin chains on the real engine, plan and projection. No plugin runs: the
+// host's report is made up, and a restart is only written down.
+
+priv struct PnState {
+    restarts: Vec<freemix.protocol.PluginRestartRequest> = []
+    /// Carry the next restart out but lose the answer.
+    lose: bool = false
+}
+
+priv fn pn_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role, web: false }
+}
+
+/// The first input has two plugins. The first is a file and has saved state.
+priv fn pn_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let chain = freemix.model.PluginChain { slots: [
+        freemix.model.PluginSlot { plugin: "/Users/me/Hall.vst3", state_code: "AQI", parameters: [
+            freemix.model.PluginParam { name: "mix", bits: std.f32.to_bits(0.5) }, freemix.model.PluginParam { name: "size", bits: std.f32.to_bits(-6.5) },
+        ] },
+        freemix.model.PluginSlot { plugin: "gate" },
+    ] }
+    show.inputs[0].saved_strip = .Some(freemix.model.InputAudioStrip { input: show.inputs[0].id, label: "Vocal", plugins: chain })
+    show.inputs[0].locked = false
+    show.project_locked = false
+    show
+}
+
+priv fn pn_plan(show: freemix.engine.ShowState, role: freemix.protocol.Role, command: freemix.protocol.PluginDeskCommand)
+    -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
+    match freemix.control.plugin_desk_plan(command, show, pn_caller(role)) {
+        .Ok(edit) => .Ok(freemix.control.ControlCommandPlan { commands: [.SetInputPlugins { edit }] }),
+        .Err(why) => .Err(why),
+    }
+}
+
+priv fn pn_read(s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.PluginDeskRequest) -> str {
+    if !s.role.allows_audio() { return dt_error(req.request_id, "permission_denied") }
+    let samples: Vec<freemix.control.PluginDeskSample> = [freemix.control.PluginDeskSample {
+        input: s.show.inputs[0].id, generation: s.show.inputs[0].generation, plugin: "gate",
+        live: freemix.protocol.PluginDeskLive { phase: .Quarantined, fault: .Some("crashed"), starts: 4 },
+    }]
+    match freemix.control.plugin_desk_reply(s.show, server, s.revision, pn_caller(s.role), req, samples) {
+        .Some(msg) => dt_line(.PluginDesk(msg)), .None => dt_error(req.request_id, "unavailable"),
+    }
+}
+
+priv fn pn_restart(mut s: DtState, req: freemix.protocol.PluginRestartRequest) -> str {
+    s.plugins.restarts.push(req.clone())
+    if s.plugins.lose {
+        s.plugins.lose = false
+        s.ended = true
+        return ""
+    }
+    match freemix.control.plugin_restart_target(s.show, pn_caller(s.role), req) {
+        .Ok(_) => pt_result(.Accepted { id: req.request_id.clone(), revision: s.revision, scheduled_frame: .None }),
+        .Err(why) => pt_result(dt_refused(req.request_id, s.revision, why.code, why.message)),
+    }
+}
+
+test "remote production: plugin grammar, least roles and options" {
+    let set = remote_parsed("127.0.0.1:9 plugin set 2 1 mix -6.5 --expect 7 --key a --json --timeout-ms 900")?
+    assert set.action == .Plugin { repeat: .None, action: .Edit { input: 2, slot: 0, operation: .SetParameter { name: "mix", value_bits: std.f32.to_bits(-6.5) } } }
+    assert set.expect_revision == .Some(7) && set.retry_key == .Some("a") && set.json && set.timeout_ms == 900
+    let again = remote_parsed("127.0.0.1:9 plugin bypass 2 8 off --repeat 7:3:99 --key a")?
+    assert again.action == .Plugin { repeat: .Some(PluginRepeat { revision: 7, generation: 3, fingerprint: 99 }),
+        action: .Edit { input: 2, slot: 7, operation: .Bypass { bypassed: false } } }
+    assert remote_parsed("127.0.0.1:9 plugin show 2 1")?.action == .Plugin { action: .Show { input: 2, slot: .Some(0) }, repeat: .None }
+    assert remote_parsed("127.0.0.1:9 plugin state 2 1 file:a.bin")?.action == .Plugin { action: .LoadState { input: 2, slot: 0, path: "a.bin" }, repeat: .None }
+    for line in ["plugins", "plugin show 2", "plugin move 2 1 2", "plugin default 2 1 mix", "plugin state 2 1 clear"] { assert pt_role(line)? == .Audio }
+    assert pt_role("plugin restart 2 1")? == .Operator
+    for bad in ["plugins 1", "plugins --key a", "plugin", "plugin show", "plugin show 0", "plugin show 2 0", "plugin show 2 9", "plugin show 2 1 1",
+        "plugin show 2 --expect 1", "plugin bypass 2 1", "plugin bypass 2 1 yes", "plugin set 2 1 mix", "plugin set 2 1 mix x", "plugin set 2 1 mix inf",
+        "plugin set 2 1 mix nan", "plugin set 2 1 ${std.text.repeat("a", 65)} 1", "plugin state 2 1 AQI", "plugin state 2 1 file:", "plugin move 2 1 9",
+        "plugin restart 2", "plugin restart 2 1 --key a", "plugin restart 2 1 --expect 5", "plugin bypass 2 1 on --repeat 7:3:9",
+        "plugin bypass 2 1 on --repeat 7:9 --key a", "plugin bypass 2 1 on --repeat 7:3:4294967296 --key a",
+        "plugin bypass 2 1 on --repeat 7:3:9 --key a --expect 7", "plugin show 2 --details", "plugin show 2 --as-admin"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    for line in ["plugin 00987654 2 1", "plugin set 2 1 mix 00987654x", "plugin state 2 1 00987654", "plugin show 2 --token=00987654"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+    assert remote_help().contains(PLUGIN_USAGE)
+}
+
+test "remote production: plugin edits name what was read and never show state or a file" {
+    let show = pn_show()
+    let id = show.inputs[0].id.value
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            let list = dt_run("plugins")?
+            assert list.exit_code == 0 && DtDaemon.role() == .Audio && DtDaemon.commands().is_empty()
+            assert list.stdout.contains("slot 1 \"Plugin 1\" on parameters=2 state=saved") && list.stdout.contains("quarantined") && list.stdout.contains("fault=crashed")
+            let view = std.json.decode<PluginView>(dt_run("plugin show ${id} 1 --json")?.stdout)?
+            let chain = view.chains[0].clone()
+            assert view.revision == 5 && view.chains.len() == 1 && chain.input.value == id
+            assert view.parameters is .Some(rows) && rows.len() == 2 && rows[1].name == "size" && rows[1].value == .Some(-6.5)
+            for line in ["plugins", "plugins --json", "plugin show ${id} 1", "plugin show ${id} 1 --json"] {
+                let out = dt_run(line)?.stdout
+                assert !out.contains("AQI") && !out.contains("vst3") && !out.contains("/Users")
+            }
+
+            let set = std.json.decode<PluginReceipt>(dt_run("plugin set ${id} 1 mix 0.25 --json")?.stdout)?
+            assert set.command == "plugin_set_parameter" && set.revision == 6 && set.read_revision == .Some(6) && set.slot == 1
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(5)
+            assert sent[0].payload == .Plugins { operation: freemix.protocol.PluginDeskCommand {
+                input: chain.input, generation: chain.generation, fingerprint: chain.fingerprint, slot: 0,
+                operation: .SetParameter { name: "mix", value_bits: std.f32.to_bits(0.25) } } }
+
+            // Refused before anything is sent.
+            let refusals: Vec<(str, str)> = [("bypass ${id} 3 on", "only 2 plugin slots"), ("move ${id} 1 3", "only 2 plugin slots"),
+                ("bypass 99 1 on", "no audio plugins"), ("bypass ${id} 1 on --expect 5", "not 5")]
+            for row in refusals {
+                let out = dt_run("plugin ${row.0}")?
+                assert out.exit_code == 1 && out.stderr.contains(row.1) && DtDaemon.commands().is_empty()
+            }
+            DtDaemon.set(.Race)
+            let late = dt_run("plugin bypass ${id} 1 on")?
+            assert late.exit_code == 1 && late.stderr.contains("nothing was applied") && DtDaemon.commands().len() == 1
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("plugin bypass ${id} 1 on")?.exit_code == 1 && DtDaemon.commands().is_empty()
+            DtDaemon.set(.Foreign(false))
+            DtDaemon.set(.Mute(true))
+            let blind = dt_run("plugin move ${id} 1 2")?
+            assert blind.exit_code == 0 && blind.stdout.contains("slot=2") && blind.stdout.contains("not read back")
+            DtDaemon.set(.Mute(false))
+            assert dt_run("plugins")?.stdout.contains("slot 1 \"gate\"")
+            for role in [freemix.protocol.Role.Viewer, .Graphics] {
+                DtDaemon.set(.Max(role))
+                assert dt_run("plugins")?.stderr.contains("needs audio access") && dt_run("plugin bypass ${id} 1 on")?.stderr.contains("needs audio access")
+            }
+        }
+    }
+}
+
+test "remote production: a lost plugin edit is repeated exactly and applied once" {
+    let show = pn_show()
+    let id = show.inputs[0].id.value
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            for line in ["bypass ${id} 1 on", "set ${id} 1 mix 0.75", "default ${id} 1 mix", "state ${id} 1 clear", "move ${id} 1 2"] {
+                let before = DtDaemon.revision()
+                let dials = DtDaemon.counts().0
+                DtDaemon.set(.Prod(.Lose))
+                let lost = dt_run("plugin ${line}")?
+                assert lost.exit_code == 3 && DtDaemon.counts().0 == dials + 1 && DtDaemon.commands().len() == 1
+                let repeat = pt_repeat(lost)
+                assert repeat.starts_with("--repeat ${before}:")
+                let again = dt_run("plugin ${line} ${repeat}")?
+                assert again.exit_code == 0 && again.stdout.contains("revision=${before + 1}") && DtDaemon.revision() == before + 1
+                assert dt_run("plugin default ${id} 2 other ${repeat}")?.stderr.contains("different change") && DtDaemon.revision() == before + 1
+            }
+            // Another chain than the one that was read is left alone.
+            let now = DtDaemon.revision()
+            let generation = std.json.decode<PluginView>(dt_run("plugins --json")?.stdout)?.chains[0].generation
+            let stale = dt_run("plugin bypass ${id} 1 on --repeat ${now}:${generation}:1 --key fresh")?
+            assert stale.exit_code == 1 && stale.stderr.contains("plugins were changed") && DtDaemon.revision() == now
+        }
+    }
+}
+
+test "remote production: a plugin state file is read first and never repeated" {
+    let show = pn_show()
+    let id = show.inputs[0].id.value
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            let raw: [u8] = b"\x01\x02\xff"
+            std.sys.Fs.write_atomic("hall.bin", raw)?
+            std.sys.Fs.write_atomic("empty.bin", [])?
+            let long = std.text.repeat("a", PLUGIN_STATE_BYTES + 1)
+            let big: [u8] = long
+            std.sys.Fs.write_atomic("long.bin", big)?
+            for name in ["none.bin", "empty.bin", "long.bin"] {
+                let out = pt_files("plugin state ${id} 2 file:${name}")?
+                assert out.exit_code == 1 && out.stderr.contains("nothing was sent") && !out.stderr.contains(name)
+            }
+            assert DtDaemon.counts().0 == 0
+            let done = pt_files("plugin state ${id} 2 file:hall.bin")?
+            assert done.exit_code == 0 && done.stdout.contains("plugin_set_state accepted") && done.stdout.contains("state=saved")
+            assert !done.stdout.contains("AQL_") && !done.stdout.contains("hall.bin")
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && !"${sent[0]}".contains("AQL_")
+            assert sent[0].payload is .Plugins { operation } && operation.operation is .SetState { state } && state.code == "AQL_"
+            DtDaemon.set(.Prod(.Lose))
+            let lost = pt_files("plugin state ${id} 1 file:hall.bin")?
+            assert lost.exit_code == 3 && lost.stderr.contains("the same file") && !lost.stderr.contains("hall.bin") && !lost.stderr.contains("AQL_")
+        }
+    }
+}
+
+test "remote production: a plugin restart is sent once and a lost one is not repeated" {
+    let show = pn_show()
+    let id = show.inputs[0].id.value
+    let generation = show.inputs[0].generation
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            let done = dt_run("plugin restart ${id} 2")?
+            assert done.exit_code == 0 && done.stdout.contains("plugin_restart accepted") && DtDaemon.role() == .Operator
+            let first = DtDaemon.restarts()
+            assert first.len() == 1 && first[0].input.value == id && first[0].slot == 1 && first[0].generation == generation
+            assert DtDaemon.commands().is_empty() && DtDaemon.revision() == 5
+            assert dt_run("plugin restart ${id} 3")?.exit_code == 1 && DtDaemon.restarts().len() == 1
+            let dials = DtDaemon.counts().0
+            DtDaemon.set(.RestartLose)
+            let lost = dt_run("plugin restart ${id} 2")?
+            assert lost.exit_code == 3 && lost.stderr.contains("Read `plugins`") && !lost.stderr.contains("--key")
+            assert DtDaemon.restarts().len() == 2 && DtDaemon.counts().0 == dials + 1
+            DtDaemon.set(.Max(.Audio))
+            assert dt_run("plugin restart ${id} 2")?.stderr.contains("needs operator access") && DtDaemon.restarts().len() == 2
+            assert dt_run("plugins")?.exit_code == 0
+        }
+    }
+}
