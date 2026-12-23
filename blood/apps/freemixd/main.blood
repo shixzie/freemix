@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 /// One device and buffer pool per process. Only opening the layer can fail;
 /// a serve error must never lead to running the whole show a second time.
 priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.presenter.Presenter, DisplayProbe,
@@ -81,7 +81,7 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
@@ -95,7 +95,7 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
@@ -128,7 +128,7 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
@@ -160,7 +160,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    std.tasks.Tasks,
+    std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,

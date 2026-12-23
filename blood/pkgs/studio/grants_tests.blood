@@ -63,3 +63,17 @@ test "grants: diagnostic cameras still require explicit input grants" {
     let launch = studio_daemon_argv("test.freemix", 9, 10, t_grants(a)?)
     assert launch[7] == "--native-media" && launch[8..].to_vec() == a
 }
+
+test "grants: camera helper execution is explicit and cannot accompany synthetic cameras" {
+    let a = ["--camera-helper", "/opt/Camera Helper"].to_vec()
+    assert (try t_grants(a)).is_err()
+    a.push("--allow-capture")
+    a.push("3")
+    assert studio_daemon_argv("show.freemix", 9, 10, t_grants(a)?)[8..].to_vec() == a
+    a[1] = "relative"
+    assert (try t_grants(a)).is_err()
+    a[1] = "/opt/Camera Helper"
+    a.push("--diagnostic-capture-inventory")
+    a.push("cameras.tsv")
+    assert (try t_grants(a)).is_err()
+}

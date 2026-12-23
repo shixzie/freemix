@@ -1,0 +1,217 @@
+namespace freemixd_main
+
+// Process effects live at the composition root. The catalog is shared across
+// all authorized camera inputs, with independent camera and microphone
+// permissions. Neither probes nor capture commands request OS permissions.
+
+@derive(Copy, Eq, Show)
+priv enum HelperFault {
+    Changed
+    Launch
+    Transport
+    Protocol
+    Timeout
+    Permission
+    Prompt
+    Restricted
+    Missing
+    Format
+    Capacity
+}
+
+priv fn helper_fault(fault: HelperFault) -> str {
+    match fault {
+        .Changed => "helper_changed", .Launch => "launch", .Transport => "transport",
+        .Protocol => "protocol", .Timeout => "stalled", .Permission => "permission_denied",
+        .Prompt => "permission_required", .Restricted => "restricted", .Missing => "unplugged",
+        .Format => "format", .Capacity => "capacity",
+    }
+}
+
+priv fn helper_permission(p: freemix.io.MacHelperPermission) -> Option<HelperFault> {
+    match p {
+        .Granted => .None, .PromptRequired => .Some(.Prompt), .Denied => .Some(.Permission), .Restricted => .Some(.Restricted),
+    }
+}
+
+priv struct HelperProgram { path: str, stamp: std.sys.Stat }
+
+priv fn camera_program(path: str) -> HelperProgram needs { std.sys.Fs } fails { MediaError } {
+    let .Ok(stamp) = (try std.sys.Fs.lstat(path)) else {
+        fail MediaError { message: "cannot inspect camera helper" }
+    }
+    if !path.starts_with("/") || stamp.kind != .File || stamp.file_id().is_none() ||
+        stamp.mode & 0o111 == 0 || stamp.mode & 0o6022 != 0 {
+        fail MediaError { message: "expected a trusted, executable, non-symlink camera helper" }
+    }
+    HelperProgram { path: path.clone(), stamp }
+}
+
+priv fn camera_spawn(program: HelperProgram, args: Vec<str>) -> u64
+    needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    // Revalidate on every spawn, including hot-plug retries. Launch grants
+    // apply only to this local installation. The operator must trust its
+    // containing directories as well as the executable.
+    if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail HelperFault.Changed }
+    freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.path.clone(), args: args.clone(), stdout: true, stderr_limit: 4096,
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+    }) catch { _ => fail HelperFault.Launch }
+}
+
+/// Never wait for a camera while the show clock is running. Close stdout
+/// immediately and let subsequent IO passes enforce the stop deadlines.
+priv fn retire_camera(mut retiring: Vec<u64>, child: u64) needs { freemix.process.Processes } {
+    let _ = try freemix.process.Processes.close(child, .Stdout)
+    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 100 })
+    if (try freemix.process.Processes.poll_once(child)) is .Ok(status) {
+        if status.phase is .Exited { .. } && (try freemix.process.Processes.release(child)).is_ok() { return }
+        retiring.push(child)
+    }
+}
+
+priv fn reap_cameras(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i = 0u64
+    while i < retiring.len() {
+        let child = retiring[i]
+        if (try freemix.process.Processes.poll_once(child)) is .Ok(status) {
+            if !(status.phase is .Exited { .. }) { i += 1; continue }
+            let _ = try freemix.process.Processes.release(child)
+        }
+        let _ = retiring.try_remove(i)
+    }
+}
+
+priv struct HelperProbe {
+    child: Option<u64> = .None
+    bytes: Vec<u8> = []
+    filled: u64 = 0
+    deadline: u64 = 0
+    refresh: u64 = 0
+}
+
+priv struct HelperHost {
+    program: HelperProgram
+    retiring: Vec<u64> = []
+    active: bool = false
+    audio: bool = false
+    video_probe: HelperProbe = HelperProbe {}
+    audio_probe: HelperProbe = HelperProbe {}
+    devices: Vec<freemix.io.V4l2ProbedDevice> = []
+    microphones: Vec<freemix.io.MacMicrophone> = []
+    video_ready: bool = false
+    audio_ready: bool = false
+    video_error: Option<HelperFault> = .None
+    audio_error: Option<HelperFault> = .None
+    turn: u64 = 0
+}
+
+priv fn cancel_probe(mut probe: HelperProbe, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if probe.child.take() is .Some(child) { retire_camera(mut retiring, child) }
+    probe = HelperProbe {}
+}
+
+priv fn read_probe(
+    mut probe: HelperProbe, program: HelperProgram, audio: bool, now: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    if probe.child.is_none() {
+        if now < probe.refresh { return .None }
+        let verb = if audio { "discover-audio" } else { "discover" }
+        probe.child = .Some(camera_spawn(program, [verb])?)
+        probe.deadline = now.saturating_add(10_000)
+        probe.bytes = Vec.zeroed_u8(freemix.io.MAC_MAX_DISCOVERY_BYTES + 1)
+        probe.filled = 0
+        return .None
+    }
+    let .Some(child) = probe.child else { return .None }
+    if now >= probe.deadline { fail HelperFault.Timeout }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail HelperFault.Transport }
+    if status.phase is .Exited { exit } && !(exit is .Code { code: 0 }) { fail HelperFault.Transport }
+    let result = freemix.process.Processes.read(child, .Stdout, mut probe.bytes[probe.filled..]) catch {
+        _ => fail HelperFault.Transport,
+    }
+    match result {
+        .Moved { bytes } => {
+            probe.filled += bytes
+            if probe.filled > freemix.io.MAC_MAX_DISCOVERY_BYTES { fail HelperFault.Protocol }
+        },
+        .Blocked => (),
+        .Closed => {
+            if !(status.phase is .Exited { .. }) { return .None }
+            freemix.process.Processes.release(child) catch { _ => fail HelperFault.Transport }
+            probe.child = .None
+            probe.bytes.truncate(probe.filled)
+            let complete: Vec<u8> = []
+            std.mem.swap(mut complete, mut probe.bytes)
+            return .Some(move complete)
+        },
+    }
+    .None
+}
+
+priv fn refresh_video(mut h: HelperHost, now: u64) needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    let .Some(bytes) = read_probe(mut h.video_probe, h.program, false, now)? else { return }
+    let inventory = freemix.io.mac_parse_discovery(bytes) catch { _ => fail HelperFault.Protocol }
+    if helper_permission(inventory.permission) is .Some(fault) { fail fault }
+    h.devices = freemix.io.mac_video_inventory(inventory) catch { _ => fail HelperFault.Protocol }
+    h.video_error = .None
+    h.video_ready = true
+    h.video_probe.refresh = now.saturating_add(if h.devices.is_empty() { 1000 } else { 3000 })
+}
+
+priv fn refresh_audio(mut h: HelperHost, now: u64) needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    let .Some(bytes) = read_probe(mut h.audio_probe, h.program, true, now)? else { return }
+    let inventory = freemix.io.mac_parse_audio_discovery(bytes) catch { _ => fail HelperFault.Protocol }
+    if helper_permission(inventory.permission) is .Some(fault) { fail fault }
+    h.microphones = freemix.io.mac_audio_inventory(inventory) catch { _ => fail HelperFault.Protocol }
+    h.audio_error = .None
+    h.audio_ready = true
+    h.audio_probe.refresh = now.saturating_add(if h.microphones.is_empty() { 1000 } else { 3000 })
+}
+
+priv fn poll_inventory(mut h: HelperHost, now: u64) needs { std.sys.Fs, freemix.process.Processes } {
+    reap_cameras(mut h.retiring)
+    if !h.active {
+        cancel_probe(mut h.video_probe, mut h.retiring)
+        h.video_ready = false
+        h.video_error = .None
+        h.devices.clear()
+    } else if (try refresh_video(mut h, now)) is .Err(fault) {
+        cancel_probe(mut h.video_probe, mut h.retiring)
+        h.video_probe.refresh = now.saturating_add(1_000)
+        h.devices.clear()
+        h.video_ready = true
+        h.video_error = .Some(fault)
+    }
+    if !h.audio || !h.active {
+        cancel_probe(mut h.audio_probe, mut h.retiring)
+        h.audio_ready = false
+        h.audio_error = .None
+        h.microphones.clear()
+    } else if (try refresh_audio(mut h, now)) is .Err(fault) {
+        cancel_probe(mut h.audio_probe, mut h.retiring)
+        h.audio_probe.refresh = now.saturating_add(1_000)
+        h.microphones.clear()
+        h.audio_ready = true
+        h.audio_error = .Some(fault)
+    }
+}
+
+priv fn selected_video(devices: [freemix.io.V4l2ProbedDevice], key: str) -> Option<view freemix.io.V4l2ProbedDevice> {
+    for i in 0..devices.len() {
+        let d = devices[i].info
+        if d.stable_key == key || (key.starts_with("av:video:uid:") && d.path == key[13..]) {
+            return .Some(devices[i])
+        }
+    }
+    .None
+}
+
+priv fn selected_audio(devices: [freemix.io.MacMicrophone], key: str) -> Option<view freemix.io.MacMicrophone> {
+    for i in 0..devices.len() {
+        if devices[i].key == key || (key.starts_with("av:audio:uid:") && devices[i].native_id == key[13..]) {
+            return .Some(devices[i])
+        }
+    }
+    .None
+}

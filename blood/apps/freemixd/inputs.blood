@@ -305,7 +305,7 @@ priv fn prepare_inputs(
                 show.next_title_id += 1
             },
             .Device { stable_key, capture } => {
-                if config.capture_inventory.is_some() { continue }
+                if config.capture_inventory.is_some() || config.camera_helper.is_some() { continue }
                 if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
                 let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
                 open_device(mut live, id, .Camera, stable_key, canvas, .Some(mode), paused, capture.loss_slate)?

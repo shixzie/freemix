@@ -24,6 +24,11 @@ test "mac camera: discovery rejects ambiguous selectors and chooses engine audio
     assert (try mac_video_inventory(discovery)).is_err()
     discovery.devices[1].id = "first\0second"
     assert (try mac_video_inventory(discovery)).is_err()
+    discovery.devices[0].formats[0].rate_num = 1
+    for den in [4_294_967_296u64, std.u64.MAX] {
+        discovery.devices[0].formats[0].rate_den = den
+        assert (try mac_encode_discovery(discovery)).is_err()
+    }
     let microphones = codec_mac_sample_audio()
     let stereo = microphones.devices[0].formats[0]
     microphones.devices[0].formats.push(MacAudioFormat { sample_rate: 48_000, channels: 1 })

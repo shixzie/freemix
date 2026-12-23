@@ -1,0 +1,131 @@
+namespace freemixd_main
+
+priv struct MicClock {
+    left: freemix.audio.SourceSyncState
+    right: freemix.audio.SourceSyncState
+    reader: freemix.io.MacAudioBlockReader
+    anchor_ns: Option<i64> = .None
+    tail_ns: Option<i64> = .None
+    rate: u64
+}
+
+priv struct HelperMic {
+    pipe: HelperPipe
+    clock: MicClock
+    last_ms: u64
+    failure: Option<HelperFault> = .None
+}
+
+priv fn mic_clock(format: freemix.io.MacAudioFormat, show_rate: freemix.types.FrameRate, generation: u64)
+    -> MicClock fails { HelperFault } {
+    let hz = format.sample_rate
+    if hz < 8000 || hz > 192_000 || format.channels < 1 || format.channels > 2 || show_rate.den == 0 ||
+        show_rate.den > 100_000 || show_rate.num < show_rate.den * 12 || show_rate.num > show_rate.den * 240 {
+        fail HelperFault.Format
+    }
+    let config = freemix.audio.source_sync_default_config(hz, 48_000)
+    // A pull needs a complete show frame plus lookahead. Allow 15 ms of
+    // device jitter and a full maximum-sized helper block before trimming.
+    let frame = (hz * show_rate.den + show_rate.num - 1) / show_rate.num
+    config.target_fill_frames = frame + hz * 15 / 1_000
+    config.min_fill_frames = frame
+    config.max_fill_frames = config.target_fill_frames + freemix.io.MAC_MAX_AUDIO_SAMPLES_PER_BLOCK
+    config.capacity_frames = config.max_fill_frames + freemix.io.MAC_MAX_AUDIO_SAMPLES_PER_BLOCK + hz / 100
+    config.max_gap_fill_frames = hz / 100
+    config.max_overlap_trim_frames = hz / 100
+    let left = freemix.audio.SourceSyncState.new(config, generation) catch { _ => fail HelperFault.Format }
+    let right = freemix.audio.SourceSyncState.new(config, generation) catch { _ => fail HelperFault.Format }
+    MicClock {
+        left: move left, right: move right, rate: hz,
+        reader: freemix.io.MacAudioBlockReader.new(generation, .Some(format)),
+    }
+}
+
+priv fn start_mic(program: HelperProgram, device: freemix.io.MacMicrophone, rate: freemix.types.FrameRate,
+    generation: u64, now: u64) -> HelperMic needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    let .Some(f) = device.format else { fail HelperFault.Format }
+    let clock = mic_clock(f, rate, generation)?
+    let child = camera_spawn(program, ["capture-audio", device.native_id.clone(), "${f.sample_rate}", "${f.channels}"])?
+    HelperMic {
+        pipe: HelperPipe { child, header: Vec.zeroed_u8(4 + freemix.io.MAC_AUDIO_BLOCK_METADATA_BYTES) },
+        clock: move clock, last_ms: now,
+    }
+}
+
+priv fn mic_sample(bytes: [u8], at: u64) -> f32 fails { HelperFault } {
+    let value = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+    if value > freemix.audio.MAX_INPUT_MAGNITUDE || value < 0.0 - freemix.audio.MAX_INPUT_MAGNITUDE {
+        fail HelperFault.Protocol
+    }
+    value
+}
+
+/// Round from one anchored PTS, not each block duration. This keeps a
+/// fractional microphone clock continuous across arbitrary read splits.
+priv fn push_mic(mut clock: MicClock, bytes: [u8]) fails { HelperFault } {
+    let block = clock.reader.read_block(bytes) catch { _ => fail HelperFault.Protocol }
+    let .Some(pts) = clock.reader.previous_pts_nanos else { fail HelperFault.Protocol }
+    if clock.anchor_ns.is_none() { clock.anchor_ns = .Some(pts) }
+    let anchor = clock.anchor_ns ?? pts
+    let delta = pts.to_u64().wrapping_sub(anchor.to_u64())
+    let sample = delta / 1_000_000_000 * clock.rate + (delta % 1_000_000_000 * clock.rate + 500_000_000) / 1_000_000_000
+    let n = block.metadata.sample_count
+    let left: Vec<f32> = Vec.with_capacity(n)
+    let right: Vec<f32> = Vec.with_capacity(n)
+    let channels = block.metadata.channels
+    for i in 0..n {
+        let at = i * channels * 4
+        let value = mic_sample(block.payload, at)?
+        left.push(value)
+        right.push(if channels == 1 { value } else { mic_sample(block.payload, at + 4)? })
+    }
+    let l = clock.left.push_stamped(left, sample)
+    let r = clock.right.push_stamped(right, sample)
+    if l != r || l.pushed_frames + l.trimmed_frames < n { fail HelperFault.Capacity }
+    clock.tail_ns = .Some(pts.saturating_add((n * 1_000_000_000 / clock.rate).to_i64()))
+}
+
+priv fn read_mic_pipe(mut mic: HelperMic, now: u64) needs { freemix.process.Processes } fails { HelperFault } {
+    check_camera(mic.pipe.child)?
+    for _ in 0..16 {
+        if !camera_header(mut mic.pipe, freemix.io.MAC_AUDIO_CAPTURE_MAGIC)? { break }
+        let prefix = mic.pipe.header.len()
+        if mic.pipe.payload.is_empty() {
+            let metadata = freemix.io.mac_decode_audio_block_metadata(mic.pipe.header[4..]) catch { _ => fail HelperFault.Protocol }
+            let n = std.bytes.load_u32_le(mic.pipe.header, 0).to_u64()
+            if n != freemix.io.MAC_AUDIO_BLOCK_METADATA_BYTES + metadata.payload_len { fail HelperFault.Protocol }
+            mic.pipe.payload = Vec.zeroed_u8(n + 4)
+            for i in 0..prefix { mic.pipe.payload[i] = mic.pipe.header[i] }
+            mic.pipe.filled = prefix
+        }
+        let n = read_camera_bytes(mic.pipe.child, mut mic.pipe.payload[mic.pipe.filled..])?
+        mic.pipe.filled += n
+        if mic.pipe.filled < mic.pipe.payload.len() { break }
+        push_mic(mut mic.clock, mic.pipe.payload)?
+        mic.pipe.payload.clear()
+        mic.pipe.filled = 0
+        mic.last_ms = now
+    }
+    let wait = if mic.clock.reader.blocks == 0 { 6_000u64 } else { 1_000u64 }
+    if now.saturating_sub(mic.last_ms) >= wait { fail HelperFault.Timeout }
+}
+
+priv struct MicPull {
+    at_ns: Option<i64> = .None
+    samples: Vec<f32> = []
+    underrun: bool = false
+}
+
+priv fn pull_mic(mut clock: MicClock, frames: u64) -> MicPull {
+    if frames == 0 || frames > freemix.live_audio.MAX_FRAMES { return MicPull {} }
+    let .Some(tail) = clock.tail_ns else { return MicPull {} }
+    let fill_ns = clock.left.fill_frames() * 1_000_000_000 / clock.rate
+    let left = Vec.filled(frames, 0.0f32)
+    let right = Vec.filled(frames, 0.0f32)
+    let l = clock.left.pull_block(mut left)
+    let r = clock.right.pull_block(mut right)
+    if l != r || l.rendered_frames == 0 { return MicPull { underrun: l.underrun || r.underrun } }
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames { samples.push(left[i]); samples.push(right[i]) }
+    MicPull { at_ns: .Some(tail.saturating_sub(fill_ns.to_i64())), samples: move samples, underrun: l.underrun }
+}

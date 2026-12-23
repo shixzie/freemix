@@ -23,7 +23,7 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         | "--display-presenter" | "--display-presenter-if-available" => .Some(.Switch),
         "--record-program" | "--record-program-2" => .Some(.Movie),
         "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory"
-        | "--diagnostic-capture-inventory" => .Some(.Path),
+        | "--diagnostic-capture-inventory" | "--camera-helper" => .Some(.Path),
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
         "--hls-listen" => .Some(.Loopback),
@@ -62,6 +62,9 @@ pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, a
         fail StudioGrantError { message: "missing value for ${option}" }
     }
     let value = args[at + 1].clone()
+    if option == "--camera-helper" && (!value.starts_with("/") || value.ends_with("/")) {
+        fail StudioGrantError { message: "--camera-helper requires an absolute file path" }
+    }
     let number = std.num.parse_u64(value) ?? 0
     let problem = match kind {
         .Id => if number == 0 { "a positive ID" } else { "" },
@@ -89,8 +92,11 @@ pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGra
         if grants.has(option) { screens += 1 }
     }
     if screens > 1 { fail StudioGrantError { message: "choose one display presenter or diagnostic inventory" } }
-    if grants.has("--diagnostic-capture-inventory") && !grants.has("--allow-capture") {
-        fail StudioGrantError { message: "a capture inventory requires --allow-capture" }
+    if grants.has("--diagnostic-capture-inventory") && grants.has("--camera-helper") {
+        fail StudioGrantError { message: "choose a capture inventory or a camera helper" }
+    }
+    if (grants.has("--diagnostic-capture-inventory") || grants.has("--camera-helper")) && !grants.has("--allow-capture") {
+        fail StudioGrantError { message: "a capture provider requires --allow-capture" }
     }
     for slot in ["", "-2"] {
         if grants.has("--record-program${slot}") { continue }

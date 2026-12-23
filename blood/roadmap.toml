@@ -5,8 +5,8 @@ schema_version = 1
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.devices#avfoundation selects uid and separates loopback, mic, display and camera", "freemix.control#native input grants are scoped to the original source and do not survive restart", "freemixd#capture: diagnostics require a camera grant, reject malformed startup inventories and never expose raw names", "freemixd#capture: interlaced diagnostics reconnect, renegotiate and distinguish stalled and unplugged cameras from no signal", "freemixd#capture: delayed pictures cannot cross acquisition boundaries, pause, freeze, close or source replacement"]
-gap = "Diagnostic cameras use solid pictures and silence. Prove sustained physical capture, interlaced acquisition, hot-plug and A/V alignment on each supported platform."
+evidence = ["freemix.devices#avfoundation selects uid and separates loopback, mic, display and camera", "freemix.control#native input grants are scoped to the original source and do not survive restart", "freemixd#capture: diagnostics require a camera grant, reject malformed startup inventories and never expose raw names", "freemixd#capture: interlaced diagnostics reconnect, renegotiate and distinguish stalled and unplugged cameras from no signal", "freemixd#capture: delayed pictures cannot cross acquisition boundaries, pause, freeze, close or source replacement", "freemix.io#mac camera: opaque padded BGRA becomes tight RGBA without advancing on a bad frame", "freemixd#capture: helper permission, split reads, audio, signal loss, retry and shutdown follow the granted IDs", "freemixd#capture: helper checks executable identity, discovery limit and stream headers before admitting media"]
+gap = "The AVFoundation adapter requires a trusted helper and previously granted permissions. Prove sustained physical capture, interlaced acquisition, hot-plug and A/V alignment on each supported platform."
 capability = "Local camera/capture inputs at SD, HD, UHD; common progressive and interlaced frame rates"
 acceptance = "Enumerate, hot-plug, configure format, acquire A/V, detect signal loss, and recover without changing input ID"
 [features.contract]
@@ -1139,7 +1139,7 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.audio#source sync primes pulls, underruns, trims overruns and bounds drift", "freemix.live_audio#fractional frames carry exact phase and persistent loudness across blocks", "freemix.live_audio#routes: fractional block clock survives changing audio maps and mix-minus"]
+evidence = ["freemix.audio#source sync primes pulls, underruns, trims overruns and bounds drift", "freemix.audio#source sync emits a partial pull once and re-primes on fresh samples only", "freemixd#capture: microphone resampling follows fractional blocks and handles stamped gaps and discontinuities", "freemix.live_audio#fractional frames carry exact phase and persistent loudness across blocks", "freemix.live_audio#routes: fractional block clock survives changing audio maps and mix-minus"]
 gap = "Validate drift compensation and telemetry over a long hardware clock run."
 capability = "Sample-rate conversion and sync"
 acceptance = "Stable 48 kHz engine clock by default, drift compensation, discontinuity handling, and per-source sync telemetry"

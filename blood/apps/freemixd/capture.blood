@@ -7,6 +7,15 @@ pub struct CaptureReport {
     pub signal: str
     pub format: Option<str> = .None
     pub audio: bool = false
+    pub audio_fault: Option<str> = .None
+    pub audio_sample_rate: Option<u64> = .None
+    pub audio_channels: u64 = 0
+    pub audio_dropped: u64 = 0
+    pub buffered_samples: u64 = 0
+    pub correction_ppm: i64 = 0
+    pub resyncs: u64 = 0
+    pub trimmed_samples: u64 = 0
+    pub concealed_samples: u64 = 0
     pub frames: u64 = 0
     pub losses: u64 = 0
     pub recoveries: u64 = 0
@@ -18,11 +27,13 @@ priv struct Camera {
     supervisor: freemix.io.CaptureSupervisor
     status: FeedStatus
     queue: PictureDelay = PictureDelay {}
+    helper: Option<HelperSource> = .None
 }
 
 priv struct Cameras {
     tracks: Vec<Camera> = []
     diagnostic: Option<DiagnosticCameras> = .None
+    helper: Option<HelperHost> = .None
 }
 
 priv struct DiagnosticCameras {
@@ -61,7 +72,8 @@ priv fn camera_binding(
 ) -> Camera fails { MediaError } {
     let request = freemix.io.CaptureFormat {
         width: capture.width, height: capture.height, rate: capture.frame_rate,
-        pixel_format: if capture.pixel_format == .Nv12 { .Nv12 } else { .Yuyv },
+        pixel_format: if kind == "camera_helper" || capture.pixel_format == .Bgra8 { .Bgra }
+            else if capture.pixel_format == .Nv12 { .Nv12 } else { .Yuyv },
         scan: match capture.scan {
             .Progressive => .Progressive, .InterlacedTff => .InterlacedTff, .InterlacedBff => .InterlacedBff,
         },
@@ -84,20 +96,37 @@ priv fn prepare_cameras(
     mut live: MediaState, project: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
     canvas: freemix.live_source.Canvas,
 ) needs { std.sys.Fs } fails { MediaError } {
-    let .Some(path) = config.capture_inventory else { return }
+    if config.capture_inventory.is_none() && config.camera_helper.is_none() { return }
+    if config.capture_inventory.is_some() && config.camera_helper.is_some() {
+        fail MediaError { message: "choose only one camera provider" }
+    }
+    let helper = config.camera_helper.is_some()
     for row in project.inputs {
         let .Device { stable_key, capture } = row.kind else { continue }
         if !config.capture_inputs.contains(row.id.value) { continue }
         if live.cameras.tracks.len() >= freemix.io.MAX_CAPTURE_INPUTS {
             fail input_error(row.id, "capture input limit reached")
         }
-        live.cameras.tracks.push(camera_binding(row.id, stable_key, capture, canvas, "diagnostic_camera")?)
+        let kind = if helper { "camera_helper" } else { "diagnostic_camera" }
+        let track = camera_binding(row.id, stable_key, capture, canvas, kind)?
+        if helper {
+            if !freemix.io.mac_selector(stable_key, false) ||
+                (capture.audio_device is .Some(mic) && !freemix.io.mac_selector(mic, true)) {
+                fail input_error(row.id, "camera helper requires stable AVFoundation camera and microphone IDs")
+            }
+            track.helper = .Some(HelperSource { audio_key: capture.audio_device.clone() })
+        }
+        live.cameras.tracks.push(move track)
         put_picture(mut live.frames, row.id.value, camera_pixel(project.settings.video, 0x000000FF))
     }
-    if live.cameras.tracks.is_empty() { fail MediaError { message: "capture inventory requires an authorized camera input" } }
-    let diagnostic = DiagnosticCameras { inventory: path.clone() }
-    read_cameras(mut diagnostic)?
-    live.cameras.diagnostic = .Some(move diagnostic)
+    if live.cameras.tracks.is_empty() { fail MediaError { message: "capture provider requires an authorized camera input" } }
+    if config.capture_inventory is .Some(path) {
+        let diagnostic = DiagnosticCameras { inventory: path.clone() }
+        read_cameras(mut diagnostic)?
+        live.cameras.diagnostic = .Some(move diagnostic)
+    } else if config.camera_helper is .Some(path) {
+        live.cameras.helper = .Some(HelperHost { program: camera_program(path)? })
+    }
 }
 
 // A uniform picture has an exact one-pixel representation at every scale.
@@ -165,6 +194,46 @@ priv fn diagnostic_frame(
     .None
 }
 
+priv fn camera_input(mut track: Camera, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    -> Option<u64> {
+    let id = track.id
+    if show.input_index(id) is .Some(i) {
+        let input = show.inputs[i]
+        if !input.lifecycle.closed && input.source is .Device { stable_key } && stable_key == track.supervisor.key {
+            track.supervisor.set_closed(input.lifecycle.paused)
+            if !input.lifecycle.paused { return .Some(i) }
+            track.queue.pending.clear()
+            camera_health(mut track, false)
+            track.status.state = "paused"
+            return .None
+        }
+    }
+    track.supervisor.set_closed(true)
+    track.queue.pending.clear()
+    clear_picture(mut frames, id.value)
+    camera_health(mut track, false)
+    .None
+}
+
+priv fn publish_camera(mut track: Camera, input: freemix.engine.ShowInput, format: freemix.types.VideoFormat,
+    mut frames: Vec<freemix.render.SourceFrame>, move frame: Option<freemix.types.RawVideo>) {
+    if input.frozen {
+        track.queue.pending.clear()
+        return
+    }
+    if frame is .Some(picture) {
+        if (try deliver_picture(mut track.queue, mut frames, input, move picture)).is_err() {
+            track.status.fault = .Some("delay_capacity")
+            track.status.state = "failed"
+        }
+    } else if track.supervisor.status.state is .SignalLost | .Failed {
+        track.queue.pending.clear()
+        if track.supervisor.settings.loss == .Black {
+            put_picture(mut frames, track.id.value, camera_pixel(format, 0x000000FF))
+        }
+    }
+}
+
 priv fn capture_tick(
     mut cameras: Cameras, show: freemix.engine.ShowState, format: freemix.types.VideoFormat,
     mut frames: Vec<freemix.render.SourceFrame>, now_ms: u64,
@@ -175,40 +244,9 @@ priv fn capture_tick(
         diagnostic.refresh_ms = now_ms.saturating_add(200)
     }
     for track in mut cameras.tracks {
-        let id = track.id
-        let .Some(i) = show.input_index(id) else {
-            track.supervisor.set_closed(true)
-            track.queue.pending.clear()
-            clear_picture(mut frames, id.value)
-            camera_health(mut track, false)
-            continue
-        }
-        let input = show.inputs[i]
-        let matches = input.source is .Device { stable_key } && stable_key == track.supervisor.key
-        let closed = input.lifecycle.closed || !matches
-        track.supervisor.set_closed(closed || input.lifecycle.paused)
-        if closed || input.lifecycle.paused {
-            track.queue.pending.clear()
-            camera_health(mut track, false)
-            if closed { clear_picture(mut frames, id.value) } else { track.status.state = "paused" }
-            continue
-        }
+        let .Some(i) = camera_input(mut track, show, mut frames) else { continue }
         let frame = diagnostic_frame(mut track, diagnostic, now_ms, format)
-        if input.frozen {
-            track.queue.pending.clear()
-            continue
-        }
-        if frame is .Some(picture) {
-            if (try deliver_picture(mut track.queue, mut frames, input, move picture)).is_err() {
-                track.status.fault = .Some("delay_capacity")
-                track.status.state = "failed"
-            }
-        } else if track.supervisor.status.state is .SignalLost | .Failed {
-            track.queue.pending.clear()
-            if track.supervisor.settings.loss == .Black {
-                put_picture(mut frames, id.value, camera_pixel(format, 0x000000FF))
-            }
-        }
+        publish_camera(mut track, show.inputs[i], format, mut frames, move frame)
     }
     cameras.diagnostic = .Some(move diagnostic)
 }

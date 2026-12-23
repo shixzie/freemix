@@ -1,0 +1,243 @@
+namespace freemixd_main
+
+priv struct HelperSource {
+    audio_key: Option<str>
+    video: Option<HelperVideo> = .None
+    mic: Option<HelperMic> = .None
+    failure: Option<HelperFault> = .None
+    audio_failure: Option<HelperFault> = .None
+    audio_retry: u64 = 0
+}
+
+priv fn stop_mic(mut source: HelperSource, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if source.mic.take() is .Some(mic) { retire_camera(mut retiring, mic.pipe.child) }
+}
+
+priv fn stop_capture(mut source: HelperSource, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if source.video.take() is .Some(video) { retire_camera(mut retiring, video.pipe.child) }
+    stop_mic(mut source, mut retiring)
+    source.audio_failure = .None
+    source.audio_retry = 0
+}
+
+priv fn stop_helpers(mut cameras: Cameras) -> bool needs { freemix.process.Processes } {
+    let .Some(host) = cameras.helper.take() else { return true }
+    cancel_probe(mut host.video_probe, mut host.retiring)
+    cancel_probe(mut host.audio_probe, mut host.retiring)
+    for track in mut cameras.tracks {
+        if track.helper.take() is .Some(source) { stop_capture(mut source, mut host.retiring) }
+    }
+    let ok = true
+    for child in host.retiring {
+        if (try freemix.process.Processes.abort(child)).is_err() { ok = false }
+    }
+    ok
+}
+
+/// Drain child pipes on socket wakes even between frames. Only helper_tick
+/// publishes pixels and samples. Rotate the first reader on each pass.
+priv fn poll_helpers(mut cameras: Cameras) needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes } {
+    let .Some(h) = cameras.helper.take() else { return }
+    let start = std.sys.Clock.now()
+    let now = start / 1_000_000
+    let until = start.saturating_add(2_000_000)
+    poll_inventory(mut h, now)
+    let count = cameras.tracks.len()
+    for j in 0..count {
+        let i = (h.turn + j) % count
+        let .Some(source) = cameras.tracks[i].helper.take() else { continue }
+        if source.mic.take() is .Some(mic) {
+            if mic.failure.is_none() && (try read_mic_pipe(mut mic, now)) is .Err(fault) { mic.failure = .Some(fault) }
+            source.mic = .Some(move mic)
+        }
+        if source.video.take() is .Some(video) {
+            if video.failure.is_none() && (try read_video_pipe(mut video, until)) is .Err(fault) { video.failure = .Some(fault) }
+            source.video = .Some(move video)
+        }
+        cameras.tracks[i].helper = .Some(move source)
+    }
+    if count > 0 { h.turn = (h.turn + 1) % count }
+    cameras.helper = .Some(move h)
+}
+
+priv fn reconcile_mic(mut source: HelperSource, mut host: HelperHost, rate: freemix.types.FrameRate,
+    generation: u64, now: u64) needs { std.sys.Fs, freemix.process.Processes } {
+    let .Some(key) = source.audio_key else { return }
+    if !host.audio_ready { return }
+    if host.audio_error is .Some(fault) {
+        stop_mic(mut source, mut host.retiring)
+        source.audio_failure = .Some(fault)
+        return
+    }
+    let .Some(d) = selected_audio(host.microphones.view_of(), key) else {
+        stop_mic(mut source, mut host.retiring)
+        source.audio_failure = .Some(.Missing)
+        return
+    }
+    if source.mic is .Some(mic) {
+        if mic.failure is .Some(fault) {
+            source.audio_failure = .Some(fault)
+            source.audio_retry = now.saturating_add(1000)
+        } else if mic.clock.reader.expected_format == d.format { return }
+        stop_mic(mut source, mut host.retiring)
+    }
+    if now < source.audio_retry { return }
+    match (try start_mic(host.program, d, rate, generation, now)) {
+        .Ok(mic) => {
+            source.mic = .Some(move mic)
+            source.audio_failure = .None
+        },
+        .Err(fault) => {
+            source.audio_failure = .Some(fault)
+            source.audio_retry = now.saturating_add(1000)
+        },
+    }
+}
+
+priv fn video_fault(video: HelperVideo, s: freemix.io.CaptureSupervisor, now: u64) -> Option<HelperFault> {
+    if video.failure.is_some() { return video.failure }
+    if !video.pending.is_empty() { return .None }
+    let last = s.last_picture_ms ?? (s.started_at_ms ?? now)
+    let timeout = if s.last_picture_ms.is_some() { s.timing.stall_after_ms } else { s.timing.start_grace_ms }
+    if now.saturating_sub(last) >= timeout { .Some(.Timeout) } else { .None }
+}
+
+priv fn open_failure(mut track: Camera, mut source: HelperSource, fault: HelperFault, now: u64) {
+    source.failure = .Some(fault)
+    let attempt = track.supervisor.consecutive_failures.saturating_add(1)
+    track.supervisor.timing.retry_after_ms = track.supervisor.backoff.delay_ms(attempt, 0)
+    let _ = track.supervisor.update_selected(.None, .OpenFailed { detail: helper_fault(fault) }, now)
+    track.queue.pending.clear()
+}
+
+priv fn reconcile_camera(mut track: Camera, mut source: HelperSource, mut h: HelperHost, now: u64)
+    needs { std.sys.Fs, freemix.process.Processes } {
+    if !h.video_ready { return }
+    if h.video_error is .Some(fault) {
+        stop_capture(mut source, mut h.retiring)
+        source.failure = .Some(fault)
+        if fault is .Permission | .Prompt | .Restricted {
+            track.supervisor.refuse_permission(helper_fault(fault))
+        } else {
+            let _ = track.supervisor.update_selected(.None, .Idle, now)
+        }
+        return
+    }
+    track.supervisor.authorized()
+    let device = selected_video(h.devices.view_of(), track.supervisor.key)
+    let running = source.video.is_some()
+    if source.video is .Some(video) && video_fault(video, track.supervisor, now) is .Some(fault) && device.is_some() {
+        stop_capture(mut source, mut h.retiring)
+        open_failure(mut track, mut source, fault, now)
+        return
+    }
+    let outcome: freemix.io.SupervisorOutcome = if running {
+        .Running { audio_active: false, health: .Live, last_error: .None }
+    } else { .Idle }
+    let step = track.supervisor.update_selected(device, outcome, now)
+    if running && track.supervisor.active_device.is_none() {
+        stop_capture(mut source, mut h.retiring)
+        track.queue.pending.clear()
+        if step.phase is .Spawn { step = track.supervisor.update_selected(device, .Idle, now) }
+    }
+    if step.phase is .Restarting { .. } {
+        source.failure = if device.is_none() { .Some(.Missing) } else { .Some(.Format) }
+    }
+    if step.request is .Some(request) {
+        next_acquisition(mut track)
+        match (try start_video(h.program, request, track.status.generation)) {
+            .Ok(video) => {
+                source.video = .Some(move video)
+                source.failure = .None
+            },
+            .Err(fault) => open_failure(mut track, mut source, fault, now),
+        }
+    }
+}
+
+priv fn mic_report(mut report: CaptureReport, source: HelperSource) {
+    if source.audio_failure is .Some(fault) { report.audio_fault = .Some(helper_fault(fault)) }
+    if source.mic is .Some(mic) {
+        let clock = mic.clock
+        report.audio_sample_rate = .Some(clock.rate)
+        if clock.reader.expected_format is .Some(format) { report.audio_channels = format.channels }
+        report.audio_dropped = clock.reader.previous_native_dropped_total ?? 0
+        report.buffered_samples = clock.left.fill_frames()
+        report.correction_ppm = clock.left.correction_ppm()
+        let telemetry = clock.left.telemetry()
+        report.resyncs = telemetry.resyncs
+        report.trimmed_samples = telemetry.trimmed_frames
+        report.concealed_samples = telemetry.concealed_frames
+    }
+}
+
+priv fn camera_block(mut track: Camera, mut source: HelperSource, mut audio: Vec<freemix.live_audio.SourceBlock>,
+    samples: u64, now: u64) -> Option<freemix.types.RawVideo> {
+    let sound = MicPull {}
+    if source.mic.take() is .Some(mic) {
+        sound = pull_mic(mut mic.clock, samples)
+        if sound.underrun { track.status.underruns = track.status.underruns.saturating_add(1) }
+        source.mic = .Some(move mic)
+    }
+    let next: Option<freemix.types.RawVideo> = .None
+    track.status.buffered = 0
+    if source.video.take() is .Some(video) {
+        next = take_camera_frame(mut video, sound.at_ns)
+        track.status.buffered = video.pending.len()
+        track.status.dropped = track.status.dropped.saturating_add(video.dropped)
+        video.dropped = 0
+        source.video = .Some(move video)
+    }
+    // Transfer only the owned data through the signal state machine; timing
+    // and color travel with the original, validated RawVideo.
+    let out: Option<freemix.types.RawVideo> = .None
+    if next is .Some(frame) {
+        let bytes: Vec<u8> = []
+        std.mem.swap(mut bytes, mut frame.data)
+        let result = track.supervisor.pull_owned(now, .Some(move bytes), .None)
+        if result.picture is .New { picture } {
+            frame.data = move picture
+            out = .Some(move frame)
+        }
+    } else { let _ = track.supervisor.pull_owned(now, .None, .None) }
+    track.supervisor.status.audio = track.supervisor.status.state == .Live && !sound.samples.is_empty()
+    if track.supervisor.status.audio {
+        audio.push(freemix.live_audio.SourceBlock { input: track.id, samples: move sound.samples })
+    }
+    camera_health(mut track, false)
+    if source.failure is .Some(fault) { track.status.fault = .Some(helper_fault(fault)) }
+    if track.status.capture.take() is .Some(report) {
+        mic_report(mut report, source)
+        track.status.capture = .Some(move report)
+    }
+    move out
+}
+
+priv fn helper_tick(
+    mut cameras: Cameras, show: freemix.engine.ShowState, format: freemix.types.VideoFormat,
+    mut frames: Vec<freemix.render.SourceFrame>, mut audio: Vec<freemix.live_audio.SourceBlock>, samples: u64, now: u64,
+) needs { std.sys.Fs, freemix.process.Processes } {
+    let .Some(host) = cameras.helper.take() else { return }
+    host.active = false
+    host.audio = false
+    for track in mut cameras.tracks {
+        let .Some(source) = track.helper.take() else { continue }
+        let .Some(i) = camera_input(mut track, show, mut frames) else {
+            stop_capture(mut source, mut host.retiring)
+            source.failure = .None
+            track.status.buffered = 0
+            track.helper = .Some(move source)
+            continue
+        }
+        host.active = true
+        reconcile_camera(mut track, mut source, mut host, now)
+        if source.video.is_some() && source.audio_key.is_some() {
+            host.audio = true
+            reconcile_mic(mut source, mut host, show.frame_rate, track.status.generation, now)
+        }
+        let frame = camera_block(mut track, mut source, mut audio, samples, now)
+        publish_camera(mut track, show.inputs[i], format, mut frames, move frame)
+        track.helper = .Some(move source)
+    }
+    cameras.helper = .Some(move host)
+}

@@ -1,0 +1,259 @@
+namespace freemixd_main
+
+priv struct CameraChild {
+    spec: freemix.process.ProcSpec
+    out: Vec<u8> = []
+    exited: bool = false
+    released: bool = false
+}
+
+priv service CameraFixture {
+    fn send(id: u64, data: [u8], finish: bool)
+    fn launch(id: u64) -> freemix.process.ProcSpec
+    fn count() -> u64
+    fn live() -> u64
+}
+
+// Short reads, including inside the magic, length prefix and metadata.
+// The fixture has no authority to spawn a real child or access hardware.
+priv layer FixturePipes: freemix.process.Processes, CameraFixture {
+    let children: std.sync.Mutex<Vec<CameraChild>> = std.sync.Mutex.new([])
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        children.with { mut list =>
+            list.push(CameraChild { spec: spec.clone() })
+            list.len()
+        }
+    }
+    fn send(id: u64, data: [u8], finish: bool) {
+        let bytes = data.to_vec()
+        children.with { mut list =>
+            list[id - 1].out.push_bytes(bytes)
+            list[id - 1].exited = finish
+        }
+    }
+    fn launch(id: u64) -> freemix.process.ProcSpec { children.with { list => list[id - 1].spec.clone() } }
+    fn count() -> u64 { children.with { list => list.len() } }
+    fn live() -> u64 {
+        children.with { list =>
+            let n = 0u64
+            for c in list { if !c.released { n += 1 } }
+            n
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let room = std.num.min<u64>(into.len(), if into.len() > 256 { 503 } else { 5 })
+        let (bytes, closed) = children.with { mut list =>
+            let n = std.num.min<u64>(room, list[id - 1].out.len())
+            let data = list[id - 1].out[0..n].to_vec()
+            list[id - 1].out.consume(n)
+            (data, list[id - 1].exited)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if closed { .Closed } else { .Blocked }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exited = children.with { list => list[id - 1].exited }
+        freemix.process.ProcStatus {
+            id, pid: 123, phase: if exited { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { children.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn abort(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv fn fixture_camera() -> (MediaState, freemix.engine.ShowState)
+    needs { std.sys.Fs } fails { std.sys.IoError, BootError, MediaError, freemix.engine.EngineLoadError } {
+    let project = test_camera_project(true)?
+    let key = "av:video:uid:Private-Camera"
+    let capture = freemix.model.CaptureConfig {
+        width: 16, height: 16, frame_rate: freemix.types.FPS_30, audio_device: .Some("av:audio:uid:Private-Mic"),
+    }
+    let track = camera_binding(project.inputs[0].id, key, capture, native_canvas(project)?, "camera_helper")?
+    track.helper = .Some(HelperSource { audio_key: capture.audio_device.clone() })
+    project.inputs[0].kind = .Device { stable_key: key, capture }
+    let live = new_media()
+    live.cameras.tracks.push(move track)
+    std.sys.Fs.write_atomic("helper", b"fixture")?
+    live.cameras.helper = .Some(HelperHost { program: HelperProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? } })
+    (move live, freemix.engine.from_project(project)?)
+}
+
+priv fn fixture_discovery(permission: freemix.io.MacHelperPermission) -> Vec<u8> fails { freemix.io.MacProtocolError } {
+    freemix.io.mac_encode_discovery(freemix.io.MacHelperDiscovery {
+        permission, devices: [freemix.io.MacHelperDevice {
+            id: "Private-Camera", name: "Personal", formats: [freemix.io.MacHelperFormat {
+                width: 16, height: 16, rate_num: 30, rate_den: 1,
+            }],
+        }],
+    })?
+}
+
+priv fn fixture_picture() -> Vec<u8> fails { freemix.io.MacProtocolError } {
+    let out: Vec<u8> = []
+    out.push_bytes(freemix.io.MAC_CAPTURE_MAGIC)
+    let pix: Vec<u8> = []
+    for _ in 0..256 { pix.push_bytes([20u8, 40, 60, 255]) }
+    out.push_bytes(freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
+        sequence: 0, native_dropped_total: 2, pts_value: 0, pts_timescale: 30,
+        duration_value: 1, duration_timescale: 30, width: 16, height: 16, stride: 64,
+        payload_len: 1024, primaries: 1, transfer: 2,
+    }, pix)?)
+    out
+}
+
+priv fn fixture_sound(hz: u64, channels: u64, n: u64, seq: u64, at: i64) -> Vec<u8> fails { freemix.io.MacProtocolError } {
+    let payload: Vec<u8> = []
+    for _ in 0..n {
+        payload.push_u32_le(0.25f32.to_bits())
+        if channels == 2 { payload.push_u32_le((-0.125f32).to_bits()) }
+    }
+    freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
+        sequence: seq, native_dropped_total: 3, pts_value: at, pts_timescale: hz.to_i64(),
+        sample_rate: hz, channels, sample_count: n, payload_len: payload.len(),
+    }, payload)?
+}
+
+priv fn helper_step(mut live: MediaState, show: freemix.engine.ShowState, now: u64) -> Vec<freemix.live_audio.SourceBlock>
+    needs { std.sys.Fs, freemix.process.Processes } {
+    let samples: Vec<freemix.live_audio.SourceBlock> = []
+    helper_tick(mut live.cameras, show, freemix.model.default_video_format(), mut live.frames, mut samples, 1600, now)
+    move samples
+}
+
+test "capture: helper permission, split reads, audio, signal loss, retry and shutdown follow the granted IDs" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, FixturePipes } {
+        let (live, show) = fixture_camera()?
+        let _ = helper_step(mut live, show, 0)
+        poll_helpers(mut live.cameras)
+        assert CameraFixture.count() == 1 && CameraFixture.launch(1).args == ["discover"].to_vec()
+        CameraFixture.send(1, fixture_discovery(.PromptRequired)?, true)
+        for _ in 0..8 { poll_helpers(mut live.cameras) }
+        let _ = helper_step(mut live, show, 10)
+        let status = describe_media(live).inputs[0].clone()
+        assert status.state == "failed" && status.fault == .Some("permission_required")
+        assert CameraFixture.count() == 1 && CameraFixture.live() == 0
+        if live.cameras.helper.take() is .Some(host) {
+            host.video_probe.refresh = 0
+            live.cameras.helper = .Some(move host)
+        }
+        poll_helpers(mut live.cameras)
+        CameraFixture.send(2, fixture_discovery(.Granted)?, true)
+        for _ in 0..8 { poll_helpers(mut live.cameras) }
+        let _ = helper_step(mut live, show, 20)
+        let opened = CameraFixture.launch(3)
+        assert opened.args == ["capture", "Private-Camera", "16", "16", "30", "1"].to_vec()
+        assert opened.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
+        poll_helpers(mut live.cameras)
+        assert CameraFixture.launch(4).args == ["discover-audio"].to_vec()
+        CameraFixture.send(4, freemix.io.mac_encode_audio_discovery(freemix.io.MacAudioDiscovery {
+            permission: .Granted, devices: [freemix.io.MacAudioDevice {
+                id: "Private-Mic", name: "Confidential", formats: [freemix.io.MacAudioFormat { sample_rate: 48_000, channels: 2 }],
+            }],
+        })?, true)
+        for _ in 0..8 { poll_helpers(mut live.cameras) }
+        let _ = helper_step(mut live, show, 30)
+        assert CameraFixture.launch(5).args == ["capture-audio", "Private-Mic", "48000", "2"].to_vec()
+        CameraFixture.send(3, fixture_picture()?, false)
+        CameraFixture.send(5, freemix.io.MAC_AUDIO_CAPTURE_MAGIC, false)
+        CameraFixture.send(5, fixture_sound(48_000, 2, 3200, 0, 0)?, false)
+        for _ in 0..100 { poll_helpers(mut live.cameras) }
+        let blocks = helper_step(mut live, show, 66)
+        assert blocks.len() == 1 && blocks[0].samples.len() == 3200
+        assert blocks[0].samples[800] == 0.25 && blocks[0].samples[801] == -0.125
+        assert live.frames[0].frame.data[0..4].to_vec() == [60u8, 40, 20, 255].to_vec()
+        let s = describe_media(live)
+        assert s.inputs[0].dropped == 2 && s.inputs[0].generation == 1
+        assert s.inputs[0].capture is .Some(c) && c.audio && c.audio_dropped == 3 && c.format == .Some("16x16@30/1:bgra:p")
+        assert !std.json.encode(s).contains("Private") && !std.json.encode(s).contains("Confidential")
+        CameraFixture.send(5, fixture_sound(48_000, 2, 1, 3, 3200)?, false)
+        for _ in 0..16 { poll_helpers(mut live.cameras) }
+        assert helper_step(mut live, show, 100).is_empty()
+        assert describe_media(live).inputs[0].capture is .Some(c) && !c.audio && c.audio_fault == .Some("protocol")
+        assert live.frames[0].frame.data[0] == 60 && CameraFixture.live() == 1
+        assert helper_step(mut live, show, 1066).is_empty()
+        assert CameraFixture.live() == 0 && describe_media(live).inputs[0].fault == .Some("stalled")
+        assert live.frames[0].frame.data[0] == 0
+        let _ = helper_step(mut live, show, 1565)
+        assert CameraFixture.count() == 5
+        let _ = helper_step(mut live, show, 1566)
+        assert CameraFixture.count() == 7 && describe_media(live).inputs[0].generation == 2
+        CameraFixture.send(6, fixture_picture()?, false)
+        for _ in 0..20 { poll_helpers(mut live.cameras) }
+        let _ = helper_step(mut live, show, 1600)
+        assert describe_media(live).inputs[0].capture is .Some(c) && c.recoveries == 1 && !c.audio
+        show.inputs[0].lifecycle.paused = true
+        let _ = helper_step(mut live, show, 1633)
+        assert CameraFixture.live() == 0 && describe_media(live).inputs[0].state == "paused"
+        show.inputs[0].lifecycle.paused = false
+        let _ = helper_step(mut live, show, 1666)
+        assert CameraFixture.live() == 2
+        assert stop_helpers(mut live.cameras) && CameraFixture.live() == 0
+    }
+}
+
+test "capture: helper checks executable identity, discovery limit and stream headers before admitting media" {
+    provide { std.sys.MemFs, FixturePipes } {
+        let (live, show) = fixture_camera()?
+        let _ = helper_step(mut live, show, 0)
+        let .Some(host) = live.cameras.helper.take() else { assert false; return }
+        poll_inventory(mut host, 100)
+        CameraFixture.send(1, Vec.filled(262_145, 0u8), true)
+        for _ in 0..600 { poll_inventory(mut host, 200) }
+        assert host.video_error == .Some(.Protocol) && CameraFixture.live() == 0
+        poll_inventory(mut host, 1200)
+        poll_inventory(mut host, 11_200)
+        assert host.video_error == .Some(.Timeout) && CameraFixture.live() == 0
+        std.sys.Fs.write_atomic("helper", b"replacement")?
+        poll_inventory(mut host, 12_200)
+        assert host.video_error == .Some(.Changed) && CameraFixture.count() == 2
+        let bytes = fixture_picture()?
+        assert video_storage(bytes[8..70], .Some(freemix.io.MacDimensions { width: 16, height: 16 }))? == 1024
+        assert (try video_storage(bytes[8..70], .Some(freemix.io.MacDimensions { width: 32, height: 16 }))).is_err()
+        bytes[8] = 255
+        assert (try video_storage(bytes[8..70], .Some(freemix.io.MacDimensions { width: 16, height: 16 }))).is_err()
+    }
+}
+
+test "capture: microphone resampling follows fractional blocks and handles stamped gaps and discontinuities" {
+    for rate in [8_000u64, 44_100, 48_000, 96_000, 192_000] {
+        let clock = mic_clock(freemix.io.MacAudioFormat { sample_rate: rate, channels: 1 }, freemix.types.FPS_2997, 7)?
+        let n = rate / 20
+        push_mic(mut clock, fixture_sound(rate, 1, n, 0, 0)?)?
+        let first = pull_mic(mut clock, 1601)
+        assert first.samples.len() == 3202 && first.at_ns == .Some(0)
+        assert first.samples[3000] == 0.25 && first.samples[3001] == 0.25
+        push_mic(mut clock, fixture_sound(rate, 1, n, 1, n.to_i64() + 4)?)?
+        assert clock.left.telemetry().concealed_frames == 4
+        let second = pull_mic(mut clock, 1602)
+        assert second.samples.len() == 3204 && !second.underrun
+        push_mic(mut clock, fixture_sound(rate, 1, n, 2, rate.to_i64())?)?
+        assert clock.left.telemetry().resyncs == 1
+        assert pull_mic(mut clock, 1601).at_ns == .Some(1_000_000_000)
+    }
+}
+
+test "capture: a helper requires an unambiguous launch grant and compatible project selectors" {
+    let args = opt_strings(["serve", "cam.freemix", "--native-media", "--port", "16231", "--camera-helper", "/trusted/cam"])
+    assert opt_error(args).contains("--allow-capture")
+    args.push("--allow-capture")
+    args.push("1")
+    assert opt_serve(args)?.native is .Some(config) && config.camera_helper == .Some("/trusted/cam")
+    args.push("--diagnostic-capture-inventory")
+    args.push("fixture")
+    assert opt_error(args).contains("choose")
+    provide { std.sys.MemFs } {
+        let project = test_camera_project(false)?
+        let config = test_camera_config()
+        config.capture_inventory = .None
+        config.camera_helper = .Some("/trusted/cam")
+        let live = new_media()
+        assert (try prepare_cameras(mut live, project, config, native_canvas(project)?)) is .Err(e) && e.message.contains("stable")
+        assert live.cameras.tracks.is_empty()
+    }
+}

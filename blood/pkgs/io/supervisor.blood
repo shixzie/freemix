@@ -216,6 +216,8 @@ pub fn CaptureSupervisor.set_closed(mut s: CaptureSupervisor, closed: bool) -> (
     s.status.device = .None
     s.status.format = .None
     s.status.audio = false
+    s.permission_refused = false
+    s.consecutive_failures = 0
     if closed {
         s.phase = .Stopped
     } else {
@@ -224,6 +226,7 @@ pub fn CaptureSupervisor.set_closed(mut s: CaptureSupervisor, closed: bool) -> (
 }
 
 pub fn CaptureSupervisor.refuse_permission(mut s: CaptureSupervisor, reason: str) -> () {
+    if s.status.state == .Live { s.status.losses = s.status.losses.saturating_add(1) }
     supervisor_stop_active(mut s)
     s.permission_refused = true
     s.phase = .Refused { reason: reason.clone() }
@@ -233,6 +236,18 @@ pub fn CaptureSupervisor.refuse_permission(mut s: CaptureSupervisor, reason: str
     s.status.format = .None
     s.status.audio = false
     s.status.last_error = .Some(capture_bounded_text(reason, MAX_CAPTURE_ERROR_BYTES))
+}
+
+/// A provider can resume a refused input only after a new authorization
+/// observation. A normal timer tick cannot restart a permission request.
+pub fn CaptureSupervisor.authorized(mut s: CaptureSupervisor) {
+    if !s.permission_refused || s.closed { return }
+    s.permission_refused = false
+    s.consecutive_failures = 0
+    s.retry_at_ms = .None
+    s.phase = .Spawn
+    s.status.state = if s.ever_live { .SignalLost } else { .Starting }
+    s.status.last_error = .None
 }
 
 priv fn supervisor_lose(
@@ -270,6 +285,20 @@ pub fn CaptureSupervisor.update(
     devices: Vec<V4l2ProbedDevice>,
     outcome: SupervisorOutcome,
     now_ms: u64,
+) -> SupervisorStep {
+    let selected = v4l2_resolve(s.key, devices)
+    let choice: Option<view V4l2ProbedDevice> = match selected {
+        .Some(i) => .Some(devices[i]),
+        .None => .None,
+    }
+    s.update_selected(choice, outcome, now_ms)
+}
+
+/// Providers with their own selector namespaces perform exact resolution
+/// before entering the common negotiation and signal state machine.
+pub fn CaptureSupervisor.update_selected(
+    mut s: CaptureSupervisor, selected: Option<view V4l2ProbedDevice>,
+    outcome: SupervisorOutcome, now_ms: u64,
 ) -> SupervisorStep {
     if s.closed {
         return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
@@ -310,17 +339,12 @@ pub fn CaptureSupervisor.update(
         }
         _ => (),
     }
-    let resolved = v4l2_resolve(s.key, devices)
-    let position = match resolved {
-        .Some(i) => i,
-        .None => {
-            supervisor_stop_active(mut s)
-            supervisor_lose(mut s, .Unplugged, .Some("device not present"))
-            s.phase = .Restarting { attempt: s.consecutive_failures }
-            return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
-        }
+    let .Some(device) = selected else {
+        supervisor_stop_active(mut s)
+        supervisor_lose(mut s, .Unplugged, .Some("device not present"))
+        s.phase = .Restarting { attempt: s.consecutive_failures }
+        return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
     }
-    let device = devices[position]
     let negotiated = capture_negotiate(
         device.info.formats,
         s.settings.format,

@@ -259,7 +259,7 @@ pub fn mac_encode_discovery(discovery: MacHelperDiscovery) -> Vec<u8> fails { Ma
             if f.rate_num == 0 || f.rate_den == 0 || mac_gcd(f.rate_num, f.rate_den) != 1 {
                 fail mac_error("bad format rate")
             }
-            if f.rate_num > 2_147_483_647 || f.rate_num > MAC_MAX_FRAMES_PER_SECOND * f.rate_den {
+            if f.rate_den > 4_294_967_295 || f.rate_num > 2_147_483_647 || f.rate_num > MAC_MAX_FRAMES_PER_SECOND * f.rate_den {
                 fail mac_error("bad format rate")
             }
             out.push_u32_le(f.width.to_u32())

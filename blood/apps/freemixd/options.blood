@@ -189,8 +189,13 @@ priv fn resolve_serve(
     if config.capture_inventory is .Some(path) && (path.trim().is_empty() || config.capture_inputs.is_empty()) {
         fail freemix.daemon_arguments.ArgError { message: "--diagnostic-capture-inventory requires a file and --allow-capture" }
     }
-    if config.camera_helper is .Some(_) {
-        fail freemix.daemon_arguments.ArgError { message: "camera helper overrides are unavailable" }
+    if config.camera_helper is .Some(path) {
+        if config.capture_inventory.is_some() {
+            fail freemix.daemon_arguments.ArgError { message: "choose --camera-helper or --diagnostic-capture-inventory" }
+        }
+        if !path.starts_with("/") || path.ends_with("/") || config.capture_inputs.is_empty() {
+            fail freemix.daemon_arguments.ArgError { message: "--camera-helper requires an absolute file path and --allow-capture" }
+        }
     }
     if (try freemix.presenter.requested_outputs(config)).is_err() {
         fail freemix.daemon_arguments.ArgError { message: "invalid or duplicate display selector" }

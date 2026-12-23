@@ -1,0 +1,129 @@
+namespace freemixd_main
+
+/// Never read beyond one record. This preserves partial headers across
+/// reactor turns and avoids growing a staging buffer for full video frames.
+priv struct HelperPipe {
+    child: u64
+    magic: Vec<u8> = Vec.zeroed_u8(8)
+    header: Vec<u8>
+    payload: Vec<u8> = []
+    filled: u64 = 0
+}
+
+priv fn read_camera_bytes(child: u64, mut target: [u8]) -> u64
+    needs { freemix.process.Processes } fails { HelperFault } {
+    let read = freemix.process.Processes.read(child, .Stdout, mut target) catch { _ => fail HelperFault.Transport }
+    match read {
+        .Moved { bytes } => bytes,
+        .Blocked => 0,
+        .Closed => fail HelperFault.Transport,
+    }
+}
+
+priv fn check_camera(child: u64) needs { freemix.process.Processes } fails { HelperFault } {
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail HelperFault.Transport }
+    if status.phase is .Exited { .. } { fail HelperFault.Transport }
+}
+
+priv fn camera_header(mut pipe: HelperPipe, magic: [u8; 8]) -> bool
+    needs { freemix.process.Processes } fails { HelperFault } {
+    if !pipe.magic.is_empty() {
+        pipe.filled += read_camera_bytes(pipe.child, mut pipe.magic[pipe.filled..])?
+        if pipe.filled < 8 { return false }
+        for i in 0..8 { if pipe.magic[i] != magic[i] { fail HelperFault.Protocol } }
+        pipe.magic.clear()
+        pipe.filled = 0
+    }
+    if !pipe.payload.is_empty() { return true }
+    pipe.filled += read_camera_bytes(pipe.child, mut pipe.header[pipe.filled..])?
+    if pipe.filled < pipe.header.len() { return false }
+    pipe.filled = 0
+    true
+}
+
+priv struct HelperVideo {
+    pipe: HelperPipe
+    reader: freemix.io.MacFrameReader
+    rate: freemix.types.FrameRate
+    pending: Vec<freemix.types.RawVideo> = []
+    dropped: u64 = 0
+    failure: Option<HelperFault> = .None
+}
+
+priv fn start_video(program: HelperProgram, request: freemix.io.AcquireRequest, generation: u64) -> HelperVideo
+    needs { std.sys.Fs, freemix.process.Processes } fails { HelperFault } {
+    let f = request.format
+    let child = camera_spawn(program, [
+        "capture", request.device.path.clone(), "${f.width}", "${f.height}", "${f.rate.num}", "${f.rate.den}",
+    ])?
+    HelperVideo {
+        pipe: HelperPipe { child, header: Vec.zeroed_u8(4 + freemix.io.MAC_FRAME_METADATA_BYTES) },
+        reader: freemix.io.MacFrameReader.new(generation, .Some(freemix.io.MacDimensions { width: f.width, height: f.height })),
+        rate: f.rate,
+    }
+}
+
+/// Header validation precedes allocation. Reject disproportionate row
+/// padding so a small camera cannot reserve a 64 MiB buffer for every frame.
+priv fn video_storage(header: [u8], expected: Option<freemix.io.MacDimensions>) -> u64 fails { HelperFault } {
+    let m = freemix.io.mac_frame_header(header) catch { _ => fail HelperFault.Protocol }
+    if expected != .Some(freemix.io.MacDimensions { width: m.width, height: m.height }) ||
+        m.stride > m.width * 4 + 4096 { fail HelperFault.Protocol }
+    m.payload_len
+}
+
+/// `until` is a shared soft deadline for camera reads, not a wait timeout.
+/// Each pass can complete at most one picture per device.
+priv fn read_video_pipe(mut video: HelperVideo, until: u64)
+    needs { freemix.process.Processes, std.sys.Clock } fails { HelperFault } {
+    check_camera(video.pipe.child)?
+    if !camera_header(mut video.pipe, freemix.io.MAC_CAPTURE_MAGIC)? { return }
+    if video.pipe.payload.is_empty() {
+        let n = video_storage(video.pipe.header, video.reader.expected)?
+        video.pipe.payload = Vec.zeroed_u8(n)
+    }
+    for _ in 0..1024 {
+        let n = read_camera_bytes(video.pipe.child, mut video.pipe.payload[video.pipe.filled..])?
+        video.pipe.filled += n
+        if video.pipe.filled == video.pipe.payload.len() {
+            let bytes: Vec<u8> = []
+            std.mem.swap(mut bytes, mut video.pipe.payload)
+            video.pipe.filled = 0
+            let before = video.reader.previous_native_dropped_total ?? 0
+            let frame = video.reader.read_video(video.pipe.header, move bytes, video.rate) catch { _ => fail HelperFault.Protocol }
+            let lost = (video.reader.previous_native_dropped_total ?? before) - before
+            video.dropped = video.dropped.saturating_add(lost)
+            // Latest three timestamps cover jitter between acquisition and
+            // playout. The show never accumulates stale pictures unboundedly.
+            if video.pending.len() >= 3 {
+                let _ = video.pending.try_remove(0)
+                video.dropped = video.dropped.saturating_add(1)
+            }
+            video.pending.push(move frame)
+            return
+        }
+        if std.sys.Clock.now() >= until { return }
+        if n == 0 {
+            let ready = freemix.process.Processes.wait(video.pipe.child, false, 1) catch { _ => fail HelperFault.Transport }
+            if !ready.stdout { return }
+        }
+    }
+}
+
+/// Both helpers use CoreMedia timestamps. Select the picture nearest the
+/// head of the microphone queue, or the newest one when no clock is shared.
+priv fn take_camera_frame(mut video: HelperVideo, sound: Option<i64>) -> Option<freemix.types.RawVideo> {
+    if video.pending.is_empty() { return .None }
+    let index = video.pending.len() - 1
+    if sound is .Some(at) {
+        let best = 500_000_000u64
+        for i in 0..video.pending.len() {
+            let stamp = video.pending[i].pts_ns
+            let delta = if stamp > at { stamp.saturating_sub(at) } else { at.saturating_sub(stamp) }
+            if delta.to_u64() <= best { best = delta.to_u64(); index = i }
+        }
+    }
+    for _ in 0..index { let _ = video.pending.try_remove(0) }
+    video.dropped = video.dropped.saturating_add(index)
+    video.pending.try_remove(0)
+}

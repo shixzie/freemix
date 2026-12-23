@@ -538,6 +538,18 @@ test "supervisor permission refusal is typed and never retries" {
     assert step.request is .None && step.phase is .Refused { .. }
     let pull = sup.pull(1_100, .Some([1u8]), .None)
     assert pull.picture == .Keep && pull.audio is .None
+    sup.authorized()
+    assert !sup.report_permission_refusal()
+    let opened = sup.update(bt_cam_devices(), .Idle, 1_200)
+    assert opened.request.is_some()
+    let _ = sup.pull(1_300, .Some([2u8]), .None)
+    sup.refuse_permission("access revoked")
+    sup.refuse_permission("access revoked")
+    assert sup.status.losses == 1 && sup.active_device.is_none()
+    sup.authorized()
+    let _ = sup.update(bt_cam_devices(), .Idle, 1_500)
+    let _ = sup.pull(1_600, .Some([3u8]), .None)
+    assert sup.status.recoveries == 1 && sup.status.state == .Live
 }
 
 test "supervisor renegotiates when offered formats change and starts grace applies" {
