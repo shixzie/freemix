@@ -1,0 +1,17 @@
+/// `freemix.discovery`: advertises the daemon's HTTPS listener over DNS-SD, through the operating
+/// system's own responder: Bonjour on macOS, Avahi's `avahi-publish-service` on Linux.
+Package {
+    name: "freemix.discovery"
+    deps: [
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "DNSServiceRegister", "DNSServiceRefSockFD", "DNSServiceProcessResult",
+            "DNSServiceRefDeallocate", "DNSServiceGetProperty", "calloc", "free", "memcpy",
+            "SCDynamicStoreCopyLocalHostName", "CFStringGetCString", "CFRelease",
+            "freemix_discovery_reply",
+        ]
+        macos: Link { frameworks: ["SystemConfiguration", "CoreFoundation"] }
+    }
+}

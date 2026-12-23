@@ -1,0 +1,134 @@
+namespace freemix.discovery
+
+/// The operating system's DNS-SD responder. No call waits on the network.
+pub service Responder {
+    /// This machine's `.local` name. Read-only.
+    fn local_host() -> str fails { DiscoveryError }
+    fn register(record: ServiceRecord) -> u64 fails { DiscoveryError }
+    fn poll_once(id: u64) -> RecordState fails { DiscoveryError }
+    /// Withdraws and forgets a registration in any state.
+    fn withdraw(id: u64) fails { DiscoveryError }
+}
+
+/// The typed refusal, for hosts without a responder.
+pub layer Responder.Unavailable: Responder {
+    fn local_host() -> str fails { DiscoveryError } { fail absent() }
+    fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } { fail absent() }
+    fn poll_once(id: u64) -> RecordState fails { DiscoveryError } { fail absent() }
+    fn withdraw(id: u64) fails { DiscoveryError } { fail absent() }
+}
+
+priv fn absent() -> DiscoveryError {
+    DiscoveryError.Unavailable { detail: "this system has no DNS-SD responder" }
+}
+
+/// One advertisement of the daemon's web listener. Nothing is announced until `start`.
+///
+/// Call `poll_once` on the daemon's tick. A conflict or a lost responder withdraws both services
+/// and stays in `Failed` until the next `start` or `close`.
+pub service Discovery {
+    /// The `.local` name `start` will advertise, for the TLS certificate. Announces nothing.
+    fn host() -> str fails { DiscoveryError }
+    fn start(ad: WebAdvert) -> AdvertStatus fails { DiscoveryError }
+    fn poll_once() -> AdvertStatus
+    /// Withdraws the advertisement. Repeating it is harmless.
+    fn close() fails { DiscoveryError }
+}
+
+priv struct Advert {
+    ids: Vec<u64>
+    status: AdvertStatus
+}
+
+priv fn idle() -> Advert { Advert { ids: [], status: AdvertStatus { state: .Off } } }
+
+/// Withdraws every service, keeping the ones that refuse so a later `close` can retry them.
+priv fn withdraw_all(mut a: Advert) -> Option<DiscoveryError> needs { Responder } {
+    let kept: Vec<u64> = []
+    let first: Option<DiscoveryError> = .None
+    for id in a.ids {
+        let got: Option<DiscoveryError> = try {
+            Responder.withdraw(id)?
+            .None
+        } catch { e => .Some(e) }
+        if got is .Some(e) {
+            kept.push(id)
+            if first is .None { first = .Some(e.clone()) }
+        }
+    }
+    a.ids = kept
+    first
+}
+
+priv fn start_advert(mut a: Advert, ad: WebAdvert) -> AdvertStatus needs { Responder } fails { DiscoveryError } {
+    if a.status.state is .Registering || a.status.state is .Advertised { fail DiscoveryError.AlreadyRunning }
+    // The gate runs before the responder is touched at all.
+    check_listener(ad)?
+    if withdraw_all(mut a) is .Some(e) { fail e.clone() }
+    a.status = AdvertStatus { state: .Off }
+    let host = Responder.local_host()?
+    let records = web_records(ad, host)?
+    let instance = records[0].instance.clone()
+    for record in records {
+        let got: Result<u64, DiscoveryError> = try { .Ok(Responder.register(record)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(id) => a.ids.push(id),
+            .Err(e) => {
+                let _ = withdraw_all(mut a)
+                fail e.clone()
+            }
+        }
+    }
+    a.status = AdvertStatus { state: .Registering, instance, host, port: ad.port }
+    a.status.clone()
+}
+
+priv fn poll_advert(mut a: Advert) -> AdvertStatus needs { Responder } {
+    if !(a.status.state is .Registering) && !(a.status.state is .Advertised) { return a.status.clone() }
+    let ready: u64 = 0
+    let broken: Option<DiscoveryError> = .None
+    for id in a.ids {
+        let got: RecordState = try { Responder.poll_once(id)? } catch { e => .Failed { error: e } }
+        match got {
+            .Pending => (),
+            .Registered { host } => {
+                ready += 1
+                if host is .Some(name) { a.status.host = name.clone() }
+            }
+            .Failed { error } => if broken is .None { broken = .Some(error.clone()) }
+        }
+    }
+    if broken is .Some(e) {
+        let _ = withdraw_all(mut a)
+        a.status.state = .Failed { error: e.clone() }
+    } else {
+        a.status.state = if ready == a.ids.len() { .Advertised } else { .Registering }
+    }
+    a.status.clone()
+}
+
+priv fn close_advert(state: std.sync.Mutex<Advert>) needs { Responder } {
+    state.with { mut a => let _ = withdraw_all(mut a) }
+}
+
+/// Leaving this layer's scope withdraws the advertisement.
+pub layer Discovery.Live: Discovery needs { Responder } {
+    let state: std.sync.Mutex<Advert> = std.sync.Mutex.new(idle())
+    defer close_advert(state)
+
+    fn host() -> str fails { DiscoveryError } { Responder.local_host()? }
+
+    fn start(ad: WebAdvert) -> AdvertStatus fails { DiscoveryError } {
+        state.with_try { mut a => start_advert(mut a, ad)? }
+    }
+
+    fn poll_once() -> AdvertStatus { state.with { mut a => poll_advert(mut a) } }
+
+    fn close() fails { DiscoveryError } {
+        state.with_try { mut a =>
+            let failed = withdraw_all(mut a)
+            a.status = AdvertStatus { state: .Off }
+            if failed is .Some(e) { fail e.clone() }
+        }
+    }
+}

@@ -1,0 +1,110 @@
+namespace freemix.discovery
+
+/// The publisher holds its registration only while it runs. The watcher ends it when stdin closes,
+/// which also happens if the daemon dies, so a dead daemon is never advertised.
+priv const AVAHI_SCRIPT: str = "LC_ALL=C; export LC_ALL; exec 3<&0; { cat <&3 >/dev/null; kill $$$$; } & exec \"$$@\" 3<&- </dev/null"
+
+priv fn avahi_spec(tool: str, record: ServiceRecord) -> freemix.process.ProcSpec {
+    let args: Vec<str> = [
+        "-c", AVAHI_SCRIPT, "freemix-discovery", tool.clone(), "-s", "-v", "-d", "local", "--",
+        record.instance.clone(), record.kind.clone(), "${record.port}",
+    ]
+    for entry in record.txt { args.push(entry.clone()) }
+    freemix.process.ProcSpec { program: "/bin/sh", args, stdin: true, stderr_limit: 16_384 }
+}
+
+priv fn process_error(e: freemix.process.ProcError) -> DiscoveryError {
+    match e {
+        .Unsupported => absent(),
+        .UnknownChild { .. } => DiscoveryError.NotRunning,
+        .SpawnFailed { code, .. } => DiscoveryError.Backend { operation: "spawn", code },
+        .Io { operation, code } => DiscoveryError.Backend { operation: operation.clone(), code },
+        _ => DiscoveryError.Backend { operation: "process", code: 0 },
+    }
+}
+
+/// Reads `avahi-publish`'s progress messages. The last registration message wins, except that a
+/// collision is final: the tool would go on under a name nobody chose.
+priv fn avahi_state(log: str, exit: Option<freemix.process.ProcExit>, instance: str) -> RecordState {
+    let registered = false
+    let host: Option<str> = .None
+    let last = "".clone()
+    for line in std.text.split(log, "\n") {
+        if line.len() == 0 { continue }
+        last = line.clone()
+        if line.starts_with("Established under name '") {
+            registered = true
+        } else if line.contains("ame collision") {
+            return .Failed { error: DiscoveryError.Conflict { instance: instance.clone() } }
+        } else if line.starts_with("Failed to register: ") {
+            return .Failed { error: DiscoveryError.Unavailable { detail: line.clone() } }
+        } else if line.starts_with("Server version: ") {
+            let mark = "; Host name: "
+            let at = std.text.find(line, mark) ?? line.len()
+            if at < line.len() { host = .Some(line[at + mark.len()..].clone()) }
+        }
+    }
+    let .Some(code) = exit else {
+        return if registered { .Registered { host } } else { .Pending }
+    }
+    if code is .Code { code: 127 } {
+        return .Failed { error: DiscoveryError.Unavailable { detail: "avahi-publish is not installed" } }
+    }
+    if last.contains("ccess denied") || last.contains("ot permitted") {
+        return .Failed { error: DiscoveryError.PermissionDenied }
+    }
+    if last.len() == 0 { last = "avahi-publish stopped" }
+    .Failed { error: DiscoveryError.Unavailable { detail: last } }
+}
+
+priv fn avahi_register(tool: str, record: ServiceRecord) -> u64
+    needs { freemix.process.Processes } fails { DiscoveryError } {
+    try { freemix.process.Processes.start(avahi_spec(tool, record))? } catch { e => fail process_error(e) }
+}
+
+priv fn avahi_poll(id: u64, instance: str) -> RecordState
+    needs { freemix.process.Processes } fails { DiscoveryError } {
+    try {
+        let status = freemix.process.Processes.poll_once(id)?
+        let log = std.text.from_utf8_lossy(freemix.process.Processes.stderr(id)?.bytes.view_of())
+        let exit: Option<freemix.process.ProcExit> = if status.phase is .Exited { exit } { .Some(exit) } else { .None }
+        avahi_state(log, exit, instance)
+    } catch { e => fail process_error(e) }
+}
+
+/// Ends the publisher; avahi-daemon then sends the goodbye when its D-Bus client disappears.
+priv fn avahi_withdraw(id: u64) needs { freemix.process.Processes } fails { DiscoveryError } {
+    try { freemix.process.Processes.abort(id)? } catch { e => fail process_error(e) }
+}
+
+/// Avahi derives its host name from the machine's first label. Once registered, the name it
+/// really uses replaces this one.
+priv fn avahi_host() -> str needs { std.sys.Env } fails { DiscoveryError } {
+    let name = try { std.sys.Env.hostname()? } catch { _ => fail DiscoveryError.HostUnknown }
+    let end = std.text.find(name, ".") ?? name.len()
+    if end == 0 || name == "localhost" { fail DiscoveryError.HostUnknown }
+    "${name[0..end]}.local"
+}
+
+/// Avahi through its command-line publisher, `tool` being a path or a `PATH` name.
+pub layer Responder.Avahi(tool: str): Responder needs { freemix.process.Processes, std.sys.Env } {
+    let names: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
+
+    fn local_host() -> str fails { DiscoveryError } { avahi_host()? }
+
+    fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } {
+        let id = avahi_register(tool, record)?
+        names.with { mut m => m.insert(id, record.instance.clone()) }
+        id
+    }
+
+    fn poll_once(id: u64) -> RecordState fails { DiscoveryError } {
+        let name = names.with { mut m => m.lookup(id) }
+        avahi_poll(id, name ?? "")?
+    }
+
+    fn withdraw(id: u64) fails { DiscoveryError } {
+        avahi_withdraw(id)?
+        names.with { mut m => let _ = m.remove(id) }
+    }
+}

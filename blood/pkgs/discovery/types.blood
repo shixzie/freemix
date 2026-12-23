@@ -1,0 +1,179 @@
+namespace freemix.discovery
+
+/// The FreeMix web service type, for FreeMix-aware browsers.
+pub const FREEMIX_SERVICE: str = "_freemix._tcp"
+/// The generic secure web page type.
+pub const HTTPS_SERVICE: str = "_https._tcp"
+pub const MAX_INSTANCE_BYTES: u64 = 63
+pub const MAX_PAGES: u64 = 16
+
+@derive(Eq, Show)
+pub enum DiscoveryError {
+    /// The caller did not opt in with `lan: true`.
+    LanNotEnabled
+    /// The listener is only reachable from this machine.
+    Loopback { address: str }
+    /// A multicast or broadcast address, which no listener can serve.
+    InvalidAddress { address: str }
+    TlsRequired
+    InvalidPort
+    InvalidInstance { detail: str }
+    InvalidPage { key: str }
+    AlreadyRunning
+    NotRunning
+    /// Another responder on this link or machine owns the name. Nothing stays advertised.
+    Conflict { instance: str }
+    /// This system has no usable responder: unsupported OS, missing tool or stopped service.
+    Unavailable { detail: str }
+    /// Policy refused it, for example macOS Local Network privacy or the Avahi D-Bus policy.
+    PermissionDenied
+    /// The operating system reports no `.local` host name.
+    HostUnknown
+    Backend { operation: str, code: i32 }
+}
+
+/// One TXT entry naming a page. Paths take no query or fragment, so no token can ride along.
+@derive(Eq, Show)
+pub struct WebPage {
+    pub key: str
+    pub path: str
+}
+
+/// What to advertise. `listen` and `port` are the bound TLS listener's, after an ephemeral port
+/// has been resolved.
+@derive(Eq, Show)
+pub struct WebAdvert {
+    pub listen: std.sys.IpAddr
+    pub port: u16
+    pub tls: bool = false
+    /// Explicit consent to announce this machine on the local network.
+    pub lan: bool = false
+    /// The name people see, or None for `FreeMix on <computer>`.
+    pub instance: Option<str> = .None
+    pub pages: Vec<WebPage> = []
+}
+
+/// One DNS-SD registration, already validated. The host is always the machine's own.
+@derive(Eq, Show)
+pub struct ServiceRecord {
+    pub instance: str
+    pub kind: str
+    pub port: u16
+    /// `key=value` entries, each at most 255 bytes.
+    pub txt: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum RecordState {
+    Pending
+    /// `host` is the responder's own host name when it reports one.
+    Registered { host: Option<str> }
+    Failed { error: DiscoveryError }
+}
+
+@derive(Eq, Show)
+pub enum AdvertState {
+    Off
+    Registering
+    Advertised
+    /// Everything has been withdrawn; `start` may be tried again.
+    Failed { error: DiscoveryError }
+}
+
+@derive(Eq, Show)
+pub struct AdvertStatus {
+    pub state: AdvertState
+    pub instance: str = ""
+    /// `<computer>.local`, the SRV target. The TLS certificate must cover it.
+    pub host: str = ""
+    pub port: u16 = 0
+}
+
+/// The origin a browser on the LAN opens, once advertised.
+pub fn AdvertStatus.url(s: AdvertStatus) -> Option<str> {
+    if !(s.state is .Advertised) { return .None }
+    .Some(if s.port == 443 { "https://${s.host}" } else { "https://${s.host}:${s.port}" })
+}
+
+priv fn check_listener(ad: WebAdvert) fails { DiscoveryError } {
+    if !ad.lan { fail DiscoveryError.LanNotEnabled }
+    let text = ad.listen.text()
+    let loopback = match ad.listen {
+        .V4(a) => a.addr >> 24 == 127,
+        .V6(a) => a.hi == 0 && (a.lo == 1 || a.lo >> 24 == 0xffff7f),
+    }
+    if loopback { fail DiscoveryError.Loopback { address: text } }
+    let unusable = match ad.listen {
+        .V4(a) => a.addr >> 28 == 14 || a.addr == 0xffff_ffff,
+        .V6(a) => a.hi >> 56 == 0xff,
+    }
+    if unusable { fail DiscoveryError.InvalidAddress { address: text } }
+    if !ad.tls { fail DiscoveryError.TlsRequired }
+    if ad.port == 0 { fail DiscoveryError.InvalidPort }
+}
+
+priv fn check_instance(name: str) fails { DiscoveryError } {
+    if name.len() == 0 { fail DiscoveryError.InvalidInstance { detail: "empty" } }
+    if name.len() > MAX_INSTANCE_BYTES { fail DiscoveryError.InvalidInstance { detail: "longer than 63 bytes" } }
+    for b in std.bytes.of_str(name) {
+        if b < 32 || b == 127 { fail DiscoveryError.InvalidInstance { detail: "control character" } }
+    }
+}
+
+priv fn valid_page(page: WebPage) -> bool {
+    if page.key.len() == 0 || page.key.len() > 9 || !page.path.starts_with("/") { return false }
+    if page.key.len() + page.path.len() + 1 > 255 { return false }
+    for b in std.bytes.of_str(page.key) {
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    for b in std.bytes.of_str(page.path) {
+        if b <= 32 || b >= 127 || b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+/// `FreeMix on <computer>`, from the first label of `host`, cut to one DNS-SD label.
+pub fn default_instance(host: str) -> str {
+    let end = std.text.find(host, ".") ?? host.len()
+    if end == 0 { return "FreeMix" }
+    let name = "FreeMix on ${host[0..end]}"
+    let cut = std.num.min<u64>(name.len(), MAX_INSTANCE_BYTES)
+    // Never split a UTF-8 sequence.
+    while cut < name.len() && name.byte(cut) & 0xc0 == 0x80 { cut -= 1 }
+    name[0..cut].clone()
+}
+
+/// Validates `ad` and describes its two services: `_freemix._tcp`, then `_https._tcp`.
+/// `host` is the machine's `.local` name.
+pub fn web_records(ad: WebAdvert, host: str) -> Vec<ServiceRecord> fails { DiscoveryError } {
+    check_listener(ad)?
+    let instance = if ad.instance is .Some(name) { name.clone() } else { default_instance(host) }
+    check_instance(instance)?
+    if ad.pages.len() > MAX_PAGES { fail DiscoveryError.InvalidPage { key: "too many pages" } }
+    let txt: Vec<str> = ["txtvers=1", "path=/"]
+    let seen: Vec<str> = ["txtvers", "path"]
+    let size: u64 = 17
+    for page in ad.pages {
+        if !valid_page(page) || seen.contains(page.key) { fail DiscoveryError.InvalidPage { key: page.key.clone() } }
+        seen.push(page.key.clone())
+        let entry = "${page.key}=${page.path}"
+        size += entry.len() + 1
+        // One mDNS packet must be able to carry the record.
+        if size > 1200 { fail DiscoveryError.InvalidPage { key: page.key.clone() } }
+        txt.push(entry)
+    }
+    [
+        ServiceRecord { instance: instance.clone(), kind: FREEMIX_SERVICE, port: ad.port, txt: txt.clone() },
+        ServiceRecord { instance, kind: HTTPS_SERVICE, port: ad.port, txt },
+    ]
+}
+
+/// DNS TXT wire form: each entry behind its length byte.
+priv fn txt_wire(txt: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for entry in txt {
+        out.push(entry.len().to_u8())
+        out.push_bytes(std.bytes.of_str(entry))
+    }
+    out
+}

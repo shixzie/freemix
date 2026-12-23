@@ -1,0 +1,176 @@
+namespace freemix.discovery
+
+/// `DNSServiceRef`. Never leaves this package.
+@derive(Copy)
+@repr(transparent)
+priv struct DnsRef { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct CfString { priv raw: u64 }
+
+/// What the C callback reports, in C memory because the responder library keeps its address.
+@derive(Copy)
+@repr(C)
+priv struct Reply { priv answered: i32, priv code: i32 }
+
+/// macOS's DNS-SD client library. Provide it at a root; its operations are private.
+@target(os: "macos")
+pub extern service BonjourSys {
+    priv fn dns_register(
+        @ptr mut out: [u64], flags: u32, interface: u32, name: std.ffi.CStr, kind: std.ffi.CStr,
+        domain: std.ffi.CStr, host: u64, port_be: u16, txt_len: u16, @ptr txt: [u8],
+        reply: std.ffi.CFn<fn(u64, u32, i32, u64, u64, u64, std.ffi.MutPtr<Reply>) -> ()>, context: std.ffi.MutPtr<Reply>
+    ) -> i32 = "DNSServiceRegister";
+    priv fn dns_socket(service: DnsRef) -> i32 = "DNSServiceRefSockFD";
+    priv fn dns_process(service: DnsRef) -> i32 = "DNSServiceProcessResult";
+    priv fn dns_release(service: DnsRef) = "DNSServiceRefDeallocate";
+    priv fn dns_property(name: std.ffi.CStr, @ptr mut out: [u32], @ptr mut size: [u32]) -> i32 = "DNSServiceGetProperty";
+    priv fn new_reply(count: u64, size: u64) -> std.ffi.MutPtr<Reply> = "calloc";
+    priv fn copy_reply(@ptr mut out: [i32], reply: std.ffi.MutPtr<Reply>, size: u64) -> u64 = "memcpy";
+    priv fn free_reply(reply: std.ffi.MutPtr<Reply>) = "free";
+    priv fn host_name(store: u64) -> Option<CfString> = "SCDynamicStoreCopyLocalHostName";
+    priv fn cf_text(s: CfString, @ptr mut out: [u8], capacity: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    priv fn cf_release(s: CfString) = "CFRelease";
+    @c_symbol("freemix_discovery_reply")
+    priv fn reply_fn() -> std.ffi.CFn<fn(u64, u32, i32, u64, u64, u64, std.ffi.MutPtr<Reply>) -> ()>;
+}
+
+/// `DNSServiceRegisterReply`, called only from inside `dns_process`.
+@c_fn("freemix_discovery_reply")
+pub fn bonjour_reply(service: u64, flags: u32, code: i32, name: u64, kind: u64, domain: u64, context: std.ffi.MutPtr<Reply>) {
+    let _ = service
+    let _ = name
+    let _ = kind
+    let _ = domain
+    // Without the Add flag a successful reply means the name has been lost.
+    let result = if code == 0 && flags & ADDED == 0 { NAME_CONFLICT } else { code }
+    provide { std.Unsafe } { context.write(Reply { answered: 1, code: result }) }
+}
+
+priv const ADDED: u32 = 0x2
+/// Report a taken name instead of quietly choosing another.
+priv const NO_AUTO_RENAME: u32 = 0x8
+priv const NAME_CONFLICT: i32 = -65548
+priv const UTF8: u32 = 0x0800_0100
+
+priv struct Registration {
+    id: u64
+    instance: str
+    service: DnsRef
+    reply: std.ffi.MutPtr<Reply>
+}
+
+priv struct Registrations {
+    next: u64
+    items: Vec<Registration>
+}
+
+/// Names the responder's `DNSServiceErrorType`.
+priv fn bonjour_error(operation: str, code: i32, instance: str) -> DiscoveryError {
+    match code {
+        -65548 | -65547 => DiscoveryError.Conflict { instance: instance.clone() },
+        -65555 | -65570 | -65571 => DiscoveryError.PermissionDenied,
+        -65563 | -65569 => DiscoveryError.Unavailable { detail: "mDNSResponder is not running" },
+        _ => DiscoveryError.Backend { operation: operation.clone(), code },
+    }
+}
+
+priv fn bonjour_host() -> str needs { BonjourSys } fails { DiscoveryError } {
+    let .Some(name) = BonjourSys.host_name(0) else { fail DiscoveryError.HostUnknown }
+    defer BonjourSys.cf_release(name)
+    let buf: [u8; 256] = [0u8; 256]
+    if BonjourSys.cf_text(name, mut buf, 256, UTF8) == 0 { fail DiscoveryError.HostUnknown }
+    let n: u64 = 0
+    while n < 256 && buf[n] != 0 { n += 1 }
+    if n == 0 { fail DiscoveryError.HostUnknown }
+    "${std.text.from_utf8_lossy(buf[0..n])}.local"
+}
+
+priv fn call_register(record: ServiceRecord, reply: std.ffi.MutPtr<Reply>, mut out: [u64]) -> i32
+    needs { BonjourSys } fails { std.Malformed } {
+    let txt = txt_wire(record.txt)
+    let port_be = (record.port << 8) | (record.port >> 8)
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(record.instance)?
+        let kind = std.ffi.CStr.from_str(record.kind)?
+        // Every interface, and only `local.`: never a wide-area domain.
+        BonjourSys.dns_register(
+            mut out, NO_AUTO_RENAME, 0, name, kind, c"local.", 0, port_be, txt.len().to_u16(), txt,
+            BonjourSys.reply_fn(), reply
+        )
+    }
+}
+
+priv fn bonjour_register(mut t: Registrations, record: ServiceRecord) -> u64
+    needs { BonjourSys } fails { DiscoveryError } {
+    let reply = BonjourSys.new_reply(1, 8)
+    if reply.is_null() { fail DiscoveryError.Backend { operation: "calloc", code: 12 } }
+    let out: [u64; 1] = [0u64; 1]
+    let code = try { call_register(record, reply, mut out)? } catch {
+        std.Malformed { .. } => {
+            BonjourSys.free_reply(reply)
+            fail DiscoveryError.InvalidInstance { detail: "contains NUL" }
+        }
+    }
+    if code != 0 || out[0] == 0 {
+        BonjourSys.free_reply(reply)
+        fail bonjour_error("DNSServiceRegister", code, record.instance)
+    }
+    let id = t.next
+    t.next += 1
+    t.items.push(Registration { id, instance: record.instance.clone(), service: DnsRef { raw: out[0] }, reply })
+    id
+}
+
+/// Handles at most one waiting reply. The socket is checked first since processing blocks without one.
+priv fn bonjour_poll(r: Registration) -> RecordState needs { BonjourSys, std.os.Libc } {
+    let fd = BonjourSys.dns_socket(r.service)
+    if fd < 0 { return .Failed { error: DiscoveryError.Backend { operation: "DNSServiceRefSockFD", code: fd } } }
+    let set = std.os.poll_batch(fd, std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(1), 0)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINTR { return .Failed { error: DiscoveryError.Backend { operation: "poll", code } } }
+            0
+        }
+    }
+    if ready > 0 {
+        let code = BonjourSys.dns_process(r.service)
+        if code != 0 { return .Failed { error: bonjour_error("DNSServiceProcessResult", code, r.instance) } }
+    }
+    reply_state(read_reply(r.reply), r.instance)
+}
+
+priv fn read_reply(reply: std.ffi.MutPtr<Reply>) -> Reply needs { BonjourSys } {
+    let words: [i32; 2] = [0i32; 2]
+    let _ = BonjourSys.copy_reply(mut words, reply, 8)
+    Reply { answered: words[0], code: words[1] }
+}
+
+priv fn reply_state(got: Reply, instance: str) -> RecordState {
+    if got.answered == 0 { return .Pending }
+    if got.code != 0 { return .Failed { error: bonjour_error("registration", got.code, instance) } }
+    .Registered { host: .None }
+}
+
+/// Releasing the reference withdraws the service, after which no callback can run.
+priv fn bonjour_release(r: Registration) needs { BonjourSys } {
+    BonjourSys.dns_release(r.service)
+    BonjourSys.free_reply(r.reply)
+}
+
+priv fn bonjour_index(t: Registrations, id: u64) -> u64 fails { DiscoveryError } {
+    for i in 0..t.items.len() {
+        if t.items[i].id == id { return i }
+    }
+    fail DiscoveryError.NotRunning
+}
+
+/// mDNSResponder's version: a read-only round trip that proves the responder answers.
+pub fn bonjour_version() -> u32 needs { BonjourSys } fails { DiscoveryError } {
+    let out: [u32; 1] = [0u32; 1]
+    let size: [u32; 1] = [4u32; 1]
+    let code = BonjourSys.dns_property(c"DaemonVersion", mut out, mut size)
+    if code != 0 { fail bonjour_error("DNSServiceGetProperty", code, "") }
+    out[0]
+}

@@ -1,0 +1,45 @@
+namespace freemix.discovery
+
+priv fn release_all(state: std.sync.Mutex<Registrations>) needs { BonjourSys } {
+    if std.os.target() is .MacOs {
+        state.with { mut t =>
+            for r in t.items { bonjour_release(r) }
+            t.items = []
+        }
+    }
+}
+
+/// Bonjour, in process. Other systems get the typed refusal.
+pub layer Responder.Bonjour: Responder needs { BonjourSys, std.os.Libc } {
+    let state: std.sync.Mutex<Registrations> = std.sync.Mutex.new(Registrations { next: 1, items: [] })
+    defer release_all(state)
+
+    fn local_host() -> str fails { DiscoveryError } {
+        if std.os.target() is .MacOs { bonjour_host()? } else { fail absent() }
+    }
+
+    fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t => bonjour_register(mut t, record)? }
+        } else { fail absent() }
+    }
+
+    fn poll_once(id: u64) -> RecordState fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t =>
+                let i = bonjour_index(t, id)?
+                bonjour_poll(t.items[i])
+            }
+        } else { fail absent() }
+    }
+
+    fn withdraw(id: u64) fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t =>
+                let i = bonjour_index(t, id)?
+                bonjour_release(t.items[i])
+                let _ = t.items.try_remove(i)
+            }
+        } else { fail absent() }
+    }
+}
