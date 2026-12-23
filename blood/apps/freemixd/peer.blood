@@ -1,52 +1,16 @@
 namespace freemixd_main
 
-/// The client request ID correlates one reply. The durable command ID
-/// instead identifies what was submitted, including fields omitted from
-/// audit text. Neither a private path nor a PIN needs to be logged.
-priv fn peer_fingerprint(payload: freemix.protocol.CommandPayload) -> str {
-    "peer-${freemix.persistence.sha256_text(std.json.encode(payload))}"
-}
-
-priv fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
-    original: Option<str> = .None) -> freemix.protocol.CommandMessage {
-    let copy = cmd.clone()
-    // Do not turn an invalid wire identifier into a valid internal one.
-    if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() &&
-        (try freemix.protocol.validate_request_id(cmd.id)).is_ok() {
-        copy.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
-        copy.id = original.clone() ?? peer_fingerprint(cmd.payload)
-    }
-    move copy
-}
-
-/// Receipt lookup follows authorization, even when a key is already known.
-/// A replay must be of the same payload; the peer can choose a fresh ID
-/// and a new deadline after reconnecting.
-priv fn peer_reply(request: str, expected: str, result: freemix.protocol.CommandResult, current: u64)
-    -> freemix.protocol.CommandResult {
-    match result {
-        .Accepted { id, revision, scheduled_frame } if id == expected =>
-            .Accepted { id: request.clone(), revision, scheduled_frame },
-        .Rejected { id, code, message, fields, current_revision, retryable, reason } if id == expected =>
-            .Rejected { id: request.clone(), code: code.clone(), message: message.clone(), fields: fields.clone(),
-                current_revision, retryable, reason },
-        _ => .Rejected { id: request.clone(), code: "conflict", reason: .Some(.Conflict),
-            message: "this retry key was used for a different command", fields: [],
-            current_revision: current, retryable: false },
-    }
-}
-
 priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
     caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver }
     fails { freemix.ingress.AuthorityError } {
-    let scoped = peer_command(caller, cmd, original)
+    let scoped = freemix.control.peer_command(caller, cmd, original)
     state.with_try { mut core =>
         let now = core.now_ms
         let before = core.revision()
         let generation = freemix.engine.authority_show_view(core.engine).input_generation
         let result = freemix.control.control_submit_at(mut core, caller, scoped, now)?
-        let reply = peer_reply(cmd.id, scoped.id, result, core.revision())
+        let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
         if core.revision() != before {
             let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
             if changed { update_inputs(media, mut core) }

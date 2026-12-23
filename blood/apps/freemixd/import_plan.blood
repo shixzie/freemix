@@ -81,7 +81,7 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
     -> Result<ImportRequest, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     let revision = core.revision()
     let denied = import_refusal(request.id, revision, .PermissionDenied, "this file is not granted to local Admin")
-    if caller.role != .Admin || caller.principal_id != ADMIN_PRINCIPAL_ID || caller.session_id == 0 {
+    if caller.web || caller.role != .Admin || caller.principal_id != ADMIN_PRINCIPAL_ID || caller.session_id == 0 {
         return .Err(denied)
     }
     let invalid = import_refusal(request.id, revision, .InvalidCommand, "invalid host file import")
@@ -102,11 +102,11 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
     // Auto-generated labels depend on the current roster, and file names
     // turn into grant URIs. Bind the receipt to the original request before
     // those substitutions so an exact retry is stable across a restart.
-    let fingerprint = peer_fingerprint(request.payload)
-    let scoped = peer_command(caller, command, .Some(fingerprint.clone()))
+    let fingerprint = freemix.control.peer_fingerprint(request.payload)
+    let scoped = freemix.control.peer_command(caller, command, .Some(fingerprint.clone()))
     let accepted = match freemix.control.import_admission(core, caller, scoped, now) {
         .Ok(rows) => rows,
-        .Err(reply) => return .Err(peer_reply(request.id, fingerprint, reply, revision)),
+        .Err(reply) => return .Err(freemix.control.peer_reply(request.id, fingerprint, reply, revision)),
     }
     if core.append_uncertain() {
         return .Err(import_refusal(request.id, revision, .Unavailable, "reconcile the project journal before importing", true))

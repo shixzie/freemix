@@ -124,7 +124,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     }
     if image { return monitor(path, session.token) }
     let ctx = Context { path: current, es, live, csrf: session.csrf.clone(), paired, deck, focus, done: field(query, "done") == "1" }
-    let res = answer(ctx, session, caller, form, posting)
+    let res = answer(ctx, session, freemix.ingress.CallerContext { web: true, ..caller }, form, posting)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)

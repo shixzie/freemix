@@ -13,7 +13,7 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
     let .Inputs { operation } = cmd.payload else { return .Err(invalid) }
     if !(operation is .Import { .. } | .Replace { source: .Media { .. }, .. }) || operation.requests_import() ||
         (try cmd.validate()).is_err() { return .Err(invalid) }
-    if caller.role != .Admin || authorize_submit(caller, cmd.payload).is_err() {
+    if caller.web || caller.role != .Admin || authorize_submit(caller, cmd.payload).is_err() {
         return .Err(forbidden_result(cmd.id, revision, "host media imports require local Admin"))
     }
     let key = freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone())

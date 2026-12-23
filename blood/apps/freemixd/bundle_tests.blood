@@ -123,6 +123,18 @@ test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
     }
 }
 
+test "peer receipts: sharing a token preserves the principal and marks HTTP as web" {
+    let opts = bun_options("scope.freemix")?
+    provide { StaticTokens(opts.keys) } {
+        let .Some(tcp) = freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) else { assert false; return }
+        assert !tcp.web
+        provide { PublicTokens } {
+            assert freemix.api.TokenAuthenticator.authenticate(DEFAULT_OPERATOR_TOKEN) ==
+                .Some(freemix.ingress.CallerContext { web: true, ..tcp })
+        }
+    }
+}
+
 test "peer receipts: durable control retries are private to each principal across sessions and restart" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let ready = ensure_daemon_bundle("scope.freemix")?

@@ -256,9 +256,9 @@ priv layer StaticTokens(keys: StaticDigests): freemix.api.TokenAuthenticator {
 /// particular the browser sign-in form never accepts an administrator key.
 priv layer PublicTokens: freemix.api.TokenAuthenticator needs { freemix.api.TokenAuthenticator } {
     fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
-        let caller = freemix.api.TokenAuthenticator.authenticate(token)
-        if caller is .Some(found) && found.role == .Admin { return .None }
-        move caller
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return .None }
+        if caller.role == .Admin { return .None }
+        .Some(freemix.ingress.CallerContext { web: true, ..caller })
     }
 }
 

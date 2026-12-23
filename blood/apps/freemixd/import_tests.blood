@@ -84,12 +84,16 @@ test "host import: grant binding, original ordinals, selective copies and redact
         assert !std.json.encode(plan.command).contains("/private") && !std.json.encode(plan.command).contains("/second")
         let .Inputs { operation: .Import { items } } = plan.command.payload else { assert false; return }
         assert items.len() == 6 && items[2].name == .Some("Intro")
-        assert freemix.control.import_admission(core, admin, peer_command(admin, plan.command), 1) == .Ok([2, 4])
+        assert freemix.control.import_admission(core, admin, freemix.control.peer_command(admin, plan.command), 1) == .Ok([2, 4])
+        let browser = freemix.ingress.CallerContext { web: true, ..admin }
+        assert freemix.control.import_admission(core, browser, plan.command, 1) is .Err(.Rejected {
+            reason: .Some(.PermissionDenied), .. })
         assert !std.sys.Fs.exists("${IMPORT_ROOT}/assets")? && core.revision() == 0
         let copy = import_cmd(.Replace { input: bun_wire_input(3), source: .Media { uri: IMPORT_ONE } })
         assert plan_import(core, files, admin, copy, 1) is .Ok(job) && job.copies.len() == 1
         assert plan_import(core, [], admin, copy, 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
-        for c in [bun_operator(), bun_viewer(), freemix.ingress.CallerContext { role: .Admin, session_id: 0, principal_id: 4 },
+        for c in [bun_operator(), bun_viewer(), freemix.ingress.CallerContext { web: true, ..admin },
+            freemix.ingress.CallerContext { role: .Admin, session_id: 0, principal_id: 4 },
             freemix.ingress.CallerContext { role: .Admin, session_id: 2, principal_id: 8 }] {
             assert plan_import(core, files, c, copy, 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
         }
