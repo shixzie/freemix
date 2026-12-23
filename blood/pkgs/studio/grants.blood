@@ -19,9 +19,10 @@ priv enum GrantKind { Switch, Path, Movie, Id, Listen, Loopback, Number(u64, u64
 
 priv fn grant_kind(option: str) -> Option<GrantKind> {
     match option {
-        "--record-wav" | "--record-on-start" | "--videotoolbox" => .Some(.Switch),
+        "--record-wav" | "--record-on-start" | "--videotoolbox"
+        | "--display-presenter" | "--display-presenter-if-available" => .Some(.Switch),
         "--record-program" | "--record-program-2" => .Some(.Movie),
-        "--record-fallback-dir" | "--web-state-dir" => .Some(.Path),
+        "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory" => .Some(.Path),
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
         "--hls-listen" => .Some(.Loopback),
@@ -82,6 +83,11 @@ pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, a
 }
 
 pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGrantError } {
+    let screens = 0u64
+    for option in ["--display-presenter", "--display-presenter-if-available", "--diagnostic-display-inventory"] {
+        if grants.has(option) { screens += 1 }
+    }
+    if screens > 1 { fail StudioGrantError { message: "choose one display presenter or diagnostic inventory" } }
     for slot in ["", "-2"] {
         if grants.has("--record-program${slot}") { continue }
         for option in ["--record-output", "--record-segment-seconds", "--record-bitrate-kbps", "--record-audio-bitrate-kbps"] {
@@ -100,9 +106,11 @@ pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGra
 pub fn studio_daemon_argv(project: str, http_port: u16, control_port: u16, grants: StudioDaemonGrants) -> Vec<str> {
     // Pairing storage belongs to the web gateway, which --port does not start.
     let web = grants.has("--web-state-dir")
-    let out = ["serve", project.clone(), "--headless", if web { "--web-listen" } else { "--port" },
+    let out = ["serve", project.clone()].to_vec()
+    if !grants.has("--display-presenter") && !grants.has("--display-presenter-if-available") { out.push("--headless") }
+    for arg in [if web { "--web-listen" } else { "--port" },
         if web { "127.0.0.1:${http_port}" } else { "${http_port}" }, "--control-listen", "127.0.0.1:${control_port}",
-        if grants.native_media { "--native-media" } else { "--sim" }].to_vec()
+        if grants.native_media { "--native-media" } else { "--sim" }] { out.push(arg.clone()) }
     for arg in grants.args { out.push(arg.clone()) }
     out
 }

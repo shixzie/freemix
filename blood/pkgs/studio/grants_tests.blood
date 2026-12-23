@@ -24,6 +24,18 @@ test "grants: only typed listeners and recorders reach the daemon" {
     assert studio_daemon_argv("a.freemix", 9000, 9001, paired)[3..5].to_vec() == ["--web-listen", "127.0.0.1:9000"].to_vec()
 }
 
+test "grants: physical output authorization is explicit and a diagnostic presenter stays headless" {
+    for option in ["--display-presenter", "--display-presenter-if-available"] {
+        let launch = studio_daemon_argv("show.freemix", 9, 10, t_grants([option.clone(), "--live-lan-listen", "127.0.0.1:11"].to_vec())?)
+        assert launch.contains("--native-media") && launch.contains(option) && !launch.contains("--headless")
+        assert (try t_grants([option.clone(), "--diagnostic-display-inventory", "screens.tsv"].to_vec())).is_err()
+        assert (try t_grants([option.clone(), option.clone()].to_vec())).is_err()
+    }
+    let check = studio_daemon_argv("show.freemix", 9, 10, t_grants(["--diagnostic-display-inventory", "screens.tsv"].to_vec())?)
+    assert check.contains("--native-media") && check.contains("--headless") && check.contains("screens.tsv")
+    assert (try t_grants(["--display-presenter", "--display-presenter-if-available"].to_vec())).is_err()
+}
+
 test "grants: unusable or incomplete grants are refused before launch" {
     for bad in [
         ["--live-lan-listen", "studio.local:80"].to_vec(), ["--live-lan-listen", "127.0.0.1:0"].to_vec(),

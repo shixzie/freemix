@@ -259,9 +259,16 @@ test "display output specs parse and validate" {
 }
 
 test "presenter-if-available falls back only in eligible configurations" {
-    let fallback = config_of(serve_words(["--display-presenter-if-available"].to_vec()))?
+    let fallback = config_of(serve_words(["--native-media", "--display-presenter-if-available"].to_vec()))?
     assert fallback.presenter_fallback && fallback.display_presenter
-    assert !fallback.native_media
+    let listeners = config_of(serve_words(["--native-media", "--display-presenter-if-available",
+        "--status-listen", "127.0.0.1:0", "--hls-listen", "127.0.0.1:3800", "--live-lan-listen", "127.0.0.1:3801",
+        "--record-program", "main.mp4", "--record-fallback-dir", "spare"].to_vec()))?
+    assert listeners.presenter_fallback && listeners.display_presenter && listeners.fullscreen_program
+    for mode in ["--headless", "--recover-to-checkpoint", "--once"] {
+        let headless = config_of(serve_words(["--native-media", "--display-presenter-if-available", mode.clone()].to_vec()))?
+        assert !headless.presenter_fallback && !headless.display_presenter
+    }
     let not_fallback = config_of(serve_words(["--display-presenter-if-available", "--status-listen", "127.0.0.1:0"].to_vec()))?
     assert !not_fallback.presenter_fallback && !not_fallback.display_presenter
     let explicit = config_of(serve_words(["--native-media", "--display-presenter-if-available", "--display-presenter"].to_vec()))?

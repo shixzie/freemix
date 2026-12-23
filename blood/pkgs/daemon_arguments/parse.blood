@@ -677,18 +677,18 @@ priv fn ServeParser.finish(move parser: ServeParser) -> DaemonConfig fails { Arg
         }
     }
     DaemonConfig.validate(parser.config)?
-    let presenter_fallback = parser.presenter_if_available
+    // The presenter shares the foreground reactor with status, HLS and
+    // LiveLAN. Starting a listener or granting recorder storage must not
+    // silently withdraw permission to use the saved displays.
+    let presenter_fallback = parser.presenter_if_available && parser.config.native_media
         && !parser.config.headless
         && !parser.config.display_presenter
         && parser.config.display_outputs.len() == 0
         && !parser.config.fullscreen_program
         && parser.config.display_inventory is .None
-        && parser.config.status_listen is .None
-        && parser.config.hls_listen is .None
-        && parser.config.live_lan_listen is .None
-        && parser.config.record_fallback_dir is .None
         && parser.config.diagnostic_stop_after_ms is .None
         && !parser.config.recover_to_checkpoint
+        && !parser.config.once
     parser.config.presenter_fallback = presenter_fallback
     if presenter_fallback {
         parser.config.display_presenter = true
@@ -807,7 +807,7 @@ pub fn help_text() -> str {
     out.push("  --fullscreen-display N         zero-based display index for --fullscreen-program\n")
     out.push("  --display-output SPEC          repeatable (at most two) display=,source=,mode=,scaling=,hdr= spec\n")
     out.push("  --display-presenter            open the project display-output slots (requires --native-media)\n")
-    out.push("  --display-presenter-if-available  open the presenter when available, else serve headless\n")
+    out.push("  --display-presenter-if-available  present saved displays in native mode if supported, else serve headless\n")
     out.push("  --diagnostic-display-inventory FILE  headless display inventory probe (requires --native-media)\n")
     out.push("  --diagnostic-capture-inventory FILE  deterministic fake capture inventory (requires --native-media)\n")
     out.push("  --camera-helper PATH           developer AVFoundation helper override (requires --native-media)\n")
