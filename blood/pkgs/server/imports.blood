@@ -1,0 +1,50 @@
+namespace freemix.server
+
+/// Only the authenticated loopback control transport may invoke a launch
+/// grant. A lost session withdraws permission before the foreground commit.
+pub service ImportHost default ImportHost.Unavailable {
+    /// None means a worker owns this request and has not committed it yet.
+    fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+        now_ms: u64) -> Option<freemix.protocol.CommandResult>
+    fn import_owner() -> Option<freemix.ingress.CallerContext>
+    fn finish_import(active: bool, now_ms: u64) -> Option<freemix.protocol.CommandResult>
+}
+
+pub layer ImportHost.Unavailable: ImportHost {
+    fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+        now_ms: u64) -> Option<freemix.protocol.CommandResult> {
+        .Some(rejected_command_result(cmd.id, "unavailable", "host imports are disabled",
+            cmd.expected_revision ?? 0, false, .Some(.Unavailable)))
+    }
+    fn import_owner() -> Option<freemix.ingress.CallerContext> { .None }
+    fn finish_import(active: bool, now_ms: u64) -> Option<freemix.protocol.CommandResult> { .None }
+}
+
+priv fn dispatch_import(mut core: ServerCore, index: u64, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage, now: u64) -> SubmitReport needs { ImportHost } {
+    let allowed = !core.sessions[index].web && caller.role == .Admin
+    let result = if allowed {
+        let .Some(answer) = ImportHost.begin_import(caller, cmd, now) else {
+            return dispatch_report(core, caller.session_id, .Handled, true)
+        }
+        answer
+    } else {
+        rejected_command_result(cmd.id, "forbidden", "host imports require an Admin control session",
+            core.sessions[index].current_revision, false, .Some(.PermissionDenied))
+    }
+    note_result_revision(mut core, index, result)
+    let _ = enqueue_command_result_at(mut core, index, result, now)
+    dispatch_report(core, caller.session_id, .Handled, allowed)
+}
+
+priv fn complete_import(mut core: ServerCore, now: u64) needs { ImportHost } {
+    let .Some(caller) = ImportHost.import_owner() else { return }
+    let index = find_session_index(core, caller.session_id)
+    let active = index is .Some(i) && core.status.readiness == .Ready && caller.role == .Admin &&
+        !core.sessions[i].web && core.sessions[i].state.accepts_commands() && core.sessions[i].caller == .Some(caller)
+    let .Some(result) = ImportHost.finish_import(active, now) else { return }
+    if active && index is .Some(at) {
+        note_result_revision(mut core, at, result)
+        let _ = enqueue_command_result_at(mut core, at, result, now)
+    }
+}

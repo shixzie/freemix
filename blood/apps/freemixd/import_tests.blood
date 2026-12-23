@@ -1,0 +1,274 @@
+namespace freemixd_main
+
+// No host files, codecs, native volume API or sockets. The linear group stays
+// on its worker even when simulating a failed journal acknowledgement.
+priv const IMPORT_ROOT: str = "/show.freemix"
+priv const IMPORT_ONE: str = "/private/Intro.mov"
+priv const IMPORT_TWO: str = "/second/Intro.MOV"
+priv const IMPORT_SPACE: u64 = IMPORT_RESERVE_BYTES + 128
+
+priv bundle ImportRig = {
+    std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+    freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, ImportQueue.Live,
+}
+
+priv fn import_admin() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: 7, role: .Admin }
+}
+
+priv fn test_grants() -> Vec<ImportFile> needs { std.sys.Fs }
+    fails { std.sys.IoError, freemix.persistence.ImportFault } {
+    std.sys.Fs.make_dir_all("/private")?
+    std.sys.Fs.make_dir_all("/second")?
+    std.sys.Fs.make_dir_all(IMPORT_ROOT)?
+    std.sys.Fs.write_atomic(IMPORT_ONE, b"movie one")?
+    std.sys.Fs.write_atomic(IMPORT_TWO, b"movie two")?
+    grant_files([IMPORT_ONE, IMPORT_TWO])?
+}
+
+priv fn import_cmd(op: freemix.protocol.InputCommand) -> freemix.protocol.CommandMessage {
+    let cmd = bun_command("load", "load", .Inputs { operation: op.clone() })
+    cmd.expected_revision = .Some(0)
+    cmd
+}
+
+priv fn import_two() -> freemix.protocol.CommandMessage {
+    import_cmd(.Import { items: [
+        freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: IMPORT_ONE },
+        freemix.protocol.WireImportItem { input: bun_wire_input(6), uri: IMPORT_TWO },
+    ] })
+}
+
+priv fn staged_path(file: ImportFile) -> str {
+    let uri = file.grant.uri()
+    "${IMPORT_ROOT}/assets/${uri[8..]}"
+}
+
+priv fn staged_notice() -> freemix.persistence.StagedImports
+    needs { ImportQueue, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
+    let .Some(job) = ImportQueue.next() else { fail MediaError { message: "no queued import" } }
+    let batch = freemix.persistence.StagedImports.empty()
+    let result = try stage_files(IMPORT_ROOT, job.copies, mut batch)
+    if !ImportQueue.report(ImportNotice { caller: job.caller, command: move job.command, result: move result }) {
+        let _ = freemix.persistence.StagedImports.discard(move batch)
+        fail MediaError { message: "no staging notice" }
+    }
+    move batch
+}
+
+priv fn resolve_staged(move batch: freemix.persistence.StagedImports) -> (bool, bool)
+    needs { ImportQueue, std.sys.Fs } {
+    let keep = ImportQueue.wait_for_decision()
+    let clean = if keep { freemix.persistence.StagedImports.committed(move batch); true }
+        else { freemix.persistence.StagedImports.discard(move batch) }
+    ImportQueue.retired()
+    (keep, clean)
+}
+
+test "host import: grant binding, original ordinals, selective copies and redaction precede any asset creation" {
+    provide { ImportRig } {
+        let files = test_grants()?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        let admin = import_admin()
+        let request = import_cmd(.Import { items: [
+            freemix.protocol.WireImportItem { input: bun_wire_input(1), uri: IMPORT_TWO },
+            freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: "/denied/private.mov" },
+            freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: IMPORT_ONE },
+            freemix.protocol.WireImportItem { input: bun_wire_input(6), uri: IMPORT_ONE },
+            freemix.protocol.WireImportItem { input: bun_wire_input(6), uri: "asset://Intro.mkv" },
+            freemix.protocol.WireImportItem { input: bun_wire_input(7), uri: "/private/../Intro.mov" },
+        ] })
+        let .Ok(plan) = plan_import(core, files, admin, request, 1) else { assert false; return }
+        assert plan.copies.len() == 1 && plan.copies[0].uri() == files[0].grant.uri()
+        assert !std.json.encode(plan.command).contains("/private") && !std.json.encode(plan.command).contains("/second")
+        let .Inputs { operation: .Import { items } } = plan.command.payload else { assert false; return }
+        assert items.len() == 6 && items[2].name == .Some("Intro")
+        assert freemix.control.import_admission(core, admin, peer_command(admin, plan.command), 1) == .Ok([2, 4])
+        assert !std.sys.Fs.exists("${IMPORT_ROOT}/assets")? && core.revision() == 0
+        let copy = import_cmd(.Replace { input: bun_wire_input(3), source: .Media { uri: IMPORT_ONE } })
+        assert plan_import(core, files, admin, copy, 1) is .Ok(job) && job.copies.len() == 1
+        assert plan_import(core, [], admin, copy, 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
+        for c in [bun_operator(), bun_viewer(), freemix.ingress.CallerContext { role: .Admin, session_id: 0, principal_id: 4 },
+            freemix.ingress.CallerContext { role: .Admin, session_id: 2, principal_id: 8 }] {
+            assert plan_import(core, files, c, copy, 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
+        }
+        copy.expected_revision = .None
+        assert plan_import(core, files, admin, copy, 1) is .Err(.Rejected { reason: .Some(.InvalidCommand), .. })
+        assert !std.sys.Fs.exists("${IMPORT_ROOT}/assets")?
+    }
+}
+
+test "host import: the foreground commits, recovers and replays once while the worker holds both files" {
+    provide { ImportRig, StorageReadings([.Some(IMPORT_SPACE), .Some(IMPORT_SPACE)]) } {
+        let files = test_grants()?
+        let p = default_demo_project()?
+        let cfg = control_config_for(bun_options(IMPORT_ROOT)?, p).with_checkpoint_cadence(0, 0)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let admin = import_admin()
+        let cmd = import_two()
+        provide { DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+            assert freemix.ingress.Authority.submit(admin, cmd)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+            assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none()
+            assert freemix.server.ImportHost.import_owner() == .Some(admin)
+            assert freemix.server.ImportHost.finish_import(true, 2).is_none()
+            assert freemix.server.ImportHost.begin_import(admin, cmd, 4) is .Some(.Rejected { retryable: true, .. })
+            assert freemix.ingress.Authority.submit(admin, bun_command("other", "load", .Cut))? is .Rejected { .. }
+            let competing = bun_command("steal", "steal", .Inputs { operation: .Create {
+                input: bun_wire_input(8), name: "Conflict", source: .Media { uri: files[1].grant.uri() },
+            } })
+            assert freemix.ingress.Authority.submit(admin, competing)? is .Rejected { reason: .Some(.Conflict), .. }
+            assert DaemonMaintenance.revision() == 0
+            let batch = staged_notice()?
+            let answer = freemix.server.ImportHost.finish_import(true, 5)
+            let decision = resolve_staged(move batch)
+            assert decision == (true, true)
+            assert answer is .Some(.Accepted { revision: 1, .. }) && DaemonMaintenance.revision() == 1
+            assert freemix.server.ImportHost.finish_import(true, 6).is_none()
+            assert freemix.server.ImportHost.begin_import(admin, cmd, 7) == answer
+            assert freemix.server.ImportHost.import_owner().is_none()
+            let snap = freemix.ingress.Authority.snapshot()?
+            assert snap.inputs.len() == 6 && snap.inputs[4].name == "Intro" && snap.inputs[5].name == "Intro 2"
+            let page = freemix.ingress.Authority.events_page(0, 10)?
+            assert page.batches.len() == 1 && !std.json.encode(page.batches).contains("asset://")
+        }
+        assert std.sys.Fs.read(staged_path(files[0]))? == b"movie one".to_vec()
+        assert std.sys.Fs.read(staged_path(files[1]))? == b"movie two".to_vec()
+        let back = freemix.control.recover_control_core(cfg, IMPORT_ROOT)?
+        assert back.revision() == 1 && back.show().inputs.len() == 6
+        assert !std.json.encode(back.project_template).contains("/private")
+        assert plan_import(back, files, admin, cmd, 8) is .Err(.Accepted { revision: 1, .. })
+    }
+}
+
+test "host import: stale revisions, lost session, timeout, replaced files and reserve rollback keep the journal clean" {
+    for mode in 0..6 {
+        let room = if mode == 4 { IMPORT_RESERVE_BYTES + 1 } else { IMPORT_SPACE }
+        provide { ImportRig, StorageReadings([.Some(IMPORT_SPACE), .Some(room)]) } {
+            let files = test_grants()?
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+            let cmd = import_two()
+            cmd.deadline_ms = .Some(10)
+            provide { DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+                assert freemix.server.ImportHost.begin_import(import_admin(), cmd, 1).is_none()
+                if mode == 5 { std.sys.Fs.write_atomic(IMPORT_TWO, b"new movie")? }
+                let batch = staged_notice()?
+                let result: Option<Option<freemix.protocol.CommandResult>> = try {
+                    if mode == 0 { let _ = freemix.ingress.Authority.submit(bun_operator(), bun_command("cut", "load", .Cut))? }
+                    if mode == 3 { std.sys.Fs.write_atomic(staged_path(files[1]), b"unrelated")? }
+                    freemix.server.ImportHost.finish_import(mode != 1, if mode == 2 { 11 } else { 10 })
+                }
+                if result.is_none() { ImportQueue.close() }
+                let decision = resolve_staged(move batch)
+                assert decision == (false, mode != 3)
+                let reason: freemix.protocol.RefusalCode = match mode {
+                    0 => .RevisionConflict, 1 => .PermissionDenied, 2 => .DeadlineExceeded,
+                    3 => .Conflict, 4 => .ResourceExhausted, _ => .Unavailable,
+                }
+                assert result is .Some(.Some(.Rejected { reason: .Some(code), .. })) && code == reason
+                assert DaemonMaintenance.revision() == if mode == 0 { 1u64 } else { 0u64 }
+                assert freemix.ingress.Authority.snapshot()?.inputs.len() == 4
+                assert !std.sys.Fs.exists(staged_path(files[0]))?
+                if mode == 3 { assert std.sys.Fs.read(staged_path(files[1]))? == b"unrelated".to_vec() }
+                else { assert !std.sys.Fs.exists(staged_path(files[1]))? }
+            }
+        }
+    }
+}
+
+priv layer ImportJournalFault(lost: bool): freemix.persistence.ProjectPersistence
+    needs { freemix.persistence.ProjectPersistence } {
+    fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+        previous: freemix.model.Project, next: freemix.model.Project)
+        -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        if !lost { fail freemix.persistence.PersistenceError.InvalidRecord { detail: "not appended" } }
+        let _ = freemix.persistence.ProjectPersistence.append_project(root, base_revision, key, command_id,
+            payload, target_frame, previous, next)?
+        fail freemix.persistence.PersistenceError.Io { path: root.clone(), detail: "acknowledgement lost" }
+    }
+    ..
+}
+
+test "host import: a definite journal refusal discards copies and a lost append answer preserves them for recovery" {
+    for lost in [false, true] {
+        provide { ImportRig, StorageReadings([.Some(IMPORT_SPACE), .Some(IMPORT_SPACE)]) } {
+            let files = test_grants()?
+            let p = default_demo_project()?
+            let cfg = control_config_for(bun_options(IMPORT_ROOT)?, p).with_checkpoint_cadence(0, 0)
+            let core = freemix.control.ControlCore.from_project(cfg, p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let admin = import_admin()
+            let cmd = import_two()
+            provide { ImportJournalFault(lost), DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+                assert freemix.server.ImportHost.begin_import(admin, cmd, 1).is_none()
+                let batch = staged_notice()?
+                let result = freemix.server.ImportHost.finish_import(true, 2)
+                // The worker may not see the wakeup until shutdown.
+                ImportQueue.close()
+                assert resolve_staged(move batch) == (lost, true)
+                assert result is .Some(.Rejected { reason: .Some(.Unavailable), .. })
+                assert DaemonMaintenance.revision() == 0 && DaemonMaintenance.append_uncertain() == lost
+            }
+            let back = freemix.control.recover_control_core(cfg, IMPORT_ROOT)?
+            assert back.revision() == if lost { 1u64 } else { 0u64 }
+            for f in files { assert std.sys.Fs.exists(staged_path(f))? == lost }
+            if lost { assert plan_import(back, files, admin, cmd, 3) is .Err(.Accepted { revision: 1, .. }) }
+        }
+    }
+}
+
+test "host import: structured worker has capacity one and shutdown unblocks both waits without a leaked copy" {
+    for mode in 0..4 {
+        provide { ImportRig, std.tasks.PoolTasks } {
+            let files = test_grants()?
+            let admin = import_admin()
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+            let .Ok(job) = plan_import(core, files, admin, import_two(), 0) else { assert false; return }
+            if mode > 0 {
+                assert ImportQueue.offer(job.clone())
+                assert !ImportQueue.offer(move job)
+            }
+            if mode == 1 { ImportQueue.cancel() }
+            provide { DaemonControlLayer(core, new_media()) } {
+                let (ok, joined) = scope {
+                    let worker = fork {
+                        provide { StorageReadings([.Some(IMPORT_SPACE), .Some(IMPORT_SPACE)]) } {
+                            import_worker(IMPORT_ROOT)
+                        }
+                    }
+                    let ok = match mode {
+                        0 => true,
+                        1 => finish_files(false, 1, true) is .Some(.Rejected { .. }),
+                        2 => ImportQueue.ready(true) is .Some(notice) && notice.result is .Ok(w) && w.intact(),
+                        _ => finish_files(true, 1, true) is .Some(.Accepted { revision: 1, .. }),
+                    }
+                    ImportQueue.close()
+                    (ok, std.tasks.Task.join(move worker))
+                }
+                assert ok && joined is .Ok(true) && ImportQueue.owner().is_none()
+                assert DaemonMaintenance.revision() == if mode == 3 { 1u64 } else { 0u64 }
+            }
+            for f in files { assert std.sys.Fs.exists(staged_path(f))? == (mode == 3) }
+        }
+    }
+}
+
+test "host import: a refused host row does not suppress a valid bundle row or dispatch a copy" {
+    provide { ImportRig } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        let cmd = import_cmd(.Import { items: [
+            freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: "/private/not-granted.mov" },
+            freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: "asset://roll.mp4" },
+        ] })
+        provide { DaemonControlLayer(core, new_media()), ImportDesk([]) } {
+            assert freemix.server.ImportHost.begin_import(import_admin(), cmd, 1) is .Some(.Accepted { revision: 1, .. })
+            assert ImportQueue.owner().is_none()
+            let snap = freemix.ingress.Authority.snapshot()?
+            assert snap.inputs.len() == 5 && snap.inputs[4].name == "roll"
+            let page = freemix.ingress.Authority.events_page(0, 1)?
+            assert page.batches.len() == 1
+            let payload = page.batches[0].events[0].payload
+            assert !payload.contains("private") && payload.contains("unavailable") && payload.contains("\"index\":0")
+        }
+    }
+}

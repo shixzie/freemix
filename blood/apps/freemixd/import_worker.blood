@@ -1,0 +1,149 @@
+namespace freemixd_main
+
+/// One in-flight batch. Its locks and all linear handles stay on the worker.
+/// The authority receives a snapshot of identities while deciding the edit.
+pub struct ImportNotice {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    result: Result<freemix.persistence.ImportWitness, freemix.persistence.ImportFailure>
+}
+
+@derive(Copy, Eq)
+pub struct ImportOwner {
+    caller: freemix.ingress.CallerContext
+    revision: u64
+    deadline: Option<u64>
+}
+
+priv struct ImportFence {
+    owner: Option<ImportOwner> = .None
+    key: str = ""
+    uris: Vec<str> = []
+    cancelled: bool = false
+    closed: bool = false
+    keep: bool = false
+}
+
+pub shareable service ImportQueue {
+    fn offer(move job: ImportRequest) -> bool
+    fn owner() -> Option<ImportOwner>
+    fn conflicts(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> bool
+    fn cancel()
+    fn next() -> Option<ImportRequest>
+    fn running() -> bool
+    fn report(move notice: ImportNotice) -> bool
+    fn ready(wait: bool) -> Option<ImportNotice>
+    fn decide(keep: bool)
+    fn wait_for_decision() -> bool
+    fn retired()
+    fn close()
+}
+
+priv fn import_fence() -> std.sync.Mutex<ImportFence> { std.sync.Mutex.new(ImportFence {}) }
+priv fn import_jobs() -> std.sync.Channel<ImportRequest> { std.sync.Channel.new<ImportRequest>(1) }
+priv fn import_notices() -> std.sync.Channel<ImportNotice> { std.sync.Channel.new<ImportNotice>(1) }
+priv fn import_decisions() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+priv fn release_import_jobs(move ch: std.sync.Channel<ImportRequest>) { std.sync.Channel.release(move ch) }
+priv fn release_import_notices(move ch: std.sync.Channel<ImportNotice>) { std.sync.Channel.release(move ch) }
+priv fn release_import_decisions(move ch: std.sync.Channel<u8>) { std.sync.Channel.release(move ch) }
+
+/// Do not let a second command adopt a destination the worker can still
+/// remove. Live cuts and unrelated edits remain available; the original
+/// expected_revision will reject their now-stale import.
+priv fn import_conflict(fence: ImportFence, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage) -> bool {
+    let .Some(owner) = fence.owner else { return false }
+    if fence.keep { return false }
+    if owner.caller.principal_id == caller.principal_id && fence.key == cmd.idempotency_key { return true }
+    if cmd.payload is .Undo { .. } | .Redo { .. } { return true }
+    if !(cmd.payload is .Inputs { .. } | .AddInput { .. }) { return false }
+    let encoded = std.json.encode(cmd.payload)
+    fence.uris.any { uri => encoded.contains(uri) }
+}
+
+pub layer ImportQueue.Live: ImportQueue {
+    let fence: std.sync.Mutex<ImportFence> = import_fence()
+    let jobs: std.sync.Channel<ImportRequest> = import_jobs()
+    let notices: std.sync.Channel<ImportNotice> = import_notices()
+    let decisions: std.sync.Channel<u8> = import_decisions()
+    defer release_import_jobs(move jobs)
+    defer release_import_notices(move notices)
+    defer release_import_decisions(move decisions)
+
+    fn offer(move job: ImportRequest) -> bool {
+        let .Some(revision) = job.command.expected_revision else { return false }
+        if job.copies.is_empty() || job.copies.len() > freemix.model.MAX_BATCH_IMPORT_ITEMS { return false }
+        let owner = ImportOwner { caller: job.caller, revision, deadline: job.command.deadline_ms }
+        let reserved = fence.with { mut f =>
+            if f.owner.is_some() || f.closed { false }
+            else {
+                f = ImportFence { owner: .Some(owner), key: job.command.idempotency_key.clone(),
+                    uris: job.copies.map { file => file.uri() } }
+                true
+            }
+        }
+        if !reserved { return false }
+        if jobs.try_send(move job).is_ok() { return true }
+        fence.with { mut f => { f.owner = .None } }
+        false
+    }
+    fn owner() -> Option<ImportOwner> { fence.with { f => f.owner } }
+    fn conflicts(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> bool {
+        fence.with { f => import_conflict(f, caller, cmd) }
+    }
+    fn cancel() { fence.with { mut f => { f.cancelled = true } } }
+    fn next() -> Option<ImportRequest> { (try jobs.recv()).ok() }
+    fn running() -> bool { fence.with { f => f.owner.is_some() && !f.cancelled && !f.closed } }
+    fn report(move notice: ImportNotice) -> bool { notices.try_send(move notice).is_ok() }
+    fn ready(wait: bool) -> Option<ImportNotice> {
+        if wait { (try notices.recv()).ok() } else { notices.try_recv().ok() }
+    }
+    fn decide(keep: bool) {
+        // Remember acceptance separately: shutdown can close the channel
+        // between a successful journal append and the worker waking up.
+        fence.with { mut f => { f.keep = keep } }
+        let _ = decisions.try_send(1)
+    }
+    fn wait_for_decision() -> bool {
+        let _ = try decisions.recv()
+        fence.with { f => f.keep }
+    }
+    fn retired() { fence.with { mut f => { f = ImportFence { closed: f.closed } } } }
+    fn close() {
+        fence.with { mut f => { f.closed = true } }
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(notices)
+        std.sync.Channel.close(decisions)
+    }
+}
+
+priv fn stage_files(root: str, files: [freemix.persistence.ImportGrant],
+    mut batch: freemix.persistence.StagedImports) -> freemix.persistence.ImportWitness
+    needs { ImportQueue, std.sys.Fs, freemix.live_sink.Volume } fails { freemix.persistence.ImportFailure } {
+    for file in files {
+        if !ImportQueue.running() { fail freemix.persistence.ImportFailure { fault: .Cancelled, clean: true } }
+        let budget = freemix.persistence.ImportBudget {
+            available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES,
+        }
+        let staged = freemix.persistence.copy_import(root, file, budget, |_| ImportQueue.running())?
+        batch.add(move staged)
+    }
+    if !batch.intact() { fail freemix.persistence.ImportFailure { fault: .DestinationChanged, clean: true } }
+    batch.witness()
+}
+
+priv fn import_worker(root: str) -> bool needs { ImportQueue, std.sys.Fs, freemix.live_sink.Volume } {
+    let clean = true
+    while ImportQueue.next() is .Some(job) {
+        let batch = freemix.persistence.StagedImports.empty()
+        let result = try stage_files(root, job.copies, mut batch)
+        let complete = result.is_ok()
+        if result is .Err(failure) && !failure.clean { clean = false }
+        let notice = ImportNotice { caller: job.caller, command: move job.command, result: move result }
+        let keep = ImportQueue.report(move notice) && ImportQueue.wait_for_decision()
+        if complete && keep { freemix.persistence.StagedImports.committed(move batch) }
+        else if !freemix.persistence.StagedImports.discard(move batch) { clean = false }
+        ImportQueue.retired()
+    }
+    clean
+}

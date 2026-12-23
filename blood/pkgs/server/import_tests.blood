@@ -1,0 +1,57 @@
+namespace freemix.server
+
+priv service ImportProbe { fn decisions() -> Vec<bool> }
+
+priv layer PendingImport: ImportHost, ImportProbe {
+    let owner: std.sync.Mutex<Option<freemix.ingress.CallerContext>> = std.sync.Mutex.new(.None)
+    let observed: std.sync.Mutex<Vec<bool>> = std.sync.Mutex.new([])
+    fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+        now_ms: u64) -> Option<freemix.protocol.CommandResult> {
+        owner.with { mut o => { o = .Some(caller) } }
+        .None
+    }
+    fn import_owner() -> Option<freemix.ingress.CallerContext> { owner.with { o => o } }
+    fn finish_import(active: bool, now_ms: u64) -> Option<freemix.protocol.CommandResult> {
+        observed.with { mut l => l.push(active) }
+        owner.with { mut o => { o = .None } }
+        .Some(.Accepted { id: "request", revision: 8, scheduled_frame: .None })
+    }
+    fn decisions() -> Vec<bool> { observed.with { l => l.clone() } }
+}
+
+test "host import: only raw Admin may stage and only the same active session may commit" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let source = freemix.protocol.WireInputSource.Media { uri: "/private/desk/Clip.mov" }
+        let line = desk_line(.Inputs { operation: .Replace {
+            input: freemix.protocol.WireInputId { value: 2 }, source,
+        } })?
+        for mode in 0..6 {
+            provide { PendingImport } {
+                let role: freemix.protocol.Role = if mode == 0 { .Graphics } else { .Admin }
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                core.sessions[0].web = mode == 1
+                let _ = take_outbound(mut core, id)
+                let invoked = dispatch_managed_line(mut core, id, line, 1).authority_invoked
+                if mode <= 1 {
+                    assert !invoked && ImportHost.import_owner().is_none()
+                    let refused = take_outbound(mut core, id)
+                    assert !refused.lines[0].contains("private")
+                    assert decode_command_result_line(refused.lines[0]) is .Rejected { reason: .Some(.PermissionDenied), .. }
+                    continue
+                }
+                assert invoked && take_outbound(mut core, id).lines.is_empty()
+                if mode == 2 { core.sessions[0].state = .Draining }
+                if mode == 3 { core.sessions[0].caller = .None }
+                if mode == 4 { let _ = core.begin_draining()? }
+                complete_import(mut core, 2)
+                complete_import(mut core, 3)
+                assert ImportProbe.decisions() == [mode == 5].to_vec()
+                if mode == 5 {
+                    assert core.sessions[0].current_revision == 8
+                    assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Accepted { revision: 8, .. }
+                } else { assert core.sessions[0].outbound.count == 0 }
+            }
+        }
+    }
+}

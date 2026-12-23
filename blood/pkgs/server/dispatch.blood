@@ -118,7 +118,7 @@ pub fn dispatch_managed_line(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -290,6 +290,9 @@ pub fn dispatch_managed_line(
                     }
                     if command.payload is .Replay { .. } | .Reel { .. } {
                         return dispatch_replay(mut core, index, caller, command, now_ms)
+                    }
+                    if command.payload is .Inputs { operation } && operation.requests_import() {
+                        return dispatch_import(mut core, index, caller, command, now_ms)
                     }
                     let result: Result<
                         freemix.protocol.CommandResult,

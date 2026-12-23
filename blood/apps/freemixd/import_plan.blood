@@ -1,0 +1,138 @@
+namespace freemixd_main
+
+// Only the launch configuration and worker know host paths. A staged
+// command, its retry receipt, and all worker diagnostics are path-free.
+priv const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 * 1024
+priv const IMPORT_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024
+
+pub struct ImportFile {
+    path: str
+    grant: freemix.persistence.ImportGrant
+}
+
+priv fn grant_files(paths: [str]) -> Vec<ImportFile>
+    needs { std.sys.Fs } fails { freemix.persistence.ImportFault } {
+    if paths.len() > freemix.model.MAX_BATCH_IMPORT_ITEMS { fail freemix.persistence.ImportFault.InvalidSource }
+    let files: Vec<ImportFile> = []
+    for path in paths {
+        let grant = freemix.persistence.grant_import(path, MAX_IMPORT_BYTES)?
+        files.push(ImportFile { path: path.clone(), grant: move grant })
+    }
+    move files
+}
+
+priv fn import_grant_index(files: [ImportFile], path: str) -> Option<u64> {
+    for i in 0..files.len() { if files[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> freemix.protocol.CommandMessage {
+    let copy = cmd.clone()
+    if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() {
+        copy.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
+    }
+    move copy
+}
+
+pub struct ImportRequest {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    copies: Vec<freemix.persistence.ImportGrant>
+}
+
+priv fn import_refusal(id: str, revision: u64, reason: freemix.protocol.RefusalCode, message: str,
+    retryable: bool = false) -> freemix.protocol.CommandResult {
+    let code = match reason {
+        .PermissionDenied => "forbidden", .InvalidCommand => "invalid_command",
+        .RevisionConflict => "revision_conflict", .DeadlineExceeded => "deadline_exceeded",
+        .Conflict => "conflict", .ResourceExhausted => "resource_exhausted",
+        _ => "unavailable",
+    }
+    .Rejected { id: id.clone(), code, message: message.clone(), fields: [], current_revision: revision,
+        retryable, reason: .Some(reason) }
+}
+
+/// Preserve the original ordinal of an unavailable row without forwarding
+/// its locator. The engine's normal validation supplies its public issue.
+priv fn unavailable_uri(uri: str) -> str {
+    if !freemix.protocol.valid_import_path(uri) { return "" }
+    if !freemix.model.is_media_file_name(uri) { return "asset://unavailable.invalid" }
+    "-"
+}
+
+priv fn normalize_items(core: freemix.control.ControlCore, files: [ImportFile],
+    rows: [freemix.protocol.WireImportItem], mut indices: Vec<Option<u64>>) -> freemix.protocol.InputCommand {
+    let bases: Vec<Option<str>> = []
+    let items: Vec<freemix.engine.ImportItem> = []
+    for row in rows {
+        let index = if row.uri.starts_with("/") { import_grant_index(files, row.uri) } else { Option<u64>.None }
+        let uri = if index is .Some(i) { files[i].grant.uri() }
+            else if row.uri.starts_with("/") { unavailable_uri(row.uri) }
+            else { row.uri.clone() }
+        indices.push(index)
+        bases.push(if index.is_some() { .Some(freemix.model.media_input_name(row.uri)) } else { .None })
+        items.push(freemix.engine.ImportItem {
+            input: freemix.types.InputId { value: row.input.value }, name: row.name.clone(), uri,
+        })
+    }
+    let named = freemix.engine.import_labels(core.show(), move items, bases)
+    .Import { items: named.map { row => freemix.protocol.WireImportItem {
+        input: freemix.protocol.WireInputId { value: row.input.value }, name: row.name.clone(), uri: row.uri.clone(),
+    } } }
+}
+
+/// Evaluate every guard and the complete resulting public projection before
+/// letting the worker create a directory or read even one byte of media.
+priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.CommandMessage, now: u64)
+    -> Result<ImportRequest, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let revision = core.revision()
+    let denied = import_refusal(request.id, revision, .PermissionDenied, "this file is not granted to local Admin")
+    if caller.role != .Admin || caller.principal_id != ADMIN_PRINCIPAL_ID || caller.session_id == 0 {
+        return .Err(denied)
+    }
+    let invalid = import_refusal(request.id, revision, .InvalidCommand, "invalid host file import")
+    let .Inputs { operation } = request.payload else { return .Err(invalid) }
+    if !operation.requests_import() || (try request.validate()).is_err() { return .Err(invalid) }
+    let indices: Vec<Option<u64>> = []
+    let normalized: freemix.protocol.InputCommand = match operation {
+        .Replace { input, source: .Media { uri } } => {
+            let .Some(i) = import_grant_index(files, uri) else { return .Err(denied) }
+            indices.push(.Some(i))
+            .Replace { input, source: .Media { uri: files[i].grant.uri() } }
+        },
+        .Import { items } => normalize_items(core, files, items, mut indices),
+        _ => return .Err(invalid),
+    }
+    let command = request.clone()
+    command.payload = .Inputs { operation: move normalized }
+    let accepted = freemix.control.import_admission(core, caller, peer_command(caller, command), now)?
+    if core.append_uncertain() {
+        return .Err(import_refusal(request.id, revision, .Unavailable, "reconcile the project journal before importing", true))
+    }
+    let copies: Vec<freemix.persistence.ImportGrant> = []
+    let bytes = 0u64
+    for pos in accepted {
+        let .Some(i) = indices[pos] else { continue }
+        let grant = files[i].grant
+        let uri = grant.uri()
+        if (copies.any { prior => prior.uri() == uri }) { continue }
+        bytes = bytes.saturating_add(grant.bytes())
+        if bytes > MAX_IMPORT_BYTES {
+            return .Err(import_refusal(request.id, revision, .ResourceExhausted, "import exceeds the 64 GiB batch limit"))
+        }
+        copies.push(grant.clone())
+    }
+    // A stale import may only discard files no existing reader could own.
+    // Include settings that are not represented by the live input roster.
+    if !copies.is_empty() {
+        let saved = std.json.encode(core.project_template)
+        for grant in copies {
+            if saved.contains(grant.uri()) {
+                return .Err(import_refusal(request.id, revision, .Conflict, "an import destination is already in use"))
+            }
+        }
+    }
+    .Ok(ImportRequest { caller, command, copies })
+}

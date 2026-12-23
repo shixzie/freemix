@@ -20,6 +20,9 @@ pub struct DaemonTickSummary {
 /// mutated state without a second in-memory copy.
 pub service DaemonMaintenance {
     fn revision() -> u64
+    fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
+        request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult>
+    fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
     fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError }
     fn idle_flushed(stage: freemix.persistence.IdleCheckpoint)
@@ -68,10 +71,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         // Distinct operators can choose the same retry key. Keep the key
         // stable across reconnects without letting it alias another principal,
         // a local CLI edit, or the daemon's own automatic list advances.
-        let scoped = cmd.clone()
-        if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() {
-            scoped.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
-        }
+        let scoped = peer_command(caller, cmd)
         let result = state.with_try { mut core =>
             let now = core.now_ms
             let before = core.revision()
@@ -124,6 +124,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
     }
+
+    fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
+        request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult> {
+        state.with { core => plan_import(core, files, caller, request, now) }
+    }
+
+    fn append_uncertain() -> bool { state.with { core => core.append_uncertain() } }
 
     fn progress() -> Option<ProgressWork> {
         state.with { core => capture_position(sampling, core) }

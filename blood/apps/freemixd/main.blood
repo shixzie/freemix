@@ -178,6 +178,12 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         }
     }
     defer std.sys.Fs.close_quiet(move writer)
+    let import_files = grant_files(options.import_files) catch {
+        fault => {
+            std.sys.Stdio.eprintln("freemixd: could not grant a requested media file: ${std.text.show(fault)}")
+            return 1
+        }
+    }
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -287,7 +293,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
                     let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                     let mounted = replay_ready()
                     let served = if mounted {
-                        run_reactor(options, core.server, timebase, gateway, delivery, displays)
+                        run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files)
                     } else { Result<(), str>.Err("replay store could not be opened") }
                     freemix.live_replay.ReplayDesk.shutdown()
                     let drained = drain_media(served)
@@ -306,30 +312,40 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
             }
         }
         provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
-            let served = run_reactor(options, core.server, timebase, gateway, delivery, displays)
+            let served = run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files)
             finish_project(options, drain_media(served))
         }
     }
 }
 
 priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
-    timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
+    timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>)
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
-        std.sys.Process, std.sys.Env, InputQueue,
+        std.sys.Process, std.sys.Env, InputQueue, freemix.live_sink.VolumeSys,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
     let root = options.bundle.clone()
-    provide { ProgressQueue.Live } {
+    let enabled = !files.is_empty()
+    provide { ProgressQueue.Live, ImportQueue.Live, ImportDesk(files) } {
         scope {
             let writer = fork { progress_worker(root) }
             let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
+            let copier = fork {
+                if enabled { provide { freemix.live_sink.Volume.Posix } { import_worker(root) } }
+                else { true }
+            }
             let result = serve_sessions(options, server, timebase, gateway, delivery, displays)
+            ImportQueue.close()
             InputQueue.close()
             ProgressQueue.close()
             let _ = std.tasks.Task.join(move loader)
             let _ = std.tasks.Task.join(move writer)
+            if !(std.tasks.Task.join(move copier) is .Ok(true)) {
+                std.sys.Stdio.eprintln("freemixd: media import cleanup incomplete; check bundle assets")
+                if result.is_ok() { result = .Err("media import cleanup failed") }
+            }
             result
         }
     }
@@ -338,7 +354,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
 priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
-        ProgressQueue,
+        ProgressQueue, freemix.server.ImportHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
