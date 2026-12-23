@@ -1,0 +1,98 @@
+namespace freemix.replay_io
+
+/// Scales a frame into `out` at `w` x `h`, centred with black bars when the shapes differ.
+priv fn fit(src: [u8], sw: u64, sh: u64, w: u64, h: u64, mut out: Vec<u8>) {
+    out.clear()
+    if sw == w && sh == h {
+        out.push_bytes(src)
+        return
+    }
+    let wide = sw * h > sh * w
+    let dw = if wide { w } else { std.num.max<u64>(sw * h / sh, 1) }
+    let dh = if wide { std.num.max<u64>(sh * w / sw, 1) } else { h }
+    let left = (w - dw) / 2
+    let top = (h - dh) / 2
+    out.reserve(w * h * 4)
+    for y in 0..h {
+        let inside = y >= top && y < top + dh
+        let v = if inside { source_position(y - top, sh, dh) } else { 0 }
+        let y0 = v / 256
+        let y1 = std.num.min<u64>(y0 + 1, sh - 1)
+        let fy = v % 256
+        for x in 0..w {
+            if !inside || x < left || x >= left + dw {
+                for b in [0u8, 0, 0, 255] { out.push(b) }
+                continue
+            }
+            let u = source_position(x - left, sw, dw)
+            let x0 = u / 256
+            let x1 = std.num.min<u64>(x0 + 1, sw - 1)
+            let fx = u % 256
+            for c in 0..4 {
+                let a = src[(y0 * sw + x0) * 4 + c].to_u64() * (256 - fx) + src[(y0 * sw + x1) * 4 + c].to_u64() * fx
+                let b = src[(y1 * sw + x0) * 4 + c].to_u64() * (256 - fx) + src[(y1 * sw + x1) * 4 + c].to_u64() * fx
+                out.push(((a * (256 - fy) + b * fy + 32_768) / 65_536).to_u8())
+            }
+        }
+    }
+}
+
+/// Centre of target pixel `n` on the source axis, in 256ths of a pixel.
+priv fn source_position(n: u64, source: u64, target: u64) -> u64 {
+    std.num.min<u64>(((2 * n + 1) * source * 128 / target).saturating_sub(128), (source - 1) * 256)
+}
+
+priv fn scale_by(x: u8, w: freemix.replay.MixWeight) -> u8 {
+    ((x.to_u64() * w.numerator + w.denominator / 2) / w.denominator).to_u8()
+}
+
+/// Draws one resolved reel frame: its one or two layers, dissolved and faded.
+priv fn render_video(
+    s: ReplayStore, frame: freemix.replay.ReelFrame, w: u64, h: u64, mut raw: std.bytes.Bytes, mut under: Vec<u8>, mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { ReplayIoError } {
+    for i in 0..frame.layers.len() {
+        let layer = frame.layers[i]
+        let got = s.frame_at(layer.plan.camera_id, layer.observation.synchronized_at_ns, mut raw)?
+        if i == 0 {
+            fit(raw.view_of(), got.width, got.height, w, h, mut out)
+            continue
+        }
+        // The weights of a dissolve share a denominator and add up to it.
+        fit(raw.view_of(), got.width, got.height, w, h, mut under)
+        let over = layer.plan.weight
+        let rest = over.denominator - over.numerator
+        for n in 0..out.len() {
+            out[n] = ((out[n].to_u64() * rest + under[n].to_u64() * over.numerator + over.denominator / 2) / over.denominator).to_u8()
+        }
+    }
+    if frame.fade.numerator != frame.fade.denominator {
+        for n in 0..out.len() { out[n] = scale_by(out[n], frame.fade) }
+    }
+}
+
+/// Mixes the audio that plays during one output frame.
+priv fn render_audio(
+    s: ReplayStore, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
+    mut part: Vec<f32>, mut out: Vec<f32>,
+) needs { std.sys.Fs } fails { ReplayIoError } {
+    let start = freemix.replay.CompiledReel.frame_start_sample(reel, frame.output_frame, REPLAY_AUDIO_RATE)
+    let count = freemix.replay.CompiledReel.frame_start_sample(reel, frame.output_frame + 1, REPLAY_AUDIO_RATE) - start
+    out.clear()
+    for _ in 0..count * 2 { out.push(0.0) }
+    let gain = std.f64.pow(10.0, policy.gain_milli_db.to_f64() / 20_000.0)
+    let fade = gain * frame.fade.numerator.to_f64() / frame.fade.denominator.to_f64()
+    for layer in frame.layers {
+        let clip = reel.clips[layer.plan.clip_index]
+        let real_time = clip.speed.is_real_time() && !clip.reverse
+        if !clip.program_audio || (!real_time && policy.variable_speed == .Mute) { continue }
+        let camera = match policy.source {
+            .FollowAngle => clip.angle,
+            .Camera(id) => id,
+            .Muted => continue,
+        }
+        let skip = start - freemix.replay.CompiledReel.frame_start_sample(reel, clip.output_start, REPLAY_AUDIO_RATE)
+        s.audio_at(camera, clip.source, clip.speed, clip.reverse, skip, count, mut part)?
+        let level = (fade * layer.plan.weight.numerator.to_f64() / layer.plan.weight.denominator.to_f64()).to_f32()
+        for n in 0..out.len() { out[n] = out[n] + part[n] * level }
+    }
+}

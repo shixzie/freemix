@@ -1,0 +1,256 @@
+namespace freemix.replay_io
+
+priv const FRAME_NS: i64 = 100_000_000
+priv const RECORD: u64 = 64 + 256 + 4800 * 8
+
+priv fn cam(n: u64) -> freemix.replay.CameraId { freemix.replay.CameraId { value: n } }
+
+/// Four 8x8 frames of 10 fps a segment, and room for `segments` of those.
+priv fn small_config(dir: str, segments: u64) -> ReplayStoreConfig {
+    ReplayStoreConfig {
+        dir: dir.clone(), cameras: [cam(1), cam(2)], max_bytes: segments * (4 * RECORD + 128), segment_ns: 400_000_000
+        segment_bytes: 4 * RECORD + 128
+    }
+}
+
+priv fn shade(camera: u64, n: u64) -> u8 { (camera * 100 + n % 50).to_u8() }
+
+/// Frame `n` is one flat shade, and its audio counts samples from the start of the recording.
+priv fn put(mut s: ReplayStore, camera: u64, n: u64) -> CaptureOutcome needs { std.sys.Fs } fails { ReplayIoError } {
+    let rgba: Vec<u8> = []
+    for _ in 0..256 { rgba.push(shade(camera, n)) }
+    let audio: Vec<f32> = []
+    for i in 0..4800 {
+        let x = (n * 4800 + i).to_f64().to_f32()
+        audio.push(x)
+        audio.push(0.0 - x)
+    }
+    s.capture(ReplayFrameInfo {
+        camera: cam(camera), at_ns: n.to_i64() * FRAME_NS, duration_ns: 100_000_000, width: 8, height: 8
+        source_sequence: n + 1, source_frame: n
+    }, rgba.view_of(), audio.view_of())?
+}
+
+priv fn event(id: u64, from: u64, to: u64) -> freemix.replay.ReplayEvent {
+    freemix.replay.ReplayEvent {
+        id: freemix.replay.EventId { value: id }, name: "goal"
+        timeline: freemix.replay.TimelineRange { start_ns: from.to_i64() * FRAME_NS, end_ns: to.to_i64() * FRAME_NS }
+        angles: [cam(1), cam(2)], preferred_angle: cam(1), tags: [], note: "", folders: []
+    }
+}
+
+priv fn shows(s: ReplayStore, camera: u64, n: u64) -> bool needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    match (try s.frame_at(cam(camera), n.to_i64() * FRAME_NS + 5, mut out)) {
+        .Ok(f) => out.len() == 256 && out.view_of()[255] == shade(camera, n) && f.observation.source_frame == n,
+        .Err(_) => false,
+    }
+}
+
+priv fn disk_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for f in std.sys.Fs.list("${dir}/media")? { total += std.sys.Fs.stat("${dir}/media/${f.name}")?.len }
+    total
+}
+
+test "frames play back from finished and open segments, and gaps do not" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 20))?.store
+        for n in 0..10 { for c in 1..3 { assert put(mut s, c, n)? is .Stored { .. } } }
+        for n in 0..10 { assert shows(s, 1, n) && shows(s, 2, n) }
+        assert s.status().segments == 6
+        assert disk_bytes("/r")? + 2 * BLOCK == s.status().media_bytes
+        let out = std.bytes.Bytes.new()
+        assert (try s.frame_at(cam(1), 10 * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
+        assert (try put(mut s, 1, 9)) is .Err(.InvalidFrame { .. })
+        // One lost frame is held; three are a gap.
+        let _ = put(mut s, 1, 11)?
+        assert s.frame_at(cam(1), 10 * FRAME_NS, mut out)?.observation.source_frame == 9
+        let _ = put(mut s, 1, 15)?
+        assert (try s.frame_at(cam(1), 13 * FRAME_NS, mut out)) is .Err(.NoMedia { .. })
+        assert s.live_edge_ns() == .Some(15 * FRAME_NS)
+    }
+}
+
+test "audio is sample exact across segments, reversible and silent in gaps" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 20))?.store
+        for n in 0..10 { let _ = put(mut s, 1, n)? }
+        let whole = freemix.replay.TimelineRange { start_ns: 0, end_ns: 10 * FRAME_NS }
+        let out: Vec<f32> = []
+        s.audio_at(cam(1), whole, freemix.replay.REEL_SPEED_REAL_TIME, false, 19_000, 1000, mut out)?
+        for i in 0..1000 { assert out[i * 2] == (19_000 + i).to_f64().to_f32() && out[i * 2 + 1] == 0.0 - out[i * 2] }
+        s.audio_at(cam(1), whole, freemix.replay.REEL_SPEED_REAL_TIME, true, 100, 3, mut out)?
+        assert out[0] == 47_899.0 && out[4] == 47_897.0
+        s.audio_at(cam(1), whole, freemix.replay.ReelSpeed.new(1, 2)?, false, 101, 2, mut out)?
+        assert out[0] == 50.5 && out[2] == 51.0
+        s.audio_at(cam(1), whole, freemix.replay.REEL_SPEED_REAL_TIME, false, 47_999, 2, mut out)?
+        assert out[0] == 47_999.0 && out[2] == 0.0
+    }
+}
+
+test "the budget evicts the oldest media, never protected media" {
+    provide { std.sys.MemFs } {
+        let config = small_config("/r", 6)
+        let s = mount_replay(config)?.store
+        for n in 0..8 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+        let _ = s.capture_event(event(1, 1, 3))?
+        for n in 8..60 {
+            for c in 1..3 {
+                assert put(mut s, c, n)? is .Stored { .. }
+                assert disk_bytes("/r")? <= config.max_bytes && s.status().media_bytes <= config.max_bytes
+            }
+        }
+        assert shows(s, 1, 0) && shows(s, 2, 3) && shows(s, 1, 59) && !shows(s, 1, 20)
+        assert s.status().evicted_segments > 10 && s.status().lost_frames == 0
+        assert freemix.replay.SourceTimeline.observation_count(s.timeline, cam(1)) < 20
+
+        // With everything protected new frames are refused, and accepted again after a release.
+        let recent = event(2, 53, 60)
+        let _ = s.capture_event(recent)?
+        let full = false
+        for n in 60..80 { if put(mut s, 1, n)? is .Full { full = true } }
+        assert full && shows(s, 1, 0) && shows(s, 1, 55)
+        assert disk_bytes("/r")? <= config.max_bytes
+        s.remove_event(freemix.replay.EventId { value: 2 })?
+        assert put(mut s, 1, 90)? is .Stored { .. }
+        assert shows(s, 1, 0) && shows(s, 2, 0)
+    }
+}
+
+test "every way to cut the last file recovers its whole frames" {
+    for cut in [0u64, 30, 64, 100, 64 + RECORD - 1, 64 + RECORD, 64 + RECORD + 50, 64 + 2 * RECORD - 1, 64 + 3 * RECORD] {
+        provide { std.sys.MemFs } {
+            let s = mount_replay(small_config("/r", 20))?.store
+            for n in 0..7 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+            let _ = s.capture_event(event(1, 2, 6))?
+            // Segment 3 of camera 1 holds frames 4 to 6 and is still open: the process dies here.
+            let path = "/r/media/c1-s3.fmr"
+            assert std.sys.Fs.stat(path)?.len == 64 + 3 * RECORD
+            cut_file(path, cut)?
+            let whole = if cut < 64 { 0 } else { (cut - 64) / RECORD }
+            let m = mount_replay(small_config("/r", 20))?
+            for n in 0..7 { assert shows(m.store, 1, n) == (n < 4 + whole) && shows(m.store, 2, n) }
+            assert m.report.unreadable.len() == 0
+            assert m.report.recovered_frames == 11 + whole
+            let missing = m.report.state.events_missing_media.len()
+            assert missing == if whole >= 2 { 0 } else { 1 }
+            assert m.store.state.catalog.segments[0].is_protected()
+
+            // Sequences restart after the reboot, and a second mount finds nothing to repair.
+            let again = m.store
+            let rgba: Vec<u8> = []
+            for _ in 0..256 { rgba.push(9) }
+            let info = ReplayFrameInfo {
+                camera: cam(1), at_ns: 30 * FRAME_NS, duration_ns: 100_000_000, width: 8, height: 8, source_sequence: 1, source_frame: 0
+            }
+            assert again.capture(info, rgba.view_of(), [])? is .Stored { .. }
+            again.close()?
+            let third = mount_replay(small_config("/r", 20))?
+            assert third.report.repaired.len() == 0 && third.report.discarded_bytes == 0
+            assert third.report.recovered_frames == 12 + whole
+        }
+    }
+}
+
+test "damaged data is found on read and a damaged state never drops protection" {
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 20))?.store
+        for n in 0..6 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+        let _ = s.capture_event(event(1, 0, 4))?
+        write_blocks("/r/media/c1-s1.fmr", 64 + RECORD + 64 + 7, [[77u8]], false)?
+        let out = std.bytes.Bytes.new()
+        assert (try s.frame_at(cam(1), FRAME_NS, mut out)) is .Err(.Corrupt { .. })
+        assert shows(s, 1, 0) && shows(s, 1, 2)
+        // The same damage in a file that was still open ends it there.
+        write_blocks("/r/media/c2-s4.fmr", 64 + RECORD + 64 + 7, [[77u8]], false)?
+        let m = mount_replay(small_config("/r", 20))?
+        assert shows(m.store, 2, 4) && !shows(m.store, 2, 5)
+
+        std.sys.Fs.write_atomic("/r/media/notes.txt", b"mine")?
+        std.sys.Fs.write_atomic("/r/replay.json", b"{")?
+        assert (try mount_replay(small_config("/r", 20))) is .Err(.State { .. })
+        assert std.sys.Fs.read_text("/r/replay.json")? == "{"
+        // Media explains itself, so even without the state every frame is taken back.
+        std.sys.Fs.remove("/r/replay.json")?
+        let bare = mount_replay(small_config("/r", 20))?
+        assert bare.report.unreadable == ["notes.txt"] && bare.report.recovered_frames == 11
+    }
+}
+
+test "sizes, timestamps and sound survive an uneven source" {
+    let r: u64 = 7
+    provide { std.sys.MemFs } {
+        let s = mount_replay(small_config("/r", 200))?.store
+        let at: i64 = 0
+        let times: Vec<i64> = []
+        for n in 0..40 {
+            r = (r * 48_271) % 2_147_483_647
+            at += 90_000_000 + (r % 20_000_001).to_i64()
+            let side = r % 8 + 1
+            let rgba: Vec<u8> = []
+            for _ in 0..side * side * 4 { rgba.push(n.to_u8()) }
+            let _ = s.capture(ReplayFrameInfo {
+                camera: cam(1), at_ns: at, duration_ns: 100_000_000, width: side, height: side, source_sequence: n + 1, source_frame: n
+            }, rgba.view_of(), [])?
+            if r % 5 == 0 { for i in 0..s.media.len() { if s.media[i].open { finish_segment(mut s, i, s.media[i].end_ns)? } } }
+            times.push((s.live_edge_ns()) ?? 0)
+        }
+        let range = freemix.replay.TimelineRange { start_ns: times[0], end_ns: times[39] }
+        assert freemix.replay.RollingSegmentCatalog.coverage(s.state.catalog, cam(1), range).gaps.len() == 0
+        let back = mount_replay(small_config("/r", 200))?.store
+        assert freemix.replay.RollingSegmentCatalog.coverage(back.state.catalog, cam(1), range).gaps.len() == 0
+        let out = std.bytes.Bytes.new()
+        for n in 0..40 {
+            assert back.frame_at(cam(1), times[n], mut out)?.observation.source_frame == n
+            assert out.view_of()[0] == n.to_u8()
+        }
+    }
+}
+
+test "a saved event survives power loss with all of its media" {
+    for seed in 0..40 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            // As on macOS, where an `Ordered` flush only fixes the order of writes.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            let s = mount_replay(small_config("/r", 20))?.store
+            for n in 0..7 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+            let _ = s.capture_event(event(1, 2, 6))?
+            for n in 7..14 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+            std.sim.Disk.crash(seed)
+            let m = mount_replay(small_config("/r", 20))?
+            assert m.report.state.events_missing_media.len() == 0
+            assert m.store.state.events.events.len() == 1
+            for n in 0..7 { assert shows(m.store, 1, n) && shows(m.store, 2, n) }
+            // Later frames may be gone, but whatever is listed is intact.
+            for media in m.store.media {
+                for e in media.entries { assert shows(m.store, media.head.camera, (e.head.at_ns / FRAME_NS).to_u64()) }
+            }
+            let again = m.store
+            assert put(mut again, 1, 20)? is .Stored { .. }
+        }
+    }
+}
+
+test "a write that fails at any point loses only its own frame" {
+    let failures: u64 = 0
+    for at in 1..60 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = mount_replay(small_config("/r", 20))?.store
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let stored: Vec<u64> = []
+            for n in 0..10 {
+                if (try put(mut s, 1, n)) is .Ok(_) { stored.push(n) } else { failures += 1 }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert stored.len() >= 9
+            assert s.status().stored_frames == stored.len()
+            assert put(mut s, 1, 10)? is .Stored { .. }
+            for n in stored { assert shows(s, 1, n) }
+            let r = mount_replay(small_config("/r", 20))?
+            for n in stored { assert shows(r.store, 1, n) }
+            assert r.report.unreadable.len() == 0
+        }
+    }
+    assert failures > 20
+}

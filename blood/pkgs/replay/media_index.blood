@@ -1,0 +1,102 @@
+namespace freemix.replay
+
+// Index maintenance for a media store that owns the files behind the catalog.
+
+/// Newest observation of a camera.
+pub fn SourceTimeline.latest(timeline: SourceTimeline, camera_id: CameraId) -> Option<SourceObservation> {
+    match find_track_index(timeline, camera_id) {
+        Option.Some(i) => {
+            let count = timeline.tracks[i].observations.len()
+            if count == 0 { Option.None } else { Option.Some(timeline.tracks[i].observations[count - 1]) }
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// The discontinuity epoch the camera's next observation will carry.
+pub fn SourceTimeline.current_epoch(timeline: SourceTimeline, camera_id: CameraId) -> u64 fails { ReplayError } {
+    match find_track_index(timeline, camera_id) {
+        Option.Some(i) => timeline.tracks[i].epoch,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+}
+
+/// Appends an observation read back from media, keeping its recorded epoch so
+/// export anchors taken before a restart still match.
+pub fn SourceTimeline.restore(
+    mut timeline: SourceTimeline,
+    camera_id: CameraId,
+    observation: SourceObservation,
+) -> () fails { ReplayError } {
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+    if observation.discontinuity_epoch < timeline.tracks[index].epoch {
+        fail ReplayError.TimelineRegression(camera_id)
+    }
+    let previous = timeline.tracks[index].epoch
+    timeline.tracks[index].epoch = observation.discontinuity_epoch
+    try {
+        let _ = SourceTimeline.observe(
+            mut timeline, camera_id, observation.synchronized_at_ns, observation.source_sequence, observation.source_frame,
+        )?
+    } catch {
+        error => {
+            timeline.tracks[index].epoch = previous
+            fail error
+        }
+    }
+}
+
+/// Drops a camera's observations and discontinuity markers inside `range`, for
+/// media that was evicted. Unlike `prune_before` it may leave older ones.
+pub fn SourceTimeline.forget_range(
+    mut timeline: SourceTimeline,
+    camera_id: CameraId,
+    range: TimelineRange,
+) -> u64 {
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => return 0,
+    }
+    let from = observations_before(timeline, index, range.start_ns, false)
+    let to = observations_before(timeline, index, range.end_ns, false)
+    if to > from {
+        let count = timeline.tracks[index].observations.len()
+        let kept = timeline.tracks[index].observations[0..from].to_vec()
+        for i in to..count { kept.push(timeline.tracks[index].observations[i]) }
+        timeline.tracks[index].observations = kept
+    }
+    let markers: Vec<TimelineDiscontinuity> = Vec.new()
+    for marker in timeline.discontinuities {
+        if marker.camera_id != camera_id || !range.contains(marker.synchronized_at_ns) {
+            markers.push(marker.clone())
+        }
+    }
+    timeline.discontinuities = markers
+    to.saturating_sub(from)
+}
+
+/// Sets the end, size and state a segment's file really has.
+pub fn RollingSegmentCatalog.set_segment_extent(
+    mut catalog: RollingSegmentCatalog,
+    id: SegmentId,
+    range: TimelineRange,
+    bytes: u64,
+    state: SegmentState,
+) -> () fails { ReplayError } {
+    let valid = TimelineRange.new(range.start_ns, range.end_ns)?
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        if catalog.segments[i].id == id {
+            catalog.segments[i].start_pts_ns = valid.start_ns
+            catalog.segments[i].end_pts_ns = valid.end_ns
+            catalog.segments[i].bytes = bytes
+            catalog.segments[i].state = state
+            return ()
+        }
+        i += 1
+    }
+    fail ReplayError.UnknownSegment(id)
+}

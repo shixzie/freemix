@@ -1,0 +1,241 @@
+namespace freemix.replay_io
+
+priv bundle HostRig = {
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+priv const W: u64 = 64
+priv const H: u64 = 48
+
+priv fn host_config(dir: str) -> ReplayStoreConfig {
+    ReplayStoreConfig {
+        dir: "${dir}/replay", cameras: [cam(1), cam(2)], max_bytes: 200_000_000, segment_ns: 500_000_000, segment_bytes: 20_000_000
+    }
+}
+
+/// Tick `n` at 30000/1001. Camera 1 is red and camera 2 is half-size blue; green grows with time.
+priv fn tick(n: u64) -> i64 { (n * 1_001_000_000_000 / 30_000).to_i64() }
+
+priv fn level(n: u64) -> u8 { (20 + n * 3).to_u8() }
+
+priv fn record(mut s: ReplayStore, from: u64, to: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    for n in from..to {
+        for c in 1..3 {
+            let rgba: Vec<u8> = []
+            let div: u64 = if c == 1 { 1 } else { 2 }
+            let px: [u8; 4] = if c == 1 { [200, level(n), 30, 255] } else { [30, level(n), 200, 255] }
+            for _ in 0..W * H / div / div { rgba.push_bytes(px[0..]) }
+            let audio: Vec<f32> = []
+            for i in n * 8008 / 5..(n + 1) * 8008 / 5 {
+                // Camera 1 has a tone, camera 2 is silent.
+                let x: f32 = if c == 2 { 0.0 } else if (i / 24) % 2 == 0 { 0.5 } else { -0.5 }
+                audio.push(x)
+                audio.push(x)
+            }
+            let got = s.capture(ReplayFrameInfo {
+                camera: cam(c), at_ns: tick(n), duration_ns: 33_366_667, width: W / div, height: H / div
+                source_sequence: n + 1, source_frame: n
+            }, rgba.view_of(), audio.view_of())?
+            if got is .Full { bad_frame("full")? }
+        }
+    }
+}
+
+priv fn clip(id: u64, camera: u64, num: u64, den: u64, dissolve: u64) -> freemix.replay.ReelClipSpec fails { freemix.replay.ReelError } {
+    freemix.replay.ReelClipSpec {
+        id: freemix.replay.HighlightId { value: id }, event_id: freemix.replay.EventId { value: 1 }, angle: cam(camera)
+        trim_in_nanos: 0, trim_out_nanos: 0, speed: freemix.replay.ReelSpeed.new(num, den)?, reverse: camera == 2
+        transition_in: if dissolve == 0 { .Cut } else { .Dissolve { frames: dissolve } }, program_audio: true
+    }
+}
+
+/// Frames 15 to 45 of camera 1 in real time, then camera 2 reversed at half speed after a dissolve.
+priv fn reel() -> freemix.replay.ReelTimeline fails { freemix.replay.ReelError } {
+    let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(30_000, 1_001)?)
+    freemix.replay.ReelTimeline.push(mut r, clip(1, 1, 1, 1, 0)?)?
+    freemix.replay.ReelTimeline.push(mut r, clip(2, 2, 1, 2, 4)?)?
+    r
+}
+
+priv fn goal() -> freemix.replay.ReplayEvent {
+    let e = event(1, 0, 1)
+    e.timeline = freemix.replay.TimelineRange { start_ns: tick(15), end_ns: tick(45) }
+    e
+}
+
+priv fn job(n: u64) -> freemix.replay.ExportJobId { freemix.replay.ExportJobId { value: n } }
+
+priv fn exporter() -> ReplayExporter fails { ReplayIoError } {
+    ReplayExporter.new(ReplayExportSettings { width: W, height: H })?
+}
+
+/// Steps until the job ends, for at most about 30 seconds.
+priv fn run(mut e: ReplayExporter, mut s: ReplayStore) -> ExportStep
+    needs { std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } fails { ReplayIoError } {
+    for _ in 0..6000 {
+        let step = e.step(mut s, 5000)?
+        match step {
+            .Rendering { .. } => (),
+            .Finishing { .. } => std.sys.Clock.sleep(std.time.millis(5)),
+            _ => return step,
+        }
+    }
+    .Idle
+}
+
+priv fn decoded(path: str, args: [str]) -> Vec<u8> needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let all: Vec<str> = ["-nostdin", "-loglevel", "error", "-i", path.clone()]
+    for a in args { all.push(a.clone()) }
+    all.push("pipe:1")
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args: all, stdout: true })?
+    let out: Vec<u8> = []
+    let buf: [u8; 8192] = [0u8; 8192]
+    for _ in 0..20_000 {
+        match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+            .Moved { bytes } => out.push_bytes(buf[0..bytes]),
+            .Closed => break,
+            .Blocked => { let _ = freemix.process.Processes.wait(id, false, 5)? }
+        }
+        let _ = freemix.process.Processes.poll_once(id)?
+    }
+    freemix.process.Processes.abort(id)?
+    out
+}
+
+priv fn near(a: u8, b: u64, by: u64) -> bool { a.to_u64() <= b + by && b <= a.to_u64() + by }
+
+/// Checks the clip's frame count, pictures and sound as FFmpeg decodes them.
+priv fn check_clip(path: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let v = decoded(path, [
+        "-map", "0:v", "-fps_mode", "passthrough", "-vf", "scale=in_color_matrix=bt709", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    ])?
+    let size = W * H * 3
+    // 30 frames, then 60 that overlap them by 4.
+    if v.len() != 86 * size { return false }
+    let middle = (H / 2 * W + W / 2) * 3
+    for n in 0..86 {
+        let at = n * size + middle
+        if n < 26 {
+            if !near(v[at], 200, 14) || !near(v[at + 1], level(15 + n).to_u64(), 14) || !near(v[at + 2], 30, 14) { return false }
+        } else if n >= 30 {
+            let source = 44 - (n - 26) / 2
+            if !near(v[at], 30, 14) || !near(v[at + 1], level(source).to_u64(), 14) || !near(v[at + 2], 200, 14) { return false }
+        }
+    }
+    // Two fifths into the dissolve.
+    if !near(v[27 * size + middle], (200 * 3 + 30 * 2) / 5, 16) { return false }
+    let a = decoded(path, ["-map", "0:a", "-f", "s16le"])?
+    let loud = fn_peak(a.view_of(), 4_000, 40_000)
+    let quiet = fn_peak(a.view_of(), 56_000, 130_000)
+    loud > 12_000 && quiet < 300
+}
+
+/// Largest left sample in a span of stereo samples.
+priv fn fn_peak(pcm: [u8], from: u64, to: u64) -> i64 {
+    let top: i64 = 0
+    for i in from..to {
+        if i * 4 + 4 > pcm.len() { return -1 }
+        let v = std.bytes.load_i16_le(pcm, i * 4).to_i64()
+        if v > top { top = v }
+    }
+    top
+}
+
+test "a two-camera reel exports to a real MP4 and only then frees its media" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() { return }
+            let tmp = std.test.TempDir.with_prefix("fmreplay")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.test.TempDir.path(tmp)
+            let s = mount_replay(host_config(dir))?.store
+            record(mut s, 0, 46)?
+            let _ = s.capture_event(goal())?
+            let out = "${dir}/goal.mp4"
+            s.submit_export(job(1), out, reel()?)?
+            s.remove_event(freemix.replay.EventId { value: 1 })?
+            assert s.status().protected_bytes > 0
+            // Recording goes on during the export.
+            record(mut s, 46, 50)?
+            let e = exporter()?
+            assert run(mut e, mut s)? == .Completed { job: job(1), path: out.clone() }
+            assert s.status().protected_bytes == 0
+            assert check_clip(out)?
+            assert e.step(mut s, 0)? == .Idle
+
+            // An existing file is never replaced and nothing partial is left.
+            let _ = s.capture_event(goal())?
+            let before = std.sys.Fs.stat(out)?.len
+            s.submit_export(job(2), out, reel()?)?
+            assert run(mut e, mut s)? is .Failed { .. }
+            assert std.sys.Fs.stat(out)?.len == before
+            // A frame damaged on disk fails the job instead of being exported.
+            s.submit_export(job(3), "${dir}/bad.mkv", reel()?)?
+            let .Some(p) = place_at(s, cam(1), tick(20)) else { return }
+            write_blocks(media_path(s.config, media_name(s.media[p.media])), s.media[p.media].entries[p.entry].offset + 70, [[1u8]], false)?
+            assert run(mut e, mut s)? is .Failed { .. }
+            let names: Vec<str> = []
+            for f in std.sys.Fs.list(dir)? { names.push(f.name.clone()) }
+            assert names == ["goal.mp4", "replay"]
+        }
+    } }
+}
+
+test "an export killed halfway starts over after a restart" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fmreplay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let out = "${dir}/goal.mkv"
+        let partial = "${out}.replay-1.partial"
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() { return }
+            let s = mount_replay(host_config(dir))?.store
+            record(mut s, 0, 46)?
+            let _ = s.capture_event(goal())?
+            s.submit_export(job(1), out, reel()?)?
+            record(mut s, 46, 50)?
+            let e = exporter()?
+            for _ in 0..200 {
+                if e.step(mut s, 2000)? is .Rendering { frame, .. } { if frame > 20 { break } }
+            }
+            // Leaving here kills FFmpeg without closing the exporter or the store, as a crash does.
+        }
+        assert !std.sys.Fs.exists(out)?
+        // The sink tidied up an output that was still empty; a real crash leaves it.
+        std.sys.Fs.write(partial, b"stale")?
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let m = mount_replay(host_config(dir))?
+            assert m.report.repaired.len() == 2
+            assert m.report.state.failed_exports.len() == 0
+            let s = m.store
+            let e = exporter()?
+            assert run(mut e, mut s)? == .Completed { job: job(1), path: out.clone() }
+            assert check_clip(out)?
+            assert !std.sys.Fs.exists(partial)?
+
+            // Died after naming the file but before saving: the job completes without a new encode.
+            let done = "${dir}/again.mkv"
+            s.submit_export(job(2), done, reel()?)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(out), std.path.OsPath.from_str(done))?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(out), std.path.OsPath.from_str("${done}.replay-2.partial"))?
+            let r = mount_replay(host_config(dir))?.store
+            assert e.step(mut r, 0)? == .Completed { job: job(2), path: done.clone() }
+            assert r.status().protected_bytes > 0
+            assert !std.sys.Fs.exists("${done}.replay-2.partial")?
+        }
+    } }
+}
+
+test "one process owns a replay directory" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("fmreplay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${std.test.TempDir.path(tmp)}/replay"
+        let held = lock_replay_dir(dir)?
+        let busy = try { std.sys.Fs.close(move lock_replay_dir(dir)?)?; false } catch { ReplayIoError.Busy => true, _ => false }
+        std.sys.Fs.close(move held)?
+        assert busy
+        std.sys.Fs.close(move lock_replay_dir(dir)?)?
+    }
+}

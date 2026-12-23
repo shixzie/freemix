@@ -1,0 +1,288 @@
+namespace freemix.replay_io
+
+pub struct MountedReplay {
+    pub store: ReplayStore
+    pub report: ReplayMountReport
+}
+
+priv enum Scan {
+    Media { media: Media, discarded: u64 }
+    /// Nothing was recorded before the crash.
+    Empty { bytes: u64 }
+    Unreadable
+}
+
+/// The camera and segment in a file name this store gives, or nothing.
+priv fn name_ids(name: str) -> Option<(u64, u64)> {
+    if !name.starts_with("c") || !name.ends_with(".fmr") { return .None }
+    let dash = std.text.find(name, "-s") ?? { return .None }
+    let camera = std.num.parse_u64(name[1..dash]) ?? { return .None }
+    let segment = std.num.parse_u64(name[dash + 2..name.len() - 4]) ?? { return .None }
+    if segment_name(camera, segment) != name { return .None }
+    .Some((camera, segment))
+}
+
+priv fn read_block(fd: std.os.Fd, at: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.clear()
+    let _ = std.sys.Fs.read_at(fd, at, BLOCK, mut b)?
+}
+
+priv fn follows(previous: Option<Entry>, h: FrameHead) -> bool {
+    let .Some(p) = previous else { return true }
+    if h.at_ns <= p.head.at_ns || h.epoch < p.head.epoch { return false }
+    h.epoch > p.head.epoch || h.sequence > p.head.sequence
+}
+
+priv fn intact(fd: std.os.Fd, e: Entry, pixels: u64, mut b: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.clear()
+    let _ = std.sys.Fs.read_at(fd, e.offset + BLOCK, pixels + e.head.samples * 8, mut b)?
+    let all = b.view_of()
+    all.len() == pixels + e.head.samples * 8 && std.hash.crc32c(all[0..pixels]) == e.head.video_crc &&
+        std.hash.crc32c(all[pixels..]) == e.head.audio_crc
+}
+
+/// Indexes a segment file from its own heads. Only a file without an end mark, which was being
+/// written when the process or machine died, has every frame's data checked.
+priv fn scan_open(fd: std.os.Fd, camera: u64, segment: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let b = std.bytes.Bytes.new()
+    read_block(fd, 0, mut b)?
+    let blank = true
+    for x in b.view_of() { if x != 0 { blank = false } }
+    if size < BLOCK || blank { return .Empty { bytes: size } }
+    let .Some(head) = decode_file_head(b.view_of()) else { return .Unreadable }
+    if head.camera != camera || head.segment != segment { return .Unreadable }
+    let entries: Vec<Entry> = []
+    let at = BLOCK
+    let mark: Option<EndMark> = .None
+    let previous: Option<Entry> = .None
+    while at + BLOCK <= size {
+        read_block(fd, at, mut b)?
+        if decode_frame_head(b.view_of()) is .Some(h) {
+            let next = at + BLOCK + pixels_of(head) + h.samples * 8
+            if next > size || !follows(previous, h) { break }
+            let e = Entry { head: h, offset: at, sample: 0 }
+            entries.push(e)
+            previous = .Some(e)
+            at = next
+        } else {
+            if at + BLOCK == size { mark = decode_end_mark(b.view_of()) }
+            break
+        }
+    }
+    if entries.len() == 0 { return .Empty { bytes: size } }
+    if mark is .Some(m) {
+        let last = entries[entries.len() - 1].head.at_ns
+        if m.frames == entries.len() && m.end_ns > last && m.end_ns - last <= 2_000_000_000 {
+            return .Media {
+                media: Media { id: segment, head, entries, end_ns: m.end_ns, bytes: size, open: false, marked: true }
+                discarded: 0
+            }
+        }
+    }
+    let good: u64 = 0
+    while good < entries.len() {
+        if !intact(fd, entries[good], pixels_of(head), mut b)? { break }
+        good += 1
+    }
+    if good == 0 { return .Empty { bytes: size } }
+    entries.truncate(good)
+    let last = entries[good - 1].head
+    let end = entries[good - 1].offset + BLOCK + pixels_of(head) + last.samples * 8
+    .Media {
+        media: Media { id: segment, head, entries, end_ns: frame_end(last), bytes: end, open: false, marked: false }
+        discarded: size - end
+    }
+}
+
+priv fn scan_file(path: str, camera: u64, segment: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let found = try scan_open(fd, camera, segment)
+    std.sys.Fs.close(move fd)?
+    match found {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn load_state(c: ReplayStoreConfig) -> freemix.replay.ReplayState needs { std.sys.Fs } fails { ReplayIoError } {
+    let path = state_path(c)
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(x) => x,
+        .Err(e) => fail io_error("find state", e),
+    }
+    let state = if exists {
+        try { freemix.replay.load_replay_state(path)? } catch {
+            std.sys.IoError { kind, .. } => fail ReplayIoError.Io { operation: "load state", path, kind }
+            std.json.Bad { at, expected, .. } => fail ReplayIoError.State { detail: "${path}: byte ${at}: expected ${expected}" }
+            _ => fail ReplayIoError.State { detail: "${path}: not a valid replay state" }
+        }
+    } else {
+        freemix.replay.ReplayState.new(freemix.replay.RollingSegmentCatalog.new(0, 0))
+    }
+    state.catalog.cache_duration_ns = c.max_age_ns.to_i64()
+    state.catalog.max_cache_bytes = c.max_bytes
+    try {
+        if freemix.replay.RollingSegmentCatalog.root(state.catalog, ROOT_ID) is .None {
+            freemix.replay.RollingSegmentCatalog.add_root(mut state.catalog, freemix.replay.StorageRoot {
+                id: ROOT_ID, key: "media", capacity_bytes: c.max_bytes
+            })?
+        }
+        for camera in c.cameras { freemix.replay.RollingSegmentCatalog.assign_camera(mut state.catalog, camera, ROOT_ID)? }
+    } catch { error => fail ReplayIoError.Replay { error } }
+    state
+}
+
+/// The timeline tracks every camera with media, also ones that are no longer configured, so their
+/// events stay playable.
+priv fn timeline_for(c: ReplayStoreConfig, media: Vec<Media>) -> freemix.replay.SourceTimeline {
+    let ids: Vec<u64> = []
+    for camera in c.cameras { ids.push(camera.value) }
+    for m in media { if !ids.contains(m.head.camera) { ids.push(m.head.camera) } }
+    let sources: Vec<freemix.replay.CameraSource> = []
+    for id in ids {
+        sources.push(freemix.replay.CameraSource {
+            id: freemix.replay.CameraId { value: id }, name: "camera ${id}", storage_root_id: ROOT_ID,
+            recorder_id: id, clock_domain: 1, audio_channels: 2
+        })
+    }
+    // Every observation has a frame on disk, so the byte budget already bounds them.
+    freemix.replay.SourceTimeline.new(freemix.replay.SourceCatalog { sources }, c.max_bytes / BLOCK)
+}
+
+/// Enters a scanned file into the index. False if it contradicts media that is already there.
+priv fn adopt(mut s: ReplayStore, move m: Media) -> bool {
+    let camera = freemix.replay.CameraId { value: m.head.camera }
+    let id = freemix.replay.SegmentId { value: m.id }
+    let previous: Option<Entry> = .None
+    if newest(s, m.head.camera) is .Some(i) {
+        previous = .Some(media_last(s.media[i]))
+        if s.media[i].end_ns > m.entries[0].head.at_ns { return false }
+    }
+    if !follows(previous, m.entries[0].head) { return false }
+    let known = freemix.replay.RollingSegmentCatalog.segment(s.state.catalog, id)
+    if known is .Some(k) { if k.camera_id != camera || k.file_key != media_name(m) { return false } }
+    for i in 0..m.entries.len() {
+        let h = m.entries[i].head
+        m.entries[i].sample = place_audio(previous, h.at_ns)
+        previous = .Some(m.entries[i])
+        if (try freemix.replay.SourceTimeline.restore(mut s.timeline, camera, freemix.replay.SourceObservation {
+            synchronized_at_ns: h.at_ns, source_sequence: h.sequence, source_frame: h.frame, discontinuity_epoch: h.epoch
+        })).is_err() { return false }
+    }
+    if known is .None {
+        let entered = try {
+            freemix.replay.RollingSegmentCatalog.assign_camera(mut s.state.catalog, camera, ROOT_ID)?
+            freemix.replay.RollingSegmentCatalog.insert_segment(mut s.state.catalog, metadata_of(m))?
+            true
+        } catch { _ => false }
+        if !entered { return false }
+    }
+    s.media.push(move m)
+    (try sync_catalog(mut s, s.media.len() - 1)).is_ok()
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ScanOrder { at_ns: i64, id: u64, index: u64 }
+
+/// Takes the directory for this process, or fails `Busy`. Hold the descriptor for as long as the
+/// store is used; closing it, or the process ending, lets the next owner in.
+pub fn lock_replay_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { ReplayIoError } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail io_error("create directory", e) }
+    let fd = match (try std.sys.Fs.open("${dir}/lock", .ReadWriteCreateNoFollow)) {
+        .Ok(f) => f,
+        .Err(e) => fail io_error("open lock", e),
+    }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind == .WouldBlock { fail ReplayIoError.Busy }
+        fail io_error("lock", e)
+    }
+    fd
+}
+
+/// Opens or creates a store and brings it back to what is really on disk: files cut short by a
+/// crash are repaired, media finished after the last save is taken back, events and highlights
+/// protect their media again, and unfinished exports are queued from their first frame.
+///
+/// Take `lock_replay_dir` first. A damaged state file fails the mount and is left as it is,
+/// because an empty state would let protected media be deleted.
+pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.Fs } fails { ReplayIoError } {
+    check_replay_config(config)?
+    let dir = media_dir(config)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { fail io_error("create directory", e) }
+    let state = load_state(config)?
+    let listed = match (try std.sys.Fs.list(dir)) {
+        .Ok(l) => l,
+        .Err(e) => fail io_error("list media", e),
+    }
+    let next: u64 = 1
+    for segment in state.catalog.segments { next = std.num.max<u64>(next, segment.id.value + 1) }
+    let found: Vec<Media> = []
+    let repaired: Vec<str> = []
+    let unreadable: Vec<str> = []
+    let discarded: u64 = 0
+    for file in listed {
+        let .Some((camera, segment)) = name_ids(file.name) else {
+            unreadable.push(file.name.clone())
+            continue
+        }
+        if segment < std.u64.MAX { next = std.num.max<u64>(next, segment + 1) }
+        let path = "${dir}/${file.name}"
+        let scanned: Scan = if file.kind != .File { .Unreadable } else {
+            match (try scan_file(path, camera, segment)) {
+                .Ok(x) => x,
+                .Err(e) => fail io_error("read media", e),
+            }
+        }
+        match move scanned {
+            .Unreadable => unreadable.push(file.name.clone()),
+            .Empty { bytes } => {
+                discarded += bytes
+                if (try std.sys.Fs.remove(path)) is .Err(e) { fail io_error("remove empty media", e) }
+            }
+            .Media { media, discarded: cut } => {
+                if !media.marked {
+                    if (try cut_file(path, media.bytes)) is .Err(e) { fail io_error("repair media", e) }
+                    let _ = write_mark(path, mut media)
+                    repaired.push(file.name.clone())
+                    discarded += cut
+                }
+                found.push(move media)
+            }
+        }
+    }
+    let order: Vec<ScanOrder> = []
+    for i in 0..found.len() { order.push(ScanOrder { at_ns: found[i].entries[0].head.at_ns, id: found[i].id, index: i }) }
+    order.sort()
+    let timeline = timeline_for(config, found)
+    let store = ReplayStore {
+        config: config.clone(), state: move state, timeline: move timeline, media: [], next_segment: next, undeleted: [],
+        stored: 0, lost: 0, evicted: 0, unsynced: 0
+    }
+    let observed: Vec<freemix.replay.ObservedFile> = []
+    let frames: u64 = 0
+    for o in order {
+        let m = found[o.index].clone()
+        let name = media_name(m)
+        let file = freemix.replay.ObservedFile { key: name.clone(), size_bytes: m.bytes }
+        let count = m.entries.len()
+        if adopt(mut store, move m) {
+            observed.push(file)
+            frames += count
+        } else { unreadable.push(name) }
+    }
+    let recovery = freemix.replay.ReplayState.recover(mut store.state, observed)
+    for m in store.media {
+        // Sources number their frames from the start again.
+        let _ = try store.interrupt(freemix.replay.CameraId { value: m.head.camera }, "restart")
+    }
+    let _ = make_room(mut store, 0)?
+    store.save()?
+    MountedReplay {
+        store: move store
+        report: ReplayMountReport {
+            state: recovery, repaired, discarded_bytes: discarded, unreadable, recovered_frames: frames
+        }
+    }
+}

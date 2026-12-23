@@ -1,0 +1,129 @@
+namespace freemix.replay_io
+
+pub const REPLAY_AUDIO_RATE: u64 = 48_000
+/// Timestamps beyond this (95 years in nanoseconds) are refused, which keeps sample arithmetic exact.
+pub const REPLAY_MAX_PTS_NS: i64 = 3_000_000_000_000_000_000
+/// One second of stereo audio in one frame, the most a 1 fps source delivers.
+pub const REPLAY_MAX_FRAME_SAMPLES: u64 = 48_000
+
+/// Sizes are of raw RGBA8: 1080p is 8.3 MB a frame, so about 500 MB/s per camera at 60 fps.
+@derive(Eq, Show)
+pub struct ReplayStoreConfig {
+    /// Absolute directory owned by one store. It is created when missing.
+    pub dir: str
+    /// Up to `freemix.replay.MAX_REPLAY_SOURCES` cameras.
+    pub cameras: Vec<freemix.replay.CameraId>
+    /// Every media file together never exceeds this.
+    pub max_bytes: u64
+    /// Unprotected media older than this is deleted even when there is room.
+    pub max_age_ns: u64 = 3_600_000_000_000
+    /// A segment is the unit of eviction and ends at whichever limit comes first.
+    pub segment_ns: u64 = 2_000_000_000
+    pub segment_bytes: u64 = 536_870_912
+}
+
+/// One captured frame. Times are nanoseconds on the clock all cameras share.
+@derive(Copy, Eq, Show)
+pub struct ReplayFrameInfo {
+    pub camera: freemix.replay.CameraId
+    pub at_ns: i64
+    /// Nominal length of the frame. A next frame up to twice this later joins without a gap.
+    pub duration_ns: u64
+    pub width: u64
+    pub height: u64
+    /// Strictly increasing until `ReplayStore.interrupt`.
+    pub source_sequence: u64
+    pub source_frame: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureOutcome {
+    Stored { segment: freemix.replay.SegmentId }
+    /// Protected media fills the budget, so this frame was not recorded.
+    Full
+}
+
+@derive(Eq, Show)
+pub enum ReplayIoError {
+    InvalidConfig { detail: str }
+    InvalidFrame { detail: str }
+    Replay { error: freemix.replay.ReplayError }
+    /// The saved state could not be read or written. It is never replaced by an empty one.
+    State { detail: str }
+    Io { operation: str, path: str, kind: std.sys.IoKind }
+    /// Another process has this directory.
+    Busy
+    /// Nothing was recorded for the camera at this time.
+    NoMedia { camera: freemix.replay.CameraId, at_ns: i64 }
+    /// A frame failed its checksum when it was read back.
+    Corrupt { segment: freemix.replay.SegmentId, at_ns: i64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StoredFrame {
+    pub camera: freemix.replay.CameraId
+    pub segment: freemix.replay.SegmentId
+    pub observation: freemix.replay.SourceObservation
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show)
+pub struct ReplayMountReport {
+    pub state: freemix.replay.ReplayRecoveryReport
+    /// Files that were still being written, now cut to their last whole frame.
+    pub repaired: Vec<str>
+    pub discarded_bytes: u64
+    /// Files that are not valid replay media, left alone and not counted in the budget.
+    pub unreadable: Vec<str>
+    pub recovered_frames: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayStoreStatus {
+    pub segments: u64
+    pub frames: u64
+    pub media_bytes: u64
+    pub max_bytes: u64
+    pub protected_bytes: u64
+    pub stored_frames: u64
+    /// Frames lost because protected media filled the budget or a write failed.
+    pub lost_frames: u64
+    pub evicted_segments: u64
+    /// Evicted files the system would not delete yet. They still count in `media_bytes`.
+    pub undeleted_files: u64
+    /// Finished segments whose end mark or flush failed. They play, but may not survive a power cut.
+    pub unsynced_segments: u64
+}
+
+priv fn io_error(operation: str, e: std.sys.IoError) -> ReplayIoError {
+    ReplayIoError.Io { operation: operation.clone(), path: e.path.clone(), kind: e.kind }
+}
+
+priv fn bad_config(detail: str) fails { ReplayIoError } {
+    fail ReplayIoError.InvalidConfig { detail: detail.clone() }
+}
+
+priv fn bad_frame(detail: str) fails { ReplayIoError } {
+    fail ReplayIoError.InvalidFrame { detail: detail.clone() }
+}
+
+pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
+    if !c.dir.starts_with("/") || c.dir.ends_with("/") || c.dir.len() > 800 { bad_config("dir must be absolute")? }
+    if c.cameras.len() == 0 || c.cameras.len() > freemix.replay.MAX_REPLAY_SOURCES {
+        bad_config("cameras must be 1 to ${freemix.replay.MAX_REPLAY_SOURCES}")?
+    }
+    for i in 0..c.cameras.len() {
+        if c.cameras[i].value == 0 { bad_config("camera id must not be zero")? }
+        for j in 0..i {
+            if c.cameras[i] == c.cameras[j] { bad_config("camera is listed twice")? }
+        }
+    }
+    if c.segment_ns < 100_000_000 || c.segment_ns > 60_000_000_000 { bad_config("segment_ns must be 0.1 s to 60 s")? }
+    if c.segment_bytes < 4096 || c.segment_bytes > 68_719_476_736 { bad_config("segment_bytes must be 4 KiB to 64 GiB")? }
+    if c.max_age_ns < c.segment_ns || c.max_age_ns > 2_592_000_000_000_000 { bad_config("max_age_ns must be segment_ns to 30 days")? }
+    // Files being written cannot be evicted, so each camera needs room for one of those and one more.
+    if c.max_bytes > 1_125_899_906_842_624 || c.max_bytes < 2 * c.cameras.len() * c.segment_bytes {
+        bad_config("max_bytes must hold two segments per camera and be at most 1 PiB")?
+    }
+}

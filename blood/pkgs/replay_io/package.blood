@@ -1,0 +1,13 @@
+/// `freemix.replay_io`: the disk behind `freemix.replay`. Captures camera frames and audio into
+/// bounded segment files, recovers them after a crash, plays them back and exports reels.
+Package {
+    name: "freemix.replay_io"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.replay" }
+        Dep { name: "freemix.live_sink", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

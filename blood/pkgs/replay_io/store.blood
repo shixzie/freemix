@@ -1,0 +1,432 @@
+namespace freemix.replay_io
+
+priv const ROOT_ID: freemix.replay.StorageRootId = freemix.replay.StorageRootId { value: 1 }
+
+/// One segment file and the index of its frames, which is never empty.
+priv struct Media {
+    id: u64
+    head: FileHead
+    entries: Vec<Entry>
+    end_ns: i64
+    bytes: u64
+    open: bool
+    /// The file ends with an end mark.
+    marked: bool
+}
+
+priv struct Undeleted {
+    name: str
+    bytes: u64
+}
+
+/// Replay media on disk with the catalog, events and exports that refer to it.
+///
+/// `state` and `timeline` are what `freemix.replay` works on. Change events, lists and reels
+/// through it and then call `save`; segments and observations belong to this store.
+pub struct ReplayStore {
+    config: ReplayStoreConfig
+    pub state: freemix.replay.ReplayState
+    pub timeline: freemix.replay.SourceTimeline
+    /// Ascending in time for each camera.
+    media: Vec<Media>
+    next_segment: u64
+    undeleted: Vec<Undeleted>
+    stored: u64
+    lost: u64
+    evicted: u64
+    unsynced: u64
+}
+
+priv fn media_dir(c: ReplayStoreConfig) -> str { "${c.dir}/media" }
+
+priv fn media_path(c: ReplayStoreConfig, name: str) -> str { "${c.dir}/media/${name}" }
+
+priv fn state_path(c: ReplayStoreConfig) -> str { "${c.dir}/replay.json" }
+
+priv fn media_name(m: Media) -> str { segment_name(m.head.camera, m.id) }
+
+priv fn media_last(m: Media) -> Entry { m.entries[m.entries.len() - 1] }
+
+priv fn media_range(m: Media) -> freemix.replay.TimelineRange {
+    freemix.replay.TimelineRange { start_ns: m.entries[0].head.at_ns, end_ns: m.end_ns }
+}
+
+priv fn frame_end(h: FrameHead) -> i64 { h.at_ns + h.duration_ns.to_i64() }
+
+/// Index of the camera's newest segment.
+priv fn newest(s: ReplayStore, camera: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.media.len() { if s.media[i].head.camera == camera { found = .Some(i) } }
+    found
+}
+
+/// Bytes on disk, counting the end mark each open file still needs.
+priv fn used_bytes(s: ReplayStore) -> u64 {
+    let total: u64 = 0
+    for m in s.media { total += if m.open { m.bytes + BLOCK } else { m.bytes } }
+    for u in s.undeleted { total += u.bytes }
+    total
+}
+
+priv fn write_blocks(path: str, at: u64, parts: [Vec<u8>], sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    let done = try {
+        // The barrier keeps an end mark from reaching the disk before the frames it vouches for.
+        if sync { std.sys.Fs.sync(fd, .Ordered)? }
+        let offset = at
+        for p in parts { offset += std.sys.Fs.write_at(fd, offset, p.view_of())? }
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn cut_file(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    let done = try std.sys.Fs.truncate(fd, len)
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Appends the end mark, or replaces it when there is one.
+priv fn write_mark(path: str, mut m: Media) -> bool needs { std.sys.Fs } {
+    let at = if m.marked { m.bytes - BLOCK } else { m.bytes }
+    let mark = encode_end_mark(EndMark { end_ns: m.end_ns, frames: m.entries.len() })
+    if (try write_blocks(path, at, [std.bytes.Bytes.into_vec(move mark)], !m.marked)) is .Err(_) {
+        // Without a mark the frames are simply checked again at the next mount.
+        let _ = try cut_file(path, at)
+        m.bytes = at
+        m.marked = false
+        return false
+    }
+    m.bytes = at + BLOCK
+    m.marked = true
+    true
+}
+
+/// Ends segment `i` at `end_ns`, or moves the end of one that is already finished.
+priv fn finish_segment(mut s: ReplayStore, i: u64, end_ns: i64) needs { std.sys.Fs } fails { ReplayIoError } {
+    let path = media_path(s.config, media_name(s.media[i]))
+    s.media[i].end_ns = end_ns
+    s.media[i].open = false
+    if !write_mark(path, mut s.media[i]) { s.unsynced += 1 }
+    sync_catalog(mut s, i)?
+}
+
+/// Copies a segment's real extent into the catalog.
+priv fn sync_catalog(mut s: ReplayStore, i: u64) fails { ReplayIoError } {
+    let id = freemix.replay.SegmentId { value: s.media[i].id }
+    let state: freemix.replay.SegmentState = if s.media[i].open { .Open } else { .Closed }
+    let range = media_range(s.media[i])
+    let bytes = s.media[i].bytes
+    try { freemix.replay.RollingSegmentCatalog.set_segment_extent(mut s.state.catalog, id, range, bytes, state)? } catch {
+        error => fail ReplayIoError.Replay { error }
+    }
+}
+
+priv fn metadata_of(m: Media) -> freemix.replay.SegmentMetadata {
+    freemix.replay.SegmentMetadata {
+        id: freemix.replay.SegmentId { value: m.id }, camera_id: freemix.replay.CameraId { value: m.head.camera },
+        storage_root_id: ROOT_ID, source_index: m.head.source_index, track_index: 0,
+        recorder_segment_index: m.id, start_pts_ns: media_range(m).start_ns, end_pts_ns: m.end_ns,
+        file_key: media_name(m), bytes: m.bytes, state: if m.open { .Open } else { .Closed }, protections: []
+    }
+}
+
+priv fn delete_file(mut s: ReplayStore, name: str, bytes: u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(media_path(s.config, name))) {
+        .Ok(_) => (),
+        .Err(e) => { if e.kind != .NotFound { s.undeleted.push(Undeleted { name: name.clone(), bytes }) } }
+    }
+}
+
+/// Deletes the media the catalog gave up. The saved state need not be rewritten first: a file it
+/// still lists is dropped at the next mount, and one that outlived a crash is taken back.
+priv fn delete_evicted(mut s: ReplayStore, report: freemix.replay.RetentionReport) needs { std.sys.Fs } {
+    for id in report.deleted {
+        for i in 0..s.media.len() {
+            if s.media[i].id != id.value { continue }
+            let .Some(m) = s.media.try_remove(i) else { break }
+            let _ = freemix.replay.SourceTimeline.forget_range(
+                mut s.timeline, freemix.replay.CameraId { value: m.head.camera },
+                freemix.replay.TimelineRange { start_ns: m.entries[0].head.at_ns, end_ns: media_last(m).head.at_ns + 1 },
+            )
+            s.evicted += 1
+            delete_file(mut s, media_name(m), m.bytes)
+            break
+        }
+    }
+}
+
+/// Makes room for `extra` bytes by deleting the oldest unprotected segments. False if it cannot.
+priv fn make_room(mut s: ReplayStore, extra: u64) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.undeleted.len() > 0 {
+        let again = std.mem.take(mut s.undeleted)
+        for u in again { delete_file(mut s, u.name, u.bytes) }
+    }
+    let wanted = used_bytes(s) + extra
+    if wanted > s.config.max_bytes {
+        let report = try {
+            freemix.replay.RollingSegmentCatalog.reclaim(mut s.state.catalog, ROOT_ID, wanted - s.config.max_bytes)?
+        } catch { error => fail ReplayIoError.Replay { error } }
+        delete_evicted(mut s, report)
+    }
+    used_bytes(s) + extra <= s.config.max_bytes
+}
+
+/// Audio as little-endian bytes, with NaN and infinities replaced by silence.
+priv fn audio_bytes(audio: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(audio.len() * 4)
+    for x in audio {
+        let bits: u32 = if std.f32.is_finite(x) { std.f32.to_bits(x) } else { 0 }
+        out.push((bits & 255).to_u8())
+        out.push(((bits >> 8) & 255).to_u8())
+        out.push(((bits >> 16) & 255).to_u8())
+        out.push((bits >> 24).to_u8())
+    }
+    out
+}
+
+priv fn write_frame(path: str, at: u64, head: FrameHead, rgba: [u8], sound: [u8], start: Option<FileHead>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if start is .Some(_) { .ReadWriteCreateNew } else { .ReadWriteNoFollow })?
+    let done = try {
+        if start is .Some(f) { let _ = std.sys.Fs.write_at(fd, 0, encode_file_head(f).view_of())? }
+        let _ = std.sys.Fs.write_at(fd, at, encode_frame_head(head).view_of())?
+        let _ = std.sys.Fs.write_at(fd, at + BLOCK, rgba)?
+        let _ = std.sys.Fs.write_at(fd, at + BLOCK + rgba.len(), sound)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn check_frame(s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], audio: [f32]) -> u64 fails { ReplayIoError } {
+    let index: Option<u64> = .None
+    for i in 0..s.config.cameras.len() { if s.config.cameras[i] == info.camera { index = .Some(i) } }
+    let .Some(source_index) = index else {
+        fail ReplayIoError.Replay { error: freemix.replay.ReplayError.UnknownCamera(info.camera) }
+    }
+    if info.width == 0 || info.height == 0 || info.width > 8192 || info.height > 8192 { bad_frame("size must be 1 to 8192")? }
+    if rgba.len() != info.width * info.height * 4 { bad_frame("pixels have ${rgba.len()} bytes")? }
+    if audio.len() % 2 != 0 || audio.len() / 2 > REPLAY_MAX_FRAME_SAMPLES { bad_frame("audio has ${audio.len()} values")? }
+    if info.duration_ns < 1_000_000 || info.duration_ns > 1_000_000_000 { bad_frame("duration must be 1 ms to 1 s")? }
+    if info.at_ns > REPLAY_MAX_PTS_NS || info.at_ns < 0 - REPLAY_MAX_PTS_NS { bad_frame("time is out of range")? }
+    if 3 * BLOCK + rgba.len() + audio.len() * 4 > s.config.segment_bytes { bad_frame("frame is larger than segment_bytes")? }
+    if freemix.replay.SourceTimeline.latest(s.timeline, info.camera) is .Some(last) {
+        if info.at_ns <= last.synchronized_at_ns { bad_frame("time did not advance")? }
+        let epoch = try { freemix.replay.SourceTimeline.current_epoch(s.timeline, info.camera)? } catch {
+            error => fail ReplayIoError.Replay { error }
+        }
+        if epoch == last.discontinuity_epoch && info.source_sequence <= last.source_sequence {
+            bad_frame("sequence did not advance; call interrupt when a source restarts")?
+        }
+    }
+    source_index
+}
+
+/// Records one tightly packed RGBA8 frame with the interleaved 48 kHz stereo that starts with it.
+/// The frame is playable on return and survives a crash of this process from then on.
+///
+/// A failed write ends the segment at its last good frame, and the next frame starts a new one.
+pub fn ReplayStore.capture(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], audio: [f32]) -> CaptureOutcome
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let source_index = check_frame(s, info, rgba, audio)?
+    let camera = info.camera.value
+    let at_ns = info.at_ns
+    let record = BLOCK + rgba.len() + audio.len() * 4
+    let previous: Option<Entry> = .None
+    if newest(s, camera) is .Some(i) {
+        let last = media_last(s.media[i])
+        previous = .Some(last)
+        let joins = at_ns - last.head.at_ns <= 2 * last.head.duration_ns.to_i64()
+        if s.media[i].open {
+            let head = s.media[i].head
+            let long = (at_ns - s.media[i].entries[0].head.at_ns).to_u64() >= s.config.segment_ns
+            let big = s.media[i].bytes + record + BLOCK > s.config.segment_bytes
+            if !joins || long || big || head.width != info.width || head.height != info.height {
+                finish_segment(mut s, i, if joins { at_ns } else { frame_end(last.head) })?
+            }
+        } else if joins {
+            // The segment was ended early, for an export or by a restart, and was given a nominal
+            // length. Its frame may be exported up to there, so only a later end may move it.
+            if at_ns < s.media[i].end_ns { at_ns = s.media[i].end_ns } else if at_ns > s.media[i].end_ns {
+                finish_segment(mut s, i, at_ns)?
+            }
+        }
+    }
+    let current: Option<u64> = .None
+    if newest(s, camera) is .Some(i) { if s.media[i].open { current = .Some(i) } }
+    if current is .None {
+        let aged = freemix.replay.RollingSegmentCatalog.apply_time_capacity(mut s.state.catalog, at_ns)
+        delete_evicted(mut s, aged)
+        if s.state.catalog.segments.len() >= freemix.replay.MAX_SEGMENTS {
+            let oldest = try { freemix.replay.RollingSegmentCatalog.reclaim(mut s.state.catalog, ROOT_ID, 1)? } catch {
+                error => fail ReplayIoError.Replay { error }
+            }
+            delete_evicted(mut s, oldest)
+        }
+    }
+    let extra = if current is .None { record + 2 * BLOCK } else { record }
+    if !make_room(mut s, extra)? || (current is .None && s.state.catalog.segments.len() >= freemix.replay.MAX_SEGMENTS) {
+        s.lost += 1
+        return .Full
+    }
+    // Making room may have moved the open segment to another index.
+    if current is .Some(_) { current = newest(s, camera) }
+
+    let epoch = try { freemix.replay.SourceTimeline.current_epoch(s.timeline, info.camera)? } catch {
+        error => fail ReplayIoError.Replay { error }
+    }
+    let sound = audio_bytes(audio)
+    let head = FrameHead {
+        at_ns, duration_ns: info.duration_ns, sequence: info.source_sequence, frame: info.source_frame, epoch,
+        samples: audio.len() / 2, video_crc: std.hash.crc32c(rgba), audio_crc: std.hash.crc32c(sound.view_of())
+    }
+    let sample = place_audio(previous, at_ns)
+    if current is .Some(i) {
+        let path = media_path(s.config, media_name(s.media[i]))
+        let offset = s.media[i].bytes
+        if (try write_frame(path, offset, head, rgba, sound.view_of(), .None)) is .Err(e) {
+            s.lost += 1
+            let _ = try cut_file(path, offset)
+            finish_segment(mut s, i, frame_end(media_last(s.media[i]).head))?
+            fail io_error("write frame", e)
+        }
+        s.media[i].entries.push(Entry { head, offset, sample })
+        s.media[i].bytes = offset + record
+        s.media[i].end_ns = frame_end(head)
+        sync_catalog(mut s, i)?
+    } else {
+        let file = FileHead { camera, segment: s.next_segment, source_index, width: info.width, height: info.height }
+        s.next_segment += 1
+        let path = media_path(s.config, segment_name(camera, file.segment))
+        if (try write_frame(path, BLOCK, head, rgba, sound.view_of(), .Some(file))) is .Err(e) {
+            s.lost += 1
+            delete_file(mut s, segment_name(camera, file.segment), record + BLOCK)
+            fail io_error("create segment", e)
+        }
+        let m = Media {
+            id: file.segment, head: file, entries: [Entry { head, offset: BLOCK, sample }], end_ns: frame_end(head),
+            bytes: BLOCK + record, open: true, marked: false
+        }
+        try { freemix.replay.RollingSegmentCatalog.insert_segment(mut s.state.catalog, metadata_of(m))? } catch {
+            error => fail ReplayIoError.Replay { error }
+        }
+        s.media.push(move m)
+    }
+    try {
+        let _ = freemix.replay.SourceTimeline.observe(mut s.timeline, info.camera, at_ns, info.source_sequence, info.source_frame)?
+    } catch { error => fail ReplayIoError.Replay { error } }
+    s.stored += 1
+    let .Some(i) = newest(s, camera) else { return .Full }
+    .Stored { segment: freemix.replay.SegmentId { value: s.media[i].id } }
+}
+
+/// Marks a break in a camera's source, after which its sequence numbers may start over.
+pub fn ReplayStore.interrupt(mut s: ReplayStore, camera: freemix.replay.CameraId, reason: str) fails { ReplayIoError } {
+    try {
+        let epoch = freemix.replay.SourceTimeline.current_epoch(s.timeline, camera)?
+        if freemix.replay.SourceTimeline.latest(s.timeline, camera) is .Some(last) {
+            // Repeated breaks without a frame in between are one break.
+            if last.discontinuity_epoch == epoch {
+                let _ = freemix.replay.SourceTimeline.record_discontinuity(mut s.timeline, camera, last.synchronized_at_ns, reason)?
+            }
+        }
+    } catch { error => fail ReplayIoError.Replay { error } }
+}
+
+/// Durably publishes `state` and flushes the media it refers to.
+pub fn ReplayStore.save(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    for m in s.media {
+        if !m.open { continue }
+        if (try write_blocks(media_path(s.config, media_name(m)), 0, [], true)) is .Err(e) { fail io_error("flush segment", e) }
+    }
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(media_dir(s.config)))) is .Err(e) { fail io_error("flush directory", e) }
+    try { freemix.replay.save_replay_state(state_path(s.config), s.state)? } catch {
+        std.sys.IoError { kind, path } => fail ReplayIoError.Io { operation: "save state", path, kind }
+        _ => fail ReplayIoError.State { detail: invalid_part(s.state) }
+    }
+}
+
+/// Names what `save_replay_state` refused.
+priv fn invalid_part(state: freemix.replay.ReplayState) -> str {
+    if (try freemix.replay.EventDatabase.validate(state.events)) is .Err(e) { return "events: ${e}" }
+    if (try freemix.replay.HighlightReel.validate(state.playlist)) is .Err(e) { return "playlist: ${e}" }
+    if (try freemix.replay.RecordExportQueue.validate(state.exports)) is .Err(e) { return "exports: ${e}" }
+    "a reel, controller, protection or segment is not valid"
+}
+
+/// Captures an event, protects its media and saves. If only the save failed the event exists;
+/// call `save` again.
+pub fn ReplayStore.capture_event(mut s: ReplayStore, event: freemix.replay.ReplayEvent) -> freemix.replay.CapturedEvent
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let captured = try {
+        freemix.replay.EventDatabase.capture_event(mut s.state.events, event, mut s.state.catalog, s.timeline)?
+    } catch { error => fail ReplayIoError.Replay { error } }
+    s.save()?
+    captured
+}
+
+/// Removes an event and saves. Media that nothing else protects becomes evictable.
+pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) needs { std.sys.Fs } fails { ReplayIoError } {
+    try { let _ = freemix.replay.EventDatabase.remove_event(mut s.state.events, id, mut s.state.catalog)? } catch {
+        error => fail ReplayIoError.Replay { error }
+    }
+    s.save()?
+}
+
+/// Queues an export of `reel` to a new file at the absolute `output_path` and saves. Media still
+/// being recorded for its cameras is finished first, so an export may reach the live edge.
+pub fn ReplayStore.submit_export(
+    mut s: ReplayStore, id: freemix.replay.ExportJobId, output_path: str, reel: freemix.replay.ReelTimeline,
+) needs { std.sys.Fs } fails { ReplayIoError } {
+    let compiled = match (try freemix.replay.ReelTimeline.compile(reel, s.state.events)) {
+        .Ok(r) => r,
+        .Err(e) => fail ReplayIoError.State { detail: "${e}" },
+    }
+    for clip in compiled.clips {
+        if newest(s, clip.angle.value) is .Some(i) {
+            if s.media[i].open { finish_segment(mut s, i, s.media[i].end_ns)? }
+        }
+    }
+    if (try freemix.replay.RecordExportQueue.submit(
+        mut s.state.exports, id, output_path, compiled, mut s.state.catalog, s.timeline,
+    )) is .Err(e) { fail ReplayIoError.State { detail: "${e}" } }
+    if (try s.save()) is .Err(e) {
+        let _ = try freemix.replay.RecordExportQueue.cancel(mut s.state.exports, id, mut s.state.catalog)
+        let _ = try freemix.replay.RecordExportQueue.forget(mut s.state.exports, id)
+        fail e
+    }
+}
+
+/// Finishes every open segment and saves, for an orderly shutdown.
+pub fn ReplayStore.close(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    for i in 0..s.media.len() {
+        if s.media[i].open { finish_segment(mut s, i, s.media[i].end_ns)? }
+    }
+    s.save()?
+}
+
+/// Time of the newest frame of any camera. Frames recorded after a restart must be later than
+/// this, so derive capture times from wall-clock time or add an offset.
+pub fn ReplayStore.live_edge_ns(s: ReplayStore) -> Option<i64> {
+    let edge: Option<i64> = .None
+    for m in s.media {
+        let at = media_last(m).head.at_ns
+        if at > (edge ?? at - 1) { edge = .Some(at) }
+    }
+    edge
+}
+
+pub fn ReplayStore.status(s: ReplayStore) -> ReplayStoreStatus {
+    let frames: u64 = 0
+    for m in s.media { frames += m.entries.len() }
+    let protected_bytes: u64 = 0
+    for segment in s.state.catalog.segments { if segment.is_protected() { protected_bytes += segment.bytes } }
+    ReplayStoreStatus {
+        segments: s.media.len(), frames, media_bytes: used_bytes(s), max_bytes: s.config.max_bytes, protected_bytes,
+        stored_frames: s.stored, lost_frames: s.lost, evicted_segments: s.evicted,
+        undeleted_files: s.undeleted.len(), unsynced_segments: s.unsynced
+    }
+}
