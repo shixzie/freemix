@@ -1,0 +1,493 @@
+namespace freemix.video
+
+// Every fixture is built in memory.
+
+@derive(Copy)
+priv struct PhotoTag { tag: u64, kind: u64, count: u64, value: u64, in_tail: bool }
+
+priv fn put_photo_number(mut out: Vec<u8>, value: u64, size: u64, big: bool) {
+    for i in 0..size {
+        let shift = if big { (size - 1 - i) * 8 } else { i * 8 }
+        out.push(((value >> shift) & 0xff).to_u8())
+    }
+}
+
+/// A one-directory TIFF with `tail` after the directory. `in_tail` values are offsets into it.
+priv fn photo_tiff(big: bool, tags: Vec<PhotoTag>, tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = if big { b"MM".to_vec() } else { b"II".to_vec() }
+    put_photo_number(mut out, 42, 2, big)
+    put_photo_number(mut out, 8, 4, big)
+    put_photo_number(mut out, tags.len(), 2, big)
+    let base = 14 + tags.len() * 12
+    for t in tags {
+        put_photo_number(mut out, t.tag, 2, big)
+        put_photo_number(mut out, t.kind, 2, big)
+        put_photo_number(mut out, t.count, 4, big)
+        if t.in_tail { put_photo_number(mut out, base + t.value, 4, big) }
+        else if t.kind == 3 {
+            put_photo_number(mut out, t.value, 2, big)
+            put_photo_number(mut out, 0, 2, big)
+        } else { put_photo_number(mut out, t.value, 4, big) }
+    }
+    put_photo_number(mut out, 0, 4, big)
+    for b in tail { out.push(b) }
+    out
+}
+
+priv fn short_tag(tag: u64, value: u64) -> PhotoTag { PhotoTag { tag, kind: 3, count: 1, value, in_tail: false } }
+
+priv fn long_tag(tag: u64, value: u64) -> PhotoTag { PhotoTag { tag, kind: 4, count: 1, value, in_tail: false } }
+
+priv fn photo_exif(big: bool, value: u64) -> Vec<u8> { photo_tiff(big, [short_tag(274, value)], []) }
+
+/// One strip at the start of the tail.
+priv fn picture_tags(w: u64, h: u64, bits: u64, photometric: u64, samples: u64, compression: u64, size: u64) -> Vec<PhotoTag> {
+    [
+        long_tag(256, w), long_tag(257, h), short_tag(258, bits), short_tag(259, compression),
+        short_tag(262, photometric), PhotoTag { tag: 273, kind: 4, count: 1, value: 0, in_tail: true },
+        short_tag(277, samples), long_tag(278, h), long_tag(279, size),
+    ]
+}
+
+/// Replaces the tag, or adds it.
+priv fn with_tag(tags: Vec<PhotoTag>, tag: PhotoTag) -> Vec<PhotoTag> {
+    let out: Vec<PhotoTag> = []
+    for t in tags { if t.tag != tag.tag { out.push(t) } }
+    out.push(tag)
+    out
+}
+
+priv fn without_tag(tags: Vec<PhotoTag>, tag: u64) -> Vec<PhotoTag> {
+    let out: Vec<PhotoTag> = []
+    for t in tags { if t.tag != tag { out.push(t) } }
+    out
+}
+
+priv fn spliced(bytes: [u8], at: u64, extra: [u8]) -> Vec<u8> {
+    let out = bytes[0..at].to_vec()
+    for b in extra { out.push(b) }
+    for b in bytes[at..bytes.len()] { out.push(b) }
+    out
+}
+
+/// Pixel `i` has red `i + 1`, so every position is told apart.
+priv fn numbered_photo(w: u32, h: u32) -> FrameBuffer fails { VideoError } {
+    let pixels: Vec<u8> = []
+    for i in 0..w.to_u64() * h.to_u64() {
+        pixels.push((i + 1).to_u8())
+        pixels.push(9)
+        pixels.push(200)
+        pixels.push(255)
+    }
+    FrameBuffer.from_packed(w, h, move pixels)?
+}
+
+priv fn reds(frame: FrameBuffer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < frame.pixels.len() {
+        out.push(frame.pixels[at])
+        at += 4
+    }
+    out
+}
+
+/// A 3x2 picture numbered 1 to 6 by row, as displayed for each EXIF value.
+priv fn turned(value: u64) -> Vec<u8> {
+    match value {
+        2 => [3u8, 2, 1, 6, 5, 4],
+        3 => [6u8, 5, 4, 3, 2, 1],
+        4 => [4u8, 5, 6, 1, 2, 3],
+        5 => [1u8, 4, 2, 5, 3, 6],
+        6 => [4u8, 1, 5, 2, 6, 3],
+        7 => [6u8, 3, 5, 2, 4, 1],
+        8 => [3u8, 6, 2, 5, 1, 4],
+        _ => [1u8, 2, 3, 4, 5, 6],
+    }
+}
+
+priv fn png_exif(value: [u8]) -> Vec<u8> {
+    let named = b"eXIf".to_vec()
+    for b in value { named.push(b) }
+    let out: Vec<u8> = []
+    put_photo_number(mut out, value.len(), 4, true)
+    for b in named { out.push(b) }
+    put_photo_number(mut out, std.hash.crc32(named).to_u64(), 4, true)
+    out
+}
+
+priv fn jpeg_exif(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xffu8, 0xe1]
+    put_photo_number(mut out, value.len() + 8, 2, true)
+    for b in b"Exif\0\0" { out.push(b) }
+    for b in value { out.push(b) }
+    out
+}
+
+priv fn shows_turned(still: DecodedStill, value: u64) -> bool {
+    let side = value >= 5 && value <= 8
+    still.frame.width == (if side { 2u32 } else { 3u32 }) && still.frame.height == (if side { 3u32 } else { 2u32 })
+        && reds(still.frame) == turned(value) && still.orientation_applied == (value >= 2 && value <= 8)
+        && still.source_dimensions.width == 3 && still.source_dimensions.height == 2
+}
+
+priv fn refused_photo(bytes: [u8]) -> bool {
+    try { decode_still(bytes, StillDecodeLimits.default())?; false } catch { _ => true }
+}
+
+priv fn over_limit(bytes: [u8], limits: StillDecodeLimits) -> bool {
+    try { decode_still(bytes, limits)?; false } catch { VideoError.Limits { .. } => true, _ => false }
+}
+
+priv fn unsupported_photo(bytes: [u8]) -> bool {
+    try { decode_still(bytes, StillDecodeLimits.default())?; false } catch { VideoError.UnsupportedFormat { .. } => true, _ => false }
+}
+
+test "photo decode: every PNG orientation in both byte orders, before and after the pixels" {
+    let png = png_encode_rgba8(numbered_photo(3, 2)?)?
+    for value in 0..10u64 {
+        for big in [false, true] {
+            let chunk = png_exif(photo_exif(big, value))
+            assert shows_turned(decode_still(spliced(png, 33, chunk), StillDecodeLimits.default())?, value)
+            assert shows_turned(decode_still(spliced(png, png.len() - 12, chunk), StillDecodeLimits.default())?, value)
+        }
+    }
+}
+
+test "photo decode: every JPEG orientation moves the corners once" {
+    // Four 16x16 blocks: 40 and 90 above 140 and 190.
+    let pixels: Vec<u8> = []
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let v: u8 = if y < 16 { if x < 16 { 40 } else { 90 } } else if x < 16 { 140 } else { 190 }
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(255)
+        }
+    }
+    // Cropped to 32x24, so the sides differ.
+    let img = image.Image { w: 32, h: 24, pixels: pixels[0..32 * 24 * 4].to_vec() }
+    let jpeg = image.jpeg_encode(img, 100) catch { _ => fail VideoError.Encode { detail: "fixture" } }
+    // Top left, top right, bottom left, bottom right.
+    let corners: [[i64; 4]; 9] = [
+        [40, 90, 140, 190], [40, 90, 140, 190], [90, 40, 190, 140], [190, 140, 90, 40], [140, 190, 40, 90],
+        [40, 140, 90, 190], [140, 40, 190, 90], [190, 90, 140, 40], [90, 190, 40, 140],
+    ]
+    for value in 0..9u64 {
+        let still = decode_still(spliced(jpeg, 2, jpeg_exif(photo_exif(value % 2 == 0, value))), StillDecodeLimits.default())?
+        let w = still.frame.width
+        let h = still.frame.height
+        assert w == (if value >= 5 { 24u32 } else { 32u32 }) && h == (if value >= 5 { 32u32 } else { 24u32 })
+        let places: [(u32, u32); 4] = [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)]
+        for i in 0..4 {
+            let (x, y) = places[i]
+            let red = (still.frame.pixel(x, y) ?? Rgba8.transparent()).r.to_i64()
+            assert red - corners[value][i] <= 3 && corners[value][i] - red <= 3
+        }
+    }
+}
+
+test "photo decode: WebP orientation follows its flag" {
+    let photo = numbered_photo(3, 2)?
+    let webp = image.webp_encode(image.Image { w: 3, h: 2, pixels: photo.pixels.clone() }) catch {
+        _ => fail VideoError.Encode { detail: "fixture" }
+    }
+    for flag in [0u8, 8] {
+        for value in 1..9u64 {
+            let body = b"WEBPVP8X".to_vec()
+            put_photo_number(mut body, 10, 4, false)
+            body.push(flag)
+            put_photo_number(mut body, 0, 3, false)
+            put_photo_number(mut body, 2, 3, false)
+            put_photo_number(mut body, 1, 3, false)
+            for b in webp[12..webp.len()] { body.push(b) }
+            let exif = photo_exif(false, value)
+            for b in b"EXIF" { body.push(b) }
+            put_photo_number(mut body, exif.len(), 4, false)
+            for b in exif { body.push(b) }
+            let file = b"RIFF".to_vec()
+            put_photo_number(mut file, body.len(), 4, false)
+            for b in body { file.push(b) }
+            assert shows_turned(decode_still(file, StillDecodeLimits.default())?, if flag == 8 { value } else { 1 })
+        }
+    }
+}
+
+test "photo decode: damaged EXIF leaves the picture upright" {
+    let png = png_encode_rgba8(numbered_photo(3, 2)?)?
+    let good = photo_exif(false, 6)
+    // Cut short at every length.
+    for n in 0..22u64 {
+        let still = decode_still(spliced(png, 33, png_exif(good[0..n])), StillDecodeLimits.default())?
+        assert shows_turned(still, 1)
+    }
+    let bad: Vec<Vec<u8>> = []
+    // Wrong magic, a far directory, a directory inside the header, too many tags, a text value.
+    for (at, byte) in [(2u64, 43u8), (7, 0x7f), (4, 2), (9, 0xff), (12, 2)] {
+        let copy = good.clone()
+        copy[at] = byte
+        bad.push(move copy)
+    }
+    for exif in bad { assert shows_turned(decode_still(spliced(png, 33, png_exif(exif)), StillDecodeLimits.default())?, 1) }
+    // A wrong checksum is not trusted either.
+    let chunk = png_exif(good)
+    chunk[chunk.len() - 1] = chunk[chunk.len() - 1] ^ 1
+    assert still_orientation(spliced(png, 33, chunk)) == .Normal
+    // Neither is metadata past the size bound.
+    let large = good.clone()
+    while large.len() <= MAX_EXIF_BYTES { large.push(0) }
+    assert still_orientation(spliced(png, 33, png_exif(large))) == .Normal
+    // Truncated or endless JPEG segments end the search.
+    assert still_orientation([0xffu8, 0xd8, 0xff, 0xe1, 0xff, 0xff, 'E', 'x']) == .Normal
+    assert still_orientation([0xffu8, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]) == .Normal
+    assert still_orientation([0xffu8, 0xd8, 0xff, 0xff, 0xff, 0xff]) == .Normal
+}
+
+test "photo decode: size and memory limits count the turned picture" {
+    let png = png_encode_rgba8(numbered_photo(3, 2)?)?
+    let sideways = spliced(png, 33, png_exif(photo_exif(false, 6)))
+    let limits = StillDecodeLimits.default()
+    limits.max_height = 2
+    assert !over_limit(png, limits)
+    assert over_limit(sideways, limits)
+    limits = StillDecodeLimits.default()
+    limits.max_image_alloc_bytes = 47
+    assert !over_limit(png, limits)
+    assert over_limit(sideways, limits)
+    limits.max_image_alloc_bytes = 48
+    assert !over_limit(sideways, limits)
+    limits.max_decoded_rgba_bytes = 23
+    assert over_limit(png, limits)
+}
+
+test "photo decode: turned pictures are fitted by their displayed shape" {
+    let png = png_encode_rgba8(numbered_photo(3, 2)?)?
+    let sideways = spliced(png, 33, png_exif(photo_exif(false, 6)))
+    let out = decode_still_for_output(sideways, StillDecodeLimits.default(),
+        freemix.types.VideoDimensions { width: 2, height: 3 }, .Fit)?
+    assert reds(out.frame) == turned(6) && out.orientation_applied
+}
+
+test "photo decode: TIFF orientation in both byte orders" {
+    let gray = [1u8, 2, 3, 4, 5, 6]
+    for big in [false, true] {
+        for value in 0..10u64 {
+            let tags = with_tag(picture_tags(3, 2, 8, 1, 1, 1, 6), short_tag(274, value))
+            let still = decode_still(photo_tiff(big, tags, gray), StillDecodeLimits.default())?
+            assert still.format == .Tiff && !still.source_has_alpha && shows_turned(still, value)
+        }
+    }
+}
+
+test "photo decode: TIFF gray, palette and color samples" {
+    let limits = StillDecodeLimits.default()
+    // 1-bit rows are padded to whole bytes: 101 and 010.
+    let bits = [0xa0u8, 0x40]
+    assert reds(decode_still(photo_tiff(false, picture_tags(3, 2, 1, 1, 1, 1, 2), bits), limits)?.frame) == [255u8, 0, 255, 0, 255, 0]
+    assert reds(decode_still(photo_tiff(false, picture_tags(3, 2, 1, 0, 1, 1, 2), bits), limits)?.frame) == [0u8, 255, 0, 255, 0, 255]
+    assert reds(decode_still(photo_tiff(false, picture_tags(3, 1, 2, 1, 1, 1, 1), [0x6cu8]), limits)?.frame) == [85u8, 170, 255]
+    assert reds(decode_still(photo_tiff(true, picture_tags(3, 1, 4, 1, 1, 1, 2), [0x1fu8, 0x80]), limits)?.frame) == [17u8, 255, 136]
+    // 16-bit samples keep the high byte.
+    assert reds(decode_still(photo_tiff(false, picture_tags(2, 1, 16, 1, 1, 1, 4), [9u8, 70, 9, 80]), limits)?.frame) == [70u8, 80]
+    assert reds(decode_still(photo_tiff(true, picture_tags(2, 1, 16, 1, 1, 1, 4), [70u8, 9, 80, 9]), limits)?.frame) == [70u8, 80]
+
+    // A 2-entry palette after the pixels: red 10, 20, green 30, 40, blue 50, 60.
+    for big in [false, true] {
+        let tail = [0x40u8].to_vec()
+        for v in [10u64, 20, 30, 40, 50, 60] { put_photo_number(mut tail, v * 256 + 7, 2, big) }
+        let tags = with_tag(picture_tags(2, 1, 1, 3, 1, 1, 1), PhotoTag { tag: 320, kind: 3, count: 6, value: 1, in_tail: true })
+        let frame = decode_still(photo_tiff(big, tags, tail), limits)?.frame
+        assert frame.pixel(0, 0) == .Some(Rgba8.new(10, 30, 50, 255)) && frame.pixel(1, 0) == .Some(Rgba8.new(20, 40, 60, 255))
+    }
+
+    // RGB with one depth per sample, stored in the tail.
+    let rgb = [1u8, 2, 3, 4, 5, 6, 8, 0, 8, 0, 8, 0]
+    let deep = with_tag(picture_tags(2, 1, 8, 2, 3, 1, 6), PhotoTag { tag: 258, kind: 3, count: 3, value: 6, in_tail: true })
+    let frame = decode_still(photo_tiff(false, deep, rgb), limits)?.frame
+    assert frame.pixel(0, 0) == .Some(Rgba8.new(1, 2, 3, 255)) && frame.pixel(1, 0) == .Some(Rgba8.new(4, 5, 6, 255))
+
+    // The fourth sample is ignored, premultiplied or straight.
+    for (kind, r, a) in [(0u64, 100u8, 255u8), (1, 199, 128), (2, 100, 128)] {
+        let tags = with_tag(picture_tags(1, 1, 8, 2, 4, 1, 4), short_tag(338, kind))
+        let still = decode_still(photo_tiff(false, tags, [100u8, 0, 0, 128]), limits)?
+        assert still.frame.pixel(0, 0) == .Some(Rgba8.new(r, 0, 0, a)) && still.source_has_alpha == (kind != 0)
+    }
+    let profile = with_tag(picture_tags(1, 1, 8, 1, 1, 1, 1), PhotoTag { tag: 34675, kind: 7, count: 1, value: 0, in_tail: false })
+    assert decode_still(photo_tiff(false, profile, [5u8]), limits)?.color_profile == .IgnoredUnsupported
+}
+
+priv fn packed_codes(codes: Vec<(u64, u64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for (code, width) in codes {
+        held = ((held & 0xff) << width) | code
+        bits += width
+        while bits >= 8 {
+            bits -= 8
+            out.push(((held >> bits) & 0xff).to_u8())
+        }
+    }
+    if bits > 0 { out.push(((held << (8 - bits)) & 0xff).to_u8()) }
+    out
+}
+
+test "photo decode: TIFF compression and prediction" {
+    let limits = StillDecodeLimits.default()
+    // The worked example from the TIFF 6.0 specification.
+    let codes: Vec<(u64, u64)> = []
+    for code in [256u64, 7, 258, 8, 8, 258, 6, 6, 257] { codes.push((code, 9)) }
+    let lzw = packed_codes(codes)
+    let example = [7u8, 7, 7, 8, 8, 7, 7, 6, 6]
+    assert reds(decode_still(photo_tiff(false, picture_tags(3, 3, 8, 1, 1, 5, lzw.len()), lzw), limits)?.frame) == example.to_vec()
+
+    // 6,000 single-byte codes cross every code width and one table reset.
+    let want: Vec<u8> = []
+    let long: Vec<(u64, u64)> = [(256, 9)]
+    let next: u64 = 257
+    let width: u64 = 9
+    for i in 0..6000u64 {
+        let v = i * 7 % 251
+        want.push(v.to_u8())
+        long.push((v, width))
+        next += 1
+        width = if next >= 2047 { 12 } else if next >= 1023 { 11 } else if next >= 511 { 10 } else { 9 }
+        if next == 4094 {
+            long.push((256, 12))
+            next = 257
+            width = 9
+        }
+    }
+    let wide = packed_codes(long)
+    assert reds(decode_still(photo_tiff(true, picture_tags(100, 60, 8, 1, 1, 5, wide.len()), wide), limits)?.frame) == want
+
+    // A literal run, a skipped byte and a repeat.
+    let runs = [2u8, 1, 2, 3, 128, 254, 9]
+    assert reds(decode_still(photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 32773, 7), runs), limits)?.frame) == [1u8, 2, 3, 9, 9, 9]
+
+    // Differences wrap, and restart on each row.
+    let deltas = std.compress.deflate.deflate_zlib([250u8, 10, 1, 1, 1, 1])
+    for compression in [8u64, 32946] {
+        let tags = with_tag(picture_tags(3, 2, 8, 1, 1, compression, deltas.len()), short_tag(317, 2))
+        assert reds(decode_still(photo_tiff(false, tags, deltas), limits)?.frame) == [250u8, 4, 5, 1, 2, 3]
+    }
+    // 16-bit differences carry between bytes: 0x01ff + 0x0101 = 0x0300.
+    for big in [false, true] {
+        let raw: Vec<u8> = []
+        for v in [0x01ffu64, 0x0101] { put_photo_number(mut raw, v, 2, big) }
+        let packed = std.compress.deflate.deflate_zlib(raw)
+        let tags = with_tag(picture_tags(2, 1, 16, 1, 1, 8, packed.len()), short_tag(317, 2))
+        assert reds(decode_still(photo_tiff(big, tags, packed), limits)?.frame) == [1u8, 3]
+    }
+}
+
+test "photo decode: TIFF strips are read in order" {
+    // Three strips of one row, stored backwards. Offsets are absolute.
+    let tags: Vec<PhotoTag> = [
+        short_tag(256, 2), short_tag(257, 3), short_tag(258, 8), short_tag(262, 1),
+        PhotoTag { tag: 273, kind: 4, count: 3, value: 6, in_tail: true },
+        short_tag(278, 1), PhotoTag { tag: 279, kind: 3, count: 3, value: 18, in_tail: true },
+    ]
+    let base = 14 + tags.len() * 12
+    let tail = [5u8, 6, 3, 4, 1, 2].to_vec()
+    for at in [4u64, 2, 0] { put_photo_number(mut tail, base + at, 4, false) }
+    for _ in 0..3 { put_photo_number(mut tail, 2, 2, false) }
+    let file = photo_tiff(false, tags, tail)
+    assert reds(decode_still(file, StillDecodeLimits.default())?.frame) == [1u8, 2, 3, 4, 5, 6]
+    // Every cut of the file fails without a trap.
+    for n in 0..file.len() { assert refused_photo(file[0..n]) }
+}
+
+test "photo decode: TIFF refuses oversized claims before decoding" {
+    let limits = StillDecodeLimits.default()
+    let one = [0u8]
+    assert over_limit(photo_tiff(false, picture_tags(0xffff_ffff, 0xffff_ffff, 8, 1, 1, 1, 1), one), limits)
+    assert over_limit(photo_tiff(false, picture_tags(16_384, 16_384, 8, 1, 1, 1, 1), one), limits)
+    assert over_limit(photo_tiff(false, picture_tags(16_385, 1, 8, 1, 1, 1, 1), one), limits)
+    // Within the limits, but the bytes cannot hold the picture under any compression.
+    for compression in [1u64, 5, 8, 32773] {
+        assert refused_photo(photo_tiff(false, picture_tags(5000, 5000, 8, 1, 1, compression, 1), one))
+    }
+    // The expanded strip counts as memory: 24 bytes of RGBA, plus 6 and the tables.
+    let runs = [2u8, 1, 2, 3, 254, 9]
+    let packed = photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 32773, 6), runs)
+    limits.max_image_alloc_bytes = 24 + 6 + 16_384
+    assert !over_limit(packed, limits)
+    limits.max_image_alloc_bytes -= 1
+    assert over_limit(packed, limits)
+    // Zero sizes.
+    assert refused_photo(photo_tiff(false, picture_tags(0, 1, 8, 1, 1, 1, 1), one))
+    assert refused_photo(photo_tiff(false, picture_tags(1, 0, 8, 1, 1, 1, 1), one))
+    // Two strips that reuse the same bytes.
+    let shared: Vec<PhotoTag> = [long_tag(256, 40), long_tag(257, 2), short_tag(258, 8), short_tag(262, 1),
+        PhotoTag { tag: 273, kind: 4, count: 2, value: 0, in_tail: true }, long_tag(278, 1),
+        PhotoTag { tag: 279, kind: 4, count: 2, value: 8, in_tail: true }]
+    let tail: Vec<u8> = []
+    for v in [0u64, 0, 98, 98] { put_photo_number(mut tail, v, 4, false) }
+    assert refused_photo(photo_tiff(false, shared, tail))
+}
+
+test "photo decode: damaged and unsupported TIFF data is refused" {
+    let gray = [1u8, 2, 3, 4, 5, 6]
+    let tags = picture_tags(3, 2, 8, 1, 1, 1, 6)
+    assert !refused_photo(photo_tiff(false, tags, gray))
+    for tag in [256u64, 257, 262, 273, 279] { assert refused_photo(photo_tiff(false, without_tag(tags, tag), gray)) }
+    assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(278, 0)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(278, 1)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(279, 7)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(279, 5)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(tags, long_tag(273, 0xffff_ffff)), gray))
+    assert refused_photo(photo_tiff(false, with_tag(tags, short_tag(262, 3)), gray))
+    // JPEG and fax compression, CMYK, tiles, floats, low-bit-first and odd depths.
+    for (tag, value) in [(259u64, 7u64), (259, 4), (262, 5), (322, 16), (339, 3), (266, 2), (258, 12), (258, 32)] {
+        assert unsupported_photo(photo_tiff(false, with_tag(tags, short_tag(tag, value)), gray))
+    }
+    let planes = with_tag(picture_tags(2, 1, 8, 2, 3, 1, 6), short_tag(284, 2))
+    assert unsupported_photo(photo_tiff(false, planes, gray))
+
+    // Compressed data that ends early, overruns or names an unknown code.
+    let early = packed_codes([(256, 9), (7, 9), (257, 9), (0, 9), (0, 9)])
+    let unknown = packed_codes([(256, 9), (7, 9), (300, 9), (0, 9), (0, 9)])
+    let first = packed_codes([(256, 9), (258, 9), (0, 9), (0, 9), (0, 9)])
+    let short = packed_codes([(256, 9), (7, 9)])
+    for data in [early, unknown, first, short] {
+        assert refused_photo(photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 5, data.len()), data))
+    }
+    let runs: Vec<Vec<u8>> = [[5u8, 1, 2].to_vec(), [250u8, 1].to_vec(), [254u8, 1, 254].to_vec(), [128u8, 128].to_vec()]
+    for data in runs { assert refused_photo(photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 32773, data.len()), data)) }
+    let flate = std.compress.deflate.deflate_zlib([1u8, 2, 3, 4, 5])
+    assert refused_photo(photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 8, flate.len()), flate))
+    assert !refused_photo(photo_tiff(false, picture_tags(5, 1, 8, 1, 1, 8, flate.len()), flate))
+}
+
+/// A fixed sequence, so a failure repeats.
+priv fn next_damage(mut state: u64, below: u64) -> u64 {
+    state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+    state / 256 % below
+}
+
+test "photo decode: random damage never traps" {
+    let runs = [2u8, 1, 2, 3, 254, 9]
+    let lzw = packed_codes([(256, 9), (7, 9), (258, 9), (8, 9), (8, 9), (258, 9)])
+    let flate = std.compress.deflate.deflate_zlib([1u8, 2, 3, 4, 5, 6])
+    let files = [
+        photo_tiff(false, picture_tags(3, 2, 8, 1, 1, 32773, 6), runs),
+        photo_tiff(true, picture_tags(3, 2, 8, 1, 1, 5, lzw.len()), lzw),
+        photo_tiff(false, with_tag(picture_tags(3, 2, 8, 1, 1, 8, flate.len()), short_tag(317, 2)), flate),
+    ]
+    // Small limits keep a lucky size claim cheap.
+    let limits = StillDecodeLimits.default()
+    limits.max_width = 64
+    limits.max_height = 64
+    let state: u64 = 494
+    for round in 0..3000u64 {
+        let file = files[round % 3].clone()
+        for _ in 0..1 + next_damage(mut state, 4) {
+            let at = next_damage(mut state, file.len())
+            file[at] = next_damage(mut state, 256).to_u8()
+        }
+        let _ = (try decode_still(file, limits)).is_err()
+        let _ = tiff_orientation(file)
+    }
+}

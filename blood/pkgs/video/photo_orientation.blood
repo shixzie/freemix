@@ -1,0 +1,292 @@
+namespace freemix.video
+
+/// Containers with more chunks, segments or directory entries than this are not searched further.
+pub const MAX_PHOTO_CHUNKS: u64 = 4096
+pub const MAX_PHOTO_TAGS: u64 = 512
+/// Larger PNG and WebP metadata is ignored. JPEG segments cannot exceed 64 KiB.
+pub const MAX_EXIF_BYTES: u64 = 1024 * 1024
+
+/// How stored pixels must be turned for display, in EXIF order (values 1 to 8).
+@derive(Copy, Eq, Show, Hash)
+pub enum PhotoOrientation {
+    Normal,
+    MirrorHorizontal,
+    Rotate180,
+    MirrorVertical,
+    /// Mirrored across the top-left to bottom-right diagonal.
+    Transpose,
+    Rotate90,
+    /// Mirrored across the top-right to bottom-left diagonal.
+    Transverse,
+    Rotate270,
+}
+
+pub fn PhotoOrientation.from_exif(value: u64) -> Option<PhotoOrientation> {
+    match value {
+        1 => .Some(.Normal),
+        2 => .Some(.MirrorHorizontal),
+        3 => .Some(.Rotate180),
+        4 => .Some(.MirrorVertical),
+        5 => .Some(.Transpose),
+        6 => .Some(.Rotate90),
+        7 => .Some(.Transverse),
+        8 => .Some(.Rotate270),
+        _ => .None,
+    }
+}
+
+/// Whether displayed width and height are the stored height and width.
+pub fn PhotoOrientation.swaps_sides(o: PhotoOrientation) -> bool {
+    o == .Transpose || o == .Rotate90 || o == .Transverse || o == .Rotate270
+}
+
+// ---------------------------------------------------------------------------
+// TIFF directory reading, shared by EXIF and TIFF pictures
+// ---------------------------------------------------------------------------
+
+/// A bounds-checked view of one directory. `at` is its first entry.
+@derive(Copy, Eq, Show)
+struct TiffDirectory {
+    big_endian: bool,
+    at: u64,
+    entries: u64,
+}
+
+/// `at` is where the values start, inline or elsewhere, and is not yet checked against the file.
+@derive(Copy, Eq, Show)
+struct TiffField {
+    kind: u64,
+    count: u64,
+    at: u64,
+}
+
+fn photo_room(data: [u8], at: u64, count: u64) -> bool {
+    at <= data.len() && count <= data.len() - at
+}
+
+fn tiff_u16(data: [u8], at: u64, big: bool) -> Option<u64> {
+    if !photo_room(data, at, 2) { return .None }
+    .Some(if big { std.bytes.load_u16_be(data, at).to_u64() } else { std.bytes.load_u16_le(data, at).to_u64() })
+}
+
+fn tiff_u32(data: [u8], at: u64, big: bool) -> Option<u64> {
+    if !photo_room(data, at, 4) { return .None }
+    .Some(if big { std.bytes.load_u32_be(data, at).to_u64() } else { std.bytes.load_u32_le(data, at).to_u64() })
+}
+
+/// The first directory, or None when the header is wrong, a tag is cut off or there are too many.
+fn tiff_directory(data: [u8]) -> Option<TiffDirectory> {
+    if data.len() < 8 { return .None }
+    let big = data[0] == 'M' && data[1] == 'M'
+    if !big && (data[0] != 'I' || data[1] != 'I') { return .None }
+    if tiff_u16(data, 2, big) != .Some(42) { return .None }
+    let .Some(start) = tiff_u32(data, 4, big) else { return .None }
+    if start < 8 { return .None }
+    let .Some(entries) = tiff_u16(data, start, big) else { return .None }
+    if entries == 0 || entries > MAX_PHOTO_TAGS || !photo_room(data, start + 2, entries * 12) { return .None }
+    .Some(TiffDirectory { big_endian: big, at: start + 2, entries })
+}
+
+/// The first entry for `tag`. Its values may still lie outside the file.
+fn tiff_field(data: [u8], dir: TiffDirectory, tag: u64) -> Option<TiffField> {
+    let i: u64 = 0
+    while i < dir.entries {
+        let at = dir.at + i * 12
+        if tiff_u16(data, at, dir.big_endian) == .Some(tag) {
+            let kind = tiff_u16(data, at + 2, dir.big_endian) ?? 0
+            let count = tiff_u32(data, at + 4, dir.big_endian) ?? 0
+            let size: u64 = match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 => 4, 5 | 10 | 12 => 8, _ => return .None }
+            let place = if size * count <= 4 { at + 8 } else { tiff_u32(data, at + 8, dir.big_endian) ?? data.len() }
+            return .Some(TiffField { kind, count, at: place })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// One unsigned SHORT or LONG value.
+fn tiff_value(data: [u8], dir: TiffDirectory, field: TiffField, index: u64) -> Option<u64> {
+    if index >= field.count { return .None }
+    if field.kind == 3 { return tiff_u16(data, field.at + index * 2, dir.big_endian) }
+    if field.kind == 4 { return tiff_u32(data, field.at + index * 4, dir.big_endian) }
+    .None
+}
+
+fn tiff_orientation(data: [u8]) -> PhotoOrientation {
+    let .Some(dir) = tiff_directory(data) else { return .Normal }
+    let .Some(field) = tiff_field(data, dir, 274) else { return .Normal }
+    if field.count != 1 { return .Normal }
+    PhotoOrientation.from_exif(tiff_value(data, dir, field, 0) ?? 1) ?? PhotoOrientation.Normal
+}
+
+// ---------------------------------------------------------------------------
+// Finding EXIF in each container
+// ---------------------------------------------------------------------------
+
+/// PNG and WebP hold bare TIFF data, but some writers keep the JPEG prefix.
+fn exif_orientation(data: [u8]) -> PhotoOrientation {
+    if starts_with_bytes(data, b"Exif\0\0") { return tiff_orientation(data[6..data.len()]) }
+    tiff_orientation(data)
+}
+
+fn jpeg_orientation(data: [u8]) -> PhotoOrientation {
+    let at: u64 = 2
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && photo_room(data, at, 4) {
+        seen += 1
+        if data[at] != 0xff { return .Normal }
+        while at < data.len() && data[at] == 0xff { at += 1 }
+        if at >= data.len() { return .Normal }
+        let marker = data[at]
+        at += 1
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { continue }
+        // Pixel data, or the end of the picture.
+        if marker == 0 || marker == 0xd9 || marker == 0xda { return .Normal }
+        let len = tiff_u16(data, at, true) ?? 0
+        if len < 2 || !photo_room(data, at, len) { return .Normal }
+        let body: [u8] = data[at + 2..at + len]
+        if marker == 0xe1 && starts_with_bytes(body, b"Exif\0\0") { return exif_orientation(body) }
+        at += len
+    }
+    .Normal
+}
+
+fn png_orientation(data: [u8]) -> PhotoOrientation {
+    let at: u64 = 8
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && photo_room(data, at, 12) {
+        seen += 1
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        if !photo_room(data, at + 12, len) { return .Normal }
+        let body = at + 8
+        let kind: [u8] = data[at + 4..body]
+        if starts_with_bytes(kind, b"IEND") { return .Normal }
+        if starts_with_bytes(kind, b"eXIf") {
+            if len > MAX_EXIF_BYTES { return .Normal }
+            if std.hash.crc32(data[at + 4..body + len]) != std.bytes.load_u32_be(data, body + len) { return .Normal }
+            return exif_orientation(data[body..body + len])
+        }
+        at = body + len + 4
+    }
+    .Normal
+}
+
+fn webp_orientation(data: [u8]) -> PhotoOrientation {
+    // Only the extended layout, with its EXIF flag set, can carry the chunk.
+    if data.len() < 30 || !starts_with_bytes(data[12..16], b"VP8X") || data[20] & 0x08 == 0 { return .Normal }
+    let end = min_u64(data.len(), std.bytes.load_u32_le(data, 4).to_u64() + 8)
+    let at: u64 = 12
+    let seen: u64 = 0
+    while seen < MAX_PHOTO_CHUNKS && at + 8 <= end {
+        seen += 1
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        if len > end - body { return .Normal }
+        if starts_with_bytes(data[at..at + 4], b"EXIF") {
+            if len > MAX_EXIF_BYTES { return .Normal }
+            return exif_orientation(data[body..body + len])
+        }
+        at = body + len + (len & 1)
+    }
+    .Normal
+}
+
+/// The orientation a still asks for. Missing, damaged or oversized metadata means `Normal`, so a
+/// bad tag never costs the picture. Nothing is allocated.
+pub fn still_orientation(encoded: [u8]) -> PhotoOrientation {
+    match sniff_still_format(encoded) {
+        .Some(.Jpeg) => jpeg_orientation(encoded),
+        .Some(.Png) => png_orientation(encoded),
+        .Some(.Webp) => webp_orientation(encoded),
+        .Some(.Tiff) => tiff_orientation(encoded),
+        _ => .Normal,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds and pixels
+// ---------------------------------------------------------------------------
+
+/// Checks a declared size before any raster exists. `scratch` is what the decoder needs beyond
+/// the RGBA raster. Turning a picture on its side needs a second raster.
+fn check_still_size(w: u64, h: u64, orientation: PhotoOrientation, scratch: u64, limits: StillDecodeLimits)
+    -> u64 fails { VideoError } {
+    if w == 0 { fail VideoError.ZeroWidth }
+    if h == 0 { fail VideoError.ZeroHeight }
+    let max_w = limits.max_width.to_u64()
+    let max_h = limits.max_height.to_u64()
+    if w > max_w { fail VideoError.Limits { detail: "width exceeds limit" } }
+    if h > max_h { fail VideoError.Limits { detail: "height exceeds limit" } }
+    let swaps = orientation.swaps_sides()
+    if swaps && (h > max_w || w > max_h) { fail VideoError.Limits { detail: "rotated size exceeds limit" } }
+    // Both sides fit in 32 bits, so dividing keeps the product from overflowing.
+    if h > image.DEFAULT_MAX_PIXELS / w { fail VideoError.Limits { detail: "too many pixels" } }
+    let bytes = w * h * 4
+    if bytes > limits.max_decoded_rgba_bytes { fail VideoError.Limits { detail: "decoded rgba exceeds limit" } }
+    let extra = if swaps { max_u64(bytes, scratch) } else { scratch }
+    if extra > limits.max_image_alloc_bytes || bytes > limits.max_image_alloc_bytes - extra {
+        fail VideoError.Limits { detail: "decoding needs too much memory" }
+    }
+    bytes
+}
+
+fn swap_pixels(mut pixels: [u8], a: u64, b: u64) {
+    let first = std.bytes.load_u32_le(pixels, a)
+    let second = std.bytes.load_u32_le(pixels, b)
+    std.bytes.store_u32_le_slice(mut pixels, a, second)
+    std.bytes.store_u32_le_slice(mut pixels, b, first)
+}
+
+/// Turns a packed frame for display. Mirrors and half turns reuse its memory.
+pub fn orient_frame(move frame: FrameBuffer, orientation: PhotoOrientation) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(frame)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    if frame.stride != w * 4 { fail VideoError.StrideMismatch { left: frame.stride, right: w * 4 } }
+    if orientation == .Normal { return frame }
+    if !orientation.swaps_sides() {
+        let y: u64 = 0
+        if orientation == .MirrorHorizontal {
+            while y < h {
+                let x: u64 = 0
+                while x < w / 2 {
+                    swap_pixels(mut frame.pixels, (y * w + x) * 4, (y * w + w - 1 - x) * 4)
+                    x += 1
+                }
+                y += 1
+            }
+        } else if orientation == .MirrorVertical {
+            while y < h / 2 {
+                let x: u64 = 0
+                while x < w {
+                    swap_pixels(mut frame.pixels, (y * w + x) * 4, ((h - 1 - y) * w + x) * 4)
+                    x += 1
+                }
+                y += 1
+            }
+        } else {
+            let i: u64 = 0
+            let count = w * h
+            while i < count / 2 {
+                swap_pixels(mut frame.pixels, i * 4, (count - 1 - i) * 4)
+                i += 1
+            }
+        }
+        return frame
+    }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    // The result is h wide and w tall.
+    let y: u64 = 0
+    while y < w {
+        let x: u64 = 0
+        while x < h {
+            let sx = if orientation == .Transpose || orientation == .Rotate90 { y } else { w - 1 - y }
+            let sy = if orientation == .Transpose || orientation == .Rotate270 { x } else { h - 1 - x }
+            let word = std.bytes.load_u32_le(frame.pixels, (sy * w + sx) * 4)
+            std.bytes.store_u32_le_slice(mut out, (y * h + x) * 4, word)
+            x += 1
+        }
+        y += 1
+    }
+    FrameBuffer.from_packed(frame.height, frame.width, move out)?
+}

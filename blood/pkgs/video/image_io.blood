@@ -620,8 +620,9 @@ pub fn png_encode_rgba8(frame: FrameBuffer) -> Vec<u8> fails { VideoError } {
     }
 }
 
-/// Decodes PNG/JPEG/WebP/GIF/BMP/QOI (via `image.decode`) or SVG
-/// into a tightly packed straight-alpha RGBA8 frame.
+/// Decodes PNG/JPEG/WebP/GIF/BMP (via `image.decode`), strip TIFF or SVG
+/// into a tightly packed straight-alpha RGBA8 frame, turned as its EXIF
+/// orientation asks. `source_dimensions` is the stored size, before turning.
 pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fails { VideoError } {
     if encoded.len() == 0 { fail VideoError.Decode { detail: "empty input" } }
     if encoded.len() > limits.max_encoded_bytes {
@@ -633,24 +634,28 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
     if format == .Svg {
         return decode_svg(encoded, limits, .None, freemix.types.OutputScaling.Fit)?
     }
+    if format == .Tiff { return decode_tiff(encoded, limits)? }
+    let header = image.inspect(encoded, image.Caps.default()) catch {
+        image.Error.PixelLimit { .. } => fail VideoError.Limits { detail: "too many pixels" },
+        _ => fail VideoError.Decode { detail: "image header is damaged" },
+    }
+    // The image package never turns pictures, so this is the only place that does.
+    let orientation = still_orientation(encoded)
+    let _ = check_still_size(header.w.to_u64(), header.h.to_u64(), orientation, 0, limits)?
     let decoded = try { image.decode(encoded, image.Caps.default())? } catch {
         _ => fail VideoError.Decode { detail: "image decode failed" }
     }
     let w = decoded.w
     let h = decoded.h
-    let pixels = decoded.pixels.clone()
-    if w > limits.max_width { fail VideoError.Limits { detail: "width exceeds limit" } }
-    if h > limits.max_height { fail VideoError.Limits { detail: "height exceeds limit" } }
-    if w.to_u64() * h.to_u64() * 4 > limits.max_decoded_rgba_bytes {
-        fail VideoError.Limits { detail: "decoded rgba exceeds limit" }
-    }
-    let frame = FrameBuffer.from_packed(w, h, move pixels)?
+    if w != header.w || h != header.h { fail VideoError.Decode { detail: "image size changed while decoding" } }
+    let stored = FrameBuffer.from_packed(w, h, move decoded.pixels)?
+    let frame = orient_frame(move stored, orientation)?
     let has_alpha = format == .Png || format == .Webp || format == .Gif
     DecodedStill {
         frame,
         format,
         source_dimensions: freemix.types.VideoDimensions { width: w.to_u64(), height: h.to_u64() },
-        orientation_applied: false,
+        orientation_applied: orientation != .Normal,
         source_has_alpha: has_alpha,
         animated: false,
         color_profile: .None,
