@@ -1,0 +1,36 @@
+namespace freemix.control
+
+/// The request ID correlates one reply. The durable command ID identifies
+/// the exact payload, including fields that must stay out of audit text.
+pub fn peer_fingerprint(payload: freemix.protocol.CommandPayload) -> str {
+    "peer-${freemix.persistence.sha256_text(std.json.encode(payload))}"
+}
+
+/// Each principal gets a separate retry namespace, stable across sessions.
+/// A staged import supplies its fingerprint before host paths were replaced.
+pub fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+    original: Option<str> = .None) -> freemix.protocol.CommandMessage {
+    let copy = cmd.clone()
+    if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() &&
+        (try freemix.protocol.validate_request_id(cmd.id)).is_ok() {
+        copy.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
+        copy.id = original.clone() ?? peer_fingerprint(cmd.payload)
+    }
+    move copy
+}
+
+/// Call only after authorizing the current session. Reconnects may bring
+/// a different request ID, deadline and revision guard for the same edit.
+pub fn peer_reply(request: str, expected: str, result: freemix.protocol.CommandResult, current: u64)
+    -> freemix.protocol.CommandResult {
+    match result {
+        .Accepted { id, revision, scheduled_frame } if id == expected =>
+            .Accepted { id: request.clone(), revision, scheduled_frame },
+        .Rejected { id, code, message, fields, current_revision, retryable, reason } if id == expected =>
+            .Rejected { id: request.clone(), code: code.clone(), message: message.clone(), fields: fields.clone(),
+                current_revision, retryable, reason },
+        _ => .Rejected { id: request.clone(), code: "conflict", reason: .Some(.Conflict),
+            message: "this retry key was used for a different command", fields: [],
+            current_revision: current, retryable: false },
+    }
+}

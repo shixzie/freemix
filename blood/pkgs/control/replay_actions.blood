@@ -7,14 +7,15 @@ namespace freemix.control
 /// the normal bounded receipt log. Only the operation token is audited.
 pub struct ReplayPermit {
     priv id: str
+    priv fingerprint: str
     priv digest: str
     priv operation: str
     priv server: freemix.protocol.ServerIdentity
 }
 
-priv fn replay_decision(core: ControlCore, key: str) -> Option<freemix.protocol.CommandResult> {
+priv fn replay_decision(core: ControlCore, key: str, permit: ReplayPermit) -> Option<freemix.protocol.CommandResult> {
     let .Some(receipt) = core.engine.receipt(freemix.command.IdempotencyKey.new(key.clone())) else { return .None }
-    .Some(command_result_from_receipt(receipt))
+    .Some(peer_reply(permit.id, permit.fingerprint, command_result_from_receipt(receipt), core.revision()))
 }
 
 priv fn unknown_action(core: ControlCore, id: str) -> freemix.protocol.CommandResult {
@@ -43,11 +44,11 @@ priv fn write_decision(
     }
     let written = try {
         if error is .Some(.Rejected { code, message, retryable, .. }) {
-            freemix.persistence.ProjectPersistence.append_refusal(root, core.revision(), key, permit.id,
+            freemix.persistence.ProjectPersistence.append_refusal(root, core.revision(), key, permit.fingerprint,
                 permit.operation, code, message, retryable, mark)?
         } else {
             freemix.persistence.ProjectPersistence.append_irreversible(root, core.revision(), key,
-                permit.id, permit.operation, 0, mark)?
+                permit.fingerprint, permit.operation, 0, mark)?
         }
     }
     let mutation = match written {
@@ -89,8 +90,10 @@ pub fn reserve_replay_action(
     }
     let digest = freemix.persistence.sha256_text("${caller.principal_id}:${cmd.idempotency_key}")
     let held = "replay pending ${digest}"
-    if replay_decision(core, "replay result ${digest}") is .Some(result) { return .Err(result) }
-    if replay_decision(core, held) is .Some(result) { return .Err(result) }
+    let permit = ReplayPermit { id: cmd.id.clone(), fingerprint: peer_fingerprint(cmd.payload),
+        digest, operation, server: core.server.clone() }
+    if replay_decision(core, "replay result ${permit.digest}", permit) is .Some(result) { return .Err(result) }
+    if replay_decision(core, held, permit) is .Some(result) { return .Err(result) }
     if cmd.deadline_exceeded(now_ms) {
         return .Err(simple_rejected(cmd.id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded)))
@@ -99,7 +102,6 @@ pub fn reserve_replay_action(
         return .Err(simple_rejected(cmd.id, "revision_conflict", "expected revision does not match current revision",
             core.revision(), true, .Some(.RevisionConflict)))
     }
-    let permit = ReplayPermit { id: cmd.id.clone(), digest, operation, server: core.server.clone() }
     let unknown = unknown_action(core, cmd.id)
     if !write_decision(mut core, permit, held, .Some(unknown), now_ms) {
         return .Err(simple_rejected(cmd.id, "unavailable", "cannot reserve replay action in project journal",
@@ -115,7 +117,7 @@ pub fn finish_replay_action(
 ) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     if core.server != permit.server { return unknown_action(core, permit.id) }
     let key = "replay result ${permit.digest}"
-    if replay_decision(core, key) is .Some(result) { return result }
+    if replay_decision(core, key, permit) is .Some(result) { return result }
     let refusal: Option<freemix.protocol.CommandResult> = if failure is .Some(reason) {
         let detail = if reason.is_empty() || reason.len() > freemix.persistence.MAX_RECEIPT_MESSAGE_BYTES {
             "replay action refused"
@@ -123,5 +125,5 @@ pub fn finish_replay_action(
         .Some(simple_rejected(permit.id, "conflict", detail, core.revision(), false, .Some(.Conflict)))
     } else { .None }
     if !write_decision(mut core, permit, key, refusal, now_ms) { return unknown_action(core, permit.id) }
-    replay_decision(core, key) ?? unknown_action(core, permit.id)
+    replay_decision(core, key, permit) ?? unknown_action(core, permit.id)
 }

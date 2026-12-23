@@ -33,6 +33,9 @@ test "replay: a worker crash leaves an unknown outcome; a completed action survi
         assert !audit.contains("private-retry") && !audit.contains("private name")
         let crashed = recover_control_core(cfg, root)?
         assert crashed.journal_sequence == 1 && crashed.revision() == 0
+        let changed = pc_cmd("different", "private-retry", .Replay { operation: .CaptureMarks { name: .Some("new name") } })
+        assert reserve_replay_action(mut crashed, op, changed, 4) is .Err(.Rejected {
+            id: "different", code: "conflict", retryable: false, .. })
         assert reserve_replay_action(mut crashed, op, cmd, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
         assert reserve_replay_action(mut core, op, cmd, 4) is .Err(.Rejected { code: "unavailable", .. })
         let cut = pc_cmd("cut", "private-retry", .Cut)
@@ -45,6 +48,9 @@ test "replay: a worker crash leaves an unknown outcome; a completed action survi
         assert save_control_project(mut core)? == 1
         let back = recover_control_core(cfg, root)?
         assert reserve_replay_action(mut back, op, stale, 8) is .Err(saved) && saved == result
+        stale.id = "reconnect"
+        assert reserve_replay_action(mut back, op, stale, 8) is .Err(.Accepted { id: "reconnect", revision: 1, .. })
+        assert reserve_replay_action(mut back, op, changed, 8) is .Err(.Rejected { id: "different", code: "conflict", .. })
         assert reserve_replay_action(mut back, pc_caller(.Viewer), cmd, 9) is .Err(.Rejected { code: "forbidden", .. })
         let other = freemix.ingress.CallerContext { principal_id: 99, ..op }
         let .Ok(permit) = reserve_replay_action(mut back, other, cmd, 10) else { assert false; return }
