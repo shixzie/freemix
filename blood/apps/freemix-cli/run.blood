@@ -27,6 +27,7 @@ pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
 fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
     match invocation {
         .Help => CliOutcome.success(help_text())
+        .Artwork { call } => run_artwork(call)?
         .New { path, name } => cmd_new(path, name)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?

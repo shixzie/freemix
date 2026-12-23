@@ -1,0 +1,264 @@
+namespace freemix.titles
+
+// Reads the outline of SWF and FLV files: sizes, rates and the kinds of
+// records they hold. No script is interpreted, no embedded data is unpacked
+// beyond the bounded SWF body itself, and nothing is written out.
+
+/// Largest SWF body, after decompression.
+pub const MAX_SWF_BODY: u64 = 33_554_432
+const MAX_SWF_TAGS: u64 = 1_000_000
+const MAX_FLV_TAGS: u64 = 4_000_000
+
+/// Little-endian number of `size` bytes; the caller checked the range.
+fn arch_le(data: [u8], at: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..size { value |= data[at + i].to_u64() << (8 * i) }
+    value
+}
+
+fn arch_be(data: [u8], at: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..size { value = (value << 8) | data[at + i].to_u64() }
+    value
+}
+
+/// `size` bits starting at bit `from`, most significant first.
+fn arch_bits(data: [u8], from: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    for i in from..from + size { value = (value << 1) | ((data[i / 8].to_u64() >> (7 - i % 8)) & 1) }
+    value
+}
+
+pub fn inspect_swf(data: [u8]) -> ArchivedReport fails { ArchivedError } {
+    if data.len() < 8 { fail arch_bad("the SWF header ends early") }
+    if !arch_starts(data[1..data.len()], "WS") || !(data[0] == 70 || data[0] == 67 || data[0] == 90) { fail arch_no("this is not an SWF file") }
+    let r = ArchivedReport.new(.Swf)
+    r.version = data[3].to_u64()
+    r.advice = "Not imported. Replay it in a trusted, isolated player and record the picture as video, or rebuild it as a title."
+    let declared = arch_le(data, 4, 4)
+    if declared < 8 { fail arch_bad("the SWF header gives an impossible length") }
+    if data[0] == 90 {
+        r.find(.Omitted, "", "its LZMA-compressed body was not read, so its contents are unknown")
+        return r
+    }
+    if declared - 8 > MAX_SWF_BODY { fail arch_big("the SWF body has more than ${MAX_SWF_BODY} bytes") }
+    if data[0] == 70 {
+        if data.len() < declared { fail arch_bad("the SWF file ends early") }
+        if data.len() > declared { r.find(.Omitted, "", "data after the end of the movie was not read") }
+        swf_body(data[8..declared], mut r)?
+        return r
+    }
+    let body: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: declared - 8 }
+    let used = std.compress.deflate.inflate_zlib_consumed_into(data[8..data.len()], options, mut body) catch {
+        _ => fail arch_bad("the compressed SWF body is damaged or longer than declared")
+    }
+    if body.len() != declared - 8 { fail arch_bad("the SWF body is shorter than declared") }
+    if used.consumed < data.len() - 8 { r.find(.Omitted, "", "data after the end of the movie was not read") }
+    swf_body(body, mut r)?
+    r
+}
+
+fn swf_body(body: [u8], mut r: ArchivedReport) fails { ArchivedError } {
+    if body.is_empty() { fail arch_bad("the SWF header ends early") }
+    let bits = arch_bits(body, 0, 5)
+    let at = (5 + bits * 4 + 7) / 8
+    if body.len() < at + 4 { fail arch_bad("the SWF header ends early") }
+    // Twips, twenty to a pixel. A stage starts at zero, so signs never matter.
+    let edges: Vec<u64> = []
+    for i in 0..4 { edges.push(arch_bits(body, 5 + bits * i, bits)) }
+    let sign = if bits == 0 { 0u64 } else { 1u64 << (bits - 1) }
+    if ((edges[0] | edges[1] | edges[2] | edges[3]) & sign) != 0 || edges[1] < edges[0] || edges[3] < edges[2] {
+        r.find(.Changed, "", "its stage has an unusual position, so its size is not shown")
+    } else {
+        r.width = (edges[1] - edges[0] + 10) / 20
+        r.height = (edges[3] - edges[2] + 10) / 20
+    }
+    let rate = arch_le(body, at, 2)
+    let frames = arch_le(body, at + 2, 2)
+    r.milli_fps = rate * 1000 / 256
+    if rate > 0 { r.duration_ms = frames * 256_000 / rate }
+    r.count("timeline frames", frames)
+    let seen: u64 = 0
+    swf_tags(body[at + 4..body.len()], false, mut seen, mut r)?
+}
+
+/// Walks one tag list. A sprite holds one more list, and no sprites.
+fn swf_tags(data: [u8], sprite: bool, mut seen: u64, mut r: ArchivedReport) fails { ArchivedError } {
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 2 { fail arch_bad("an SWF record ends early") }
+        seen += 1
+        if seen > MAX_SWF_TAGS { fail arch_big("the SWF file has more than ${MAX_SWF_TAGS} records") }
+        let head = arch_le(data, at, 2)
+        at += 2
+        let size = head & 63
+        if size == 63 {
+            if data.len() - at < 4 { fail arch_bad("an SWF record ends early") }
+            size = arch_le(data, at, 4)
+            at += 4
+        }
+        if size > data.len() - at { fail arch_bad("an SWF record ends early") }
+        let body = data[at..at + size]
+        at += size
+        let kind = head >> 6
+        if kind == 0 { return }
+        if kind == 39 {
+            if sprite { fail arch_bad("an SWF sprite holds another sprite") }
+            if size < 4 { fail arch_bad("an SWF record ends early") }
+            r.count("sprites")
+            swf_tags(body[4..size], true, mut seen, mut r)?
+            continue
+        }
+        swf_record(kind, body, mut r)
+    }
+    r.find(.Changed, "", "a record list has no end mark")
+}
+
+fn swf_record(kind: u64, body: [u8], mut r: ArchivedReport) {
+    match kind {
+        2 | 22 | 32 | 83 => r.count("shapes")
+        46 | 84 => r.count("morphing shapes")
+        6 | 20 | 21 | 35 | 36 | 90 => r.count("pictures")
+        11 | 33 => r.count("static texts")
+        37 => r.count("editable texts")
+        10 | 48 | 75 | 91 => r.count("fonts")
+        14 => r.count("sounds")
+        18 | 45 => r.count("sound streams")
+        60 => r.count("video streams")
+        7 | 34 => {
+            r.count("buttons")
+            r.find(.Blocked, "", "interactive buttons")
+        }
+        12 | 59 => {
+            r.count("scripts")
+            r.find(.Blocked, "", "ActionScript 1 or 2 code")
+        }
+        72 | 82 => {
+            r.count("scripts")
+            r.find(.Blocked, "", "ActionScript 3 code")
+        }
+        26 | 70 => if body.len() > 0 && (body[0] & 0x80) != 0 {
+            r.count("scripts")
+            r.find(.Blocked, "", "ActionScript 1 or 2 code")
+        }
+        57 | 71 => r.find(.Blocked, "", "parts loaded from another SWF file")
+        87 => {
+            r.count("embedded files")
+            r.find(.Blocked, "", "embedded binary data was not unpacked")
+        }
+        69 => if body.len() > 0 && (body[0] & 1) != 0 { r.find(.Blocked, "", "a request for network access") }
+        _ => {}
+    }
+}
+
+pub fn inspect_flv(data: [u8]) -> ArchivedReport fails { ArchivedError } {
+    if !arch_starts(data, "FLV") { fail arch_no("this is not an FLV file") }
+    if data.len() < 9 { fail arch_bad("the FLV header ends early") }
+    let r = ArchivedReport.new(.Flv)
+    r.version = data[3].to_u64()
+    if r.version != 1 { fail arch_no("this FLV version") }
+    r.advice = "Not imported. Convert it to MP4 with a trusted tool in an isolated place, then add that file as a video."
+    let start = arch_be(data, 5, 4)
+    if start < 9 || start > data.len() { fail arch_bad("the FLV header gives an impossible length") }
+    let at = start
+    let cut = data.len() - at < 4
+    if !cut {
+        if arch_be(data, at, 4) != 0 { fail arch_bad("the first FLV record is misplaced") }
+        at += 4
+    }
+    let seen: u64 = 0
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    while !cut && at < data.len() {
+        if data.len() - at < 11 {
+            cut = true
+            break
+        }
+        let kind = data[at] & 0x1f
+        let locked = (data[at] & 0x20) != 0
+        let size = arch_be(data, at + 1, 3)
+        // The low 24 bits come first, the high 8 after them.
+        let time = arch_be(data, at + 4, 3) | (data[at + 7].to_u64() << 24)
+        if (data[at] & 0xc0) != 0 || arch_be(data, at + 8, 3) != 0 { fail arch_bad("an FLV record is malformed") }
+        if data.len() - at < 11 + size + 4 {
+            cut = true
+            break
+        }
+        let body = data[at + 11..at + 11 + size]
+        at += 11 + size
+        if arch_be(data, at, 4) != 11 + size { fail arch_bad("an FLV record has the wrong length") }
+        at += 4
+        seen += 1
+        if seen > MAX_FLV_TAGS { fail arch_big("the FLV file has more than ${MAX_FLV_TAGS} records") }
+        if kind == 8 || kind == 9 {
+            first = .Some(std.num.min(first ?? time, time))
+            last = std.num.max(last, time)
+        }
+        if locked {
+            r.find(.Blocked, "", "encrypted records")
+            continue
+        }
+        match kind {
+            8 => if body.len() > 0 { r.count("${flv_audio(body[0] >> 4)} audio records") }
+            9 => if body.len() > 0 {
+                // Frame type 5 is a command to the player, not a picture.
+                if (body[0] >> 4) == 5 { r.find(.Blocked, "", "commands to the player") }
+                else { r.count("${flv_video(body[0])} video records") }
+            }
+            18 => flv_script(body, mut r)
+            _ => r.find(.Omitted, "", "records of an unknown kind")
+        }
+    }
+    if cut { r.find(.Omitted, "", "the file ends in the middle of a record") }
+    if first is .Some(from) { r.duration_ms = last - from }
+    r
+}
+
+fn flv_audio(format: u8) -> str {
+    match format {
+        0 | 3 => "PCM", 1 => "ADPCM", 2 | 14 => "MP3", 4 | 5 | 6 => "Nellymoser", 7 | 8 => "G.711", 10 => "AAC", 11 => "Speex",
+        _ => "unknown"
+    }
+}
+
+fn flv_video(head: u8) -> str {
+    // Extended headers name the codec in four bytes instead.
+    if (head & 0x80) != 0 { return "extended" }
+    match (head & 15) {
+        2 => "Sorenson H.263", 3 | 6 => "Screen", 4 | 5 => "VP6", 7 => "H.264", 12 => "H.265", _ => "unknown"
+    }
+}
+
+/// Script records are data, but a player hands them to code by name. Only the
+/// plain numbers at the front of `onMetaData` are read.
+fn flv_script(body: [u8], mut r: ArchivedReport) {
+    r.count("data records")
+    let name = "onMetaData"
+    if body.len() < 18 || body[0] != 2 || arch_be(body, 1, 2) != name.len() || !arch_starts(body[3..body.len()], name) || body[13] != 8 {
+        r.find(.Blocked, "", "cue points or data meant for player code")
+        return
+    }
+    let at: u64 = 18
+    while body.len() - at >= 3 {
+        let size = arch_be(body, at, 2)
+        at += 2
+        if size == 0 || body.len() - at < size + 1 { return }
+        let key = body[at..at + size]
+        at += size
+        let kind = body[at]
+        at += 1
+        let value: u64 = match kind { 0 => 8, 1 => 1, _ => 0 }
+        if kind == 2 && body.len() - at >= 2 { value = 2 + arch_be(body, at, 2) }
+        if value == 0 || body.len() - at < value { return }
+        if kind == 0 {
+            let number = std.f64.from_bits(arch_be(body, at, 8))
+            if number >= 0.0 && number <= 1_000_000.0 {
+                if key.len() == 5 && arch_starts(key, "width") { r.width = round_dim(number).to_u64() }
+                if key.len() == 6 && arch_starts(key, "height") { r.height = round_dim(number).to_u64() }
+                if key.len() == 9 && arch_starts(key, "framerate") { r.milli_fps = (number * 1000.0).to_u64() }
+            }
+        }
+        at += value
+    }
+}

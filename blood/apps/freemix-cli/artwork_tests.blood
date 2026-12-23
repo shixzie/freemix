@@ -1,0 +1,61 @@
+namespace freemix_cli_main
+
+// Every file lives in MemFs.
+
+priv fn artwork_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    run_cli(args.to_vec())
+}
+
+priv fn artwork_usage(args: [str]) -> bool { (try artwork_args(args)).is_err() }
+
+test "artwork cli: words choose their own validated parser" {
+    assert is_artwork("psd-import") && is_artwork("archived-import") && is_artwork("archived-report")
+    assert !is_artwork("psd") && !is_artwork("PSD-IMPORT") && !is_artwork("") && !is_artwork("input-add")
+    assert artwork_args(["psd-import", "S.freemix", "a.psd"])? == ArtworkCli.Psd { call: PsdCli { path: "S.freemix", source: "a.psd" } }
+    assert artwork_args(["archived-import", "S.freemix", "a.xaml"])?
+        == ArtworkCli.Archived { call: ArchivedCli { path: .Some("S.freemix"), source: "a.xaml" } }
+    assert artwork_args(["archived-report", "a.swf"])? == ArtworkCli.Archived { call: ArchivedCli { path: .None, source: "a.swf" } }
+    assert artwork_usage([]) && artwork_usage(["status", "S.freemix"])
+    assert artwork_usage(["psd-import"]) && artwork_usage(["archived-import"]) && artwork_usage(["archived-report"])
+    // Options of one command are not options of another.
+    assert artwork_usage(["psd-import", "S.freemix", "a.psd", "--canvas", "40x20"])
+    assert artwork_usage(["archived-import", "S.freemix", "a.xaml", "--text", "editable"])
+    assert artwork_usage(["archived-report", "a.swf", "--key", "k"])
+}
+
+test "artwork cli: help names every command and touches no file" {
+    let help = help_text()
+    assert help.contains(PSD_CLI_USAGE)
+    assert help.contains(ARCHIVED_IMPORT_USAGE)
+    assert help.contains(ARCHIVED_REPORT_USAGE)
+    provide { std.sys.MemFs } {
+        assert artwork_run(["archived-report"]).exit_code == 2
+        let psd = artwork_run(["psd-import", "--help"])
+        assert psd.exit_code == 0 && psd.stdout == psd_cli_help()
+        let archived = artwork_run(["archived-report", "-h"])
+        assert archived.exit_code == 0 && archived.stdout == archived_cli_help()
+    }
+    assert artwork_usage(["psd-import", "S.freemix", "a.psd", "--help"])
+}
+
+test "artwork cli: both importers add titles to the same show" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        std.sys.Fs.write_atomic("/art/Old.xaml", b"<Canvas xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Width=\"40\" Height=\"20\"><Rectangle Fill=\"#FF102030\" Width=\"40\" Height=\"10\"/></Canvas>")?
+        let first = artwork_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--key", "one"])
+        assert first.stderr == "" && first.stdout.contains("input id=5")
+        // A key belongs to one change, whichever importer made it.
+        let reused = artwork_run(["archived-import", p.clone(), "/art/Old.xaml", "--key", "one"])
+        assert reused.exit_code == 1 && reused.stderr.contains("different change")
+        let second = artwork_run(["archived-import", p.clone(), "/art/Old.xaml", "--expect", "1"])
+        assert second.stderr == "" && second.stdout.contains("input id=6")
+        let shown = artwork_run(["archived-report", "/art/Old.xaml"])
+        assert shown.exit_code == 0 && shown.stdout.starts_with("XAML")
+        let missing = artwork_run(["psd-import", p.clone(), "/art/gone.psd"])
+        assert missing.exit_code == 1 && missing.stderr.contains("cannot open")
+
+        let saved = load_session(p)?
+        assert saved.revision == 2 && saved.project.inputs.len() == 6
+        for n in 4..6 { assert saved.project.inputs[n].kind is .Title { .. } }
+    }
+}

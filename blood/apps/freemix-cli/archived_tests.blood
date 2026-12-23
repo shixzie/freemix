@@ -1,0 +1,96 @@
+namespace freemix_cli_main
+
+// Every file lives in MemFs.
+
+priv const ARCHIVED_FIXTURE: str = "<UserControl x:Class=\"Old.Title\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" Width=\"40\" Height=\"20\"><Canvas><Rectangle Fill=\"#FF102030\" Width=\"40\" Height=\"10\"/><Image x:Name=\"Logo\" Source=\"file:///secret/logo.png\" Width=\"8\" Height=\"8\" Canvas.Top=\"12\"/><TextBlock x:Name=\"Headline\" Text=\"Hi\"/></Canvas></UserControl>"
+
+/// Runs the commands the way `run_cli` will once they are mounted.
+priv fn archived_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    match (try parse_archived_cli(args)) {
+        .Err(e) => CliOutcome.failure(2, e.message),
+        .Ok(call) => try { run_archived_cli(call)? } catch { e => CliOutcome.failure(e.code, e.message) },
+    }
+}
+
+priv fn archived_rig() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert run_cli(["new", "Show.freemix"]).exit_code == 0
+    std.sys.Fs.make_dir_all("/art")?
+    std.sys.Fs.write_atomic("/art/Old.xaml", std.bytes.of_str(ARCHIVED_FIXTURE))?
+    std.sys.Fs.write_atomic("/art/old.flv", b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00")?
+    "Show.freemix"
+}
+
+priv fn archived_usage(args: [str]) -> bool { (try parse_archived_cli(args)).is_err() }
+
+test "archived import: cli arguments are bounded, unrepeated and complete" {
+    let help = archived_cli_help()
+    assert help.contains(ARCHIVED_IMPORT_WORD)
+    assert help.contains(ARCHIVED_REPORT_WORD)
+    let call = parse_archived_cli(["archived-import", "S.freemix", "a.xaml", "--name", "Lower", "--id", "9", "--canvas", "1280x720", "--expect", "0", "--key", "k1", "--json"])?
+    assert call == ArchivedCli {
+        path: .Some("S.freemix"), source: "a.xaml", name: .Some("Lower"), input: .Some(9), width: 1_280, height: 720,
+        expected: .Some(0), key: .Some("k1"), json: true,
+    }
+    assert parse_archived_cli(["archived-report", "a.swf"])? == ArchivedCli { path: .None, source: "a.swf" }
+    assert archived_usage([]) && archived_usage(["archived-import", "S.freemix"]) && archived_usage(["archived-report", "a", "b"])
+    assert archived_usage(["archived-report", "a.swf", "--id", "1"])
+    for (option, value) in [("--id", "0"), ("--name", " "), ("--canvas", "1280"), ("--canvas", "0x9"), ("--canvas", "9x8193"), ("--key", "a b"), ("--json", "--json"), ("--run", "1")] {
+        assert archived_usage(["archived-import", "S.freemix", "a.xaml", option.clone(), value.clone()])
+    }
+}
+
+test "archived import: cli stores a drawable title once per key" {
+    provide { std.sys.MemFs } {
+        let p = archived_rig()?
+        let args = ["archived-import", p.clone(), "/art/Old.xaml", "--key", "one", "--json"].to_vec()
+        let out = archived_run(args)
+        assert out.stderr == "" && out.exit_code == 0
+        let saved = std.json.decode<ArchivedCliReport>(out.stdout)?
+        assert saved.revision == 1 && saved.input == .Some(5) && saved.name == .Some("Old") && !saved.replayed
+        assert saved.report.blocked()
+        let again = std.json.decode<ArchivedCliReport>(archived_run(args).stdout)?
+        assert again.replayed && again.revision == 1
+        assert archived_run(["archived-import", p.clone(), "/art/Old.xaml", "--key", "one", "--id", "8"]).stderr.contains("different change")
+
+        let session = load_session(p)?
+        assert session.project.inputs.len() == 5
+        let .Title { title } = session.project.inputs[4].kind else { assert false; return }
+        let key = freemix.persistence.asset_uri_key(title.template_uri)?
+        let template = std.json.decode<freemix.titles.TitleTemplate>(std.sys.Fs.read_text("${p}/assets/${key}")?)?
+        assert template.id.value == 5 && template.elements.len() == 3
+        let assets = freemix.titles.TitleAssets.empty()
+        for field in template.fields {
+            let .Image(uri) = field.default else { continue }
+            let still = freemix.video.decode_still(std.sys.Fs.read("${p}/assets/${freemix.persistence.asset_uri_key(uri)?}")?, freemix.video.StillDecodeLimits.default())?
+            assert still.frame.width == 1 && still.frame.pixels[3] == 0
+            assets.add_image(uri, freemix.titles.TitleImage.new(still.frame.width, still.frame.height, move still.frame.pixels)?)?
+        }
+        let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+        let frame = freemix.titles.render_scene_with(runtime.scene, assets, freemix.titles.RenderOptions.hold(0))?
+        assert freemix.titles.rgba_at(frame.video, 39, 5) == freemix.titles.Color.rgb(0x10, 0x20, 0x30)
+        assert freemix.titles.rgba_at(frame.video, 2, 15).a == 0
+        // The path that the file declares reaches neither project nor output.
+        let document = std.json.encode(template)
+        assert !out.stdout.contains("secret")
+        assert !document.contains("secret")
+    }
+}
+
+test "archived import: cli reports media and refuses it without a change" {
+    provide { std.sys.MemFs } {
+        let p = archived_rig()?
+        let shown = archived_run(["archived-report", "/art/old.flv"])
+        assert shown.exit_code == 0 && shown.stdout.starts_with("FLV version=1 size=0x0\n")
+        let refused = archived_run(["archived-import", p.clone(), "/art/old.flv"])
+        assert refused.exit_code == 1 && refused.stderr.contains("not changed") && refused.stdout == shown.stdout
+        std.sys.Fs.symlink("/art/Old.xaml", "/art/link.xaml")?
+        std.sys.Fs.write_atomic("/art/bad.xaml", b"<Canvas")?
+        std.sys.Fs.write_atomic("/art/empty.xaml", [])?
+        for (name, why) in [("link", "not a link"), ("bad", "damaged file"), ("empty", "empty"), ("gone", "cannot open")] {
+            let out = archived_run(["archived-import", p.clone(), "/art/${name}.xaml"])
+            assert out.exit_code == 1 && out.stderr.contains(why)
+        }
+        assert archived_run(["archived-import", p.clone(), "/art/Old.xaml", "--expect", "3"]).stderr.contains("expected revision 3, found 0")
+        assert load_session(p)?.revision == 0 && !std.sys.Fs.exists("${p}/assets")?
+    }
+}

@@ -1,0 +1,235 @@
+namespace freemix.titles
+
+// Every document is a short string or byte list built in memory.
+
+priv const XAML_HEAD: str = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" xmlns:d=\"http://schemas.microsoft.com/expression/blend/2008\""
+
+priv fn xaml_import(text: str) -> ArchivedTitle fails { ArchivedError } {
+    import_archived(std.bytes.of_str(text), ArchivedOptions { id: TemplateId.new(3), name: "Old" })?
+}
+
+/// `body` inside a 400 by 200 canvas.
+priv fn xaml_canvas(body: str) -> ArchivedTitle fails { ArchivedError } {
+    xaml_import("<Canvas ${XAML_HEAD} Width=\"400\" Height=\"200\">${body}</Canvas>")?
+}
+
+priv fn xaml_inspect(text: str) -> ArchivedReport fails { ArchivedError } { inspect_archived(std.bytes.of_str(text))? }
+
+priv fn has_finding(r: ArchivedReport, level: ArchivedLevel, word: str) -> bool {
+    r.findings.any { f => f.level == level && f.message().contains(word) }
+}
+
+/// 0 for success, else 1 malformed, 2 unsupported, 3 limit.
+priv fn arch_code(data: [u8]) -> u64 {
+    match (try inspect_archived(data)) {
+        .Ok(_) => 0
+        .Err(e) => match e { .Malformed { .. } => 1, .Unsupported { .. } => 2, .Limit { .. } => 3 }
+    }
+}
+
+priv fn xaml_refusal(text: str) -> u64 { arch_code(std.bytes.of_str(text)) }
+
+test "archived import: a static layout becomes editable title parts that draw" {
+    let t = xaml_canvas("<Rectangle Canvas.Left=\"10\" Canvas.Top=\"20\" Width=\"100\" Height=\"40\" Fill=\"Red\" RadiusX=\"4\" RadiusY=\"4\"/><Ellipse Canvas.Right=\"10\" Canvas.Bottom=\"20\" Width=\"30\" Height=\"30\" Fill=\"#800000FF\"/><TextBlock x:Name=\"Headline\" Canvas.Left=\"12\" Canvas.Top=\"22\" FontSize=\"24\" FontWeight=\"Bold\" FontFamily=\"./Fonts/#Old Face\" Foreground=\"White\" Text=\"Tom &amp; Ana\"/>")?
+    let e = t.template.elements
+    assert t.template.width == 400 && t.template.height == 200 && e.len() == 3
+    assert e[0].bounds == Bounds.new(10, 20, 100, 40) && e[1].bounds == Bounds.new(360, 150, 30, 30)
+    assert e[0].kind == ElementKind.Shape { shape: ShapeStyle.rounded(COLOR_RED, 4) }
+    let .Shape { shape } = e[1].kind else { assert false; return }
+    assert shape.kind == .Ellipse && shape.fill == Color.new(0, 0, 255, 128)
+    assert e[2].name == "Headline" && e[2].bounds == Bounds.new(12, 22, 388, 178)
+    assert e[2].style.size_px == 24 && e[2].style.weight == .Bold && e[2].style.color == COLOR_WHITE
+    assert t.template.fields[0].name == "Headline" && t.template.fields[0].default == FieldValue.Text("Tom & Ana")
+    assert t.fonts == [ArchivedFont { family: "Old Face", weight: .Bold }].to_vec()
+    assert !t.report.blocked() && t.placeholder.is_none()
+    let runtime = TitleRuntime.load(t.template, TitleId.new(1))?
+    let frame = render_scene_with(runtime.scene, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert rgba_at(frame.video, 100, 55) == COLOR_RED && rgba_at(frame.video, 5, 5).a == 0
+}
+
+test "archived import: grids, stacks and borders are arranged like WPF" {
+    let t = xaml_import("<UserControl ${XAML_HEAD} d:DesignWidth=\"400\" d:DesignHeight=\"200\"><Grid><Grid.RowDefinitions><RowDefinition Height=\"*\"/><RowDefinition Height=\"50\"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width=\"3*\"/></Grid.ColumnDefinitions><Rectangle Name=\"A\" Grid.Row=\"1\" Grid.Column=\"1\" Fill=\"Lime\" Margin=\"10,5\"/><Border Name=\"B\" Grid.ColumnSpan=\"2\" Width=\"200\" Height=\"100\" Background=\"Navy\" BorderBrush=\"White\" BorderThickness=\"2\" Padding=\"8\"><StackPanel><Rectangle Name=\"C\" Height=\"20\" Fill=\"Red\"/><Rectangle Name=\"D\" Height=\"10\" Width=\"40\" HorizontalAlignment=\"Right\" Fill=\"Blue\"/></StackPanel></Border></Grid></UserControl>")?
+    let find = [("A", Bounds.new(110, 155, 280, 40)), ("B", Bounds.new(100, 25, 200, 100)), ("C", Bounds.new(110, 35, 180, 20)), ("D", Bounds.new(250, 55, 40, 10))]
+    assert t.template.elements.len() == 4
+    for i in 0..4 { assert t.template.elements[i].name == find[i].0 && t.template.elements[i].bounds == find[i].1 }
+    let .Shape { shape } = t.template.elements[1].kind else { assert false; return }
+    assert shape.stroke == COLOR_WHITE && shape.stroke_width_px == 2
+}
+
+test "archived import: paint order, opacity, visibility and alignment carry over" {
+    let t = xaml_canvas("<Rectangle Name=\"Top\" Panel.ZIndex=\"5\" Width=\"9\" Height=\"9\" Fill=\"Red\"/><Rectangle Name=\"Low\" Opacity=\"0.5\" Width=\"9\" Height=\"9\" Fill=\"Red\"/><Rectangle Name=\"Off\" Visibility=\"Hidden\" Width=\"9\" Height=\"9\" Fill=\"Red\"/><Grid Width=\"400\" Height=\"200\"><TextBlock HorizontalAlignment=\"Center\" VerticalAlignment=\"Bottom\">One<LineBreak/>  two <Run FontWeight=\"Bold\" Text=\"3\"/></TextBlock></Grid>")?
+    let e = t.template.elements
+    assert e[0].name == "Low" && e[0].opacity == 128 && e[1].name == "Off" && !e[1].visible && e[3].name == "Top"
+    assert e[2].bounds == Bounds.new(0, 0, 400, 200)
+    assert e[2].style.alignment == Alignment { horizontal: .Center, vertical: .End }
+    assert t.template.fields[0].default == FieldValue.Text("One\ntwo 3")
+    assert has_finding(t.report, .Changed, "share one style")
+}
+
+test "archived import: active and outside content is listed, never used" {
+    let t = xaml_import("<UserControl ${XAML_HEAD} xmlns:my=\"clr-namespace:Evil;assembly=Evil\" x:Class=\"Evil.Title\" Loaded=\"Go\" Width=\"400\" Height=\"200\"><Grid><x:Code>Run();</x:Code><my:Widget Path=\"C:\\x\"/><MediaElement Source=\"http://evil.test/a\"/><Image Name=\"Logo\" Source=\"\\\\evil\\share\\a.png\"/><TextBlock Name=\"Score\" Text=\"{Binding Home}\"/><Path Data=\"M0,0\"/><Rectangle Fill=\"{x:Static my:Evil.Brush}\"/></Grid></UserControl>")?
+    let document = std.json.encode(t.template)
+    for word in ["Evil", "http", "Run"] { assert !document.contains(word) }
+    for word in ["program class", "event handler", "embedded program code", "Widget: a class", "'MediaElement'", "Logo: a reference to something outside", "computed by program code"] {
+        assert has_finding(t.report, .Blocked, word)
+    }
+    assert has_finding(t.report, .Omitted, "'Path' is not supported")
+    assert t.template.elements.len() == 2 && t.template.fields[1].default == FieldValue.Text("")
+    // The picture slot stays usable, bound to an empty picture.
+    let .Some(png) = t.placeholder else { assert false; return }
+    let bound = t.bind_placeholder("asset://x")?
+    assert png.len() > 8
+    assert bound.fields[0].default == FieldValue.Image("asset://x")
+
+    let none = xaml_inspect("<ResourceDictionary ${XAML_HEAD} Source=\"http://evil.test\"/>")?
+    assert !none.importable && none.blocked()
+    assert (try xaml_import("<ResourceDictionary ${XAML_HEAD}/>")).is_err()
+}
+
+test "archived import: effects, gradients and transforms are reported" {
+    let t = xaml_canvas("<TextBlock Text=\"A\" FontSize=\"900\"><TextBlock.Effect><DropShadowEffect ShadowDepth=\"10\" Direction=\"270\"/></TextBlock.Effect></TextBlock><Rectangle Width=\"9\" Height=\"9\"><Rectangle.Fill><LinearGradientBrush><GradientStop Color=\"#0F0\" Offset=\"0\"/><GradientStop Color=\"Red\" Offset=\"1\"/></LinearGradientBrush></Rectangle.Fill><Rectangle.RenderTransform><TransformGroup><ScaleTransform/><RotateTransform Angle=\"30\"/></TransformGroup></Rectangle.RenderTransform></Rectangle>")?
+    assert t.template.elements[0].style.shadow == .Some(TextShadow { color: COLOR_BLACK, offset_x_px: 0, offset_y_px: 10 })
+    assert t.template.elements[0].style.size_px == MAX_FONT_SIZE_PX
+    assert t.template.elements[1].kind == ElementKind.Shape { shape: ShapeStyle.rect(COLOR_GREEN) }
+    for word in ["no blur", "first color", "transform", "reduced"] { assert has_finding(t.report, .Changed, word) }
+}
+
+test "archived import: values are parsed strictly" {
+    assert xaml_color("tan") == .Some(Color.rgb(0xd2, 0xb4, 0x8c)) && xaml_color("YellowGreen") == .Some(Color.rgb(0x9a, 0xcd, 0x32))
+    assert xaml_color("AliceBlue") == .Some(Color.rgb(0xf0, 0xf8, 0xff)) && xaml_color("#F00") == .Some(COLOR_RED)
+    for bad in ["", "d2b48c", "9acd32", "tan teal", "#12345", "#GG0000", "#123456789"] { assert xaml_color(bad).is_none() }
+    assert xaml_length("72pt") == .Some(96.0) && xaml_length(" 1.5 in ") == .Some(144.0) && xaml_length("-3px") == .Some(-3.0)
+    for bad in ["", "Auto", "NaN", "Infinity", "1e9", "px", "3 4", "2*"] { assert xaml_length(bad).is_none() }
+}
+
+test "archived import: hostile or broken markup is refused" {
+    assert xaml_refusal("<!DOCTYPE a [<!ENTITY b \"c\">]><Canvas/>") == 2
+    assert xaml_refusal("<Canvas>&b;</Canvas>") == 2 && xaml_refusal("<?go now?><Canvas/>") == 2
+    assert xaml_refusal("<?xml version=\"1.0\" encoding=\"utf-16\"?><Canvas/>") == 2
+    for bad in ["<Canvas", "<Canvas>", "<Canvas></Grid>", "<Canvas/><Canvas/>", "<Canvas/>text", "<Canvas a=\"1\" a=\"2\"/>", "<Canvas a=1/>",
+        "<b:Canvas/>", "<Canvas a=\"&#0;\"/>", "<Canvas a=\"&#xD800;\"/>", "<Canvas a=\"<\"/>", "<1/>", "<Canvas a=\"1\"b=\"2\"/>"] {
+        assert xaml_refusal(bad) == 1
+    }
+    let deep = "<Canvas ${XAML_HEAD}>"
+    for _ in 0..64 { deep.push("<Grid>") }
+    assert xaml_refusal(deep) == 3
+    assert xaml_refusal("<Canvas ${XAML_HEAD} Width=\"9000\"/>") == 3
+    assert arch_code([0xffu8, 0xfe, 60, 0]) == 2 && arch_code([]) == 2 && arch_code(b"PK\x03\x04") == 2
+    // No prefix of a valid file traps.
+    let whole = std.bytes.of_str("<Canvas ${XAML_HEAD} Width=\"9\"><TextBlock Text=\"&amp;\"/></Canvas>")
+    for i in 0..whole.len() { assert arch_code(whole[0..i]) != 0 }
+}
+
+priv fn swf_tag(mut out: Vec<u8>, kind: u64, body: [u8]) {
+    let head = kind * 64 + body.len()
+    out.push((head & 255).to_u8())
+    out.push((head >> 8).to_u8())
+    for b in body { out.push(b) }
+}
+
+/// A 40 by 20 pixel stage at 25 frames per second with 50 frames.
+priv fn swf_file(tags: [u8], packed: bool) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    // Five bits of width, then left, right, top and bottom in twips.
+    for (value, size) in [(11u64, 5u64), (0, 11), (800, 11), (0, 11), (400, 11)] {
+        for i in 0..size { bits.push(((value >> (size - 1 - i)) & 1).to_u8()) }
+    }
+    while bits.len() % 8 != 0 { bits.push(0) }
+    let body: Vec<u8> = []
+    for i in 0..bits.len() / 8 {
+        let b: u8 = 0
+        for k in 0..8 { b = b * 2 + bits[i * 8 + k] }
+        body.push(b)
+    }
+    for b in [0u8, 25, 50, 0] { body.push(b) }
+    for b in tags { body.push(b) }
+    let length = body.len() + 8
+    let out: Vec<u8> = [if packed { 67u8 } else { 70u8 }, 87, 83, 9, (length & 255).to_u8(), (length >> 8).to_u8(), 0, 0]
+    if packed { body = std.compress.deflate.deflate_zlib(body) }
+    for b in body { out.push(b) }
+    out
+}
+
+test "archived import: SWF outlines are read and active parts blocked" {
+    let sprite: Vec<u8> = [1u8, 0, 1, 0]
+    swf_tag(mut sprite, 12, [7u8, 0])
+    swf_tag(mut sprite, 0, [])
+    let tags: Vec<u8> = []
+    swf_tag(mut tags, 69, [1u8, 0, 0, 0])
+    swf_tag(mut tags, 2, [0u8; 5])
+    swf_tag(mut tags, 2, [0u8; 5])
+    swf_tag(mut tags, 39, sprite)
+    swf_tag(mut tags, 82, [0u8; 4])
+    swf_tag(mut tags, 57, [0u8; 4])
+    swf_tag(mut tags, 0, [])
+    let plain = swf_file(tags, false)
+    let r = inspect_archived(plain)?
+    assert r.format == .Swf && r.version == 9 && r.width == 40 && r.height == 20
+    assert r.milli_fps == 25_000 && r.duration_ms == 2_000 && !r.importable
+    assert r.contents.contains(ArchivedCount { what: "shapes", count: 2 }) && r.contents.contains(ArchivedCount { what: "scripts", count: 2 })
+    for word in ["network", "ActionScript 1", "ActionScript 3", "another SWF"] { assert has_finding(r, .Blocked, word) }
+    let packed = swf_file(tags, true)
+    assert inspect_archived(packed)? == r
+    assert (try import_archived(plain, ArchivedOptions { id: TemplateId.new(1), name: "S" })).is_err()
+
+    for i in 8..plain.len() { assert arch_code(plain[0..i]) == 1 }
+    for i in 8..packed.len() { assert arch_code(packed[0..i]) == 1 }
+    // A body longer than its header admits never leaves the decoder.
+    packed[4] = packed[4] - 1
+    assert arch_code(packed) == 1
+    packed[7] = 0x7f
+    assert arch_code(packed) == 3
+    plain[0] = 90
+    assert has_finding(inspect_archived(plain)?, .Omitted, "LZMA")
+}
+
+priv fn flv_tag(mut out: Vec<u8>, kind: u8, time: u64, body: [u8]) {
+    out.push(kind)
+    put_be(mut out, body.len(), 3)
+    put_be(mut out, time & 0xffffff, 3)
+    put_be(mut out, time >> 24, 1)
+    put_be(mut out, 0, 3)
+    put_all(mut out, body)
+    put_be(mut out, body.len() + 11, 4)
+}
+
+test "archived import: FLV outlines are read and cut files are noted" {
+    let out: Vec<u8> = [70u8, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]
+    let meta: Vec<u8> = [2u8]
+    put_be(mut meta, 10, 2)
+    put_text(mut meta, "onMetaData")
+    meta.push(8)
+    put_be(mut meta, 2, 4)
+    for (key, value) in [("width", 640.0f64), ("height", 360.0f64)] {
+        put_be(mut meta, key.len(), 2)
+        put_text(mut meta, key)
+        meta.push(0)
+        put_double(mut meta, value)
+    }
+    flv_tag(mut out, 18, 0, meta)
+    flv_tag(mut out, 9, 16_777_200, [0x17u8, 1])
+    flv_tag(mut out, 8, 16_777_300, [0xafu8, 1])
+    let r = inspect_archived(out)?
+    assert r.format == .Flv && r.width == 640 && r.height == 360 && r.duration_ms == 100 && !r.blocked()
+    assert r.contents.contains(ArchivedCount { what: "H.264 video records", count: 1 }) && r.contents.contains(ArchivedCount { what: "AAC audio records", count: 1 })
+    assert has_finding(inspect_archived(out[0..out.len() - 1])?, .Omitted, "middle of a record")
+    // Cutting anywhere is either refused or noted, and never traps.
+    for i in 0..out.len() { let _ = arch_code(out[0..i]) }
+
+    flv_tag(mut out, 18, 0, [2u8, 0, 1, 65])
+    flv_tag(mut out, 9, 0, [0x57u8, 0])
+    flv_tag(mut out, 0x29, 0, [0u8])
+    let active = inspect_archived(out)?
+    for word in ["player code", "commands", "encrypted"] { assert has_finding(active, .Blocked, word) }
+    out[out.len() - 1] = 0
+    assert arch_code(out) == 1
+}
+
+test "archived import: findings are bounded and names are cleaned" {
+    let r = ArchivedReport.new(.Swf)
+    for i in 0..MAX_ARCHIVED_FINDINGS + 3 { r.find(.Omitted, "", "part ${i}") }
+    r.find(.Omitted, "", "part 0")
+    assert r.findings.len() == MAX_ARCHIVED_FINDINGS && r.more_findings == 3
+    let t = xaml_canvas("<TextBlock Name=\"A&#10;B\" Text=\"x\"/><TextBlock Name=\"AB\" Text=\"y\"/>")?
+    assert t.template.elements[0].name == "AB" && t.template.elements[1].name == "AB 2"
+}

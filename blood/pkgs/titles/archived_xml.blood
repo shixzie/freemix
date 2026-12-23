@@ -1,0 +1,307 @@
+namespace freemix.titles
+
+// A strict, bounded XML reader for XAML. It keeps elements, attributes and
+// text in document order and resolves namespaces, because the namespace is
+// what tells a WPF element from a class in somebody's assembly. DOCTYPE and
+// custom entities are refused, so nothing expands and nothing is fetched.
+
+/// Largest accepted XAML file.
+pub const MAX_XAML_BYTES: u64 = 4_194_304
+const MAX_XAML_NODES: u64 = 8_192
+const MAX_XAML_DEPTH: u64 = 64
+const MAX_XAML_ATTRS: u64 = 64
+const MAX_XAML_SCOPES: u64 = 256
+const MAX_XAML_NAME: u64 = 256
+
+const XAML_WPF: str = "http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+const XAML_LANGUAGE: str = "http://schemas.microsoft.com/winfx/2006/xaml"
+const XAML_DESIGN: str = "http://schemas.microsoft.com/expression/blend/2008"
+const XAML_COMPAT: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+@derive(Copy, Eq, Show)
+enum XamlSpace {
+    /// An attribute without a prefix.
+    Plain
+    Wpf
+    Language
+    Design
+    Compat
+    /// `xml:` attributes.
+    Xml
+    /// Anything else, including `clr-namespace:` classes.
+    Foreign
+}
+
+struct XamlAttr {
+    space: XamlSpace
+    name: str
+    value: str
+}
+
+/// An element, or a stretch of text when `name` is empty.
+struct XamlNode {
+    space: XamlSpace
+    name: str
+    text: str
+    attrs: Vec<XamlAttr>
+    parent: Option<u64>
+    /// One past the last node inside this one.
+    end: u64
+}
+
+struct XamlScope {
+    depth: u64
+    prefix: str
+    space: XamlSpace
+}
+
+struct XamlReader {
+    at: u64
+    nodes: Vec<XamlNode>
+    /// Open elements and their names as written.
+    open: Vec<u64>
+    names: Vec<str>
+    scopes: Vec<XamlScope>
+}
+
+/// Where the document begins, after a UTF-8 byte order mark.
+fn xaml_start(data: [u8]) -> u64 {
+    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+}
+
+fn xaml_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn xaml_at(data: [u8], at: u64, word: str) -> bool {
+    if at > data.len() || data.len() - at < word.len() { return false }
+    for i in 0..word.len() { if data[at + i] != std.text.byte(word, i) { return false } }
+    true
+}
+
+fn xaml_find(data: [u8], from: u64, word: str) -> u64 fails { ArchivedError } {
+    let at = from
+    while at + word.len() <= data.len() {
+        if xaml_at(data, at, word) { return at }
+        at += 1
+    }
+    fail arch_bad("the markup ends early")
+}
+
+fn xaml_skip(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() && xaml_space(data[at]) { at += 1 }
+    at
+}
+
+fn xaml_name(data: [u8], mut at: u64) -> str fails { ArchivedError } {
+    let from = at
+    while at < data.len() {
+        let b = data[at]
+        let lower = std.text.ascii_lower(b)
+        let first = (lower >= 97 && lower <= 122) || b == 95 || b >= 128
+        let later = (b >= 48 && b <= 58) || b == 45 || b == 46
+        if !first && (at == from || !later) { break }
+        at += 1
+    }
+    if at == from { fail arch_bad("a name is missing or malformed") }
+    if at - from > MAX_XAML_NAME { fail arch_big("a name is too long") }
+    xaml_utf8(data[from..at])?
+}
+
+fn xaml_utf8(bytes: [u8]) -> str fails { ArchivedError } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail arch_no("text that is not UTF-8") }
+}
+
+/// Text with the five predefined and all numeric references resolved. Each
+/// yields one character, so the result is never longer than the source.
+fn xaml_decode(data: [u8], from: u64, end: u64) -> str fails { ArchivedError } {
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    let at = from
+    while at < end {
+        if data[at] == 60 { fail arch_bad("'<' inside a value") }
+        if data[at] != 38 {
+            out.push_byte(data[at])
+            at += 1
+            continue
+        }
+        let stop = at + 1
+        while stop < end && stop < at + 12 && data[stop] != 59 { stop += 1 }
+        if stop >= end || data[stop] != 59 { fail arch_bad("a character reference is malformed") }
+        let word = xaml_utf8(data[at + 1..stop])?
+        let scalar: u32 = match word {
+            "lt" => 60
+            "gt" => 62
+            "amp" => 38
+            "quot" => 34
+            "apos" => 39
+            _ => xaml_reference(word)?
+        }
+        let _ = out.push_scalar(scalar)
+        at = stop + 1
+    }
+    xaml_utf8(out.view_of())?
+}
+
+fn xaml_reference(word: str) -> u32 fails { ArchivedError } {
+    if !word.starts_with("#") { fail arch_no("custom XML entities") }
+    let hex = word.starts_with("#x")
+    let digits = if hex { word[2..word.len()].clone() } else { word[1..word.len()].clone() }
+    let radix: u8 = if hex { 16 } else { 10 }
+    for i in 0..digits.len() {
+        let b = std.text.byte(digits, i)
+        if b == 43 || b == 45 { fail arch_bad("a character reference is malformed") }
+    }
+    let value = std.num.parse_u64_radix(digits, radix) catch { _ => fail arch_bad("a character reference is malformed") }
+    let allowed = value == 9 || value == 10 || value == 13 || (value >= 32 && value < 0xd800) || (value >= 0xe000 && value <= 0x10ffff)
+    if !allowed { fail arch_bad("a character reference is malformed") }
+    value.to_u32()
+}
+
+fn xaml_known_space(uri: str) -> XamlSpace {
+    if uri == XAML_WPF { return .Wpf }
+    if uri == XAML_LANGUAGE { return .Language }
+    if uri == XAML_DESIGN { return .Design }
+    if uri == XAML_COMPAT { return .Compat }
+    .Foreign
+}
+
+fn XamlReader.resolve(r: XamlReader, prefix: str) -> XamlSpace fails { ArchivedError } {
+    if prefix == "xml" { return .Xml }
+    let i = r.scopes.len()
+    while i > 0 {
+        i -= 1
+        if r.scopes[i].prefix == prefix { return r.scopes[i].space }
+    }
+    if prefix.is_empty() { return .Foreign }
+    fail arch_bad("a prefix has no namespace")
+}
+
+/// Splits `p:Name` into its prefix and local name.
+fn xaml_split(full: str) -> (str, str) fails { ArchivedError } {
+    let colon: Option<u64> = .None
+    for i in 0..full.len() {
+        if std.text.byte(full, i) != 58 { continue }
+        if colon.is_some() || i == 0 || i + 1 == full.len() { fail arch_bad("a name is missing or malformed") }
+        colon = .Some(i)
+    }
+    if colon is .Some(i) { (full[0..i].clone(), full[i + 1..full.len()].clone()) } else { ("", full.clone()) }
+}
+
+fn XamlReader.add(mut r: XamlReader, space: XamlSpace, name: str, text: str, move attrs: Vec<XamlAttr>) -> u64 fails { ArchivedError } {
+    if r.nodes.len() >= MAX_XAML_NODES { fail arch_big("the file has more than ${MAX_XAML_NODES} parts") }
+    let index = r.nodes.len()
+    let parent: Option<u64> = if r.open.len() > 0 { .Some(r.open[r.open.len() - 1]) } else { .None }
+    r.nodes.push(XamlNode { space, name: name.clone(), text: text.clone(), attrs: move attrs, parent, end: index + 1 })
+    index
+}
+
+fn XamlReader.close(mut r: XamlReader) {
+    let depth = r.open.len()
+    let index = r.open[depth - 1]
+    r.nodes[index].end = r.nodes.len()
+    while r.scopes.len() > 0 && r.scopes[r.scopes.len() - 1].depth == depth { r.scopes.truncate(r.scopes.len() - 1) }
+    r.open.truncate(depth - 1)
+    r.names.truncate(depth - 1)
+}
+
+fn XamlReader.element(mut r: XamlReader, data: [u8]) fails { ArchivedError } {
+    if r.open.is_empty() && !r.nodes.is_empty() { fail arch_bad("there is more than one root element") }
+    if r.open.len() >= MAX_XAML_DEPTH { fail arch_big("elements are nested too deeply") }
+    let at = r.at + 1
+    let full = xaml_name(data, mut at)?
+    let raw: Vec<(str, str)> = []
+    let depth = r.open.len() + 1
+    let empty = false
+    while true {
+        let from = at
+        at = xaml_skip(data, at)
+        if at >= data.len() { fail arch_bad("the markup ends early") }
+        if data[at] == 62 {
+            at += 1
+            break
+        }
+        if xaml_at(data, at, "/>") {
+            at += 2
+            empty = true
+            break
+        }
+        if at == from { fail arch_bad("an element is malformed") }
+        let key = xaml_name(data, mut at)?
+        at = xaml_skip(data, at)
+        if at >= data.len() || data[at] != 61 { fail arch_bad("an attribute has no value") }
+        at = xaml_skip(data, at + 1)
+        if at >= data.len() || (data[at] != 34 && data[at] != 39) { fail arch_bad("an attribute is not quoted") }
+        let quote = data[at]
+        let start = at + 1
+        at = start
+        while at < data.len() && data[at] != quote { at += 1 }
+        if at >= data.len() { fail arch_bad("the markup ends early") }
+        if raw.len() >= MAX_XAML_ATTRS { fail arch_big("an element has too many attributes") }
+        for pair in raw { if pair.0 == key { fail arch_bad("an attribute is repeated") } }
+        let value = xaml_decode(data, start, at)?
+        at += 1
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            if r.scopes.len() >= MAX_XAML_SCOPES { fail arch_big("there are too many namespaces") }
+            let prefix: str = if key == "xmlns" { "" } else { key[6..key.len()].clone() }
+            r.scopes.push(XamlScope { depth, prefix, space: xaml_known_space(value) })
+        }
+        raw.push((key, value))
+    }
+    r.at = at
+    let own = xaml_split(full)?
+    let space = r.resolve(own.0)?
+    let attrs: Vec<XamlAttr> = []
+    for pair in raw {
+        if pair.0 == "xmlns" || pair.0.starts_with("xmlns:") { continue }
+        let parts = xaml_split(pair.0)?
+        let kind: XamlSpace = if parts.0.is_empty() { .Plain } else { r.resolve(parts.0)? }
+        attrs.push(XamlAttr { space: kind, name: parts.1.clone(), value: pair.1.clone() })
+    }
+    let index = r.add(space, own.1, "", move attrs)?
+    r.open.push(index)
+    r.names.push(full)
+    if empty { r.close() }
+}
+
+/// The document as a flat list: node 0 is the root, parents precede children.
+fn xaml_read(data: [u8]) -> Vec<XamlNode> fails { ArchivedError } {
+    if data.len() > MAX_XAML_BYTES { fail arch_big("XAML files may have at most ${MAX_XAML_BYTES} bytes") }
+    let r = XamlReader { at: xaml_start(data), nodes: [], open: [], names: [], scopes: [] }
+    if xaml_at(data, r.at, "<?xml") {
+        let end = xaml_find(data, r.at, "?>")?
+        let head = std.text.ascii_lower_str(xaml_utf8(data[r.at..end])?)
+        if head.contains("encoding") && !head.contains("utf-8") && !head.contains("ascii") { fail arch_no("an encoding other than UTF-8") }
+        r.at = end + 2
+    }
+    while r.at < data.len() {
+        if data[r.at] != 60 {
+            let from = r.at
+            while r.at < data.len() && data[r.at] != 60 { r.at += 1 }
+            let text = xaml_decode(data, from, r.at)?
+            if !r.open.is_empty() { let _ = r.add(.Plain, "", text, [])? }
+            else if !text.trim().is_empty() { fail arch_bad("there is text outside the root element") }
+        } else if xaml_at(data, r.at, "<!--") {
+            r.at = xaml_find(data, r.at + 4, "-->")? + 3
+        } else if xaml_at(data, r.at, "<![CDATA[") {
+            if r.open.is_empty() { fail arch_bad("there is text outside the root element") }
+            let end = xaml_find(data, r.at + 9, "]]>")?
+            let _ = r.add(.Plain, "", xaml_utf8(data[r.at + 9..end])?, [])?
+            r.at = end + 3
+        } else if xaml_at(data, r.at, "<!") {
+            fail arch_no("a document type declaration")
+        } else if xaml_at(data, r.at, "<?") {
+            fail arch_no("processing instructions")
+        } else if xaml_at(data, r.at, "</") {
+            let at = r.at + 2
+            let full = xaml_name(data, mut at)?
+            if r.names.is_empty() || r.names[r.names.len() - 1] != full { fail arch_bad("an end tag does not match") }
+            at = xaml_skip(data, at)
+            if at >= data.len() || data[at] != 62 { fail arch_bad("an end tag is malformed") }
+            r.at = at + 1
+            r.close()
+        } else {
+            r.element(data)?
+        }
+    }
+    if !r.open.is_empty() || r.nodes.is_empty() { fail arch_bad("the markup ends early") }
+    r.nodes
+}

@@ -16,6 +16,7 @@ Package {
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.transport" }
+        Dep { name: "freemix.titles" }
     ]
     test_deps: [
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

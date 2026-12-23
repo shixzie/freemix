@@ -65,6 +65,7 @@ pub struct CliUsageError {
 @derive(Eq, Show)
 pub enum CliInvocation {
     Help
+    Artwork { call: ArtworkCli }
     New { path: str, name: str }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,

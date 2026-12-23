@@ -1,0 +1,152 @@
+namespace freemix.titles
+
+// XAML attribute values: lengths, thicknesses, colors and font weights. A value
+// that is not understood is `None`, and the caller reports it.
+
+/// Largest length or offset, in pixels; a title has no use for more.
+const MAX_XAML_LENGTH: f64 = 32_768.0
+
+/// `{Binding ...}` and its kin. `{}` escapes a literal value.
+fn xaml_is_extension(value: str) -> bool { value.starts_with("{") && !value.starts_with("{}") }
+
+/// An attribute without a prefix, trimmed. Markup extensions are not values.
+fn XamlNode.value(n: XamlNode, name: str) -> Option<str> {
+    for a in n.attrs {
+        if a.space == .Plain && a.name == name && !xaml_is_extension(a.value) { return .Some(a.value.trim().clone()) }
+    }
+    .None
+}
+
+fn xaml_number(text: str) -> Option<f64> {
+    if text.is_empty() || text.len() > 32 { return .None }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        let known = (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46 || b == 69 || b == 101
+        if !known { return .None }
+    }
+    let value: f64 = std.num.parse_f64(text) catch { _ => return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// Pixels from `12`, `12px`, `9pt`, `1in` or `2cm`.
+fn xaml_length(text: str) -> Option<f64> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    let scale: f64 = 1.0
+    let digits = lower.clone()
+    for (unit, by) in [("px", 1.0f64), ("pt", 96.0f64 / 72.0f64), ("in", 96.0f64), ("cm", 96.0f64 / 2.54f64)] {
+        if lower.len() > 2 && lower.ends_with(unit) {
+            digits = lower[0..lower.len() - 2].trim().clone()
+            scale = by
+        }
+    }
+    let value = xaml_number(digits)? * scale
+    if value > MAX_XAML_LENGTH || value < 0.0 - MAX_XAML_LENGTH { .None } else { .Some(value) }
+}
+
+fn XamlNode.length(n: XamlNode, name: str) -> Option<f64> { xaml_length(n.value(name)?) }
+
+fn XamlNode.size(n: XamlNode, name: str) -> Option<f64> {
+    let value = n.length(name)?
+    if value >= 0.0 { .Some(value) } else { .None }
+}
+
+/// Lengths separated by commas or spaces, at most four.
+fn xaml_lengths(text: str) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        let ends = i == text.len() || std.text.byte(text, i) == 44 || xaml_space(std.text.byte(text, i))
+        if !ends { continue }
+        if i > from {
+            if out.len() == 4 { return .None }
+            out.push(xaml_length(text[from..i].clone())?)
+        }
+        from = i + 1
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+@derive(Copy)
+struct XamlSides { left: f64, top: f64, right: f64, bottom: f64 }
+
+fn XamlSides.along(s: XamlSides, wide: bool) -> f64 { if wide { s.left + s.right } else { s.top + s.bottom } }
+
+fn XamlSides.is_even(s: XamlSides) -> bool { s.left == s.top && s.left == s.right && s.left == s.bottom }
+
+fn XamlNode.sides(n: XamlNode, name: str, otherwise: f64 = 0.0) -> XamlSides {
+    let same = XamlSides { left: otherwise, top: otherwise, right: otherwise, bottom: otherwise }
+    let .Some(text) = n.value(name) else { return same }
+    let .Some(v) = xaml_lengths(text) else { return same }
+    match v.len() {
+        1 => XamlSides { left: v[0], top: v[0], right: v[0], bottom: v[0] }
+        2 => XamlSides { left: v[0], top: v[1], right: v[0], bottom: v[1] }
+        4 => XamlSides { left: v[0], top: v[1], right: v[2], bottom: v[3] }
+        _ => same
+    }
+}
+
+fn xaml_weight(text: str) -> Option<FontWeight> {
+    match std.text.ascii_lower_str(text) {
+        "thin" | "extralight" | "ultralight" | "light" | "100" | "200" | "300" => .Some(.Light)
+        "normal" | "regular" | "400" => .Some(.Regular)
+        "medium" | "500" => .Some(.Medium)
+        "demibold" | "semibold" | "bold" | "extrabold" | "ultrabold" | "600" | "700" | "800" => .Some(.Bold)
+        "black" | "heavy" | "extrablack" | "ultrablack" | "900" | "950" => .Some(.Black)
+        _ => .None
+    }
+}
+
+/// The family's own name, without any folder or font file before it.
+fn xaml_family(text: str) -> str {
+    let end = text.len()
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == 44 {
+            end = i
+            break
+        }
+        if b == 35 { from = i + 1 }
+    }
+    let name = psd_clean_name(text[from..end].clone())
+    if name.is_empty() { "Sans" } else { name }
+}
+
+fn xaml_color(text: str) -> Option<Color> {
+    if !text.starts_with("#") {
+        let lower = std.text.ascii_lower_str(text)
+        if lower == "transparent" { return .Some(Color.new(255, 255, 255, 0)) }
+        // The table reads "name hex name hex ...".
+        let at = std.text.find(XAML_COLORS, " ${lower} ") catch { _ => return .None }
+        if lower.is_empty() || lower.contains(" ") { return .None }
+        let from = at + lower.len() + 2
+        // A bare hex value also matches; what follows it is not one.
+        if from + 6 > XAML_COLORS.len() { return .None }
+        let rgb = std.num.parse_u64_radix(XAML_COLORS[from..from + 6].clone(), 16) catch { _ => return .None }
+        return .Some(Color.rgb((rgb >> 16).to_u8(), ((rgb >> 8) & 255).to_u8(), (rgb & 255).to_u8()))
+    }
+    let nibbles: Vec<u64> = []
+    if text.len() > 9 { return .None }
+    for i in 1..text.len() {
+        let b = std.text.ascii_lower(std.text.byte(text, i))
+        if b >= 48 && b <= 57 { nibbles.push((b - 48).to_u64()) }
+        else if b >= 97 && b <= 102 { nibbles.push((b - 87).to_u64()) }
+        else { return .None }
+    }
+    if nibbles.len() == 3 || nibbles.len() == 4 {
+        let twice: Vec<u64> = []
+        for n in nibbles {
+            twice.push(n)
+            twice.push(n)
+        }
+        nibbles = twice
+    }
+    if nibbles.len() != 6 && nibbles.len() != 8 { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0..nibbles.len() / 2 { bytes.push((nibbles[i * 2] * 16 + nibbles[i * 2 + 1]).to_u8()) }
+    // XAML puts alpha first.
+    if bytes.len() == 4 { .Some(Color.new(bytes[1], bytes[2], bytes[3], bytes[0])) } else { .Some(Color.rgb(bytes[0], bytes[1], bytes[2])) }
+}
+
+/// WPF's named colors. Hex values hold no color name, so a search is exact.
+const XAML_COLORS: str = " aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32 "

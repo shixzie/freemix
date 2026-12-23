@@ -1,0 +1,204 @@
+namespace freemix.titles
+
+// Archived graphics formats. Nothing in such a file is ever run, and no name
+// or address it declares is ever opened. Static XAML becomes a title template
+// (`archived_xaml.blood`); SWF and FLV are only described
+// (`archived_media.blood`), because converting them would need a player.
+
+/// Largest file the inspector accepts, of any format.
+pub const MAX_ARCHIVED_BYTES: u64 = 268_435_456
+/// Largest number of findings kept; the rest are only counted.
+pub const MAX_ARCHIVED_FINDINGS: u64 = 256
+
+@derive(Eq, Show)
+pub enum ArchivedError {
+    /// The file breaks its format or ends early.
+    Malformed { detail: str }
+    /// Not a format or feature this importer reads.
+    Unsupported { detail: str }
+    /// Larger than the importer or a title allows.
+    Limit { detail: str }
+}
+
+fn arch_bad(detail: str) -> ArchivedError { ArchivedError.Malformed { detail: detail.clone() } }
+
+fn arch_no(detail: str) -> ArchivedError { ArchivedError.Unsupported { detail: detail.clone() } }
+
+fn arch_big(detail: str) -> ArchivedError { ArchivedError.Limit { detail: detail.clone() } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ArchivedFormat { Xaml, Swf, Flv }
+
+pub fn ArchivedFormat.label(f: ArchivedFormat) -> str {
+    match f { .Xaml => "XAML", .Swf => "SWF", .Flv => "FLV" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ArchivedLevel {
+    /// Code, or a reference to something outside the file. Never followed.
+    Blocked
+    /// Not imported.
+    Omitted
+    /// Imported, but it looks or behaves differently.
+    Changed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ArchivedFinding {
+    pub level: ArchivedLevel
+    /// The part concerned, or `None` for the whole file.
+    pub part: Option<str>
+    pub detail: str
+}
+
+/// One line for an operator. Names come from the file: escape controls before
+/// printing to a terminal.
+pub fn ArchivedFinding.message(f: ArchivedFinding) -> str {
+    let level = match f.level { .Blocked => "blocked", .Omitted => "left out", .Changed => "differs" }
+    if f.part is .Some(part) { "${level}: ${part}: ${f.detail}" } else { "${level}: ${f.detail}" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ArchivedCount {
+    pub what: str
+    pub count: u64
+}
+
+/// What a file holds, learned without running any of it.
+@derive(Eq, Show, std.Json)
+pub struct ArchivedReport {
+    pub format: ArchivedFormat
+    /// The format's own version, 0 when it has none.
+    pub version: u64
+    /// Picture size in pixels, 0 when the file does not say.
+    pub width: u64
+    pub height: u64
+    /// Thousandths of a frame per second, 0 when unknown.
+    pub milli_fps: u64
+    pub duration_ms: u64
+    pub contents: Vec<ArchivedCount>
+    pub findings: Vec<ArchivedFinding>
+    /// Findings beyond `MAX_ARCHIVED_FINDINGS`.
+    pub more_findings: u64
+    /// Whether `import_archived` can make a title from it.
+    pub importable: bool
+    pub advice: str
+}
+
+fn ArchivedReport.new(format: ArchivedFormat) -> ArchivedReport {
+    ArchivedReport {
+        format, version: 0, width: 0, height: 0, milli_fps: 0, duration_ms: 0,
+        contents: [], findings: [], more_findings: 0, importable: false, advice: "",
+    }
+}
+
+fn ArchivedReport.count(mut r: ArchivedReport, what: str, by: u64 = 1) {
+    for row in mut r.contents {
+        if row.what == what {
+            row.count += by
+            return
+        }
+    }
+    r.contents.push(ArchivedCount { what: what.clone(), count: by })
+}
+
+/// Notes something about `part`, or about the whole file when it is empty.
+fn ArchivedReport.find(mut r: ArchivedReport, level: ArchivedLevel, part: str, detail: str) {
+    let about: Option<str> = if part.is_empty() { .None } else { .Some(part.clone()) }
+    for f in r.findings {
+        if f.level == level && f.detail == detail && f.part == about { return }
+    }
+    if r.findings.len() >= MAX_ARCHIVED_FINDINGS {
+        r.more_findings += 1
+        return
+    }
+    r.findings.push(ArchivedFinding { level, part: about, detail: detail.clone() })
+}
+
+pub fn ArchivedReport.blocked(r: ArchivedReport) -> bool {
+    r.findings.any { f => f.level == .Blocked }
+}
+
+@derive(Eq, Show)
+pub struct ArchivedOptions {
+    pub id: TemplateId
+    pub name: str
+    /// Canvas for a file that does not declare its size.
+    pub width: u32 = 1_920
+    pub height: u32 = 1_080
+}
+
+/// A font that the text asks for. Register a face under `family`.
+@derive(Eq, Show, std.Json)
+pub struct ArchivedFont {
+    pub family: str
+    pub weight: FontWeight
+}
+
+@derive(Eq, Show)
+pub struct ArchivedTitle {
+    /// Valid, but its image fields name nothing real until `bind_placeholder`.
+    pub template: TitleTemplate
+    /// A transparent PNG for every image field, when there are any. Pictures
+    /// that the file merely refers to are never read.
+    pub placeholder: Option<Vec<u8>>
+    pub fonts: Vec<ArchivedFont>
+    pub report: ArchivedReport
+}
+
+/// The template with `uri` as the asset of every image field.
+pub fn ArchivedTitle.bind_placeholder(title: ArchivedTitle, uri: str) -> TitleTemplate fails { ArchivedError } {
+    let template = title.template.clone()
+    for field in mut template.fields {
+        if field.default is .Image(_) { field.default = FieldValue.Image(uri.clone()) }
+    }
+    arch_check(template)?
+    template
+}
+
+fn arch_check(template: TitleTemplate) fails { ArchivedError } {
+    let errors = validate_template_structure(template)
+    if errors.len() > 0 { fail arch_big("the title is not valid: ${std.text.show(errors[0])}") }
+}
+
+fn arch_starts(data: [u8], tag: str) -> bool {
+    if data.len() < tag.len() { return false }
+    for i in 0..tag.len() { if data[i] != std.text.byte(tag, i) { return false } }
+    true
+}
+
+/// Recognizes a file by its first bytes; its name proves nothing.
+pub fn archived_format(data: [u8]) -> Option<ArchivedFormat> {
+    if arch_starts(data, "FWS") || arch_starts(data, "CWS") || arch_starts(data, "ZWS") { return .Some(.Swf) }
+    if arch_starts(data, "FLV") { return .Some(.Flv) }
+    let at = xaml_start(data)
+    while at < data.len() && xaml_space(data[at]) { at += 1 }
+    if at < data.len() && data[at] == '<' { .Some(.Xaml) } else { .None }
+}
+
+fn arch_known(data: [u8]) -> ArchivedFormat fails { ArchivedError } {
+    if data.len() > MAX_ARCHIVED_BYTES { fail arch_big("the file has more than ${MAX_ARCHIVED_BYTES} bytes") }
+    let .Some(format) = archived_format(data) else { fail arch_no("this is not UTF-8 XAML, SWF or FLV") }
+    format
+}
+
+/// Describes a file without importing it.
+pub fn inspect_archived(data: [u8]) -> ArchivedReport fails { ArchivedError } {
+    match arch_known(data)? {
+        .Xaml => {
+            let title = xaml_title(data, ArchivedOptions { id: TemplateId.new(1), name: "Archived" })?
+            title.report
+        }
+        .Swf => inspect_swf(data)?
+        .Flv => inspect_flv(data)?
+    }
+}
+
+/// Makes a title from static XAML. Returns nothing partial on failure.
+pub fn import_archived(data: [u8], options: ArchivedOptions) -> ArchivedTitle fails { ArchivedError } {
+    let format = arch_known(data)?
+    if format != .Xaml { fail arch_no("${format.label()} files cannot become a title; inspect them instead") }
+    let title = xaml_title(data, options)?
+    if !title.report.importable { fail arch_no("the file has no static text, shape or picture to import") }
+    title
+}

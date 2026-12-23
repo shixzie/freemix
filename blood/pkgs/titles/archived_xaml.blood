@@ -1,0 +1,772 @@
+namespace freemix.titles
+
+// Converts the static part of a WPF XAML document into a title template.
+//
+// Imported: UserControl, Page, Window, ContentControl, Canvas, Grid (fixed,
+// automatic and star tracks, spans), StackPanel, Border, TextBlock, Label,
+// Rectangle, Ellipse and Image, with solid brushes, margins, alignment,
+// opacity, visibility, Panel.ZIndex and DropShadowEffect on text.
+//
+// Everything else is refused by omission and listed in the report. Code,
+// events, custom controls and outside references are never run or followed.
+
+/// Longest text collected from one element before giving up, in bytes.
+const MAX_XAML_TEXT: u64 = 16_384
+/// Average glyph width used where WPF would have measured text.
+const XAML_GLYPH: f64 = 0.55
+
+fn xaml_supported(n: XamlNode) -> bool {
+    n.space == .Wpf && (n.name is "UserControl" | "Page" | "Window" | "ContentControl" | "Canvas" | "Grid" | "StackPanel"
+        | "Border" | "TextBlock" | "Label" | "Rectangle" | "Ellipse" | "Image")
+}
+
+fn xaml_is_text(n: XamlNode) -> bool { n.name == "TextBlock" || n.name == "Label" }
+
+/// The part after the last dot, or nothing for a plain element.
+fn xaml_property(name: str) -> Option<str> {
+    let dot: Option<u64> = .None
+    for i in 0..name.len() { if std.text.byte(name, i) == 46 { dot = .Some(i) } }
+    .Some(name[dot? + 1..name.len()].clone())
+}
+
+/// Direct children, text and property elements included.
+fn xaml_children(nodes: [XamlNode], index: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = index + 1
+    while at < nodes[index].end {
+        out.push(at)
+        at = nodes[at].end
+    }
+    out
+}
+
+/// Direct children that are drawn.
+fn xaml_content(nodes: [XamlNode], index: u64) -> Vec<u64> {
+    let out = xaml_children(nodes, index)
+    out.retain { c => !nodes[c].name.is_empty() && xaml_property(nodes[c].name).is_none() }
+    out
+}
+
+fn xaml_property_child(nodes: [XamlNode], index: u64, name: str) -> Option<u64> {
+    for c in xaml_children(nodes, index) {
+        if nodes[c].space == .Wpf && xaml_property(nodes[c].name) == .Some(name.clone()) { return .Some(c) }
+    }
+    .None
+}
+
+fn xaml_own_name(n: XamlNode) -> Option<str> {
+    for a in n.attrs {
+        if a.name == "Name" && (a.space == .Plain || a.space == .Language) {
+            let name = psd_clean_name(a.value)
+            if !name.is_empty() { return .Some(name) }
+        }
+    }
+    .None
+}
+
+fn xaml_label(n: XamlNode) -> str { xaml_own_name(n) ?? psd_clean_name(n.name) }
+
+/// Names that a XAML loader would connect to a method in a program.
+fn xaml_is_event(full: str) -> bool {
+    let name = xaml_property(full) ?? full.clone()
+    for head in ["Preview", "Mouse", "Touch", "Stylus", "Got", "Lost", "Manipulation"] { if name.starts_with(head) { return true } }
+    for tail in ["Click", "Loaded", "Initialized", "Changed", "Down", "Up", "Completed", "Opened", "Closed", "Closing", "Navigate", "Updated", "Drop"] {
+        if name.ends_with(tail) { return true }
+    }
+    false
+}
+
+fn xaml_scan_value(mut r: ArchivedReport, part: str, a: XamlAttr) {
+    if xaml_is_extension(a.value) {
+        let word = a.value[1..a.value.len()].trim().clone()
+        for known in ["Binding", "TemplateBinding", "RelativeSource", "StaticResource", "DynamicResource", "x:Null", "x:Type"] {
+            if word.starts_with(known) { return }
+        }
+        r.find(.Blocked, part, "a value computed by program code")
+        return
+    }
+    if a.name is "Source" | "UriSource" | "ImageSource" | "NavigateUri" | "StartupUri" | "BaseUri" {
+        r.find(.Blocked, part, "a reference to something outside the file was not opened")
+    } else if xaml_is_event(a.name) {
+        r.find(.Blocked, part, "an event handler in program code")
+    }
+}
+
+/// Lists everything active in the whole document, even in parts that the
+/// importer leaves out.
+fn xaml_scan(nodes: [XamlNode], mut r: ArchivedReport) {
+    for n in nodes {
+        if n.name.is_empty() { continue }
+        let part = xaml_label(n)
+        if n.space == .Foreign { r.find(.Blocked, part, "a class from a program library") }
+        if n.space == .Language {
+            r.find(.Blocked, part, if n.name == "Code" { "embedded program code" } else { "a reference to program code" })
+        }
+        if n.space == .Wpf && (n.name is "MediaElement" | "WebBrowser" | "Frame" | "ObjectDataProvider" | "XmlDataProvider") {
+            r.find(.Blocked, part, "'${n.name}' loads or runs outside content")
+        }
+        for a in n.attrs {
+            match a.space {
+                .Plain => xaml_scan_value(mut r, part, a)
+                .Foreign => r.find(.Blocked, part, "a property from a program library")
+                .Language => if a.name == "Class" { r.find(.Blocked, part, "a program class behind the layout") }
+                .Wpf | .Design | .Compat | .Xml => {}
+            }
+        }
+    }
+}
+
+/// What an element takes over from those around it.
+struct XamlLook {
+    family: str
+    size: f64
+    weight: FontWeight
+    color: Color
+    opacity: f64
+    visible: bool
+}
+
+/// The room a parent gives a child. A loose side has no size of its own; `end`
+/// means the child hangs from the far edge, as with `Canvas.Right`.
+@derive(Copy)
+struct XamlRoom { at: f64, size: f64, loose: bool, end: bool }
+
+@derive(Copy)
+struct XamlSpan { at: f64, size: f64 }
+
+@derive(Copy, Eq)
+enum XamlAlign { Start, Center, End, Stretch }
+
+fn xaml_align(n: XamlNode, name: str) -> XamlAlign {
+    match (n.value(name) ?? "") {
+        "Left" | "Top" => .Start
+        "Center" => .Center
+        "Right" | "Bottom" => .End
+        _ => .Stretch
+    }
+}
+
+struct XamlImport {
+    out: ArchivedTitle
+    names: Vec<str>
+    /// Where to go on numbering a name already in use.
+    next_suffix: Map<str, u64>
+    width: f64
+    height: f64
+}
+
+struct XamlText {
+    text: str
+    /// Runs differ in look, which one title field cannot show.
+    mixed: bool
+    /// The text came from data that is not in the file.
+    bound: bool
+    long: bool
+}
+
+/// Appends text the way XAML does: runs of white space become one space.
+fn XamlText.add(mut t: XamlText, text: str, preserve: bool) {
+    if t.text.len() + text.len() > MAX_XAML_TEXT {
+        t.long = true
+        return
+    }
+    if preserve {
+        t.text.push(text)
+        return
+    }
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && !xaml_space(std.text.byte(text, i)) { continue }
+        if i > from { t.text.push(text[from..i].clone()) }
+        if i < text.len() && !t.text.is_empty() && !t.text.ends_with(" ") && !t.text.ends_with("\n") { t.text.push(" ") }
+        from = i + 1
+    }
+}
+
+fn XamlText.set(mut t: XamlText, n: XamlNode, name: str) -> bool {
+    for a in n.attrs {
+        if a.space != .Plain || a.name != name { continue }
+        if xaml_is_extension(a.value) { t.bound = true }
+        else { t.add(if a.value.starts_with("{}") { a.value[2..a.value.len()].clone() } else { a.value.clone() }, true) }
+        return true
+    }
+    false
+}
+
+fn xaml_preserves(n: XamlNode) -> bool { n.attrs.any { a => a.space == .Xml && a.name == "space" && a.value == "preserve" } }
+
+fn xaml_text(nodes: [XamlNode], index: u64) -> XamlText {
+    let t = XamlText { text: "", mixed: false, bound: false, long: false }
+    if !t.set(nodes[index], if nodes[index].name == "Label" { "Content" } else { "Text" }) {
+        let at = index + 1
+        while at < nodes[index].end && !t.long {
+            let n = nodes[at]
+            let inside = false
+            if n.name.is_empty() {
+                let parent = n.parent ?? index
+                t.add(n.text, xaml_preserves(nodes[index]) || xaml_preserves(nodes[parent]))
+            } else if n.space == .Wpf && nodes[index].name == "TextBlock" {
+                match n.name {
+                    "LineBreak" => t.text.push("\n")
+                    "Run" | "Span" | "Bold" | "Italic" | "Underline" => {
+                        inside = true
+                        if n.name is "Bold" | "Italic" | "Underline" { t.mixed = true }
+                        if (n.attrs.any { a => a.space == .Plain && a.name != "Text" && a.name != "Name" }) { t.mixed = true }
+                        if n.name == "Run" { let _ = t.set(n, "Text") }
+                    }
+                    _ => {}
+                }
+            }
+            at = if inside || n.name.is_empty() { at + 1 } else { n.end }
+        }
+    }
+    t.text = psd_lines(std.text.replace(t.text, "\r\n", "\n"))
+    t
+}
+
+fn xaml_font_size(n: XamlNode, inherited: f64) -> f64 {
+    for name in ["FontSize", "TextElement.FontSize", "TextBlock.FontSize"] {
+        if n.size(name) is .Some(size) && size > 0.0 { return size }
+    }
+    inherited
+}
+
+fn xaml_padding(n: XamlNode) -> XamlSides { n.sides("Padding", if n.name == "Label" { 5.0 } else { 0.0 }) }
+
+/// Space an element wants, margins included, as WPF would measure it. Text has
+/// no metrics here, so its size is a guess.
+fn xaml_measure(nodes: [XamlNode], index: u64, wide: bool, inherited: f64, mut guess: bool) -> f64 {
+    let n = nodes[index]
+    if !xaml_supported(n) || n.value("Visibility") == .Some("Collapsed") { return 0.0 }
+    let margin = n.sides("Margin").along(wide)
+    if n.size(if wide { "Width" } else { "Height" }) is .Some(size) { return std.f64.max(size + margin, 0.0) }
+    let font = xaml_font_size(n, inherited)
+    let size: f64 = 0.0
+    if xaml_is_text(n) {
+        guess = true
+        let text = xaml_text(nodes, index).text
+        let lines: f64 = 1.0
+        let line: f64 = 0.0
+        for ch: u32 in text.chars() {
+            if ch == 10 {
+                lines += 1.0
+                line = 0.0
+            } else {
+                line += font * XAML_GLYPH
+                if wide { size = std.f64.max(size, line) }
+            }
+        }
+        if !wide { size = lines * (n.size("LineHeight") ?? (font * 1.33)) }
+        size += xaml_padding(n).along(wide)
+    } else if n.name == "Grid" {
+        for track in xaml_tracks(nodes, index, wide, font, .None, mut guess) { size += track }
+    } else if n.name != "Canvas" {
+        let sum = n.name == "StackPanel" && wide == (n.value("Orientation") == .Some("Horizontal"))
+        for child in xaml_content(nodes, index) {
+            let one = xaml_measure(nodes, child, wide, font, mut guess)
+            size = if sum { size + one } else { std.f64.max(size, one) }
+        }
+        if n.name == "Border" { size += n.sides("Padding").along(wide) + n.sides("BorderThickness").along(wide) }
+    }
+    std.f64.max(size + margin, 0.0)
+}
+
+fn xaml_cell(n: XamlNode, name: str, least: u64) -> u64 {
+    let value = std.num.parse_u64(n.value(name) ?? "") catch { _ => least }
+    std.num.max(std.num.min(value, MAX_XAML_NODES), least)
+}
+
+/// Row heights or column widths. Without `total`, star tracks fit their content.
+fn xaml_tracks(nodes: [XamlNode], index: u64, wide: bool, font: f64, total: Option<f64>, mut guess: bool) -> Vec<f64> {
+    let sizes: Vec<f64> = []
+    let stars: Vec<f64> = []
+    let fits: Vec<bool> = []
+    if xaml_property_child(nodes, index, if wide { "ColumnDefinitions" } else { "RowDefinitions" }) is .Some(list) {
+        for d in xaml_content(nodes, list) {
+            let text = nodes[d].value(if wide { "Width" } else { "Height" }) ?? "*"
+            let star: f64 = 0.0
+            if text.ends_with("*") {
+                let digits = text[0..text.len() - 1].trim().clone()
+                star = if digits.is_empty() { 1.0 } else { std.f64.max(xaml_number(digits) ?? 1.0, 0.0) }
+                star = std.f64.min(star, 1_000_000.0)
+            }
+            let fixed = xaml_length(text)
+            stars.push(star)
+            sizes.push(std.f64.max(fixed ?? 0.0, 0.0))
+            fits.push(fixed.is_none() && (star == 0.0 || total.is_none()))
+        }
+    }
+    if sizes.is_empty() {
+        sizes.push(0.0)
+        stars.push(1.0)
+        fits.push(total.is_none())
+    }
+    if fits.contains(true) {
+        for child in xaml_content(nodes, index) {
+            let at = std.num.min(xaml_cell(nodes[child], if wide { "Grid.Column" } else { "Grid.Row" }, 0), sizes.len() - 1)
+            let span = xaml_cell(nodes[child], if wide { "Grid.ColumnSpan" } else { "Grid.RowSpan" }, 1)
+            if !fits[at] || (span > 1 && at + 1 < sizes.len()) { continue }
+            sizes[at] = std.f64.max(sizes[at], xaml_measure(nodes, child, wide, font, mut guess))
+        }
+    }
+    if total is .Some(room) {
+        let used: f64 = 0.0
+        let weight: f64 = 0.0
+        for i in 0..sizes.len() {
+            used += sizes[i]
+            weight += stars[i]
+        }
+        for i in 0..sizes.len() {
+            if stars[i] > 0.0 { sizes[i] = std.f64.max(room - used, 0.0) * stars[i] / weight }
+        }
+    }
+    sizes
+}
+
+/// Where a grid child sits along one axis.
+fn xaml_grid_room(tracks: [f64], start: f64, cell: u64, span: u64) -> XamlRoom {
+    let first = std.num.min(cell, tracks.len() - 1)
+    let last = std.num.min(first + span, tracks.len())
+    let at = start
+    for i in 0..first { at += tracks[i] }
+    let size: f64 = 0.0
+    for i in first..last { size += tracks[i] }
+    XamlRoom { at, size, loose: false, end: false }
+}
+
+/// WPF's arrange step along one axis.
+fn xaml_arrange(room: XamlRoom, lead: f64, trail: f64, align: XamlAlign, fixed: Option<f64>, wanted: f64) -> XamlSpan {
+    let free = std.f64.max(room.size - lead - trail, 0.0)
+    let fills = !room.loose && !room.end && align == .Stretch
+    let size = fixed ?? (if fills { free } else { std.f64.max(wanted - lead - trail, 0.0) })
+    let at = room.at + lead
+    if room.end { at = room.at + room.size - trail - size }
+    else if !room.loose && align == .End { at = at + free - size }
+    else if !room.loose && align != .Start && size < free { at = at + (free - size) / 2.0 }
+    XamlSpan { at, size }
+}
+
+/// The room text may use along one axis, and how to align it there. Without a
+/// size of its own it gets all the room, so no text width has to be known.
+fn xaml_text_room(room: XamlRoom, own: XamlSpan, lead: f64, trail: f64, align: XamlAlign, fixed: bool, edge: f64) -> (XamlSpan, XamlAlign) {
+    if fixed { return (own, .Stretch) }
+    let at = room.at + lead
+    if room.end { return (XamlSpan { at, size: room.size - lead - trail }, .End) }
+    if room.loose { return (XamlSpan { at, size: edge - at }, .Start) }
+    (XamlSpan { at, size: room.size - lead - trail }, align)
+}
+
+fn xaml_bounds(x: XamlSpan, y: XamlSpan) -> Option<Bounds> {
+    for edge in [x.at, y.at, x.at + x.size, y.at + y.size] {
+        if !(edge >= -MAX_XAML_LENGTH && edge <= MAX_XAML_LENGTH) { return .None }
+    }
+    let left = round_i64(x.at)
+    let top = round_i64(y.at)
+    let width = round_i64(x.at + x.size) - left
+    let height = round_i64(y.at + y.size) - top
+    if width <= 0 || height <= 0 || width > MAX_GEOMETRY_EXTENT || height > MAX_GEOMETRY_EXTENT { return .None }
+    .Some(Bounds.new(left.to_i32(), top.to_i32(), width.to_u32(), height.to_u32()))
+}
+
+fn XamlImport.lose(mut s: XamlImport, level: ArchivedLevel, part: str, detail: str) {
+    s.out.report.find(level, part, detail)
+}
+
+fn XamlImport.unique(mut s: XamlImport, n: XamlNode) -> str {
+    let base = xaml_label(n)
+    let chosen = base.clone()
+    let k = s.next_suffix.lookup(base) ?? 2
+    while s.names.contains(chosen) {
+        chosen = "${base} ${k}"
+        k += 1
+    }
+    s.next_suffix.insert(base.clone(), k)
+    s.names.push(chosen.clone())
+    chosen
+}
+
+fn XamlImport.next_id(s: XamlImport) -> u64 { s.out.template.elements.len() + 1 }
+
+fn XamlImport.field(mut s: XamlImport, name: str, value: FieldValue) -> FieldId fails { ArchivedError } {
+    if s.out.template.fields.len() >= MAX_TITLE_FIELDS { fail arch_big("more than ${MAX_TITLE_FIELDS} texts and pictures") }
+    let id = FieldId.new(s.next_id())
+    s.out.template.fields.push(FieldDefinition.new(id, name, value))
+    id
+}
+
+fn XamlImport.element(mut s: XamlImport, element: Element, look: XamlLook) fails { ArchivedError } {
+    if s.out.template.elements.len() >= MAX_TITLE_ELEMENTS { fail arch_big("more than ${MAX_TITLE_ELEMENTS} drawn parts") }
+    let z = s.out.template.elements.len().to_i32()
+    s.out.template.elements.push(Element { z_index: z, visible: look.visible, opacity: opacity_byte(look.opacity), ..element.clone() })
+}
+
+fn XamlImport.shape(mut s: XamlImport, n: XamlNode, bounds: Bounds, shape: ShapeStyle, look: XamlLook) fails { ArchivedError } {
+    if shape.fill.a == 0 && (shape.stroke.a == 0 || shape.stroke_width_px == 0) { return }
+    let shortest = std.num.min(bounds.width, bounds.height)
+    let fitted = ShapeStyle {
+        stroke_width_px: std.num.min(shape.stroke_width_px, shortest),
+        corner_radius_px: std.num.min(shape.corner_radius_px, shortest / 2),
+        ..shape
+    }
+    let name = s.unique(n)
+    let id = ElementId.new(s.next_id())
+    s.element(Element.new_shape(id, name, bounds, fitted), look)?
+    s.out.report.count("shapes")
+}
+
+/// A solid color from an attribute or a property element.
+fn XamlImport.brush(mut s: XamlImport, nodes: [XamlNode], index: u64, name: str) -> Option<Color> {
+    let n = nodes[index]
+    let part = xaml_label(n)
+    if n.value(name) is .Some(text) {
+        let color = xaml_color(text)
+        if color.is_none() { s.lose(.Omitted, part, "the color of '${name}' was not understood") }
+        return color
+    }
+    let content = xaml_content(nodes, xaml_property_child(nodes, index, name)?)
+    let brush = content.get_cloned(0)?
+    let kind = nodes[brush].name.clone()
+    let source = brush
+    if nodes[brush].space == .Wpf && kind.ends_with("GradientBrush") {
+        for i in brush + 1..nodes[brush].end { if source == brush && nodes[i].name == "GradientStop" { source = i } }
+        s.lose(.Changed, part, "a gradient became its first color")
+    } else if nodes[brush].space != .Wpf || kind != "SolidColorBrush" {
+        s.lose(.Omitted, part, "'${name}' is not a plain color")
+        return .None
+    }
+    let color = xaml_color(nodes[source].value("Color") ?? "")
+    if color.is_none() { s.lose(.Omitted, part, "the color of '${name}' was not understood") }
+    let found = color?
+    let opacity = xaml_number(nodes[brush].value("Opacity") ?? "1") ?? 1.0
+    .Some(found.with_alpha(opacity_byte(found.a.to_f64() / 255.0 * opacity)))
+}
+
+/// Reports every property that the importer does not use.
+fn XamlImport.properties(mut s: XamlImport, nodes: [XamlNode], index: u64, part: str) {
+    let n = nodes[index]
+    for a in n.attrs {
+        if a.space != .Plain { continue }
+        if xaml_is_extension(a.value) {
+            let text = a.name == "Text" || a.name == "Content"
+            let result = if text { "its field starts empty" } else { "the link was dropped" }
+            if a.value.starts_with("{Binding") { s.lose(.Changed, part, "'${a.name}' was linked to data; ${result}") }
+            else if a.value.contains("Resource") { s.lose(.Changed, part, "the shared resource for '${a.name}' was not applied") }
+            continue
+        }
+        let used = (a.name is "Name" | "Width" | "Height" | "Margin" | "HorizontalAlignment" | "VerticalAlignment" | "Opacity" | "Visibility"
+            | "Background" | "Foreground" | "Fill" | "Stroke" | "StrokeThickness" | "RadiusX" | "RadiusY" | "BorderBrush" | "BorderThickness"
+            | "CornerRadius" | "Padding" | "Text" | "Content" | "TextAlignment" | "FontFamily" | "FontSize" | "FontWeight" | "LineHeight"
+            | "Orientation" | "Stretch" | "Source" | "Canvas.Left" | "Canvas.Top" | "Canvas.Right" | "Canvas.Bottom" | "Grid.Row" | "Grid.Column"
+            | "Grid.RowSpan" | "Grid.ColumnSpan" | "Panel.ZIndex" | "Canvas.ZIndex" | "TextElement.FontSize" | "TextBlock.FontSize"
+            | "TextElement.FontFamily" | "TextBlock.FontFamily" | "TextElement.FontWeight" | "TextBlock.FontWeight"
+            | "TextElement.Foreground" | "TextBlock.Foreground")
+        // These never show in a still picture, or name the program's window.
+        let inert = (a.name is "UseLayoutRounding" | "SnapsToDevicePixels" | "IsHitTestVisible" | "Focusable" | "Tag" | "ToolTip" | "Cursor"
+            | "RenderTransformOrigin" | "Title" | "WindowStyle" | "AllowsTransparency" | "Topmost" | "ShowInTaskbar" | "ResizeMode" | "Uid"
+            | "TextOptions.TextFormattingMode" | "RenderOptions.BitmapScalingMode" | "TextWrapping")
+        if used || inert || xaml_is_event(a.name) { continue }
+        s.lose(.Changed, part, "property '${psd_clean_name(a.name)}' was ignored")
+    }
+    for c in xaml_children(nodes, index) {
+        let child = nodes[c]
+        if child.name.is_empty() || child.space != .Wpf { continue }
+        let .Some(name) = xaml_property(child.name) else { continue }
+        if child.end == c + 1 { continue }
+        match name {
+            "Fill" | "Stroke" | "Background" | "Foreground" | "BorderBrush" | "RowDefinitions" | "ColumnDefinitions" => {}
+            "Effect" => if !xaml_is_text(n) { s.lose(.Changed, part, "its effect was not imported") }
+            "RenderTransform" | "LayoutTransform" => {
+                // Blend writes the identity transform on everything it touches.
+                let turned = false
+                for i in c + 1..child.end {
+                    for a in nodes[i].attrs {
+                        let still = if a.name.starts_with("Scale") { "1" } else { "0" }
+                        if a.space == .Plain && a.value != still { turned = true }
+                    }
+                }
+                if turned { s.lose(.Changed, part, "its transform was not applied") }
+            }
+            "Resources" => s.lose(.Omitted, part, "shared styles and resources were not applied")
+            "Triggers" => s.lose(.Omitted, part, "animations and triggers were not imported")
+            _ => s.lose(.Omitted, part, "property '${psd_clean_name(name)}' was not imported")
+        }
+    }
+}
+
+/// The look an element shows and passes on.
+fn XamlImport.look(mut s: XamlImport, nodes: [XamlNode], index: u64, outer: XamlLook, part: str) -> XamlLook {
+    let n = nodes[index]
+    let look = outer.clone()
+    look.size = xaml_font_size(n, outer.size)
+    for prefix in ["TextBlock.", "TextElement.", ""] {
+        if n.value("${prefix}FontFamily") is .Some(text) { look.family = xaml_family(text) }
+        if n.value("${prefix}FontWeight") is .Some(text) {
+            if xaml_weight(text) is .Some(weight) { look.weight = weight }
+            else { s.lose(.Changed, part, "the font weight was not understood") }
+        }
+        if n.value("${prefix}Foreground") is .Some(_) {
+            if s.brush(nodes, index, "${prefix}Foreground") is .Some(color) { look.color = color }
+        }
+    }
+    if n.value("Foreground").is_none() && s.brush(nodes, index, "Foreground") is .Some(color) { look.color = color }
+    let own = std.f64.clamp(xaml_number(n.value("Opacity") ?? "1") ?? 1.0, 0.0, 1.0)
+    look.opacity = outer.opacity * own
+    if own < 1.0 && xaml_content(nodes, index).len() > 1 { s.lose(.Changed, part, "its opacity was applied to each part, so overlaps may differ") }
+    if (n.value("Visibility") ?? "Visible") != "Visible" { look.visible = false }
+    look
+}
+
+fn XamlImport.place(mut s: XamlImport, nodes: [XamlNode], index: u64, across: XamlRoom, down: XamlRoom, outer: XamlLook) fails { ArchivedError } {
+    let n = nodes[index]
+    let part = xaml_label(n)
+    if !xaml_supported(n) {
+        // Foreign and language elements were already listed as blocked.
+        if n.space == .Wpf || n.space == .Compat { s.lose(.Omitted, part, "'${psd_clean_name(n.name)}' is not supported") }
+        return
+    }
+    s.properties(nodes, index, part)
+    let look = s.look(nodes, index, outer, part)
+    let margin = n.sides("Margin")
+    let align_x = xaml_align(n, "HorizontalAlignment")
+    let align_y = xaml_align(n, "VerticalAlignment")
+    let width = n.size("Width")
+    let height = n.size("Height")
+    let guess = false
+    let want_x = xaml_measure(nodes, index, true, outer.size, mut guess)
+    let want_y = xaml_measure(nodes, index, false, outer.size, mut guess)
+    let x = xaml_arrange(across, margin.left, margin.right, align_x, width, want_x)
+    let y = xaml_arrange(down, margin.top, margin.bottom, align_y, height, want_y)
+    // The root fills the canvas whatever it says about itself.
+    if index == 0 {
+        x = XamlSpan { at: across.at, size: across.size }
+        y = XamlSpan { at: down.at, size: down.size }
+    }
+    let bounds = xaml_bounds(x, y)
+    let sized_x = width.is_some() || (!across.loose && !across.end && align_x == .Stretch)
+    let sized_y = height.is_some() || (!down.loose && !down.end && align_y == .Stretch)
+
+    if n.name == "Rectangle" || n.name == "Ellipse" || n.name == "Border" {
+        let border = n.name == "Border"
+        let fill = s.brush(nodes, index, if border { "Background" } else { "Fill" }) ?? COLOR_TRANSPARENT
+        let stroke = s.brush(nodes, index, if border { "BorderBrush" } else { "Stroke" }) ?? COLOR_TRANSPARENT
+        let edges = if border { n.sides("BorderThickness") } else { n.sides("StrokeThickness", 1.0) }
+        let corners = if border { n.sides("CornerRadius") } else { n.sides("RadiusX") }
+        if stroke.a > 0 && !edges.is_even() { s.lose(.Changed, part, "its border has one width on all sides") }
+        if !corners.is_even() || (!border && n.value("RadiusX") != n.value("RadiusY")) { s.lose(.Changed, part, "all its corners are equally round") }
+        let widest = std.f64.max(std.f64.max(edges.left, edges.top), std.f64.max(edges.right, edges.bottom))
+        let shape = ShapeStyle {
+            kind: if n.name == "Ellipse" { .Ellipse } else { .Rectangle }, fill, stroke,
+            stroke_width_px: if stroke.a > 0 { round_dim(widest) } else { 0 },
+            corner_radius_px: if n.name == "Ellipse" { 0 } else { round_dim(corners.left) },
+        }
+        if bounds is .Some(area) {
+            if guess && (!sized_x || !sized_y) && shape.fill.a > 0 { s.lose(.Changed, part, "its size is estimated from its text") }
+            s.shape(n, area, shape, look)?
+        } else if fill.a > 0 || stroke.a > 0 { s.lose(.Omitted, part, "it has no size, or lies far outside the canvas") }
+        if border {
+            let pad = n.sides("Padding")
+            let inner_x = XamlRoom { at: x.at + edges.left + pad.left, size: std.f64.max(x.size - edges.along(true) - pad.along(true), 0.0), loose: guess && !sized_x, end: false }
+            let inner_y = XamlRoom { at: y.at + edges.top + pad.top, size: std.f64.max(y.size - edges.along(false) - pad.along(false), 0.0), loose: guess && !sized_y, end: false }
+            for child in xaml_content(nodes, index) { s.place(nodes, child, inner_x, inner_y, look)? }
+        }
+        return
+    }
+    if n.name == "Image" {
+        let .Some(area) = bounds else {
+            s.lose(.Omitted, part, "it has no size, or lies far outside the canvas")
+            return
+        }
+        let name = s.unique(n)
+        let field = s.field(name, FieldValue.Image("archived-picture.png"))?
+        let fit: ImageFit = match (n.value("Stretch") ?? "") { "Fill" => .Stretch, "UniformToFill" => .Cover, "None" => .None, _ => .Contain }
+        let id = ElementId.new(s.next_id())
+        let element = Element.new_image(id, name, area, field, COLOR_TRANSPARENT)
+        element.kind = ElementKind.Image { field, fit, placeholder_color: COLOR_TRANSPARENT }
+        s.element(element, look)?
+        s.out.report.count("picture slots")
+        s.lose(.Changed, name, "the picture itself is not in the file; choose one for this field")
+        return
+    }
+
+    let background = s.brush(nodes, index, "Background") ?? COLOR_TRANSPARENT
+    if background.a > 0 {
+        if bounds is .Some(area) {
+            if xaml_is_text(n) && (!sized_x || !sized_y) { s.lose(.Changed, part, "its background size is estimated from its text") }
+            s.shape(n, area, ShapeStyle.rect(background), look)?
+        } else { s.lose(.Omitted, part, "its background has no size, or lies far outside the canvas") }
+    }
+    if xaml_is_text(n) {
+        let own_x = xaml_text_room(across, x, margin.left, margin.right, align_x, width.is_some(), s.width)
+        let own_y = xaml_text_room(down, y, margin.top, margin.bottom, align_y, height.is_some(), s.height)
+        s.text(nodes, index, own_x.0, own_y.0, own_x.1, own_y.1, look)?
+        return
+    }
+    let words = n.value("Content").is_some()
+    for c in xaml_children(nodes, index) { if nodes[c].name.is_empty() && !nodes[c].text.trim().is_empty() { words = true } }
+    if words { s.lose(.Omitted, part, "text directly inside '${n.name}' is not supported") }
+    s.panel(nodes, index, x, y, look, guess && !sized_x)?
+}
+
+/// Places the children of a panel, painting them in `Panel.ZIndex` order.
+fn XamlImport.panel(mut s: XamlImport, nodes: [XamlNode], index: u64, x: XamlSpan, y: XamlSpan, look: XamlLook, loose: bool) fails { ArchivedError } {
+    let n = nodes[index]
+    let full_x = XamlRoom { at: x.at, size: x.size, loose, end: false }
+    let full_y = XamlRoom { at: y.at, size: y.size, loose: false, end: false }
+    let guess = false
+    let columns: Vec<f64> = if n.name == "Grid" { xaml_tracks(nodes, index, true, look.size, .Some(x.size), mut guess) } else { [] }
+    let rows: Vec<f64> = if n.name == "Grid" { xaml_tracks(nodes, index, false, look.size, .Some(y.size), mut guess) } else { [] }
+    if guess { s.lose(.Changed, xaml_label(n), "rows or columns sized by text are estimated") }
+    guess = false
+    let level = n.value("Orientation") == .Some("Horizontal")
+    let along = if level { x.at } else { y.at }
+    let order: Vec<(i64, u64)> = []
+    let rooms: Vec<(u64, XamlRoom, XamlRoom)> = []
+    for child in xaml_content(nodes, index) {
+        let c = nodes[child]
+        let room_x = full_x
+        let room_y = full_y
+        if n.name == "Canvas" {
+            room_x = xaml_canvas_room(x, c.length("Canvas.Left"), c.length("Canvas.Right"))
+            room_y = xaml_canvas_room(y, c.length("Canvas.Top"), c.length("Canvas.Bottom"))
+        } else if n.name == "Grid" {
+            room_x = xaml_grid_room(columns, x.at, xaml_cell(c, "Grid.Column", 0), xaml_cell(c, "Grid.ColumnSpan", 1))
+            room_y = xaml_grid_room(rows, y.at, xaml_cell(c, "Grid.Row", 0), xaml_cell(c, "Grid.RowSpan", 1))
+            if loose && columns.len() == 1 { room_x.loose = true }
+        } else if n.name == "StackPanel" {
+            let size = xaml_measure(nodes, child, level, look.size, mut guess)
+            let room = XamlRoom { at: along, size, loose: true, end: false }
+            if level { room_x = room } else { room_y = room }
+            along += size
+        }
+        let z = xaml_number(c.value("Panel.ZIndex") ?? c.value("Canvas.ZIndex") ?? "0") ?? 0.0
+        order.push((round_i64(std.f64.clamp(z, -1_000_000.0, 1_000_000.0)) * 10_000 + rooms.len().to_i64(), rooms.len()))
+        rooms.push((child, room_x, room_y))
+    }
+    if guess { s.lose(.Changed, xaml_label(n), "stacked parts are placed by estimated text size") }
+    order.sort_by_key { o => o.0 }
+    for o in order {
+        let next = rooms[o.1]
+        s.place(nodes, next.0, next.1, next.2, look)?
+    }
+}
+
+fn xaml_canvas_room(own: XamlSpan, near: Option<f64>, far: Option<f64>) -> XamlRoom {
+    if near is .None && far is .Some(edge) { return XamlRoom { at: own.at, size: own.size - edge, loose: false, end: true } }
+    XamlRoom { at: own.at + (near ?? 0.0), size: 0.0, loose: true, end: false }
+}
+
+fn XamlImport.text(mut s: XamlImport, nodes: [XamlNode], index: u64, x: XamlSpan, y: XamlSpan, align_x: XamlAlign, align_y: XamlAlign, look: XamlLook) fails { ArchivedError } {
+    let n = nodes[index]
+    let part = xaml_label(n)
+    let found = xaml_text(nodes, index)
+    if found.long || char_count(found.text) > MAX_TITLE_TEXT_CHARS { fail arch_big("a text is too long") }
+    if found.text.trim().is_empty() && !found.bound && xaml_own_name(n).is_none() {
+        s.lose(.Omitted, part, "it has no text")
+        return
+    }
+    let pad = xaml_padding(n)
+    let inner_x = XamlSpan { at: x.at + pad.left, size: x.size - pad.along(true) }
+    let inner_y = XamlSpan { at: y.at + pad.top, size: y.size - pad.along(false) }
+    let .Some(bounds) = xaml_bounds(inner_x, inner_y) else {
+        s.lose(.Omitted, part, "it has no size, or lies far outside the canvas")
+        return
+    }
+    let horizontal: HorizontalAlignment = match align_x {
+        .Start => .Start
+        .Center => .Center
+        .End => .End
+        .Stretch => match (n.value("TextAlignment") ?? "") { "Center" => .Center, "Right" => .End, _ => .Start }
+    }
+    let vertical: VerticalAlignment = match align_y { .Center => .Center, .End => .End, .Start | .Stretch => .Start }
+    let size = std.num.min(std.num.max(round_dim(look.size), 1), MAX_FONT_SIZE_PX)
+    if look.size > MAX_FONT_SIZE_PX.to_f64() { s.lose(.Changed, part, "its font was reduced to ${MAX_FONT_SIZE_PX} pixels") }
+    let shadow = s.shadow(nodes, index, part)
+    let style = TextStyle {
+        font_family: look.family.clone(), weight: look.weight, size_px: size, color: look.color,
+        line_height_px: std.num.min(round_dim(n.size("LineHeight") ?? 0.0), MAX_LINE_HEIGHT_PX),
+        alignment: Alignment { horizontal, vertical }, shadow, ..TextStyle.default()
+    }
+    let name = s.unique(n)
+    let field = s.field(name, FieldValue.Text(found.text.clone()))?
+    let id = ElementId.new(s.next_id())
+    s.element(Element.new_text(id, name, bounds, field, style), look)?
+    s.out.report.count("text fields")
+    s.lose(.Changed, name, "text is editable, but its font, spacing and line breaks are approximate")
+    if found.mixed { s.lose(.Changed, name, "its differently styled parts share one style") }
+    if look.family != "Sans" && !(s.out.fonts.any { f => f.family == look.family && f.weight == look.weight }) {
+        s.out.fonts.push(ArchivedFont { family: look.family.clone(), weight: look.weight })
+    }
+}
+
+fn XamlImport.shadow(mut s: XamlImport, nodes: [XamlNode], index: u64, part: str) -> Option<TextShadow> {
+    let content = xaml_content(nodes, xaml_property_child(nodes, index, "Effect")?)
+    let e = nodes[content.get_cloned(0)?]
+    if e.space != .Wpf || e.name != "DropShadowEffect" {
+        s.lose(.Changed, part, "its effect was not imported")
+        return .None
+    }
+    let depth = std.f64.clamp(xaml_number(e.value("ShadowDepth") ?? "5") ?? 5.0, 0.0, MAX_TEXT_SHADOW_OFFSET_PX.to_f64())
+    // Degrees, counter-clockwise from the right.
+    let turn = std.f64.rem_euclid(xaml_number(e.value("Direction") ?? "315") ?? 315.0, 360.0) * std.f64.PI / 180.0
+    let color = xaml_color(e.value("Color") ?? "Black") ?? COLOR_BLACK
+    let opacity = xaml_number(e.value("Opacity") ?? "1") ?? 1.0
+    s.lose(.Changed, part, "its shadow has no blur")
+    .Some(TextShadow {
+        color: color.with_alpha(opacity_byte(color.a.to_f64() / 255.0 * opacity)),
+        offset_x_px: round_i64(depth * std.f64.cos(turn)).to_i32(),
+        offset_y_px: round_i64(0.0 - depth * std.f64.sin(turn)).to_i32(),
+    })
+}
+
+fn xaml_canvas_side(n: XamlNode, name: str) -> Option<f64> {
+    if n.size(name) is .Some(size) && size >= 0.5 { return .Some(size) }
+    for a in n.attrs {
+        if a.space == .Design && a.name == "Design${name}" {
+            let size = xaml_length(a.value)?
+            return if size >= 0.5 { .Some(size) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Converts the document. A file with nothing to draw still gets its report.
+fn xaml_title(data: [u8], options: ArchivedOptions) -> ArchivedTitle fails { ArchivedError } {
+    let nodes = xaml_read(data)?
+    let report = ArchivedReport.new(.Xaml)
+    xaml_scan(nodes, mut report)
+    let width = xaml_canvas_side(nodes[0], "Width")
+    let height = xaml_canvas_side(nodes[0], "Height")
+    if width.is_none() || height.is_none() { report.find(.Changed, "", "the file does not declare its full size, so the chosen canvas was used") }
+    let w = round_dim(width ?? options.width.to_f64())
+    let h = round_dim(height ?? options.height.to_f64())
+    if w == 0 || h == 0 || w.to_u64() > MAX_CANVAS_DIMENSION || h.to_u64() > MAX_CANVAS_DIMENSION {
+        fail arch_big("the canvas must be 1 to ${MAX_CANVAS_DIMENSION} pixels on each side")
+    }
+    report.width = w.to_u64()
+    report.height = h.to_u64()
+    let s = XamlImport {
+        out: ArchivedTitle {
+            template: TitleTemplate.new(options.id, options.name, w, h, COLOR_TRANSPARENT),
+            placeholder: .None, fonts: [], report: move report,
+        },
+        names: [], next_suffix: Map.new(), width: w.to_f64(), height: h.to_f64(),
+    }
+    let look = XamlLook { family: "Sans", size: 12.0, weight: .Regular, color: COLOR_BLACK, opacity: 1.0, visible: true }
+    let across = XamlRoom { at: 0.0, size: w.to_f64(), loose: false, end: false }
+    let down = XamlRoom { at: 0.0, size: h.to_f64(), loose: false, end: false }
+    s.place(nodes, 0, across, down, look)?
+    s.out.report.importable = !s.out.template.elements.is_empty()
+    s.out.report.advice = if s.out.report.importable {
+        "Import it as a title, then check the listed differences."
+    } else {
+        "Nothing in it can be drawn as a title. Rebuild the design in FreeMix."
+    }
+    if (s.out.template.fields.any { f => f.default is .Image(_) }) {
+        let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [0u8, 0, 0, 0] }) catch {
+            _ => fail arch_big("the empty picture could not be encoded")
+        }
+        s.out.placeholder = .Some(move png)
+    }
+    if s.out.report.importable { arch_check(s.out.template)? }
+    s.out
+}

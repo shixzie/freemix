@@ -1,0 +1,212 @@
+namespace freemix_cli_main
+
+// Documents are built in memory and every file lives in MemFs.
+
+priv fn psd_put(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { out.push(((value >> ((size - 1 - i) * 8)) & 0xff).to_u8()) }
+}
+
+priv fn psd_word(mut out: Vec<u8>, text: str) { for b in std.bytes.of_str(text) { out.push(b) } }
+
+priv fn psd_part(mut out: Vec<u8>, body: [u8]) {
+    psd_put(mut out, body.len(), 4)
+    for b in body { out.push(b) }
+}
+
+/// A 4x2 document whose uncompressed 2x1 layers are named and colored in turn.
+priv fn psd_fixture(names: [str], blend: str) -> Vec<u8> {
+    let info: Vec<u8> = []
+    let pixels: Vec<u8> = []
+    psd_put(mut info, names.len(), 2)
+    for n in 0..names.len() {
+        for edge in [0u64, n, 1, n + 2] { psd_put(mut info, edge, 4) }
+        psd_put(mut info, 3, 2)
+        for channel in 0..3 {
+            psd_put(mut info, channel, 2)
+            psd_put(mut info, 4, 4)
+            psd_put(mut pixels, 0, 2)
+            for _ in 0..2 { pixels.push((n * 50 + channel * 10 + 5).to_u8()) }
+        }
+        psd_word(mut info, "8BIM${blend}")
+        for b in [255u8, 0, 0, 0] { info.push(b) }
+        let extra: Vec<u8> = []
+        psd_put(mut extra, 0, 8)
+        extra.push(names[n].len().to_u8())
+        psd_word(mut extra, names[n])
+        while extra.len() % 4 != 0 { extra.push(0) }
+        psd_part(mut info, extra)
+    }
+    for b in pixels { info.push(b) }
+    let layers: Vec<u8> = []
+    psd_part(mut layers, info)
+    let out: Vec<u8> = []
+    psd_word(mut out, "8BPS")
+    psd_put(mut out, 1, 2)
+    psd_put(mut out, 0, 6)
+    psd_put(mut out, 3, 2)
+    psd_put(mut out, 2, 4)
+    psd_put(mut out, 4, 4)
+    psd_put(mut out, 8, 2)
+    psd_put(mut out, 3, 2)
+    psd_put(mut out, 0, 8)
+    psd_part(mut out, layers)
+    psd_put(mut out, 0, 2)
+    for _ in 0..24 { out.push(0) }
+    out
+}
+
+/// Runs the command the way `run_cli` will once it is mounted.
+priv fn psd_run(args: [str]) -> CliOutcome needs { std.sys.Fs } {
+    match (try parse_psd_cli(args)) {
+        .Err(e) => CliOutcome.failure(2, e.message),
+        .Ok(call) => try { run_psd_cli(call)? } catch { e => CliOutcome.failure(e.code, e.message) },
+    }
+}
+
+priv fn psd_rig() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert run_cli(["new", "Show.freemix"]).exit_code == 0
+    std.sys.Fs.make_dir_all("/art")?
+    std.sys.Fs.write_atomic("/art/Lower Third.psd", psd_fixture(["Bar", "Logo"], "norm"))?
+    "Show.freemix"
+}
+
+priv fn psd_asset(root: str, uri: str) -> Vec<u8> needs { std.sys.Fs }
+    fails { std.sys.IoError, freemix.persistence.PersistenceError } {
+    std.sys.Fs.read("${root}/assets/${freemix.persistence.asset_uri_key(uri)?}")?
+}
+
+priv fn psd_usage(args: [str]) -> bool { (try parse_psd_cli(args)).is_err() }
+
+test "psd cli: arguments are bounded, unrepeated and complete" {
+    let call = parse_psd_cli(["psd-import", "S.freemix", "a.PSD", "--name", "Lower", "--id", "9", "--text", "editable",
+        "--max-mb", "2", "--expect", "0", "--key", "k1", "--json"])?
+    assert call == PsdCli {
+        path: "S.freemix", source: "a.PSD", name: .Some("Lower"), input: .Some(9), editable_text: true,
+        max_bytes: 2_097_152, expected: .Some(0), key: .Some("k1"), json: true,
+    }
+    let plain = parse_psd_cli(["psd-import", "S.freemix", "a.psd"])?
+    assert plain.max_bytes == freemix.titles.MAX_PSD_BYTES && !plain.editable_text && plain.name.is_none()
+    assert psd_usage(["psd-import"]) && psd_usage(["psd-import", "S.freemix"])
+    assert psd_usage(["psd-import", "S.freemix", "a.png"]) && psd_usage(["psd-import", "S.freemix", "a.psd", "b.psd"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--id", "0"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--name", " "])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--text", "both"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--max-mb", "257"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--key", "a b"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--json", "--json"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--force", "1"])
+    assert psd_usage(["psd-import", "S.freemix", "a.psd", "--name"])
+    let help = psd_cli_help()
+    assert help.contains("psd-import")
+}
+
+test "psd cli: a real title lands in the bundle and draws after reopening" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let out = psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--expect", "0"])
+        assert out.stderr == "" && out.exit_code == 0
+        assert out.stdout == "title_import_psd saved revision=1\ninput id=5 name=\"Lower Third\" size=4x2 layers=2 pictures=2\n"
+        let saved = load_session(p)?
+        assert saved.revision == 1 && saved.project.inputs.len() == 5 && saved.project.inputs[4].name == "Lower Third"
+        let .Title { title } = saved.project.inputs[4].kind else { assert false; return }
+        assert title.fields.is_empty()
+
+        // Open it as the daemon does: template, then pictures, all by URI.
+        let template = std.json.decode<freemix.titles.TitleTemplate>(std.text.from_utf8(psd_asset(p, title.template_uri)?)?)?
+        assert template.id.value == 5 && template.elements[1].name == "Logo"
+        let assets = freemix.titles.TitleAssets.empty()
+        for field in template.fields {
+            let .Image(uri) = field.default else { assert false; return }
+            let still = freemix.video.decode_still(psd_asset(p, uri)?, freemix.video.StillDecodeLimits.default())?
+            assets.add_image(uri, freemix.titles.TitleImage.new(still.frame.width, still.frame.height, move still.frame.pixels)?)?
+        }
+        let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+        assert freemix.engine.restore_title_fields(runtime.scene.fields, title).is_some()
+        let frame = freemix.titles.render_scene_with(runtime.scene, assets, freemix.titles.RenderOptions.hold(0))?
+        assert frame.diagnostics.is_empty()
+        assert freemix.titles.rgba_at(frame.video, 0, 0) == freemix.titles.Color.rgb(5, 15, 25)
+        assert freemix.titles.rgba_at(frame.video, 1, 0) == freemix.titles.Color.rgb(55, 65, 75)
+        assert freemix.titles.rgba_at(frame.video, 3, 1).a == 0
+
+        // The lock is free again, and the file's path stays out of the journal.
+        assert run_cli(["input-rename", p.clone(), "5", "Name bar"]).exit_code == 0
+        for r in freemix.persistence.scan_journal(p)?.records { assert !r.payload.contains("art") }
+    }
+}
+
+test "psd cli: retries save once and reused keys, names and numbers collide" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let first = ["psd-import", p.clone(), "/art/Lower Third.psd", "--key", "one", "--json"].to_vec()
+        let report = std.json.decode<PsdCliReport>(psd_run(first).stdout)?
+        assert report.input == .Some(5) && report.revision == 1 && !report.replayed && report.differences.is_empty()
+        let again = std.json.decode<PsdCliReport>(psd_run(first).stdout)?
+        assert again.replayed && again.revision == 1 && again.input.is_none()
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--key", "one", "--id", "8"]).stderr.contains("different change")
+        // Another file under the same name is a different change too.
+        std.sys.Fs.write_atomic("/art/Lower Third.psd", psd_fixture(["Bar\u{1b}"], "mul "))?
+        assert psd_run(first).stderr.contains("different change")
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--id", "5", "--name", "Other"]).exit_code == 1
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--name", "Input 1"]).exit_code == 1
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd", "--expect", "0"]).stderr.contains("expected revision 0, found 1")
+        assert load_session(p)?.project.inputs.len() == 5
+
+        let next = psd_run(["psd-import", p.clone(), "/art/Lower Third.psd"])
+        assert next.stdout.contains("input id=6 name=\"Lower Third 2\"")
+        assert next.stdout.contains("differs: Bar?: blend mode 'mul' was replaced by normal")
+        assert !next.stdout.contains("\u{1b}")
+    }
+}
+
+test "psd cli: padlocks refuse before any asset is stored" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let project = load_session(p)?.project
+        project.locked = true
+        save_session_manifest(p, project)?
+        let held = psd_run(["psd-import", p.clone(), "/art/Lower Third.psd"])
+        assert held.exit_code == 1 && held.stderr.contains("the project padlock is engaged")
+        assert !std.sys.Fs.exists("${p}/assets")? && load_session(p)?.project.inputs.len() == 4
+    }
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let project = load_session(p)?.project
+        // Unrelated padlocks do not matter while one input is unlocked.
+        project.locked_inputs = [input_id(1), input_id(2), input_id(3)]
+        save_session_manifest(p, project)?
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd"]).exit_code == 0
+        assert load_session(p)?.project.locked_inputs.len() == 3
+    }
+}
+
+test "psd cli: the added input is one undoable edit" {
+    provide { std.sys.MemFs } {
+        let show = load_session(psd_rig()?)?.show
+        let command = psd_command(show, input_id(7), "Bar", "asset://aa/bb")?
+        let added = freemix.engine.step(show, command)
+        assert added.rejection.is_none() && added.show.inputs.len() == 5 && added.show.history.undo.len() == 1
+        let undone = freemix.engine.step(added.show, .Undo { expected_edit: .None })
+        assert undone.rejection.is_none() && undone.show.inputs.len() == 4
+    }
+}
+
+test "psd cli: bad sources and busy projects change nothing" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        std.sys.Fs.write_atomic("/art/bad.psd", b"8BPS")?
+        std.sys.Fs.write_atomic("/art/empty.psd", [])?
+        std.sys.Fs.write_atomic("/art/big.psd", Vec.filled(1_048_577, 0u8))?
+        std.sys.Fs.symlink("/art/Lower Third.psd", "/art/link.psd")?
+        std.sys.Fs.make_dir_all("/art/folder.psd")?
+        for (name, why) in [("bad", "damaged PSD"), ("empty", "empty"), ("big", "at most 1048576"), ("link", "not a link"),
+            ("folder", "not a link"), ("gone", "cannot open")] {
+            let out = psd_run(["psd-import", p.clone(), "/art/${name}.psd", "--max-mb", "1"])
+            assert out.exit_code == 1 && out.stderr.contains(why)
+        }
+        assert psd_run(["psd-import", "Missing.freemix", "/art/Lower Third.psd"]).stderr.contains("does not exist")
+        let writer = freemix.persistence.lock_project_writer(p)?
+        assert psd_run(["psd-import", p.clone(), "/art/Lower Third.psd"]).stderr.contains("another writer")
+        std.sys.Fs.close_quiet(move writer)
+        assert load_session(p)?.revision == 0 && !std.sys.Fs.exists("${p}/assets")?
+    }
+}

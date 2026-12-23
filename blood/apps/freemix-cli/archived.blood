@@ -1,0 +1,243 @@
+namespace freemix_cli_main
+
+// `archived-report` describes an old XAML, SWF or FLV file, and
+// `archived-import` turns static XAML into a title input of a closed project.
+// Neither runs anything in the file nor opens a path or address named by it.
+// The title is stored and added exactly like one from `psd-import`.
+
+pub const ARCHIVED_IMPORT_WORD: str = "archived-import"
+pub const ARCHIVED_REPORT_WORD: str = "archived-report"
+pub const ARCHIVED_IMPORT_USAGE: str = "archived-import <show.freemix> <file.xaml> [--name NAME] [--id N] [--canvas WxH] [--expect N] [--key KEY] [--json]"
+pub const ARCHIVED_REPORT_USAGE: str = "archived-report <file.xaml|file.swf|file.flv> [--json]"
+
+@derive(Eq, Show)
+pub struct ArchivedCli {
+    /// The project to change, or `None` to only describe the file.
+    pub path: Option<str>
+    pub source: str
+    /// `None` takes the file's name, numbered if it is already in use.
+    pub name: Option<str> = .None
+    /// `None` takes the next free number.
+    pub input: Option<u64> = .None
+    /// Used only by a file that does not declare its size.
+    pub width: u32 = 1_920
+    pub height: u32 = 1_080
+    pub expected: Option<u64> = .None
+    pub key: Option<str> = .None
+    pub json: bool = false
+}
+
+/// `input` is absent when a repeated `--key` found the change already saved.
+@derive(Eq, Show, std.Json)
+pub struct ArchivedCliReport {
+    pub revision: u64
+    pub replayed: bool
+    pub input: Option<u64>
+    pub name: Option<str>
+    pub fonts: Vec<freemix.titles.ArchivedFont>
+    pub report: freemix.titles.ArchivedReport
+}
+
+/// Everything that makes a repeated `--key` the same change.
+@derive(std.Json)
+priv struct ArchivedChange {
+    digest: str
+    name: Option<str>
+    input: Option<u64>
+    width: u32
+    height: u32
+}
+
+pub fn archived_cli_help() -> str {
+    let out: str = "  freemix-cli ${ARCHIVED_REPORT_USAGE}\n"
+    out.push("  Lists what an old graphics file holds. Nothing in it is run or opened.\n")
+    out.push("  freemix-cli ${ARCHIVED_IMPORT_USAGE}\n")
+    out.push("  Adds the static texts and shapes of a WPF XAML file as a title input, and lists what was left out.\n")
+    out
+}
+
+/// `args` follow argv[0], so `args[0]` is one of the two command words.
+pub fn parse_archived_cli(args: [str]) -> ArchivedCli fails { CliUsageError } {
+    if args.is_empty() || !(args[0] is "archived-import" | "archived-report") { fail remote_usage("usage: ${ARCHIVED_REPORT_USAGE}") }
+    let importing = args[0] == ARCHIVED_IMPORT_WORD
+    let usage = if importing { ARCHIVED_IMPORT_USAGE } else { ARCHIVED_REPORT_USAGE }
+    let call = ArchivedCli { path: .None, source: "" }
+    let words: Vec<str> = []
+    let seen: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let option = args[i].clone()
+        i += 1
+        if !option.starts_with("--") {
+            words.push(option)
+            continue
+        }
+        if seen.contains(option) { fail remote_usage("${option} is repeated") }
+        seen.push(option.clone())
+        if option == "--json" {
+            call.json = true
+            continue
+        }
+        if !importing || !(option is "--name" | "--id" | "--canvas" | "--expect" | "--key") {
+            fail remote_usage("unknown option; usage: ${usage}")
+        }
+        if i >= args.len() { fail remote_usage("missing value for ${option}") }
+        let value = args[i].clone()
+        i += 1
+        match option {
+            "--name" => {
+                freemix.model.validate_input_name(value) catch {
+                    _ => fail remote_usage("--name needs 1 to 128 bytes without control characters")
+                }
+                call.name = .Some(value)
+            }
+            "--id" => call.input = .Some(remote_number(value, "input ID", 1, 0xffffffffffffffff)?),
+            "--canvas" => {
+                let cross = std.text.find(value, "x") catch { _ => fail remote_usage("--canvas needs WIDTHxHEIGHT, such as 1920x1080") }
+                call.width = remote_number(value[0..cross].clone(), "canvas width", 1, freemix.titles.MAX_CANVAS_DIMENSION)?.to_u32()
+                call.height = remote_number(value[cross + 1..value.len()].clone(), "canvas height", 1, freemix.titles.MAX_CANVAS_DIMENSION)?.to_u32()
+            }
+            "--expect" => call.expected = .Some(remote_number(value, "revision", 0, 0xffffffffffffffff)?),
+            _ => {
+                if (try freemix.protocol.validate_request_id(value)).is_err() || value.starts_with("--") {
+                    fail remote_usage("--key needs 1..128 visible ASCII characters without spaces")
+                }
+                call.key = .Some(value)
+            }
+        }
+    }
+    if words.len() != (if importing { 2u64 } else { 1u64 }) { fail remote_usage("usage: ${usage}") }
+    if importing { call.path = .Some(words[0].clone()) }
+    call.source = words[words.len() - 1].clone()
+    call
+}
+
+/// Reads exactly the named file: never through a final link, never more than
+/// the inspector accepts, and only if it stays the same file throughout.
+priv fn read_archived_source(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CliFailure } {
+    let maximum = freemix.titles.MAX_ARCHIVED_BYTES
+    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the archived file") }
+    if first.kind != .File || first.file_id().is_none() { fail CliFailure.domain("the archived source must be a regular file, not a link or folder") }
+    if first.len == 0 { fail CliFailure.domain("the archived file is empty") }
+    if first.len > maximum { fail CliFailure.domain("the archived file has ${first.len} bytes; at most ${maximum} are allowed") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the archived file") }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the archived file changed while it was opened") }
+    let bytes = std.bytes.Bytes.with_capacity(first.len)
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the archived file") }
+    if count != first.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(first) || (try std.sys.Fs.lstat(path)) != .Ok(first) {
+        fail CliFailure.domain("the archived file changed while it was read")
+    }
+    move bytes
+}
+
+priv fn archived_failure(error: freemix.titles.ArchivedError) -> CliFailure {
+    match error {
+        .Malformed { detail } => CliFailure.domain("damaged file: ${detail}")
+        .Unsupported { detail } => CliFailure.domain("unsupported file: ${detail}")
+        .Limit { detail } => CliFailure.domain("file is too large: ${detail}")
+    }
+}
+
+/// Names come from the file, so every line is cleaned for the terminal.
+priv fn archived_text(report: freemix.titles.ArchivedReport) -> str {
+    let version = if report.version > 0 { " version=${report.version}" } else { "" }
+    let out: str = "${report.format.label()}${version} size=${report.width}x${report.height}"
+    if report.milli_fps > 0 { out.push(" milli_fps=${report.milli_fps}") }
+    if report.duration_ms > 0 { out.push(" duration_ms=${report.duration_ms}") }
+    out.push("\n")
+    for row in report.contents { out.push("holds: ${row.count} ${remote_clean(row.what)}\n") }
+    for finding in report.findings { out.push("${remote_clean(finding.message())}\n") }
+    if report.more_findings > 0 { out.push("and ${report.more_findings} more findings\n") }
+    out.push("${report.advice}\n")
+    out
+}
+
+pub fn run_archived_cli(call: ArchivedCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    // Read and check the whole file before touching the project.
+    let bytes = read_archived_source(call.source)?
+    let .Some(path) = call.path.clone() else {
+        let report = freemix.titles.inspect_archived(bytes.view_of()) catch { e => fail archived_failure(e) }
+        return CliOutcome.success(if call.json { "${std.json.encode(report)}\n" } else { archived_text(report) })
+    }
+    if freemix.titles.archived_format(bytes.view_of()) is .Some(format) && format != .Xaml {
+        let report = freemix.titles.inspect_archived(bytes.view_of()) catch { e => fail archived_failure(e) }
+        return CliOutcome {
+            exit_code: 1, stdout: if call.json { "${std.json.encode(report)}\n" } else { archived_text(report) },
+            stderr: "error: ${format.label()} files cannot become a title; the show was not changed",
+        }
+    }
+    let digest = freemix.persistence.asset_digest(bytes.view_of())
+    let title = freemix.titles.import_archived(bytes.view_of(), freemix.titles.ArchivedOptions {
+        id: freemix.titles.TemplateId.new(1), name: "Archived", width: call.width, height: call.height,
+    }) catch { e => fail archived_failure(e) }
+
+    let writer = begin_local(path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let retry: Option<str> = if call.key is .Some(k) { .Some("local retry ${freemix.persistence.sha256_text(k)}") } else { .None }
+    let change = ArchivedChange { digest, name: call.name.clone(), input: call.input, width: call.width, height: call.height }
+    let fingerprint: Option<str> = if call.key.is_some() {
+        .Some("cli-archived-${freemix.persistence.sha256_text(std.json.encode(change))}")
+    } else { .None }
+    let session = load_session(path, true, retry)?
+    if session.prior is .Some(receipt) {
+        if fingerprint != .Some(receipt.command_id.clone()) { fail CliFailure.domain("this key was used for a different change") }
+        match receipt.outcome {
+            .Accepted { revision, .. } => return archived_outcome(call, title, revision, .None),
+            .Rejected { code, message, .. } => fail CliFailure.domain("${code}: ${message}"),
+        }
+    }
+    if call.expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
+    }
+
+    let last: u64 = 0
+    for row in session.show.inputs { last = std.num.max(last, row.id.value) }
+    if call.input.is_none() && last == 0xffffffffffffffff { fail CliFailure.domain("no input number follows the last one; choose one with --id") }
+    let input = freemix.types.InputId { value: call.input ?? (last.saturating_add(1)) }
+    let name = call.name.clone() ?? freemix.model.unique_input_name(
+        freemix.model.media_input_name(call.source), session.show.inputs.map { row => row.name.clone() })
+    freemix.model.validate_input_name(name) catch { _ => fail CliFailure.domain("the file name cannot name an input; use --name") }
+
+    // Ask the engine before storing anything. A refusal goes through the
+    // normal path, which records its receipt.
+    let trial = psd_command(session.show, input, name, "asset://pending")?
+    if freemix.engine.step(session.show, trial).rejection is .Some(reason) {
+        let _ = apply_engine_command(path, session, trial, 0, "title_import_archived", retry, fingerprint)?
+        fail CliFailure.domain(reason.message)
+    }
+
+    let template = title.template.clone()
+    if title.placeholder is .Some(png) {
+        let uri = store_psd_asset(path, png)?
+        template = title.bind_placeholder(uri) catch { e => fail archived_failure(e) }
+    }
+    template.id = freemix.titles.TemplateId.new(input.value)
+    template.name = name.clone()
+    let document = std.json.encode(template)
+    if document.len() > PSD_TEMPLATE_BYTES { fail CliFailure.domain("the title template is too large") }
+    let uri = store_psd_asset(path, std.bytes.of_str(document))?
+    let command = psd_command(session.show, input, name, uri)?
+    let next = apply_engine_command(path, session, command, 0, "title_import_archived", retry, fingerprint)?
+    archived_outcome(call, title, next.revision, .Some((input.value, name)))
+}
+
+priv fn archived_outcome(call: ArchivedCli, title: freemix.titles.ArchivedTitle, revision: u64, added: Option<(u64, str)>) -> CliOutcome {
+    if call.json {
+        let report = ArchivedCliReport {
+            revision, replayed: added.is_none(),
+            input: if added is .Some(row) { .Some(row.0) } else { .None },
+            name: if added is .Some(row) { .Some(row.1.clone()) } else { .None },
+            fonts: title.fonts.clone(), report: title.report.clone(),
+        }
+        return CliOutcome.success("${std.json.encode(report)}\n")
+    }
+    let out: str = if added is .Some(row) {
+        "title_import_archived saved revision=${revision}\ninput id=${row.0} name=\"${remote_clean(row.1)}\"\n"
+    } else { "title_import_archived already saved revision=${revision}\n" }
+    for font in title.fonts {
+        out.push("font needed: ${remote_clean(font.family)} weight ${font.weight.numeric()}; without it a built-in font is used\n")
+    }
+    out.push(archived_text(title.report))
+    CliOutcome.success(out)
+}
