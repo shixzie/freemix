@@ -1,0 +1,181 @@
+namespace freemix.routing
+
+pub const PLAYLIST_USAGE: str = "playlist list | set off|all|one ENTRY... | clear | start [now|at:FRAME|after:FRAMES] [from:ID] | pause | resume | next | previous | jump ID | stop"
+pub const PLAYLIST_ENTRY_USAGE: str = "ENTRY = ID:INPUT:FRAMES[:cut|fade:N|alpha-fade:N|wipe:N|slide:N|zoom:N|stinger:SLOT:N][:media][:disabled]. N is the transition length in frames."
+
+pub fn playlist_effect(text: str, slot: u8 = 0) -> freemix.protocol.PlaylistEffect fails { Usage } {
+    match text {
+        "cut" => .Cut,
+        "fade" => .Fade,
+        "alpha-fade" => .AlphaFade,
+        "wipe" => .Wipe,
+        "slide" => .Slide,
+        "zoom" => .Zoom,
+        "stinger" if slot >= 1 && slot <= 8 => .Stinger { slot },
+        _ => fail problem(PLAYLIST_ENTRY_USAGE),
+    }
+}
+
+pub fn playlist_effect_name(effect: freemix.protocol.PlaylistEffect) -> str {
+    match effect {
+        .Cut => "cut", .Fade => "fade", .AlphaFade => "alpha-fade", .Wipe => "wipe",
+        .Slide => "slide", .Zoom => "zoom", .Stinger { .. } => "stinger",
+    }
+}
+
+pub fn playlist_entry(text: str) -> freemix.protocol.WirePlaylistEntry fails { Usage } {
+    if text.len() > 128 || text.ends_with(":") || text.contains("::") { fail problem(PLAYLIST_ENTRY_USAGE) }
+    let fields = text.split(":")
+    if fields.len() < 3 { fail problem(PLAYLIST_ENTRY_USAGE) }
+    let row = freemix.protocol.WirePlaylistEntry {
+        id: positive(fields[0], "entry ID")?,
+        input: freemix.protocol.WireInputId { value: positive(fields[1], "input ID")? },
+        duration_frames: bounded(fields[2], "entry length", 1, freemix.protocol.MAX_PLAYLIST_ENTRY_FRAMES)?,
+    }
+    let at = 3u64
+    if at < fields.len() && fields[at] != "media" && fields[at] != "disabled" {
+        let word = fields[at]
+        at += 1
+        let slot = 0u8
+        if word == "stinger" {
+            if at >= fields.len() { fail problem(PLAYLIST_ENTRY_USAGE) }
+            slot = bounded(fields[at], "Stinger slot", 1, 8)?.to_u8()
+            at += 1
+        }
+        row.effect = playlist_effect(word, slot)?
+        if row.effect != .Cut {
+            if at >= fields.len() { fail problem(PLAYLIST_ENTRY_USAGE) }
+            row.transition_frames = duration(fields[at])?
+            if row.transition_frames.to_u64() > row.duration_frames { fail problem("transition exceeds the entry length") }
+            at += 1
+        }
+    }
+    if at < fields.len() && fields[at] == "media" { row.follow_media = true; at += 1 }
+    if at < fields.len() && fields[at] == "disabled" { row.enabled = false; at += 1 }
+    if at != fields.len() { fail problem(PLAYLIST_ENTRY_USAGE) }
+    row
+}
+
+/// Paste this exact entry back into `playlist set` to preserve all settings.
+pub fn playlist_entry_text(row: freemix.protocol.WirePlaylistEntry) -> str {
+    let text = "${row.id}:${row.input.value}:${row.duration_frames}:${playlist_effect_name(row.effect)}"
+    if row.effect is .Stinger { slot } { text.push(":${slot}") }
+    if row.effect != .Cut { text.push(":${row.transition_frames}") }
+    if row.follow_media { text.push(":media") }
+    if !row.enabled { text.push(":disabled") }
+    text
+}
+
+priv fn parse_playlist_start(args: [str]) -> freemix.protocol.PlaylistOperation fails { Usage } {
+    let at = freemix.protocol.PlaylistStart.Now
+    let from: Option<u64> = .None
+    for i in 0..args.len() {
+        let word = args[i]
+        if word.starts_with("from:") && from.is_none() {
+            from = .Some(positive(word[5..], "starting entry ID")?)
+        } else if i == 0 && word.starts_with("after:") {
+            at = .After { frames: bounded(word[6..], "delay", 0, freemix.protocol.MAX_PLAYLIST_FRAME)? }
+        } else if i == 0 && word.starts_with("at:") {
+            at = .At { frame: bounded(word[3..], "start frame", 0, freemix.protocol.MAX_PLAYLIST_FRAME)? }
+        } else if i != 0 || word != "now" { fail problem(PLAYLIST_USAGE) }
+    }
+    .Start { at, from }
+}
+
+priv fn parse_playlist(words: [str]) -> Action fails { Usage } {
+    if words.len() < 2 { fail problem(PLAYLIST_USAGE) }
+    let args = words[2..]
+    let op: freemix.protocol.PlaylistOperation = match words[1] {
+        "list" | "status" if args.is_empty() => return .PlaylistStatus,
+        "clear" if args.is_empty() => .Set { loop_mode: .Off, entries: [] },
+        "set" if args.len() >= 2 => {
+            if args.len() > freemix.protocol.MAX_LIST_ITEMS + 1 { fail problem("a playlist holds at most 256 entries") }
+            let loop_mode: freemix.protocol.PlaylistLoop = match args[0] {
+                "off" => .Off, "one" => .One, "all" => .All,
+                _ => fail problem("choose loop mode off, one or all"),
+            }
+            let entries: Vec<freemix.protocol.WirePlaylistEntry> = []
+            for word in args[1..] { entries.push(playlist_entry(word)?) }
+            .Set { loop_mode, entries }
+        }
+        "start" => parse_playlist_start(args)?,
+        "stop" if args.is_empty() => .Stop,
+        "pause" if args.is_empty() => .Pause,
+        "resume" if args.is_empty() => .Resume,
+        "next" if args.is_empty() => .Next,
+        "previous" if args.is_empty() => .Previous,
+        "jump" if args.len() == 1 => .Jump { entry: positive(args[0], "entry ID")? },
+        _ => fail problem(PLAYLIST_USAGE),
+    }
+    if (try op.validate()).is_err() { fail problem("use a different positive ID for every playlist entry") }
+    .Playlist(move op)
+}
+
+pub fn playlist_loop_text(mode: freemix.protocol.PlaylistLoop) -> str {
+    match mode { .All => "all", .Off => "off", .One => "one" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistPosition {
+    pub current: Option<u64> = .None
+    pub next: Option<u64> = .None
+    pub remaining: Option<u64> = .None
+    pub starts_in: Option<u64> = .None
+}
+
+/// The show frame can be behind a just-accepted command, or past an
+/// uncommitted boundary. Never infer that the next item has gone on air.
+pub fn playlist_position(p: freemix.protocol.PlaylistStatus, frame: u64) -> PlaylistPosition {
+    let pos = PlaylistPosition {}
+    let clock = std.num.max(frame, p.frame)
+    let elapsed = match p.state {
+        .Stopped | .Finished { .. } => return pos,
+        .Armed { start_frame, from } => {
+            pos.starts_in = .Some(start_frame.saturating_sub(clock))
+            pos.next = from
+            if from.is_none() {
+                for row in p.entries { if row.enabled { pos.next = .Some(row.id); break } }
+            }
+            return pos
+        }
+        .Playing { entry, started_frame, .. } => { pos.current = .Some(entry); clock.saturating_sub(started_frame) }
+        .Paused { entry, elapsed_frames, .. } => { pos.current = .Some(entry); elapsed_frames }
+    }
+    let first: Option<u64> = .None
+    let seen = false
+    for row in p.entries {
+        if !row.enabled { continue }
+        if first.is_none() { first = .Some(row.id) }
+        if seen { pos.next = .Some(row.id); break }
+        if pos.current == .Some(row.id) {
+            seen = true
+            if !row.follow_media { pos.remaining = .Some(row.duration_frames.saturating_sub(elapsed)) }
+            if p.loop_mode == .One { pos.next = pos.current; break }
+        }
+    }
+    if p.loop_mode == .All && pos.next.is_none() { pos.next = first }
+    pos
+}
+
+pub fn playlist_text(p: freemix.protocol.PlaylistStatus, frame: u64) -> str {
+    let pos = playlist_position(p, frame)
+    let state = match p.state {
+        .Stopped => "stopped",
+        .Armed { start_frame, .. } => "armed at=${start_frame}",
+        .Playing { entry, take, cycle, .. } => "playing entry=${entry} take=${take} cycle=${cycle}",
+        .Paused { entry, take, cycle, .. } => "paused entry=${entry} take=${take} cycle=${cycle}",
+        .Finished { last } => if last is .Some(id) { "finished last=${id}" } else { "finished" },
+    }
+    let out = "playlist ${state} loop=${playlist_loop_text(p.loop_mode)} entries=${p.entries.len()}"
+    if pos.starts_in is .Some(n) { out.push(" starts_in=${n}") }
+    if pos.remaining is .Some(n) { out.push(" remaining=${n}") }
+    else if pos.current.is_some() { out.push(" waiting_for=media") }
+    if pos.next is .Some(next) { out.push(" next=${next}") }
+    out.push("\n")
+    for row in p.entries {
+        let tag = if !row.enabled { "skip" } else if pos.current == .Some(row.id) { "here" }
+            else if pos.next == .Some(row.id) { "next" } else { "    " }
+        out.push("${tag}  ${playlist_entry_text(row)}\n")
+    }
+    out
+}

@@ -12,6 +12,7 @@ priv struct RemoteWire {
     rx: freemix.transport.TcpLineSplitter
     lines: Vec<str>
     server: Option<freemix.protocol.ServerIdentity>
+    playlist: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {}
     sent: bool
     secrets: Vec<str>
 }
@@ -111,21 +112,37 @@ priv fn remote_hello(
         client_type: .Cli, desired_role: role, resume_cursor: .None,
     })) catch { _ => fail CliFailure.domain("invalid handshake") }
     remote_write(fd, w, "Bearer ${token}\n${hello}")?
+    let revision: Option<u64> = .None
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .Server(.HandshakeResponse(response)) => {
                 if response.outcome is .Rejected { .. } {
                     fail CliFailure.domain("the daemon rejected this CLI version or is not ready")
                 }
+                if w.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    fail CliFailure.domain("unexpected handshake response")
+                }
                 if response.granted_role != role {
                     fail CliFailure.domain("this command needs ${role.token()} access; the token grants only ${response.granted_role.token()}")
                 }
                 w.server = .Some(response.server.clone())
+                revision = .Some(response.current_revision)
             }
             .Server(.Snapshot(snapshot)) => {
-                if w.server is .None { fail CliFailure.domain("the daemon skipped the handshake") }
+                let .Some(server) = w.server else { fail CliFailure.domain("the daemon skipped the handshake") }
+                if revision != .Some(snapshot.revision) || !snapshot.engine.matches_server(server) {
+                    fail CliFailure.domain("the snapshot does not match the handshake")
+                }
+                if snapshot.playlist_follows {
+                    let .Some(.Server(.PlaylistState(message))) = remote_next(fd, mut w, until)? else {
+                        fail CliFailure.domain("the daemon did not send the announced playlist")
+                    }
+                    if !message.matches(snapshot) { fail CliFailure.domain("the playlist does not match the snapshot") }
+                    w.playlist = move message.playlist
+                }
                 return snapshot.clone()
             }
+            .Server(.PlaylistState(_)) => fail CliFailure.domain("the daemon sent an unexpected playlist"),
             .Server(.Error(_)) => fail CliFailure.domain("the daemon refused the control session"),
             _ => (),
         }

@@ -24,6 +24,8 @@ priv fn routing_words(command: str) -> Option<Vec<str>> {
         "stinger" | "stinger-fire" => .Some(["stinger", "fire"]),
         "stinger-configure" => .Some(["stinger", "configure"]),
         "stinger-remove" => .Some(["stinger", "remove"]),
+        "playlist" => .Some(["playlist"]),
+        _ if command.starts_with("playlist-") => .Some(["playlist", command[9..].clone()]),
         _ if command.starts_with("secondary-mix-") => .Some(["mix", command[14..].clone()]),
         _ => .None,
     }
@@ -158,7 +160,7 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
     if action is .Bank(op) && op.action() != .Edit {
         return rehearse(path, op, following, expected, json)?
     }
-    if action == .Displays || action == .Routes || action == .Mixes {
+    if action == .Displays || action == .Routes || action == .Mixes || action == .PlaylistStatus {
         let session = load_session(path)?
         if action == .Displays {
             let bindings = freemix.control.editor_display_bindings(session.project.display_outputs)
@@ -170,6 +172,7 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
             return CliOutcome.success(out)
         }
         let view = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        if action == .PlaylistStatus { return CliOutcome.success(playlist_list(view, freemix.control.playlist_status(session.show.playlist), json)) }
         if action == .Mixes { return CliOutcome.success(bank_list(view, json, false)) }
         return CliOutcome.success(route_list(view, json))
     }
@@ -189,7 +192,9 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
     if expected is .Some(n) && session.revision != n {
         fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
     }
-    let command = match freemix.control.command_payload_to_engine(payload, session.show, 0) {
+    // A local edit uses the saved show frame. The show clock runs only
+    // when a daemon has the writer lease.
+    let command = match freemix.control.command_payload_to_engine(payload, session.show, session.show.current_frame) {
         .Ok(c) => move c, .Err(error) => fail CliFailure.domain(error.message),
     }
     let next = apply_engine_command(path, session, command, 0, payload.token(), retry, fingerprint)?

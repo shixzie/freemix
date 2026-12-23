@@ -1,5 +1,17 @@
 namespace freemix_studio_main
 
+test "Studio console: live playlist scheduling and editing use the same entry grammar as the CLI" {
+    assert parse_output_line("playlist list") == .Some(.Routing(.PlaylistStatus))
+    let .Some(.Routing(.Playlist(.Set { entries, loop_mode }))) =
+        parse_output_line("playlist set all 1:3:120:media 2:4:100:stinger:7:18:disabled") else { assert false; return }
+    assert loop_mode == .All && entries.len() == 2 && entries[0].follow_media
+    assert !entries[1].enabled && entries[1].effect == .Stinger { slot: 7 }
+    assert parse_output_line("playlist start after:50 from:1") ==
+        .Some(.Routing(.Playlist(.Start { at: .After { frames: 50 }, from: .Some(1) })))
+    assert parse_output_line("playlist set all 1:1:1 1:3:5") is .Some(.Usage(_))
+    assert parse_output_line("playlist jump 0") is .Some(.Usage(_))
+}
+
 test "Studio mix commands preserve names, group targets and checked Stinger settings" {
     let .Some(.Routing(.Bank(.SetSecondaryMix { config, .. }))) =
         parse_output_line("  mix set 16 Side  room 日本 preview_program mix:1 input:8  ") else { assert false; return }

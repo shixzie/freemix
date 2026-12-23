@@ -9,6 +9,8 @@ priv fn routing_help() -> str {
     out.push("  ${freemix.routing.EFFECT_USAGE}\n")
     out.push("  ${freemix.routing.STINGER_USAGE}\n")
     out.push("    Sources: input:ID or mix:N. Targets: 1,2,...,16 (1 is Main). Live takes need operator access.\n")
+    out.push("  ${freemix.routing.PLAYLIST_USAGE}\n")
+    out.push("    ${freemix.routing.PLAYLIST_ENTRY_USAGE}\n")
     out
 }
 

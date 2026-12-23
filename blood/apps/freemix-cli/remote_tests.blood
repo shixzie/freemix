@@ -203,6 +203,22 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
             assert remote_as(EDITOR, port, "display clear 2")?.exit_code == 0
             assert remote_as(EDITOR, port, "undo")?.exit_code == 0
             assert freemix.ingress.Authority.snapshot()?.display_outputs[0].slot == .Secondary
+            let set = "playlist set all 20:2:300 30:1:30:disabled 47:4:100:fade:8"
+            assert remote_as(OPERATOR, port, set)?.stderr.contains("needs graphics access")
+            assert remote_as(EDITOR, port, set)?.stdout.contains("changed=playlist_changed")
+            assert remote_as(VIEWER, port, "playlist-start")?.stderr.contains("needs operator access")
+            assert remote_as(OPERATOR, port, "playlist start from:20 --key go")?.exit_code == 0
+            assert remote_as(OPERATOR, port, "playlist next --key go")?.stderr.contains("different change")
+            let list = std.json.decode<PlaylistList>(remote_as(VIEWER, port, "playlist list --json")?.stdout)?
+            assert list.position.current == .Some(20) && list.position.next == .Some(47)
+            assert remote_as(OPERATOR, port, "playlist pause --expect ${list.revision}")?.exit_code == 0
+            assert remote_as(OPERATOR, port, "playlist next --expect ${list.revision}")?.exit_code == 1
+            assert remote_as(OPERATOR, port, "playlist next")?.exit_code == 0
+            assert remote_as(VIEWER, port, "playlist-list")?.stdout.contains("paused entry=47 take=2")
+            assert remote_as(EDITOR, port, "playlist clear")?.exit_code == 1
+            assert remote_as(OPERATOR, port, "playlist stop")?.exit_code == 0
+            assert remote_as(EDITOR, port, "playlist clear")?.exit_code == 0
+            assert !freemix.ingress.Authority.snapshot()?.playlist_follows
         }
     }
 }

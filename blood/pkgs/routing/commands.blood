@@ -8,6 +8,8 @@ pub enum Action {
     Inventory
     Routes
     Mixes
+    PlaylistStatus
+    Playlist(freemix.protocol.PlaylistOperation)
     Bank(freemix.protocol.BankCommand)
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
@@ -23,13 +25,16 @@ pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload>
         .Route { config: .Some(c), .. } => .Some(.SetLogicalOutput { config: c.clone() }),
         .Route { slot, config: .None } => .Some(.ClearLogicalOutput { slot }),
         .Bank(operation) => .Some(.Bank { operation: operation.clone() }),
-        .Displays | .Inventory | .Routes | .Mixes => .None,
+        .Playlist(operation) => .Some(.Playlist { operation: operation.clone() }),
+        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus => .None,
     }
 }
 
 pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
-        .Displays | .Routes | .Mixes => .Viewer,
+        .Displays | .Routes | .Mixes | .PlaylistStatus => .Viewer,
+        .Playlist(.Set { .. }) => .Graphics,
+        .Playlist(_) => .Operator,
         .Bank(op) if op.action() != .Edit => .Operator,
         _ => .Graphics,
     }
@@ -40,9 +45,10 @@ pub const ROUTE_USAGE: str = "route list | clear <1-4> | set <1-4> <output-id> <
 
 priv fn problem(message: str) -> Usage { Usage { message: message.clone() } }
 
-/// Parse one `display`, `mix`, `stinger` or `route` command including the command word.
+/// Parse a console or CLI command including the command word.
 /// Errors omit the arguments, which may contain private selectors.
 pub fn parse(words: [str]) -> Action fails { Usage } {
+    if !words.is_empty() && words[0] == "playlist" { return parse_playlist(words)? }
     if !words.is_empty() && (words[0] == "mix" || words[0] == "stinger") { return parse_bank(words)? }
     if words.len() < 2 {
         if words.len() == 1 && words[0] == "display" { fail problem(DISPLAY_USAGE) }

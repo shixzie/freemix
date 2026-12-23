@@ -297,6 +297,15 @@ pub fn apply_engine_command(
                     // Project edits must preserve unrelated model fields, including
                     // an absent main_mix on a bundle created without a switcher.
                     let updated_project = match command {
+                        .SetPlaylist { .. } | .PlaylistControl { .. } => {
+                            let next = session.project.clone()
+                            next.playlist = staged_show.playlist.clone()
+                            if staged_show.playlist.next_take != session.show.playlist.next_take {
+                                if staged_show.destination() is .Some(mix) { next.main_mix = .Some(mix) }
+                                else { next = project_with_switcher(next, staged_show)? }
+                            }
+                            move next
+                        }
                         .SetSecondaryMix { .. } => {
                             let next = session.project.clone()
                             next.secondary_mixes = staged_show.secondary_mixes.clone()
@@ -327,7 +336,7 @@ pub fn apply_engine_command(
                             key.clone(),
                             command_id.clone(),
                             payload.clone(),
-                            ticks.to_u64(),
+                            if command is .PlaylistControl { frame, .. } { frame } else { ticks.to_u64() },
                             session.project,
                             updated_project,
                         )?

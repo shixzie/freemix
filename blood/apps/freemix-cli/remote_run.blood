@@ -172,6 +172,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),
+        .Routing(.PlaylistStatus) => playlist_list(snapshot, w.playlist, call.json),
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,

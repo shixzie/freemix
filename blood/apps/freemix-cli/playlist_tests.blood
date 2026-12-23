@@ -1,0 +1,48 @@
+namespace freemix_cli_main
+
+test "CLI playlists persist settings, scheduling, destination and paused navigation at the saved frame" {
+    provide { std.sys.MemFs } {
+        let p = "rundown.freemix"
+        assert run_cli(["new", p.clone()]).exit_code == 0
+        let old = load_session(p)?
+        let set = ["playlist-set", p.clone(), "all", "1:3:60:fade:12", "2:2:12:disabled", "9:4:30", "--key", "morning"].to_vec()
+        assert run_cli(set).stdout.contains("revision=1")
+        assert run_cli(["playlist-start", p.clone(), "at:500", "from:9", "--expect", "1"]).exit_code == 0
+        assert run_cli(["playlist-list", p.clone()]).stdout.contains("starts_in=500 next=9")
+        assert run_cli(["playlist-clear", p.clone()]).exit_code == 1
+        assert run_cli(["playlist-stop", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-start", p.clone(), "--expect", "2"]).exit_code == 1
+        assert run_cli(["playlist-start", p.clone(), "--key", "begin"]).exit_code == 0
+        let listing = std.json.decode<PlaylistList>(run_cli(["playlist", p.clone(), "list", "--json"]).stdout)?
+        assert listing.revision == 4 && listing.program.value == 3 && listing.preview.value == 1
+        assert listing.playlist.entries.len() == 3 && listing.position.current == .Some(1) && listing.position.next == .Some(9)
+        assert run_cli(["playlist-pause", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-next", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-list", p.clone()]).stdout.contains("paused entry=9 take=2")
+        assert run_cli(["playlist-previous", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-jump", p.clone(), "2"]).exit_code == 1
+        assert run_cli(["playlist-jump", p.clone(), "9"]).exit_code == 0
+        assert run_cli(["playlist-resume", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-start", p.clone(), "--key", "begin"]).stdout.contains("already saved revision=4")
+        assert run_cli(["playlist-next", p.clone(), "--key", "begin"]).stderr.contains("different change")
+        assert run_cli(set).stdout.contains("already saved revision=1")
+        let saved = load_session(p)?
+        assert saved.revision == 9 && saved.show.current_program() is .Some(input) && input.value == 4
+        assert saved.project.playlist.state == .Playing { entry: 9, take: 4, cycle: 0, started_frame: 0 }
+        assert saved.project.outputs == old.project.outputs && saved.project.inputs == old.project.inputs
+        assert run_cli(["playlist-stop", p.clone()]).exit_code == 0
+        assert run_cli(["playlist-set", p.clone(), "off", "5:2:6:media"]).exit_code == 1
+        assert run_cli(["playlist-clear", p.clone()]).exit_code == 0
+        assert load_session(p)?.project.playlist.entries.is_empty()
+    }
+}
+
+test "CLI playlists: roles, aliases, revision guards and invalid commands" {
+    assert remote_role(remote_parsed("127.0.0.1:9 playlist list")?.action) == .Viewer
+    assert remote_role(remote_parsed("127.0.0.1:9 playlist-set all 1:3:25")?.action) == .Graphics
+    let go = remote_parsed("127.0.0.1:9 playlist start after:30 from:7 --key launch --expect 2")?
+    assert remote_role(go.action) == .Operator && go.retry_key == .Some("launch") && go.expect_revision == .Some(2)
+    for bad in ["playlist advance", "playlist list --key abc", "playlist-set all 3:2:8 3:3:8", "playlist-start from:0"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+}

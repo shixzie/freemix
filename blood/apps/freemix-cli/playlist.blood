@@ -1,0 +1,27 @@
+namespace freemix_cli_main
+
+@derive(std.Json)
+priv struct PlaylistList {
+    revision: u64
+    frame: u64
+    frame_rate: freemix.types.FrameRate
+    program: freemix.protocol.WireInputId
+    preview: freemix.protocol.WireInputId
+    playlist: freemix.protocol.PlaylistStatus
+    position: freemix.routing.PlaylistPosition
+}
+
+priv fn playlist_list(snapshot: freemix.protocol.SnapshotMessage, p: freemix.protocol.PlaylistStatus, json: bool) -> str {
+    if json {
+        let record = PlaylistList {
+            revision: snapshot.revision, frame: snapshot.frame, frame_rate: snapshot.frame_rate,
+            program: snapshot.desired_program, preview: snapshot.desired_preview,
+            playlist: p.clone(), position: freemix.routing.playlist_position(p, snapshot.frame),
+        }
+        return "${std.json.encode(record)}\n"
+    }
+    let out = "revision=${snapshot.revision} frame=${snapshot.frame} rate=${snapshot.frame_rate.num}/${snapshot.frame_rate.den}\n"
+    out.push("Main program=input:${snapshot.desired_program.value} preview=input:${snapshot.desired_preview.value}\n")
+    out.push(freemix.routing.playlist_text(p, snapshot.frame))
+    out
+}
