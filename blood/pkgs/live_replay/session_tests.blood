@@ -1,0 +1,207 @@
+namespace freemix.live_replay
+
+priv fn show_camera(n: u64) -> freemix.types.InputId { freemix.types.InputId { value: n } }
+
+priv fn session_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let p = freemix.model.Project.new(freemix.types.ProjectId { value: 37 }, "Match")?
+    p.settings.frame_rate = freemix.types.FrameRate { num: 10, den: 1 }
+    p.settings.video.rate = p.settings.frame_rate
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+    for n in 1..=3 {
+        p.add_input(freemix.model.Input {
+            id: show_camera(n), name: "Camera ${n}",
+            kind: .Simulated {
+                video: .Solid { red: (80 * n).to_u8(), green: 0, blue: 25, alpha: 255 },
+                audio: .Sine { frequency_hz: 1000 }, video_format: freemix.model.SimulatedVideoFormat {},
+            },
+        })?
+    }
+    for n in 11..=12 {
+        p.add_input(freemix.model.Input { id: show_camera(n), name: "Replay ${n}", kind: .Replay })?
+    }
+    p.main_mix = .Some(freemix.model.MainMix { desired_program: show_camera(1), desired_preview: show_camera(11) })
+    p.replay.sources = [show_camera(1), show_camera(2)]
+    p.replay.storage_root = .Some("/private/example")
+    p.replay.auto_return_frames = .Some(0)
+    p
+}
+
+priv fn session_config(dir: str) -> LiveReplayConfig {
+    let config = test_config(dir)
+    config.recording = .Some([cam(1), cam(2)])
+    config.store.max_age_ns = 600_000_000_000
+    config
+}
+
+priv fn session_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 72, session_id: 81, role }
+}
+
+priv fn session_command(id: str, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: "retry-${id}",
+        expected_revision: .None, deadline_ms: .None, payload: payload.clone(),
+    }
+}
+
+priv fn consume_queue(mut w: Worker)
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    while ReplayFeed.next() is .Some(item) { take_item(mut w, item, 0) }
+}
+
+test "recorded commands finish once across disconnect, unrelated cuts and a real project checkpoint" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "/match.freemix"
+        let config = session_config("/desk")
+        let cfg = freemix.control.ControlConfig.demo().with_bundle(root)
+        let core = freemix.control.ControlCore.from_project(cfg, session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            feed(mut w, 0, 60)
+            let cmd = session_command("last", .Replay { operation: .CaptureLast { seconds: 5 } })
+            let caller = session_caller(.Replay)
+            assert session.execute(mut core, session_caller(.Viewer), cmd, 1) is .Answer(.Rejected { code: "forbidden", .. })
+            assert session.execute(mut core, caller, cmd, 2) is .Pending
+            assert session.waiting() == 1 && session.completed(mut core, 3).is_empty()
+            let again = freemix.ingress.CallerContext { session_id: 82, ..caller }
+            assert session.execute(mut core, again, cmd, 3) is .Answer(.Rejected { code: "unavailable", retryable: false, .. })
+            assert ReplayDesk.health().queued_actions == 1
+            let cut = session_command("cut", .Cut)
+            assert freemix.control.control_submit_at(mut core, session_caller(.Operator), cut, 4)? is .Accepted { revision: 1, .. }
+            consume_queue(mut w)
+            let got = session.completed(mut core, 5)
+            assert got.len() == 1 && got[0].caller == caller && got[0].result is .Accepted { revision: 1, .. }
+            assert session.waiting() == 0 && session.completed(mut core, 6).is_empty()
+            assert session.execute(mut core, again, cmd, 7) is .Answer(r) && r == got[0].result
+            let status = session.message(core.show(), .Some("events"), false)
+            assert status is .ReplayStatus(m) && m.request_id == .Some("events") && m.events.len() == 1 && m.players.len() == 2
+            assert !freemix.protocol.encode_server_line(status)?.contains("/private/example")
+            let reel = session.message(core.show(), .None, true)
+            assert reel is .ReelStatus(m) && m.request_id.is_none() && m.sequence == 2
+            let invalid = session_command("baddeck", .Replay { operation: .Cue { input: wid(2), event: 1, angle: .None } })
+            assert session.execute(mut core, caller, invalid, 8) is .Answer(.Rejected { code: "conflict", .. })
+            assert session.waiting() == 0 && ReplayDesk.health().queued_actions == 0
+            let missing = session_command("missing", .Replay { operation: .Cue { input: wid(11), event: 5, angle: .None } })
+            assert session.execute(mut core, caller, missing, 9) is .Pending
+            consume_queue(mut w)
+            let rejected = session.completed(mut core, 10)
+            assert rejected[0].result is .Rejected { code: "conflict", message: "there is no event 5", .. }
+            assert core.revision() == 1 && core.journal_sequence == 7
+            assert freemix.control.save_control_project(mut core)? == 1
+            let back = freemix.control.recover_control_core(cfg, root)?
+            let resumed = ReplaySession.attach(mut back, config)?
+            assert resumed.execute(mut back, again, cmd, 11) is .Answer(r) && r == got[0].result
+            assert resumed.execute(mut back, again, missing, 12) is .Answer(r) && r == rejected[0].result
+            assert back.journal_sequence == 7 && ReplayDesk.health().queued_actions == 0
+        }
+    }
+}
+
+test "a missing worker answer remains unknown after recovery, and shutdown refuses queued work explicitly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "/outcomes.freemix"
+        let config = session_config("/desk")
+        let cfg = freemix.control.ControlConfig.demo().with_bundle(root)
+        let core = freemix.control.ControlCore.from_project(cfg, session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            let caller = session_caller(.Replay)
+            let mark = session_command("mark", .Replay { operation: .MarkIn })
+            let out = session_command("out", .Replay { operation: .MarkOut })
+            feed(mut w, 0, 10)
+            assert session.execute(mut core, caller, mark, 1) is .Pending
+            consume_queue(mut w)
+            // Someone took the worker's answer but failed to record it.
+            assert ReplayDesk.answer(1) == .Done(.Done)
+            assert session.execute(mut core, caller, out, 2) is .Pending
+            ReplayDesk.shutdown()
+            ReplayFeed.abandon()
+            let answers = session.completed(mut core, 3)
+            assert answers.len() == 2 && session.waiting() == 0
+            assert answers[0].result is .Rejected { code: "unavailable", retryable: false, .. }
+            assert answers[1].result is .Rejected { code: "conflict", .. }
+            assert core.revision() == 0 && core.journal_sequence == 3
+            let back = freemix.control.recover_control_core(cfg, root)?
+            let resumed = ReplaySession.attach(mut back, config)?
+            assert resumed.execute(mut back, caller, mark, 4) is .Answer(r) && r == answers[0].result
+            assert resumed.execute(mut back, caller, out, 4) is .Answer(r) && r == answers[1].result
+        }
+    }
+}
+
+test "an edit followed by undo while a camera change is queued never admits an unauthorized frame" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = session_config("/desk")
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), session_project()?)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let bad = config.clone()
+            bad.recording = .None
+            assert (try ReplaySession.attach(mut core, bad)).is_err()
+            let session = ReplaySession.attach(mut core, config)?
+            let editor = session_caller(.Graphics)
+            let settings = freemix.protocol.ReplaySettings.default()
+            settings.sources = [wid(3)]
+            let extend = session_command("grant", .Replay { operation: .Configure { settings: settings.clone() } })
+            assert session.execute(mut core, editor, extend, 1) is .Answer(.Rejected { code: "forbidden", .. })
+            assert !session.recording_pending() && ReplayDesk.health().queued_actions == 0
+            settings.sources = []
+            settings.retention_seconds = 45
+            let disable = session_command("off", .Replay { operation: .Configure { settings } })
+            assert session.execute(mut core, editor, disable, 2) is .Answer(.Accepted { revision: 1, .. })
+            assert session.recording_pending()
+            let undo = session_command("undo", .Undo { expected_edit: 1 })
+            assert freemix.control.control_submit_at(mut core, editor, undo, 3)? is .Accepted { revision: 2, .. }
+            assert !session.reconcile(core.show(), 3)
+            assert ReplayDesk.health().queued_actions == 1
+            consume_queue(mut w)
+            assert w.recording.is_empty() && w.store.state.catalog.cache_duration_ns == 45_000_000_000
+            assert session.reconcile(core.show(), 4)
+            assert ReplayDesk.offer(picture(1, 0, 0)) == .Queued
+            consume_queue(mut w)
+            assert session.reconcile(core.show(), 5) && !session.recording_pending()
+            assert w.recording == [cam(1), cam(2)].to_vec() && ReplayDesk.health().cameras[0].stored == 1
+        }
+    }
+}
+
+test "disarming the cameras preserves recorded angles, repeated cue pictures and reel access" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let c = session_config("/desk")
+        let cfg = freemix.control.ControlConfig.demo().with_bundle("/angles.freemix")
+        let core = freemix.control.ControlCore.from_project(cfg, session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let session = ReplaySession.attach(mut core, c)?
+            feed(mut w, 0, 20)
+            assert did(mut w, .SaveLast { seconds: 1, name: "replay", angles: [] })
+            let off = session_command("off", .Replay { operation: .Configure { settings: freemix.protocol.ReplaySettings.default() } })
+            assert session.execute(mut core, session_caller(.Graphics), off, 1) is .Answer(.Accepted { .. })
+            consume_queue(mut w)
+            assert w.recording.is_empty()
+            for n in 1..=2 {
+                let cue = session_command("cue-${n}", .Replay { operation: .Cue { input: wid(11), event: 1, angle: .Some(wid(2)) } })
+                assert session.execute(mut core, session_caller(.Replay), cue, 2) is .Pending
+                consume_queue(mut w)
+                assert session.completed(mut core, 3)[0].result is .Accepted { .. }
+                play_decks(mut w, n * FRAME)
+                assert ReplayDesk.playout().a is .Some(o) && o.picture is .Some(pic) && pic.rgba[0] == 180
+            }
+            let save = session_command("reel", .Reel { operation: .Set { spec: wire_spec(2, [wire_clip(1, 2, 100, 0)]) } })
+            assert session.execute(mut core, session_caller(.Graphics), save, 4) is .Pending
+            consume_queue(mut w)
+            assert session.completed(mut core, 5)[0].result is .Accepted { .. }
+            let capture = session_command("not-recording", .Replay { operation: .CaptureLast { seconds: 5 } })
+            assert session.execute(mut core, session_caller(.Replay), capture, 6) is .Answer(.Rejected { code: "conflict", .. })
+        }
+    }
+}

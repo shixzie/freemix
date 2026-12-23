@@ -198,17 +198,16 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
     .Export(job)
 }
 
-/// Drops output that belongs to the deck's old position.
-priv fn drop_output(w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
+/// Discard both the consumer's buffered output and the producer's cursor.
+/// Otherwise a second cue at the same time can suppress its first picture.
+priv fn reset_output(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
     ReplayFeed.clear(deck)
-    if w.decks.linked { ReplayFeed.clear(freemix.replay.ReplayChannelId.other(deck)) }
+    if deck == .A { w.a = Player {} } else { w.b = Player {} }
 }
 
 /// Makes a deck's next tick read its picture again, because the last one may have been cleared.
 priv fn refresh_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
-    drop_output(w, deck)
-    if deck == .A || w.decks.linked { w.a.seen = .None }
-    if deck == .B || w.decks.linked { w.b.seen = .None }
+    for d in deck_targets(w, deck) { reset_output(mut w, d) }
 }
 
 priv fn cancel_export(mut w: Worker, job: freemix.replay.ExportJobId) -> ReplayDone
@@ -377,7 +376,7 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
                 p.ended = false
                 set_player(mut w, d, move p)
             }
-            drop_output(w, deck)
+            refresh_deck(mut w, deck)
             .Done
         }
         .ProtectReel { id, name, timeline } => protect_reel(mut w, id, name, timeline)?,

@@ -1,0 +1,280 @@
+namespace freemix.live_replay
+
+/// Frame callback state. Camera frames are rendered at show resolution. A
+/// live deck reuses the same frame handed to the recorder. Buffered audio
+/// is at most one extra block per deck and never survives a seek or cue.
+priv struct ReplayMedia {
+    first: Option<(u64, u64)> = .None
+    a: MonitorDeck = MonitorDeck {}
+    b: MonitorDeck = MonitorDeck {}
+    unavailable: u64 = 0
+    dropped_samples: u64 = 0
+    state: DeckState = DeckState {}
+    air: Option<OnAir> = .None
+}
+
+@derive(Copy, Eq)
+priv struct OnAir {
+    input: freemix.types.InputId
+    generation: u64
+    cue: u64
+}
+
+priv struct MonitorDeck {
+    input: Option<freemix.types.InputId> = .None
+    generation: u64 = 0
+    blank: bool = false
+    extra: Vec<f32> = []
+}
+
+/// Deliberately excludes filesystem paths, operator labels and raw errors.
+@derive(Eq, Show, std.Json)
+pub struct ReplayDiagnostics {
+    pub phase: str
+    pub recording: Vec<u64>
+    pub recording_pending: bool
+    pub queued_bytes: u64
+    pub pending_commands: u64
+    pub stored_frames: u64
+    pub dropped_frames: u64
+    pub unavailable_frames: u64
+    pub lost_audio_frames: u64
+    pub skipped_ticks: u64
+    pub media_bytes: u64
+    pub protected_bytes: u64
+    pub recovered_frames: u64
+    pub storage_low: bool
+    pub exports_low: bool
+    pub unsaved: bool
+    pub faults: u64
+}
+
+pub fn ReplaySession.diagnostics(s: ReplaySession) -> ReplayDiagnostics needs { ReplayDesk } {
+    let h = ReplayDesk.health()
+    let state = match h.phase {
+        .Starting => "starting", .Running => "running", .Draining => "draining",
+        .Stopped => "stopped", .Failed => "failed",
+    }
+    let losses = 0u64
+    let stored = 0u64
+    for c in h.cameras {
+        losses = losses.saturating_add(c.lost())
+        stored = stored.saturating_add(c.stored)
+    }
+    ReplayDiagnostics {
+        phase: state, recording: h.view.recording.map { camera => camera.value },
+        recording_pending: s.recording_pending(), queued_bytes: h.queued_bytes, pending_commands: s.waiting(),
+        stored_frames: stored, dropped_frames: losses, unavailable_frames: s.media.unavailable,
+        lost_audio_frames: s.media.dropped_samples, skipped_ticks: h.view.skipped_ticks,
+        media_bytes: if h.view.store is .Some(store) { store.media_bytes } else { 0 },
+        protected_bytes: if h.view.store is .Some(store) { store.protected_bytes } else { 0 },
+        recovered_frames: if h.view.mount is .Some(mount) { mount.recovered_frames } else { 0 },
+        storage_low: h.view.storage_low, exports_low: h.view.exports_low, unsaved: h.view.unsaved, faults: h.faults,
+    }
+}
+
+/// Opaque black until a deck has an event or is explicitly switched live.
+pub fn blank_deck(format: freemix.types.VideoFormat) -> freemix.types.RawVideo {
+    let f = format
+    f.pixel = .Rgba8
+    f.dims = freemix.types.VideoDimensions { width: 1, height: 1 }
+    freemix.types.RawVideo { format: f, pts_ns: 0, duration_ns: 0, data: [0u8, 0, 0, 255] }
+}
+
+priv fn replace_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64, move frame: freemix.types.RawVideo) {
+    for item in mut frames {
+        if item.input == id {
+            item.frame = move frame
+            return
+        }
+    }
+    frames.push(freemix.render.SourceFrame { input: id, frame: move frame })
+}
+
+priv fn deck_id(w: ReplayWiring, index: u64) -> Option<freemix.types.InputId> {
+    if index >= w.decks.len() { return .None }
+    .Some(freemix.types.InputId { value: w.decks[index].value })
+}
+
+priv fn clear_old(mut deck: MonitorDeck, id: Option<freemix.types.InputId>, generation: u64,
+    mut frames: Vec<freemix.render.SourceFrame>) {
+    if deck.input == id && deck.generation == generation { return }
+    if deck.input is .Some(old) && deck.input != id {
+        for i in 0..frames.len() {
+            if frames[i].input == old.value {
+                let _ = frames.try_remove(i)
+                break
+            }
+        }
+    }
+    deck = MonitorDeck { input: id, generation }
+}
+
+priv fn black(mut deck: MonitorDeck, mut frames: Vec<freemix.render.SourceFrame>, format: freemix.types.VideoFormat) {
+    deck.extra.clear()
+    if !deck.blank && deck.input is .Some(id) { replace_picture(mut frames, id.value, blank_deck(format)) }
+    deck.blank = true
+}
+
+/// The worker and mixer clocks can start at different fractional phases. If
+/// one tick delivers two blocks, keep the second for the following tick. A
+/// slower consumer drops the oldest sound to stay near the latest picture.
+priv fn fit_block(mut deck: MonitorDeck, move sound: Vec<f32>, n: u64, mut lost: u64) -> Vec<f32> {
+    if deck.extra.is_empty() && sound.len() == n { return move sound }
+    let total = deck.extra.len() + sound.len()
+    let start = total.saturating_sub(n * 2)
+    lost = lost.saturating_add(start / 2)
+    let block: Vec<f32> = Vec.with_capacity(n)
+    let extra: Vec<f32> = []
+    for i in start..total {
+        let x = if i < deck.extra.len() { deck.extra[i] } else { sound[i - deck.extra.len()] }
+        if block.len() < n { block.push(x) } else { extra.push(x) }
+    }
+    while block.len() < n { block.push(0.0) }
+    deck.extra = move extra
+    move block
+}
+
+priv fn present_deck(
+    mut deck: MonitorDeck, position: DeckPosition, move output: Option<ReplayOutput>, show: freemix.engine.ShowState,
+    format: freemix.types.VideoFormat, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
+    mut blocks: Vec<freemix.live_audio.SourceBlock>, mut lost: u64,
+) {
+    let .Some(input) = deck.input else { return }
+    let .Some(index) = show.input_index(input) else { return }
+    let row = show.inputs[index]
+    if row.lifecycle.closed || position.event.is_none() {
+        black(mut deck, mut frames, format)
+        return
+    }
+    let audio: Vec<f32> = []
+    if output.take() is .Some(o) {
+        lost = lost.saturating_add(o.lost_samples)
+        audio = std.mem.take(mut o.audio)
+        if o.picture.take() is .Some(p) && !row.frozen {
+            let f = format
+            f.pixel = .Rgba8
+            f.dims = freemix.types.VideoDimensions { width: p.frame.width, height: p.frame.height }
+            let frame = freemix.types.RawVideo {
+                format: f, data: move p.rgba, pts_ns: o.position_ns, duration_ns: show.frame_rate.frame_ns(),
+            }
+            replace_picture(mut frames, input.value, move frame)
+            deck.blank = false
+        }
+    }
+    if !position.playing && !position.ended { deck.extra.clear() }
+    if !row.lifecycle.paused && (position.playing || position.ended) {
+        let sound = fit_block(mut deck, move audio, 2 * samples, mut lost)
+        blocks.push(freemix.live_audio.SourceBlock { input, samples: move sound })
+    } else { deck.extra.clear() }
+}
+
+priv fn mirror(
+    mut deck: MonitorDeck, frame: freemix.types.RawVideo, audio: Vec<f32>, show: freemix.engine.ShowState,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) -> bool {
+    let .Some(input) = deck.input else { return false }
+    let .Some(index) = show.input_index(input) else { return false }
+    let row = show.inputs[index]
+    if row.lifecycle.closed { return false }
+    if !row.frozen {
+        replace_picture(mut frames, input.value, frame.clone())
+        deck.blank = false
+    }
+    deck.extra.clear()
+    if !row.lifecycle.paused { blocks.push(freemix.live_audio.SourceBlock { input, samples: audio.clone() }) }
+    true
+}
+
+/// Anchor once to monotonic time. Repeatedly sampling wall time would record
+/// scheduling jitter as drift and collapse two catch-up frames into one.
+priv fn capture_time(mut media: ReplayMedia, rate: TickRate, frame: u64, now_ms: u64) -> (u64, u64) {
+    let (first, begin) = media.first ?? (frame, now_ms.saturating_mul(1_000_000))
+    media.first = .Some((first, begin))
+    let relative = frame.saturating_sub(first)
+    let offset = tick_ns(rate, relative)
+    (begin.saturating_add(offset), tick_ns(rate, relative + 1) - offset)
+}
+
+/// Called after decoders but before mixing, once per video frame. Every
+/// recording gets the same show timestamp and its own pre-fader block.
+pub fn ReplaySession.frame(
+    mut s: ReplaySession, show: freemix.engine.ShowState, project: freemix.model.Project,
+    mut cache: freemix.live_video.Cache, mixer: freemix.live_audio.LiveAudio,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>, now_ms: u64,
+) needs { ReplayDesk } {
+    let ready = s.reconcile(show, now_ms)
+    let pair = ReplayDesk.playout()
+    let a = pair.state.a
+    let b = pair.state.b
+    s.media.state = pair.state
+    let format = project.settings.video
+    let dims = format.dims
+    let samples = mixer.next_frames()
+    clear_old(mut s.media.a, deck_id(s.wiring, 0), pair.generation_a, mut frames)
+    clear_old(mut s.media.b, deck_id(s.wiring, 1), pair.generation_b, mut frames)
+    let (at_ns, duration_ns) = capture_time(mut s.media, status_rate(s.wiring), show.current_frame, now_ms)
+    let live_a = false
+    let live_b = false
+    if ready {
+        for camera in s.requested.cameras {
+            let input = freemix.types.InputId { value: camera.value }
+            let .Some(index) = show.input_index(input) else { continue }
+            if show.inputs[index].lifecycle.closed { continue }
+            let image = freemix.live_video.render(mut cache, show, project, frames.view_of(), .Input(input), dims.width, dims.height) catch {
+                _ => {
+                    s.media.unavailable = s.media.unavailable.saturating_add(1)
+                    continue
+                }
+            }
+            let audio = mixer.source_samples(input, blocks.view_of()) catch {
+                _ => {
+                    s.media.unavailable = s.media.unavailable.saturating_add(1)
+                    continue
+                }
+            }
+            if a.live == .Some(camera) { live_a = mirror(mut s.media.a, image, audio, show, mut frames, mut blocks) }
+            if b.live == .Some(camera) { live_b = mirror(mut s.media.b, image, audio, show, mut frames, mut blocks) }
+            let frame = ReplayInput {
+                camera, at_ns, duration_ns, width: dims.width, height: dims.height,
+                source_sequence: show.current_frame, source_frame: show.current_frame,
+                rgba: move image.data, audio: move audio,
+            }
+            let _ = ReplayDesk.offer(move frame)
+        }
+    }
+    if !live_a {
+        present_deck(mut s.media.a, a, pair.a.take(), show, format, samples,
+            mut frames, mut blocks, mut s.media.dropped_samples)
+    }
+    if !live_b {
+        present_deck(mut s.media.b, b, pair.b.take(), show, format, samples,
+            mut frames, mut blocks, mut s.media.dropped_samples)
+    }
+}
+
+/// Arm only while the deck is playing on Program. A still taken to air
+/// after an off-air finish never fires an old return. While a transport
+/// command is in flight, let its result settle before changing Program.
+pub fn ReplaySession.return_if_due(mut s: ReplaySession, mut core: freemix.control.ControlCore)
+    -> freemix.control.ReturnOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let previous = s.media.air.take()
+    if core.server != s.server { return .Cancelled }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(input) = show.current_program() else { return .Cancelled }
+    let (position, cue) = if s.media.a.input == .Some(input) { (s.media.state.a, s.media.a.generation) }
+        else if s.media.b.input == .Some(input) { (s.media.state.b, s.media.b.generation) }
+        else { return .Cancelled }
+    let generation = core.on_air_generation()
+    if position.playing {
+        s.media.air = .Some(OnAir { input, generation, cue })
+        return .Cancelled
+    }
+    let .Some(air) = previous else { return .Cancelled }
+    if !position.ended || air.input != input || air.generation != generation || air.cue != cue { return .Cancelled }
+    let result = if !s.pending.is_empty() {
+        freemix.control.ReturnOutcome.Waiting
+    } else { freemix.control.automatic_replay_return(mut core, input, generation) }
+    if result == .Waiting { s.media.air = .Some(air) }
+    result
+}

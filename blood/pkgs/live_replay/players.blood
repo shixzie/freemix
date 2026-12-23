@@ -70,7 +70,7 @@ priv fn cue_angle(
         if d == deck { c.angle = angle ?? event.preferred_angle } else if used && event.has_angle(own) { c.angle = own }
         set_channel(mut w, d, c)
         note_cue(mut w, d, id)
-        ReplayFeed.clear(d)
+        reset_output(mut w, d)
     }
     .Done
 }
@@ -91,7 +91,7 @@ priv fn return_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId) -> bool
     p.recall = .None
     p.ended = false
     set_player(mut w, deck, move p)
-    ReplayFeed.clear(deck)
+    reset_output(mut w, deck)
     true
 }
 
@@ -119,7 +119,7 @@ priv fn show_live(mut w: Worker, deck: freemix.replay.ReplayChannelId, live: boo
         freemix.replay.ReplayChannel.go_live(mut c, w.store.live_edge_ns() ?? w.start_ns)
         if !w.recording.contains(c.angle) { c.angle = w.recording[0] }
         set_channel(mut w, d, c)
-        ReplayFeed.clear(d)
+        reset_output(mut w, d)
     }
     .Done
 }
@@ -148,7 +148,7 @@ priv fn link_from(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { R
     let p = deck_player(w, other)
     p.permille = deck_player(w, deck).permille
     set_player(mut w, other, move p)
-    ReplayFeed.clear(other)
+    reset_output(mut w, other)
 }
 
 priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem>) -> ReplayDone
@@ -229,7 +229,7 @@ priv fn step_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, forwa
         fail LiveReplayError.Refused { detail: "the playlist has no other event in that direction" }
     }
     cue_entry(mut w, deck, index, plays_on(freemix.replay.ReplayDecks.channel(w.decks, deck)))
-    ReplayFeed.clear(deck)
+    reset_output(mut w, deck)
     .Done
 }
 

@@ -1,0 +1,195 @@
+namespace freemix.live_replay
+
+/// Bind the worker to a single project authority. No socket handles live
+/// here: losing the originating TCP session must not lose the result.
+pub struct ReplaySession {
+    server: freemix.protocol.ServerIdentity
+    wiring: ReplayWiring
+    minimum: u64
+    pending: Vec<PendingAction> = []
+    sequence: u64 = 0
+    requested: RecordingPlan
+    changing: Option<u64> = .None
+    retry_at: u64 = 0
+    failed: bool = false
+    media: ReplayMedia = ReplayMedia {}
+}
+
+priv struct PendingAction {
+    ticket: u64
+    caller: freemix.ingress.CallerContext
+    permit: freemix.control.ReplayPermit
+}
+
+@derive(Eq)
+priv struct RecordingPlan {
+    cameras: Vec<freemix.replay.CameraId>
+    seconds: u32
+}
+
+priv fn plan_for(settings: freemix.protocol.ReplaySettings) -> RecordingPlan {
+    RecordingPlan {
+        cameras: settings.sources.map { id => freemix.replay.CameraId { value: id.value } },
+        seconds: settings.retention_seconds,
+    }
+}
+
+priv fn deck_ids(show: freemix.engine.ShowState) -> Vec<freemix.protocol.WireInputId> {
+    let ids: Vec<freemix.protocol.WireInputId> = []
+    for row in show.inputs {
+        if row.source is .Replay { ids.push(freemix.protocol.WireInputId { value: row.id.value }) }
+    }
+    ids
+}
+
+/// A disabled recording has an explicit empty selection. Merely granting a
+/// camera never starts recording it. Attach before admitting any commands.
+pub fn ReplaySession.attach(mut core: freemix.control.ControlCore, config: LiveReplayConfig)
+    -> ReplaySession fails { LiveReplayError } {
+    check_live_replay_config(config)?
+    let show = freemix.engine.authority_show_view(core.engine)
+    let wiring = ReplayWiring {
+        settings: freemix.control.public_replay_settings(show.replay_settings),
+        cameras: config.store.cameras.map { id => freemix.protocol.WireInputId { value: id.value } },
+        decks: deck_ids(show), fps_num: config.fps_num, fps_den: config.fps_den,
+        export_dir: config.export_dir.clone(),
+    }
+    let plan = plan_for(wiring.settings)
+    if config.recording != .Some(plan.cameras.clone()) || config.store.max_age_ns != plan.seconds.to_u64() * 1_000_000_000 ||
+        show.frame_rate.num != config.fps_num || show.frame_rate.den != config.fps_den ||
+        wiring.decks.len() > freemix.protocol.MAX_REPLAY_INPUTS {
+        bad_live_config("the replay worker does not match the loaded project")?
+    }
+    let cameras = config.store.cameras.map { id => freemix.types.InputId { value: id.value } }
+    if !core.attach_replay(cameras.view_of()) { bad_live_config("invalid replay camera grants")? }
+    ReplaySession { server: core.server.clone(), wiring, minimum: config.minimum_free_bytes, requested: plan }
+}
+
+/// Apply the newest committed intent in the frame queue. Subsequent frames
+/// may immediately follow the change. If the user edits again before its
+/// answer, pause capture until we can enqueue the newer selection in order.
+/// The worker independently checks every frame against the active subset.
+pub fn ReplaySession.reconcile(mut s: ReplaySession, show: freemix.engine.ShowState, now_ms: u64)
+    -> bool needs { ReplayDesk } {
+    s.wiring.settings = freemix.control.public_replay_settings(show.replay_settings)
+    s.wiring.decks = deck_ids(show)
+    let plan = plan_for(s.wiring.settings)
+    if s.changing is .Some(ticket) {
+        match ReplayDesk.answer(ticket) {
+            .Pending => return plan == s.requested,
+            .Done(_) => {
+                s.changing = .None
+                s.failed = false
+            },
+            _ => {
+                s.changing = .None
+                s.failed = true
+                s.retry_at = now_ms.saturating_add(1000)
+            },
+        }
+    }
+    if plan == s.requested && !s.failed { return true }
+    if s.failed && now_ms < s.retry_at { return false }
+    match (try ReplayDesk.submit(.SetRecording { cameras: plan.cameras.clone(), retention_seconds: plan.seconds })) {
+        .Ok(ticket) => {
+            s.changing = .Some(ticket)
+            s.requested = move plan
+            s.failed = false
+            true
+        },
+        .Err(_) => {
+            s.failed = true
+            s.retry_at = now_ms.saturating_add(100)
+            false
+        },
+    }
+}
+
+pub fn ReplaySession.waiting(s: ReplaySession) -> u64 { s.pending.len() }
+
+pub fn ReplaySession.recording_pending(s: ReplaySession) -> bool { s.failed || s.changing.is_some() }
+
+priv fn busy(core: freemix.control.ControlCore, id: str, reason: str) -> freemix.server.ReplaySubmission {
+    .Answer(.Rejected {
+        id: id.clone(), code: "unavailable", message: reason.clone(), fields: [],
+        current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable),
+    })
+}
+
+priv fn enqueue_action(w: ReplayWiring, cmd: freemix.protocol.CommandMessage) -> u64
+    needs { ReplayDesk } fails { LiveReplayError } {
+    match cmd.payload {
+        .Replay { operation } => submit_replay(w, operation)?,
+        .Reel { operation } => submit_reel(w, operation)?,
+        _ => fail LiveReplayError.Refused { detail: "not a replay command" },
+    }
+}
+
+/// The durable project command and the separate store have disjoint owners.
+/// A ticket is never exposed to a client as successful execution.
+pub fn ReplaySession.execute(mut s: ReplaySession, mut core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    -> freemix.server.ReplaySubmission needs { ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    if s.server != core.server { return .Unavailable }
+    if cmd.payload is .Replay { operation: .Configure { .. } | .Return { .. } } {
+        let result = freemix.control.control_submit_at(mut core, caller, cmd, now_ms) catch {
+            _ => return busy(core, cmd.id, "cannot save the replay change")
+        }
+        if result is .Accepted { .. } {
+            let _ = s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms)
+        }
+        return .Answer(result)
+    }
+    if !(cmd.payload is .Replay { .. } | .Reel { .. }) { return .Unavailable }
+    if s.pending.len() >= REPLAY_MAX_REPLIES / 2 { return busy(core, cmd.id, "replay is busy") }
+    if !s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms) {
+        return busy(core, cmd.id, "waiting for replay recording settings")
+    }
+    let permit = match freemix.control.reserve_replay_action(mut core, caller, cmd, now_ms) {
+        .Ok(p) => p,
+        .Err(result) => return .Answer(result),
+    }
+    match (try enqueue_action(s.wiring, cmd)) {
+        .Ok(ticket) => {
+            s.pending.push(PendingAction { ticket, caller, permit })
+            .Pending
+        },
+        .Err(e) => .Answer(freemix.control.finish_replay_action(mut core, permit, .Some(replay_error_text(e)), now_ms)),
+    }
+}
+
+/// Collect even when no clients remain. While draining, call once more after
+/// the disk worker joins and before checkpointing the project.
+pub fn ReplaySession.completed(mut s: ReplaySession, mut core: freemix.control.ControlCore, now_ms: u64)
+    -> Vec<freemix.server.ReplayReply> needs { ReplayDesk, freemix.persistence.ProjectPersistence } {
+    let replies: Vec<freemix.server.ReplayReply> = []
+    if s.pending.is_empty() || s.server != core.server { return replies }
+    let pending = std.mem.take(mut s.pending)
+    for p in move pending {
+        let result = match ReplayDesk.answer(p.ticket) {
+            .Pending => {
+                s.pending.push(move p)
+                continue
+            },
+            .Done(_) => freemix.control.finish_replay_action(mut core, p.permit, .None, now_ms),
+            .Unknown | .Failed(.Unsaved { .. }) => freemix.control.uncertain_replay_action(core, p.permit),
+            .Failed(e) => freemix.control.finish_replay_action(mut core, p.permit, .Some(replay_error_text(e)), now_ms),
+        }
+        replies.push(freemix.server.ReplayReply { caller: p.caller, result })
+    }
+    move replies
+}
+
+/// Correlated responses and unsolicited reports share one sequence across
+/// the lifetime of the server. All paths are redacted by the wire adapter.
+pub fn ReplaySession.message(mut s: ReplaySession, show: freemix.engine.ShowState, request: Option<str>, reels: bool)
+    -> freemix.protocol.ServerMessage needs { ReplayDesk } {
+    s.wiring.settings = freemix.control.public_replay_settings(show.replay_settings)
+    s.wiring.decks = deck_ids(show)
+    s.sequence = s.sequence.saturating_add(1)
+    if reels {
+        return .ReelStatus(reel_status(s.wiring, s.server, s.sequence, request))
+    }
+    let storage = storage_status(ReplayDesk.health(), s.minimum)
+    .ReplayStatus(replay_status(s.wiring, s.server, s.sequence, request, storage))
+}

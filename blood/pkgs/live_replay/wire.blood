@@ -6,8 +6,11 @@ namespace freemix.live_replay
 /// What the daemon knows about the show. Cameras have the IDs of their inputs.
 @derive(Eq, Show)
 pub struct ReplayWiring {
-    /// Validated settings, whose sources are the worker's cameras.
+    /// The subset currently selected for recording.
     pub settings: freemix.protocol.ReplaySettings
+    /// Launch grants remain valid for playback and export when recording
+    /// stops. Hosts without a separate list use the configured sources.
+    pub cameras: Vec<freemix.protocol.WireInputId> = []
     /// The first two Replay inputs, which are decks A and B.
     pub decks: Vec<freemix.protocol.WireInputId>
     /// The worker's frame rate.
@@ -32,7 +35,8 @@ priv fn wire_deck(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freem
 }
 
 priv fn wire_angle(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freemix.replay.CameraId fails { LiveReplayError } {
-    if !w.settings.sources.contains(input) { refuse("input ${input.value} is not recorded for replay")? }
+    let allowed = if w.cameras.is_empty() { w.settings.sources.contains(input) } else { w.cameras.contains(input) }
+    if !allowed { refuse("input ${input.value} is not recorded for replay")? }
     freemix.replay.CameraId { value: input.value }
 }
 

@@ -2,7 +2,7 @@ namespace freemix.live_replay
 
 /// The reactor's side. No operation touches the disk or waits for the worker; each holds a lock
 /// only to move a buffer or copy a small report. `library` copies up to every event.
-pub shareable service ReplayDesk {
+pub shareable service ReplayDesk default ReplayDesk.Off {
     fn offer(move frame: ReplayInput) -> ReplayOffer
     /// Queues an action and returns a ticket for `answer`.
     fn submit(action: ReplayAction) -> u64 fails { LiveReplayError }
