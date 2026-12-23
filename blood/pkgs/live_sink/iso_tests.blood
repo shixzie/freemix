@@ -1,0 +1,223 @@
+namespace freemix.live_sink
+
+priv const ISO_FRAME: u64 = 1024
+
+priv struct IsoCall {
+    pushed: u64 = 0
+    values: u64 = 0
+    /// Of the last push.
+    pixel: u8 = 0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+priv fn iso_answer(c: IsoCall, handle: SinkHandle, dead: u64) -> SinkStatus {
+    let failed = handle.id == dead && c.pushed == 1
+    let phase: SinkPhase = if failed { .Failed { reason: .Storage } } else if c.aborted {
+        .Failed { reason: .Aborted }
+    } else if c.stopped { .Finished } else { .Running }
+    SinkStatus {
+        handle, phase, ended: failed || c.stopped || c.aborted, accepted_frames: c.pushed,
+        accepted_samples: c.values / 2, dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0,
+        encoded_frames: c.pushed, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Counts calls and answers from a script. It encodes and stores nothing.
+/// Handle `full` refuses its third frame, handle `dead` its second.
+priv layer IsoScript(full: u64, dead: u64): Sinks {
+    let calls: std.sync.Mutex<Vec<IsoCall>> = std.sync.Mutex.new([IsoCall {}, IsoCall {}, IsoCall {}])
+    fn probe() -> SinkCaps fails { SinkError } { fail .TooManySinks }
+    fn open(_spec: SinkSpec) -> SinkHandle fails { SinkError } { fail .TooManySinks }
+    fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+        calls.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped || (handle.id == dead && all[i].pushed == 1) { return .Ended }
+            if handle.id == full && all[i].pushed == 2 { return .Dropped }
+            all[i].pushed += 1
+            all[i].values += master.len()
+            all[i].pixel = rgba[0]
+            all[i].left = master[0]
+            all[i].right = master[1]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { SinkError } {}
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
+        calls.with { mut all =>
+            iso_answer(all[handle.id - 1], handle, dead)
+        }
+    }
+    fn log(_handle: SinkHandle) -> str fails { SinkError } { "" }
+    fn stop(handle: SinkHandle) fails { SinkError } { calls.with { mut all => all[handle.id - 1].stopped = true } }
+    fn abort(handle: SinkHandle) fails { SinkError } { calls.with { mut all => all[handle.id - 1].aborted = true } }
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
+        calls.with { mut all =>
+            let c = all[handle.id - 1]
+            // The report is the only way out of the layer, so it carries the last push.
+            SinkReport { status: iso_answer(c, handle, dead), log: "", outputs: ["${c.pixel} ${c.left} ${c.right}"] }
+        }
+    }
+}
+
+priv fn iso_cam(n: u64) -> IsoFeed { IsoFeed { input: n, generation: 7 } }
+
+priv fn iso_lane(n: u64) -> IsoLane {
+    IsoLane {
+        camera: iso_cam(n), sound: .Some(IsoSound { feed: iso_cam(n) })
+        spec: SinkSpec {
+            target: .File { path: "/iso/cam${n}.mp4", container: .Mp4, wav: .None }, recording: .Some(RecordPlan {})
+            width: 16, height: 16, fps_num: 30_000, fps_den: 1001, video_kbps: 800, audio_kbps: 200
+        }
+    }
+}
+
+/// A group whose lanes already hold handles 1 to 3; nothing is opened.
+priv fn iso_rig() -> IsoGroup {
+    let g = IsoGroup { num: 30_000, den: 1001 }
+    for n in 1..=3 {
+        let row = iso_row(iso_lane(n))
+        row.handle = .Some(SinkHandle { id: n })
+        g.rows.push(move row)
+    }
+    move g
+}
+
+/// 1601 or 1602 samples, as the show's mixer alternates them.
+priv fn iso_due(n: u64) -> u64 { (n + 1) * 48_000 * 1001 / 30_000 - n * 48_000 * 1001 / 30_000 }
+
+priv fn iso_refused(lanes: [IsoLane], limits: IsoLimits) -> bool { (try check_iso_lanes(lanes, limits)).is_err() }
+
+test "iso group: lists that could mix cameras, clocks, files or exceed memory are refused" {
+    let good = [iso_lane(1), iso_lane(2)].to_vec()
+    check_iso_lanes(good, IsoLimits {})?
+    // Two queues of 8 + 2 frames and one gap frame.
+    check_iso_lanes(good, IsoLimits { picture_bytes: 21 * ISO_FRAME })?
+    assert iso_refused(good, IsoLimits { picture_bytes: 21 * ISO_FRAME - 1 })
+    assert iso_refused(good, IsoLimits { admit_seconds: 0 })
+    assert iso_refused([], IsoLimits {})
+    let nine: Vec<IsoLane> = []
+    for n in 1..=9 { nine.push(iso_lane(n)) }
+    assert iso_refused(nine, IsoLimits {})
+    assert iso_refused([iso_lane(1), iso_lane(1)], IsoLimits {})
+    let rate = iso_lane(2)
+    rate.spec.fps_num = 25_000
+    let plain = iso_lane(2)
+    plain.spec.recording = .None
+    let wide = iso_lane(2)
+    wide.sound = .Some(IsoSound { feed: iso_cam(2), left: 16 })
+    let same = iso_lane(2)
+    same.spec.target = .File { path: "/other/CAM1.mp4", container: .Mp4, wav: .None }
+    for lane in [rate, plain, wide, same] { assert iso_refused([iso_lane(1), lane.clone()], IsoLimits {}) }
+}
+
+test "iso group: admission charges earlier lanes, the reserve and the sidecar" {
+    let spec = iso_lane(1).spec
+    // 1000 kb/s for 10 s, over a 512 MiB reserve.
+    let need = 536_870_912u64 + 1_250_000
+    assert iso_admit(spec, 10, 0, .Some(need), .None) is .None
+    assert iso_admit(spec, 10, 0, .Some(need - 1), .None) == .Some(.NoSpace { free: .Some(need - 1), need })
+    assert iso_admit(spec, 10, 1, .Some(need), .None) == .Some(.NoSpace { free: .Some(need), need: need + 1 })
+    assert iso_admit(spec, 10, 0, .None, .Some(need)) is .None
+    assert iso_admit(spec, 10, 0, .None, .None) == .Some(.NoSpace { free: .None, need })
+    spec.target = .File { path: "/iso/cam1.mp4", container: .Mp4, wav: .Some("/iso/cam1.wav") }
+    assert iso_space(spec, 10) == 1_250_000 + 2_880_000
+}
+
+test "iso group: every lane gets each tick with its mapped sound, black or silence" {
+    provide { IsoScript(0, 0) } {
+        let g = iso_rig()
+        g.rows[1].sound = .Some(IsoSound { feed: iso_cam(1), left: 3, right: 2 })
+        let red: Vec<u8> = Vec.filled(ISO_FRAME, 9u8)
+        for n in 0..5 {
+            let due = iso_due(n)
+            g.begin(100 + n, due)?
+            let block: Vec<f32> = []
+            for _ in 0..due { for c in 0..4 { block.push(c.to_f32()) } }
+            assert g.offer(iso_cam(1), red, .Some(iso_cam(1)), block, 4) == .Queued
+            assert g.offer(iso_cam(1), red, .Some(iso_cam(1)), block, 4) == .NoTick
+            assert g.offer(IsoFeed { input: 1, generation: 8 }, red, .None, [], 0) == .NotGranted
+            assert g.offer(iso_cam(2), [], .Some(iso_cam(1)), block, 4) == .Gap
+            // Camera 3 sends nothing at all.
+            g.end_tick()
+            assert g.offer(iso_cam(3), red, .None, [], 0) == .NoTick
+        }
+        g.stop()
+        assert !g.finished()
+        g.poll()
+        assert g.finished()
+        let total = 5 * 48_000 * 1001 / 30_000
+        let rows = g.status()
+        for r in rows {
+            assert r.complete && r.end == .Some(.Stopped) && r.ticks == 5 && r.first_tick == .Some(100)
+            assert r.sink is .Some(st) && st.accepted_samples == total
+        }
+        assert (rows[0].gaps, rows[1].gaps, rows[2].gaps) == (0, 5, 5)
+        assert (rows[0].silent, rows[1].silent, rows[2].silent) == (0, 0, 5)
+        let zero = 0.0f32
+        assert rows[0].outputs == ["9 ${zero} ${1.0f32}"]
+        assert rows[1].outputs == ["0 ${3.0f32} ${2.0f32}"]
+        assert rows[2].outputs == ["0 ${zero} ${zero}"]
+        assert (try g.begin(105, iso_due(5))) is .Err(.Stopped)
+    }
+}
+
+test "iso group: overload and a dead encoder end only their own lanes" {
+    provide { IsoScript(1, 2) } {
+        let g = iso_rig()
+        for n in 0..4 {
+            g.begin(n, iso_due(n))?
+            g.end_tick()
+            g.poll()
+        }
+        assert g.offer(iso_cam(1), [], .None, [], 0) == .Ended
+        let rows = g.status()
+        // Stopped before the tick it could not take, and whole up to there.
+        assert rows[0].end == .Some(.Overloaded { tick: 2 }) && rows[0].ticks == 2 && rows[0].complete
+        assert rows[1].end == .Some(.Failed { reason: .Storage }) && rows[1].ticks == 1 && !rows[1].complete
+        assert rows[2].phase == .Recording && rows[2].ticks == 4
+        g.abort()
+        assert g.finished()
+        assert g.status()[2].end == .Some(.Failed { reason: .Aborted }) && !g.status()[2].complete
+    }
+}
+
+test "iso group: revoking a feed stops its camera and only mutes borrowers" {
+    provide { IsoScript(0, 0) } {
+        let g = iso_rig()
+        g.rows[1].sound = .Some(IsoSound { feed: iso_cam(1) })
+        // Withdrawn before its first frame: there is nothing to finalize.
+        g.revoke(3)
+        g.begin(0, iso_due(0))?
+        g.end_tick()
+        g.revoke(1)
+        g.begin(1, iso_due(1))?
+        let block: Vec<f32> = Vec.filled(iso_due(1) * 2, 0.5f32)
+        assert g.offer(iso_cam(1), [], .None, [], 0) == .Ended
+        assert g.offer(iso_cam(2), [], .Some(iso_cam(1)), block, 2) == .Gap
+        g.stop()
+        g.poll()
+        let rows = g.status()
+        assert rows[0].end == .Some(.Revoked) && rows[0].ticks == 1 && rows[0].complete
+        assert rows[1].end == .Some(.Stopped) && rows[1].silent == 2 && rows[1].complete
+        assert rows[2].end == .Some(.Revoked) && rows[2].first_tick is .None && !rows[2].complete
+    }
+}
+
+test "iso group: a skipped tick or drifting sample count stops all lanes together" {
+    for skipped in [true, false] {
+        provide { IsoScript(0, 0) } {
+            let g = iso_rig()
+            g.begin(10, 1601)?
+            // Beginning the next tick completes this one.
+            let next = if skipped { try g.begin(12, 1602) } else { try g.begin(11, 1604) }
+            assert next is .Err(.ClockBroken { .. })
+            g.poll()
+            for r in g.status() {
+                assert r.ticks == 1 && r.complete && r.end is .Some(.ClockBroken { .. })
+            }
+        }
+    }
+}
