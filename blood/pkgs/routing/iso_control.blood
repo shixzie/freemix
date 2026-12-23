@@ -1,0 +1,90 @@
+namespace freemix.routing
+
+// ISO recording control for the CLI and the Studio console: the grammar, the
+// binding of a command to the take the operator saw, and the text.
+
+pub const ISO_BOARD_USAGE: str = "iso [status] | iso start | iso stop [TAKE]"
+
+@derive(Copy, Eq, Show)
+pub enum IsoBoardAction {
+    Help
+    Status
+    Start
+    /// Without a take, the one starting or recording in the status.
+    Stop { take: Option<u64> }
+}
+
+/// The least role. The daemon checks the Record permission itself.
+pub fn IsoBoardAction.role(action: IsoBoardAction) -> freemix.protocol.Role {
+    match action { .Start | .Stop { .. } => .Operator, _ => .Viewer }
+}
+
+pub fn iso_board_help() -> str {
+    "  ${ISO_BOARD_USAGE}\n    Records every camera launched with --record-iso, each start as a new take\n"
+}
+
+/// Whether `parse_iso_board` takes this line.
+pub fn is_iso_board(words: [str]) -> bool { !words.is_empty() && words[0] == "iso" }
+
+/// Errors repeat no argument.
+pub fn parse_iso_board(words: [str]) -> IsoBoardAction fails { Usage } {
+    let count = words.len()
+    if !is_iso_board(words) || count > 3 { fail problem(ISO_BOARD_USAGE) }
+    if count == 1 { return .Status }
+    match words[1] {
+        "status" if count == 2 => .Status,
+        "help" if count == 2 => .Help,
+        "start" if count == 2 => .Start,
+        "stop" if count == 2 => .Stop { take: .None },
+        "stop" => .Stop { take: .Some(positive(words[2], "take")?) },
+        _ => fail problem(ISO_BOARD_USAGE),
+    }
+}
+
+/// Binds a start or stop to the take in a status just read. Send the result
+/// once. After a lost answer resend it with the same key instead of binding
+/// again, which could act on the next take.
+pub fn bind_iso_board(status: freemix.protocol.IsoDeskStatus, action: IsoBoardAction)
+    -> Result<freemix.protocol.IsoCommand, freemix.protocol.IsoFault> {
+    if status.lanes.is_empty() { return .Err(.NotGranted) }
+    let latest = if status.pending { status.take.saturating_add(1) } else { status.take }
+    let cmd: freemix.protocol.IsoCommand = match action {
+        .Start => .Start { run: status.run, after: status.take },
+        .Stop { take } => {
+            let chosen = take ?? latest
+            if chosen == 0 { return .Err(.Ended) }
+            .Stop { run: status.run, take: chosen }
+        },
+        _ => return .Err(.Invalid),
+    }
+    if status.cursor().fault(cmd) is .Some(why) { return .Err(why) }
+    .Ok(cmd)
+}
+
+priv fn iso_lane_text(lane: freemix.protocol.IsoDeskLane) -> str {
+    let out = "  input ${lane.input.value} ${lane.state.token()} frames=${lane.ticks} committed=${lane.committed_frames} bytes=${lane.muxed_bytes}"
+    if lane.sound is .Some(id) { out.push(" sound=input:${id.value}") }
+    if lane.reason is .Some(why) { out.push(" reason=${why}") }
+    if lane.gaps > 0 { out.push(" gaps=${lane.gaps}") }
+    if lane.silent > 0 { out.push(" silent=${lane.silent}") }
+    if lane.backup { out.push(" backup") }
+    if lane.complete { out.push(" complete") }
+    if lane.space is .Some(space) {
+        out.push(" needs=${space.needed_bytes}")
+        if space.free_bytes is .Some(free) { out.push(" free=${free}") }
+    }
+    out
+}
+
+/// The whole answer to `iso status`.
+pub fn iso_board_text(status: freemix.protocol.IsoDeskStatus) -> str {
+    if status.lanes.is_empty() { return "No camera was granted ISO recording at launch\n" }
+    let out = "ISO take ${status.take} ${status.state.token()}"
+    if status.pending { out.push(" next=starting") }
+    if status.closing { out.push(" closing") }
+    if status.first_frame is .Some(frame) { out.push(" first_frame=${frame}") }
+    if status.skipped > 0 { out.push(" skipped=${status.skipped}") }
+    out.push("\n")
+    for lane in status.lanes { out.push("${iso_lane_text(lane)}\n") }
+    out
+}

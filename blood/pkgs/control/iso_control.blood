@@ -1,0 +1,95 @@
+namespace freemix.control
+
+// ISO recording changes files outside the project, so its commands use the
+// replay actions' durable reservation: append it, act, append the outcome.
+// None of the three moves the project revision.
+
+/// A request that may go ahead. Nothing has been written for it yet.
+pub struct IsoTicket { priv permit: ReplayPermit }
+
+/// A request whose reservation is on disk. Only this may touch a recording.
+pub struct IsoPermit { priv permit: ReplayPermit }
+
+priv fn iso_unknown(core: ControlCore, id: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "unavailable", "ISO outcome unknown; read the status before another command",
+        core.revision(), false, .Some(.Unavailable))
+}
+
+priv fn iso_refusal(core: ControlCore, id: str, fault: freemix.protocol.IsoFault, retryable: bool)
+    -> freemix.protocol.CommandResult {
+    simple_rejected(id, fault.code().token(), fault.message(), core.revision(), retryable, .Some(fault.code()))
+}
+
+/// Whether this session may read the ISO status.
+pub fn authorize_iso_status(core: ControlCore, caller: freemix.ingress.CallerContext, request: str)
+    -> Result<(), freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if authorize_action(caller, .ViewStatus) is .Err(refusal) {
+        return .Err(refused_result(request, refusal, core.revision()))
+    }
+    .Ok(())
+}
+
+/// Needs the Record permission, also to repeat an earlier answer. `Err` is
+/// the answer to send: a refusal or this request's recorded outcome.
+pub fn check_iso_action(
+    core: ControlCore, caller: freemix.ingress.CallerContext, req: freemix.protocol.IsoControlRequest, now_ms: u64,
+) -> Result<IsoTicket, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if (try req.validate()).is_err() { return .Err(iso_refusal(core, req.request_id, .Invalid, false)) }
+    if authorize_action(caller, .Record) is .Err(refusal) {
+        return .Err(refused_result(req.request_id, refusal, core.revision()))
+    }
+    let permit = ReplayPermit {
+        id: req.request_id.clone(), fingerprint: "peer-${freemix.persistence.sha256_text("iso:${std.json.encode(req.command)}")}",
+        digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
+        operation: req.command.token(), server: core.server.clone(),
+    }
+    if replay_decision(core, "iso result ${permit.digest}", permit) is .Some(result) { return .Err(result) }
+    if replay_decision(core, "iso pending ${permit.digest}", permit) is .Some(result) { return .Err(result) }
+    if req.deadline_ms is .Some(deadline) && now_ms > deadline {
+        return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
+            core.revision(), true, .Some(.DeadlineExceeded)))
+    }
+    if req.expected_revision is .Some(revision) && revision != core.revision() {
+        return .Err(simple_rejected(req.request_id, "revision_conflict", "expected revision does not match current revision",
+            core.revision(), true, .Some(.RevisionConflict)))
+    }
+    .Ok(IsoTicket { permit: move permit })
+}
+
+/// The answer when the desk refuses before anything is reserved. It is not
+/// kept, so the same key may be tried again.
+pub fn refuse_iso_action(core: ControlCore, ticket: IsoTicket, fault: freemix.protocol.IsoFault)
+    -> freemix.protocol.CommandResult { iso_refusal(core, ticket.permit.id, fault, fault.retryable()) }
+
+/// Keep exclusive access to the authority from `check_iso_action` until
+/// `finish_iso_action`. After a crash in between, a retry is told "unknown".
+pub fn reserve_iso_action(mut core: ControlCore, ticket: IsoTicket, now_ms: u64)
+    -> Result<IsoPermit, freemix.protocol.CommandResult> needs { freemix.persistence.ProjectPersistence } {
+    let p = ticket.permit
+    let permit = ReplayPermit { id: p.id.clone(), fingerprint: p.fingerprint.clone(), digest: p.digest.clone(),
+        operation: p.operation.clone(), server: p.server.clone() }
+    let unknown = iso_unknown(core, permit.id)
+    if core.server != permit.server { return .Err(unknown) }
+    let held = "iso pending ${permit.digest}"
+    if replay_decision(core, held, permit) is .Some(result) { return .Err(result) }
+    if !write_decision(mut core, permit, held, .Some(unknown), now_ms) {
+        return .Err(simple_rejected(permit.id, "unavailable", "cannot reserve the ISO action in the project journal",
+            core.revision(), true, .Some(.Unavailable)))
+    }
+    .Ok(IsoPermit { permit: move permit })
+}
+
+/// Records what the desk answered. If that cannot be written the reservation
+/// stands, and the answer is "unknown" now and on every retry.
+pub fn finish_iso_action(
+    mut core: ControlCore, reserved: IsoPermit, fault: Option<freemix.protocol.IsoFault>, now_ms: u64,
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
+    let permit = reserved.permit
+    if core.server != permit.server { return iso_unknown(core, permit.id) }
+    let key = "iso result ${permit.digest}"
+    if replay_decision(core, key, permit) is .Some(result) { return result }
+    let refusal: Option<freemix.protocol.CommandResult> = .None
+    if fault is .Some(why) { refusal = .Some(iso_refusal(core, permit.id, why, false)) }
+    if !write_decision(mut core, permit, key, refusal, now_ms) { return iso_unknown(core, permit.id) }
+    replay_decision(core, key, permit) ?? iso_unknown(core, permit.id)
+}

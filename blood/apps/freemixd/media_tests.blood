@@ -5,7 +5,7 @@ test "daemon: secondary progress is a coherent authority sample and never create
         let ready = ensure_daemon_bundle("mix.freemix")?
         let config = control_config_for(bun_options("mix.freemix")?, ready.project)
         let core = freemix.control.recover_control_core(config, "mix.freemix")?
-        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
             assert DaemonMaintenance.mix_sample().is_none()
             let number = freemix.protocol.WireMixNumber { number: 12 }
             let cfg = freemix.protocol.WireSecondaryMixConfig { number, name: "Relay", mode: .PreviewProgram,
@@ -46,7 +46,7 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
         let core = freemix.control.ControlCore.from_project(config, project)?
         provide {
             freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
-            freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+            DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
             StaticTokens(options.keys), PublicTokens,
             freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         } {

@@ -444,7 +444,7 @@ pub fn tick_frame(
     let c = 0
     while local_cues && c < draft.cues.len() {
         let list = draft.cues[c].list
-        if draft.cues[c].saved is .Some(_) {
+        if cue_needs_plan(draft.cues[c], .Advance, false) {
             tick_cue_sheet(mut draft, c, frame, mut events, mut diagnostics)
             c += 1
             continue
@@ -474,7 +474,7 @@ pub fn tick_frame(
                         }
                     }
                     draft.cues[c].state = advanced.state.clone()
-                                        for command in commands {
+                    for command in commands {
                         if draft.action_budget_used >= MAX_AUTOMATION_ACTIONS_PER_TICK {
                             diagnostics.push(EngineDiagnostic.RunawayBudget {
                                 frame

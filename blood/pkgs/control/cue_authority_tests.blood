@@ -1,0 +1,108 @@
+namespace freemix.control
+
+priv fn live_cue(id: str, revision: u64, operation: freemix.protocol.CueDeskCommand)
+    -> freemix.protocol.CommandMessage fails { freemix.protocol.WireError } {
+    let cmd = pc_cmd(id, id, .Cue { operation })
+    cmd.expected_revision = .Some(revision)
+    let line = freemix.protocol.encode_client_line(.Command(cmd.clone()))?
+    let .Command(found) = freemix.protocol.decode_client_line(line)? else { assert false; return cmd }
+    found
+}
+
+priv fn live_cue_change(core: ControlCore, from: u64, list: u64) -> Option<freemix.protocol.CueDeskStatus> {
+    let page = core.events_page(from, 1)
+    if page.batches.len() != 1 || page.batches[0].cursor.revision != from + 1 { return .None }
+    let answer: Option<freemix.protocol.CueDeskStatus> = .None
+    for record in page.batches[0].events {
+        if record.event_type != "cue_changed" { continue }
+        let .Ok(.CueChanged { status: .Some(status), frame }) =
+            (try std.json.decode<freemix.protocol.EventPayload>(record.payload)) else { return .None }
+        if status.list != list { continue }
+        if answer.is_some() || frame != core.now_frame { return .None }
+        answer = .Some(status)
+    }
+    answer
+}
+
+test "cue authority: stale GO, nested writes and title permissions are checked before firing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = tk_show()
+        show.cues = cw_show([
+            [cw_cue(1, [.Wait { frames: 2 }, .Cue { list: 2, cue: 5 }])],
+            [cw_cue(5, [.TitleText { input: cw_fix(2), field: 1, text: "hold-for-air" }])],
+        ]).cues
+        let core = desk_core(show)?
+        let _ = tick_control(mut core, 10, 100)
+        let go = live_cue("one", 0, cw_go(1))?
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), go, 101)?) == "forbidden"
+        }
+        assert core.revision() == 0 && core.batches.is_empty()
+        let reader = freemix.protocol.CueDeskRequest { request_id: "read", query: .List { list: 2 } }
+        let .Some(reply) = editor_cue(core, reader) else { assert false; return }
+        assert !std.json.encode(reply).contains("hold-for-air") && reply.frame == 10 && reply.revision == 0
+        let admin = pc_caller(.Admin)
+        let first = control_submit_at(mut core, admin, go, 102)?
+        assert pc_accepted_revision(first) == 1 && control_submit_at(mut core, admin, go, 103)? == first
+        let stop = live_cue("late", 0, .Stop { list: 1 })?
+        assert control_submit_at(mut core, admin, stop, 104)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert live_cue_change(core, 0, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Frame { frame: 12 }
+        assert tick_control(mut core, 11, 110).show.titles[0].runtime.revision() == 0
+        let tick = tick_control(mut core, 12, 120)
+        assert tick.show.titles[0].runtime.revision() == 1 && core.revision() == 2
+        assert live_cue_change(core, 1, 1) is .Some(s) && s.waiting.is_none()
+        assert live_cue_change(core, 1, 2) is .Some(s) && s.played == [5]
+    }
+}
+
+test "cue authority: Confirm checks the held steps and a retry after the next take cannot restart the clock" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = cc_core([cc_wait_take(3, 4)])?
+        let operator = pc_caller(.Operator)
+        let _ = tick_control(mut core, 12, 400)
+        let go = live_cue("start", 0, cw_go(1))?
+        assert pc_accepted_revision(control_submit_at(mut core, operator, go, 401)?) == 1
+        let back = cc_recover()?
+        let _ = tick_control(mut back, 100, 3333)
+        assert back.revision() == 1 && cc_held(back.show(), 1) == .Some(3)
+        let cmd = live_cue("confirm", 1, .Confirm { list: 1 })?
+        cmd.deadline_ms = .Some(3340)
+        assert refusal_of(control_submit_at(mut back, pc_caller(.Viewer), cmd, 3334)?) == "forbidden"
+        let scoped = peer_command(operator, cmd)
+        let ack = control_submit_at(mut back, operator, scoped, 3335)?
+        assert pc_accepted_revision(ack) == 2 && freemix.engine.next_cue_frame(back.show()) == .Some(103)
+        assert control_submit_at(mut back, operator, scoped, 3350)? == ack
+        let _ = tick_control(mut back, 103, 3433)
+        assert back.revision() == 3 && cc_program(back.show()) == 4 && freemix.engine.next_cue_frame(back.show()).is_none()
+        assert control_submit_at(mut back, operator, scoped, 3450)? == ack
+        let last = cc_recover()?
+        assert last.revision() == 3 && control_submit_at(mut last, operator, scoped, 3500)? == ack
+        assert live_cue_change(back, 2, 1) is .Some(s) && s.waiting.is_none() && s.confirm.is_none()
+        let other = live_cue("other", 3, .Confirm { list: 1 })?
+        assert sc_issue(control_submit_at(mut last, operator, other, 3510)?) == "conflict:list:nothing_held"
+    }
+}
+
+test "cue authority: the full batch falls back to a cue refresh without discarding the revision" {
+    let show = cw_show([cc_wait_take(3, 2)])
+    let .Some(status) = cue_desk_status(show, 1) else { assert false; return }
+    let batch = freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: pc_server(), revision: 1 }, events: [],
+    }
+    for i in 0..180 {
+        let row = freemix.protocol.CueDeskStatus { list: i + 1,
+            name: "A long list name with \"quoted words\" and \\ paths to escape", ..status.clone() }
+        let item = freemix.protocol.EventPayload.CueChanged { status: .Some(row), frame: 73 }
+        batch.events.push(freemix.protocol.DurableEvent {
+            sequence: i.to_u16(), event_type: item.kind(), payload: std.json.encode(item),
+        })
+    }
+    assert (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))) is .Err(.LineTooLong { .. })
+    fit_editor_batch(mut batch)
+    let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch))?
+    let .DurableEventBatch(received) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+    assert received.cursor.revision == 1 && received.events.len() == 180
+    for e in received.events {
+        assert std.json.decode<freemix.protocol.EventPayload>(e.payload)? == .CueChanged { status: .None, frame: 73 }
+    }
+}

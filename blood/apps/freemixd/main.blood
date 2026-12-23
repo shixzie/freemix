@@ -276,7 +276,13 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         std.sys.Stdio.eprintln("freemixd: recording recovery: ${error.message}")
         return 1
     }
+    let iso_run: u64 = 0
     if !options.iso.grants.is_empty() {
+        let .Some(run) = new_iso_run() else {
+            std.sys.Stdio.eprintln("freemixd: cannot establish an ISO run identity")
+            return 1
+        }
+        iso_run = run
         let cwd = std.sys.cwd() catch {
             _ => {
                 std.sys.Stdio.eprintln("freemixd: camera recording recovery needs a working directory")
@@ -295,8 +301,10 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         }
     }
     track_displays(mut initial, options, core.project_template, displays)
+    initial.iso.run = iso_run
     initial.replay = move session
-    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live } {
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live,
+        TitlePreviewQueue.Live } {
         if recording is .Some(c) {
             provide { freemix.live_replay.ReplayDesk.Live(c.clone()), MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
                 // Only the worker moves off the main thread. All display,
@@ -334,7 +342,8 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>)
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
-        std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, freemix.live_sink.VolumeSys,
+        std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, TitlePreviewQueue, freemix.live_sink.VolumeSys,
+        freemix.server.IsoHost, freemix.server.TitlePreviewHost,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
@@ -346,6 +355,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             let writer = fork { progress_worker(root) }
             let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
             let pictures = fork { if native { timed_image_worker() } }
+            let previews = fork { title_preview_worker() }
             let copier = fork {
                 if enabled { provide { freemix.live_sink.Volume.Posix } { import_worker(root) } }
                 else { true }
@@ -354,7 +364,9 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             ImportQueue.close()
             InputQueue.close()
             TimedImageQueue.close()
+            TitlePreviewQueue.close()
             ProgressQueue.close()
+            if std.tasks.Task.join(move previews) is .Err(_) && result.is_ok() { result = .Err("title preview worker failed") }
             let _ = std.tasks.Task.join(move pictures)
             let _ = std.tasks.Task.join(move loader)
             let _ = std.tasks.Task.join(move writer)
@@ -370,7 +382,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
 priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
-        ProgressQueue, freemix.server.ImportHost,
+        ProgressQueue, freemix.server.ImportHost, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
@@ -387,7 +399,7 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
 priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
-        ProgressQueue, freemix.server.ImportHost, SecureSockets,
+        ProgressQueue, freemix.server.ImportHost, SecureSockets, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,

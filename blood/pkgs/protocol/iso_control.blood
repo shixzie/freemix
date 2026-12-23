@@ -1,0 +1,215 @@
+namespace freemix.protocol
+
+// Operator control of the ISO (clean camera) recordings granted when the
+// daemon was launched. No message can name a file, a folder or a new camera,
+// and no answer contains one.
+
+pub const MAX_ISO_LANES: u64 = 8
+pub const MAX_ISO_REASON_BYTES: u64 = 32
+
+/// Every command names the take it acts on, as last seen in a status. One
+/// that arrives late, twice, or after a restart finds another take or `run`
+/// and does nothing.
+@derive(Copy, Eq, Show, std.Json)
+pub enum IsoCommand {
+    /// Starts take `after + 1` of every granted camera.
+    Start { run: u64, after: u64 }
+    /// Finalizes this take, or cancels it if it has not opened yet.
+    Stop { run: u64, take: u64 }
+}
+
+pub fn IsoCommand.token(cmd: IsoCommand) -> str {
+    match cmd { .Start { .. } => "iso_start", .Stop { .. } => "iso_stop" }
+}
+
+/// Why a command did nothing. Each has one fixed text.
+@derive(Copy, Eq, Show)
+pub enum IsoFault {
+    Invalid
+    NotGranted
+    Stale
+    Busy
+    Finishing
+    Ended
+    Closing
+}
+
+pub fn IsoFault.code(f: IsoFault) -> RefusalCode {
+    match f {
+        .Invalid => .InvalidCommand,
+        .Stale | .Busy | .Ended => .Conflict,
+        .NotGranted | .Finishing | .Closing => .Unavailable,
+    }
+}
+
+pub fn IsoFault.message(f: IsoFault) -> str {
+    match f {
+        .Invalid => "the ISO command is invalid",
+        .NotGranted => "no camera was granted ISO recording at launch",
+        .Stale => "the ISO take has changed; read the status again",
+        .Busy => "an ISO take is already starting or recording",
+        .Finishing => "the last ISO take is still being finalized",
+        .Ended => "this ISO take is already stopping or has ended",
+        .Closing => "the daemon is closing its recordings",
+    }
+}
+
+/// Whether the same command may succeed a little later.
+pub fn IsoFault.retryable(f: IsoFault) -> bool { f == .Finishing }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IsoTakeState { Off, Recording, Draining, Finished, Failed }
+
+pub fn IsoTakeState.token(s: IsoTakeState) -> str {
+    match s {
+        .Off => "off", .Recording => "recording", .Draining => "draining", .Finished => "finished", .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IsoLaneState { Off, SourceMissing, Recording, Congested, Draining, Finished, Failed }
+
+pub fn IsoLaneState.token(s: IsoLaneState) -> str {
+    match s {
+        .Off => "off", .SourceMissing => "source_missing", .Recording => "recording", .Congested => "congested",
+        .Draining => "draining", .Finished => "finished", .Failed => "failed",
+    }
+}
+
+/// What decides whether a command applies. The daemon and its clients use the
+/// same rule, but only the daemon's answer counts.
+@derive(Copy, Eq, Show)
+pub struct IsoCursor {
+    pub run: u64
+    pub take: u64
+    pub pending: bool
+    pub closing: bool
+    pub state: IsoTakeState
+}
+
+pub fn IsoCursor.fault(c: IsoCursor, cmd: IsoCommand) -> Option<IsoFault> {
+    if (try cmd.validate()).is_err() { return .Some(.Invalid) }
+    match cmd {
+        .Start { run, after } => {
+            if run != c.run || after != c.take { return .Some(.Stale) }
+            if c.closing { return .Some(.Closing) }
+            if c.pending || c.state == .Recording { return .Some(.Busy) }
+            if c.state == .Draining { return .Some(.Finishing) }
+        },
+        .Stop { run, take } => {
+            if run != c.run { return .Some(.Stale) }
+            if c.pending && take == c.take.saturating_add(1) { return .None }
+            if take != c.take { return .Some(.Stale) }
+            if c.state != .Recording { return .Some(.Ended) }
+        },
+    }
+    .None
+}
+
+/// A command with its envelope. After a lost answer, resend the same key and
+/// command. A new key is a new request.
+@derive(Eq, Show, std.Json)
+pub struct IsoControlRequest {
+    pub request_id: str
+    pub idempotency_key: str
+    pub expected_revision: Option<u64>
+    pub deadline_ms: Option<u64>
+    pub command: IsoCommand
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IsoDeskRequest { pub request_id: str }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct IsoLaneSpace {
+    pub needed_bytes: u64
+    pub free_bytes: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IsoDeskLane {
+    pub input: WireInputId
+    pub sound: Option<WireInputId>
+    pub state: IsoLaneState
+    /// Why it stopped, as a fixed token.
+    pub reason: Option<str>
+    /// Every tick it took is in a finalized file.
+    pub complete: bool
+    pub ticks: u64
+    /// Black frames held in place of a lost picture, and silent sound blocks.
+    pub gaps: u64
+    pub silent: u64
+    pub committed_frames: u64
+    pub muxed_bytes: u64
+    /// Recording to the backup folder.
+    pub backup: bool
+    /// Only when there was too little space, and only for sessions that may record.
+    pub space: Option<IsoLaneSpace>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IsoDeskStatus {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    /// Changes when the daemon restarts, because takes then count from 1 again.
+    pub run: u64
+    /// The latest take that opened; 0 before the first.
+    pub take: u64
+    /// Take `take + 1` opens on the next media tick.
+    pub pending: bool
+    /// The daemon is shutting down and starts nothing more.
+    pub closing: bool
+    pub state: IsoTakeState
+    pub first_frame: Option<u64>
+    /// Show frames missing equally from every file.
+    pub skipped: u64
+    /// One for each camera granted at launch. Empty if there are none.
+    pub lanes: Vec<IsoDeskLane>
+}
+
+pub fn IsoDeskStatus.cursor(s: IsoDeskStatus) -> IsoCursor {
+    IsoCursor { run: s.run, take: s.take, pending: s.pending, closing: s.closing, state: s.state }
+}
+
+priv fn bad_iso(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid ISO control" } }
+
+pub fn IsoCommand.validate(cmd: IsoCommand) fails { WireError } {
+    match cmd {
+        .Start { run, .. } => if run == 0 { fail bad_iso("run") },
+        .Stop { run, take } => {
+            if run == 0 { fail bad_iso("run") }
+            if take == 0 { fail bad_iso("take") }
+        },
+    }
+}
+
+pub fn IsoControlRequest.validate(req: IsoControlRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    validate_request_id(req.idempotency_key)?
+    req.command.validate()?
+}
+
+pub fn IsoDeskRequest.validate(req: IsoDeskRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+priv fn iso_reason_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_ISO_REASON_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '_' && (b < 'a' || b > 'z') { return false }
+    }
+    true
+}
+
+pub fn IsoDeskStatus.validate(s: IsoDeskStatus) fails { WireError } {
+    validate_request_id(s.request_id)?
+    if s.run == 0 && !s.lanes.is_empty() { fail bad_iso("run") }
+    if s.lanes.len() > MAX_ISO_LANES { fail bad_iso("lanes") }
+    for i in 0..s.lanes.len() {
+        let lane = s.lanes[i]
+        if lane.input.value == 0 { fail bad_iso("input") }
+        if lane.sound is .Some(id) && id.value == 0 { fail bad_iso("sound") }
+        if lane.reason is .Some(why) && !iso_reason_valid(why) { fail bad_iso("reason") }
+        for j in 0..i { if s.lanes[j].input == lane.input { fail bad_iso("input") } }
+    }
+}

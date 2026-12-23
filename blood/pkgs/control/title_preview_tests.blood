@@ -1,0 +1,48 @@
+namespace freemix.control
+
+priv fn tv_request(base: u64, fields: Vec<freemix.protocol.WireTitleField>) -> freemix.protocol.TitlePreviewRequest {
+    freemix.protocol.TitlePreviewRequest {
+        request_id: "p1", input: tk_wire(2), base_revision: base, fields: fields.clone(), width: 320, height: 180,
+    }
+}
+
+priv fn tv_fault(show: freemix.engine.ShowState, role: freemix.protocol.Role, request: freemix.protocol.TitlePreviewRequest)
+    -> Option<freemix.protocol.TitlePreviewFault> {
+    match title_preview_draft(show, pc_caller(role), request) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "preview delivery: a draft needs edit rights, and hidden fields refuse everyone else" {
+    let show = tk_show()
+    let edit = tv_request(0, [tk_text(1, "Ana"), tk_text(3, "private")])
+    for role in [freemix.protocol.Role.Admin, .Graphics] {
+        let .Ok(draft) = title_preview_draft(show, pc_caller(role), edit) else { assert false; return }
+        assert draft.input == tk_input(2) && !draft.exposed_only && draft.updates.len() == 2
+        assert draft.updates[0].value == .Text("Ana")
+        let web = pc_caller(role)
+        web.web = true
+        assert title_preview_draft(show, web, edit) is .Err(.Denied)
+    }
+    assert tv_fault(show, .Operator, edit) == .Some(.Denied)
+    assert tv_fault(show, .Operator, tv_request(0, [])) == .Some(.Hidden)
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert tv_fault(show, role, tv_request(0, [])) == .Some(.Denied) }
+    // Without a hidden field the operator sees the title as it is.
+    show.titles[0].runtime.scene.fields.definitions[2].exposed = true
+    let .Ok(plain) = title_preview_draft(show, pc_caller(.Operator), tv_request(0, [])) else { assert false; return }
+    assert plain.exposed_only && plain.updates.is_empty()
+}
+
+test "preview delivery: stale, unknown and mistyped drafts are refused like a commit" {
+    let (show, _) = tk_run(tk_show(), tk_edit(0, .OffAir, 1, "Ana"))
+    assert tv_fault(show, .Admin, tv_request(0, [tk_text(1, "Bo")])) == .Some(.Stale)
+    assert tv_fault(show, .Admin, tv_request(9, [])) == .Some(.Stale)
+    assert tv_fault(show, .Admin, tv_request(1, [tk_text(1, "Bo")])) == .None
+    assert tv_fault(show, .Admin, tv_request(1, [tk_text(7, "Bo")])) == .Some(.UnknownField)
+    assert tv_fault(show, .Admin, tv_request(1, [tk_text(2, "Bo")])) == .Some(.Invalid)
+    let other = tv_request(0, [])
+    other.input = tk_wire(1)
+    assert tv_fault(show, .Admin, other) == .Some(.UnknownTitle)
+    other.width = 5000
+    assert tv_fault(show, .Admin, other) == .Some(.Invalid)
+    show.titles = []
+    assert tv_fault(show, .Admin, tv_request(0, [])) == .Some(.NotReady)
+}

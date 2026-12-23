@@ -30,7 +30,7 @@ test "multiview: the authority resolves clicks against committed cells and withd
         let ready = ensure_daemon_bundle(root)?
         let config = control_config_for(daemon_options(root)?, ready.project)
         let core = freemix.control.recover_control_core(config, root)?
-        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
             let frame = sample_request()
             assert freemix.server.MultiviewHost.picture(frame) is .None
             let command = freemix.protocol.MultiviewOperation.Set { slot: 2, definition: test_wall() }

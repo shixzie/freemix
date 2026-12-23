@@ -25,7 +25,7 @@ test "input availability: snapshots and complete samples share the authority sta
         assert other.offline == .Some(.NetworkUnavailable)
         live.inactive_inputs = [movie.clone(), FeedStatus { kind: "Camera", input: 2 }, mic,
             FeedStatus { kind: "media", input: 3, state: "preparing" }, other]
-        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
             let snap = freemix.ingress.Authority.snapshot()?
             let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
             assert sample.frame == snap.frame && sample.revision == snap.revision && sample.issues.len() == 3

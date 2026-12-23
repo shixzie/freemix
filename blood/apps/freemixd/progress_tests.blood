@@ -12,7 +12,7 @@ test "journal progress: rational cadence coalesces late frames and guards the fi
         let cfg = control_config_for(options, p)
         let core = freemix.control.ControlCore.from_project(cfg, p)?
         let _ = freemix.control.save_control_project(mut core)?
-        provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live } {
+        provide { DetachedWorkers, DaemonControlLayer(core, new_media()), ProgressQueue.Live } {
             assert DaemonMaintenance.progress().is_none()
             for frame in [529u64, 530, 559, 560, 1518, 1519, 1548, 1549] {
                 let _ = DaemonMaintenance.tick(frame, (frame - 500) * 33)
@@ -86,7 +86,7 @@ test "journal progress: a worker drains the last sample, emits one failure per o
         let ready = ensure_daemon_bundle("worker.freemix")?
         let cfg = control_config_for(daemon_options(ready.root)?, ready.project)
         let core = freemix.control.recover_control_core(cfg, ready.root)?
-        provide { DaemonControlLayer(core, new_media()) } {
+        provide { DetachedWorkers, DaemonControlLayer(core, new_media()) } {
             for failed in [true, false] {
                 provide { ProgressQueue.Live } {
                     let frame = if failed { 90u64 } else { 120u64 }

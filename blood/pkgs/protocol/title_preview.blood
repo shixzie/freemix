@@ -1,0 +1,253 @@
+namespace freemix.protocol
+
+// A still of a title with a draft's fields (GX-006), over an authenticated
+// control session only. The answer is one PNG in ordered parts, or an ordinary
+// `Error` with the request's id. Neither carries a field value, an asset key,
+// a font name or a path.
+
+pub const MIN_TITLE_PREVIEW_SIDE: u16 = 16
+pub const MAX_TITLE_PREVIEW_WIDTH: u16 = 640
+pub const MAX_TITLE_PREVIEW_HEIGHT: u16 = 360
+/// Every part but the last holds exactly this much of the PNG.
+pub const MAX_TITLE_PREVIEW_PART_BYTES: u64 = 32 * 1024
+pub const MAX_TITLE_PREVIEW_PARTS: u64 = 32
+pub const MAX_TITLE_PREVIEW_BYTES: u64 = 1024 * 1024
+pub const MAX_TITLE_PREVIEW_WARNINGS: u64 = 32
+
+/// Asks for the title as it would look with `fields`, possibly none. Nothing is
+/// committed. `base_revision` is the title revision the editor saw.
+@derive(Eq, Show, std.Json)
+pub struct TitlePreviewRequest {
+    pub request_id: str
+    pub input: WireInputId
+    pub base_revision: u64
+    pub fields: Vec<WireTitleField>
+    pub width: u16
+    pub height: u16
+}
+
+/// What the picture does not show as authored. `field` is absent for a field
+/// that not every session may see.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireTitlePreviewWarning {
+    MissingImage { element: u64, field: Option<u64> }
+    FontFallback { element: u64 }
+    MissingGlyph { element: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitlePreviewPart {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub input: WireInputId
+    /// The title revision the draft was laid over.
+    pub live_revision: u64
+    pub width: u16
+    pub height: u16
+    /// Length of the whole PNG.
+    pub bytes: u32
+    pub part: u16
+    pub parts: u16
+    /// Only in the first part.
+    pub warnings: Vec<WireTitlePreviewWarning>
+    pub warnings_truncated: bool
+    pub data: MonitorBytes
+}
+
+/// A whole preview, before it is split or after it is assembled.
+@derive(Eq, Show)
+pub struct TitlePreviewPicture {
+    pub input: WireInputId
+    pub live_revision: u64
+    pub width: u16
+    pub height: u16
+    pub png: Vec<u8>
+    pub warnings: Vec<WireTitlePreviewWarning>
+    pub warnings_truncated: bool
+}
+
+/// Why there is no picture. Each has one fixed text, so that no refusal can
+/// repeat anything about the show.
+@derive(Copy, Eq, Show)
+pub enum TitlePreviewFault {
+    Invalid
+    Denied
+    /// The title has fields this session may not see, so it may not see a
+    /// picture of it either.
+    Hidden
+    UnknownTitle
+    UnknownField
+    NotReady
+    /// The title changed since the draft was started or while it was drawn.
+    Stale
+    TooLarge
+    Busy
+    Unavailable
+    Internal
+}
+
+pub fn TitlePreviewFault.code(f: TitlePreviewFault) -> RefusalCode {
+    match f {
+        .Invalid => .InvalidCommand,
+        .Denied | .Hidden => .PermissionDenied,
+        .UnknownTitle | .UnknownField => .NotFound,
+        .Stale => .RevisionConflict,
+        .TooLarge | .Busy => .ResourceExhausted,
+        .NotReady | .Unavailable => .Unavailable,
+        .Internal => .Internal,
+    }
+}
+
+pub fn TitlePreviewFault.message(f: TitlePreviewFault) -> str {
+    match f {
+        .Invalid => "the title preview request is invalid",
+        .Denied => "title preview denied",
+        .Hidden => "the title has fields this session may not see",
+        .UnknownTitle => "there is no such title",
+        .UnknownField => "the title has no such field",
+        .NotReady => "the title is not loaded",
+        .Stale => "the title has changed",
+        .TooLarge => "the title is too large to preview",
+        .Busy => "another title preview is being drawn",
+        .Unavailable => "title previews are not available",
+        .Internal => "the title preview could not be drawn",
+    }
+}
+
+/// Whether the same request may succeed a little later.
+pub fn TitlePreviewFault.retryable(f: TitlePreviewFault) -> bool { f is .Busy | .NotReady }
+
+priv fn bad_preview(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid title preview" }
+}
+
+priv fn preview_size_valid(width: u16, height: u16) -> bool {
+    width >= MIN_TITLE_PREVIEW_SIDE && height >= MIN_TITLE_PREVIEW_SIDE &&
+        width <= MAX_TITLE_PREVIEW_WIDTH && height <= MAX_TITLE_PREVIEW_HEIGHT
+}
+
+pub fn TitlePreviewRequest.validate(req: TitlePreviewRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.input.value == 0 { fail bad_preview("input") }
+    if !preview_size_valid(req.width, req.height) { fail bad_preview("size") }
+    check_title_fields(req.fields)?
+    check_title_size("fields", std.json.encode(req.fields).len(), MAX_TITLE_PAGE_BYTES)?
+}
+
+priv fn preview_part_count(bytes: u64) -> u64 { (bytes + MAX_TITLE_PREVIEW_PART_BYTES - 1) / MAX_TITLE_PREVIEW_PART_BYTES }
+
+priv fn check_preview_warnings(warnings: [WireTitlePreviewWarning], truncated: bool) fails { WireError } {
+    if warnings.len() > MAX_TITLE_PREVIEW_WARNINGS || (truncated && warnings.is_empty()) { fail bad_preview("warnings") }
+}
+
+/// The start of a PNG of exactly this size: its signature and header chunk.
+priv fn preview_png_starts(data: [u8], width: u16, height: u16) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let head: [u8; 24] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+        0, 0, (w / 256).to_u8(), (w % 256).to_u8(), 0, 0, (h / 256).to_u8(), (h % 256).to_u8()]
+    if data.len() <= head.len() { return false }
+    for i in 0..head.len() { if data[i] != head[i] { return false } }
+    true
+}
+
+pub fn TitlePreviewPart.validate(p: TitlePreviewPart) fails { WireError } {
+    validate_request_id(p.request_id)?
+    if p.input.value == 0 { fail bad_preview("input") }
+    if !preview_size_valid(p.width, p.height) { fail bad_preview("size") }
+    let bytes = p.bytes.to_u64()
+    if bytes == 0 || bytes > MAX_TITLE_PREVIEW_BYTES { fail bad_preview("bytes") }
+    if p.parts.to_u64() != preview_part_count(bytes) { fail bad_preview("parts") }
+    if p.part >= p.parts { fail bad_preview("part") }
+    let start = p.part.to_u64() * MAX_TITLE_PREVIEW_PART_BYTES
+    if p.data.len() != std.num.min(bytes - start, MAX_TITLE_PREVIEW_PART_BYTES) { fail bad_preview("data") }
+    if p.part == 0 {
+        check_preview_warnings(p.warnings, p.warnings_truncated)?
+        if !preview_png_starts(p.data.raw, p.width, p.height) { fail bad_preview("data") }
+    } else if !p.warnings.is_empty() || p.warnings_truncated { fail bad_preview("warnings") }
+}
+
+/// Splits a picture into the parts to send, in order.
+pub fn TitlePreviewPicture.parts(p: TitlePreviewPicture, server: ServerIdentity, request_id: str)
+    -> Vec<TitlePreviewPart> fails { WireError } {
+    let bytes = p.png.len()
+    if bytes == 0 || bytes > MAX_TITLE_PREVIEW_BYTES { fail bad_preview("bytes") }
+    let count = preview_part_count(bytes)
+    let out: Vec<TitlePreviewPart> = []
+    for i in 0..count {
+        let start = i * MAX_TITLE_PREVIEW_PART_BYTES
+        let part = TitlePreviewPart {
+            request_id: request_id.clone(), server: server.clone(), input: p.input, live_revision: p.live_revision,
+            width: p.width, height: p.height, bytes: bytes.to_u32(), part: i.to_u16(), parts: count.to_u16(),
+            warnings: if i == 0 { p.warnings.clone() } else { [] }, warnings_truncated: i == 0 && p.warnings_truncated,
+            data: MonitorBytes { raw: p.png[start..std.num.min(bytes, start + MAX_TITLE_PREVIEW_PART_BYTES)].to_vec() },
+        }
+        part.validate()?
+        out.push(move part)
+    }
+    move out
+}
+
+/// Collects the answer to one request. Parts must come in order from the same
+/// server. After any failure, or once complete, it takes nothing more.
+pub struct TitlePreviewAssembly {
+    priv request_id: str
+    priv server: ServerIdentity
+    priv input: WireInputId
+    priv base_revision: u64
+    priv width: u16
+    priv height: u16
+    priv next: u16 = 0
+    priv bytes: u32 = 0
+    priv live_revision: u64 = 0
+    priv warnings: Vec<WireTitlePreviewWarning> = []
+    priv warnings_truncated: bool = false
+    priv png: Vec<u8> = []
+    priv closed: bool = false
+}
+
+pub fn TitlePreviewAssembly.new(request: TitlePreviewRequest, server: ServerIdentity) -> TitlePreviewAssembly {
+    TitlePreviewAssembly {
+        request_id: request.request_id.clone(), server: server.clone(), input: request.input,
+        base_revision: request.base_revision, width: request.width, height: request.height,
+    }
+}
+
+/// Whether the part answers this request. Ignore one that does not.
+pub fn TitlePreviewAssembly.expects(a: TitlePreviewAssembly, part: TitlePreviewPart) -> bool {
+    !a.closed && a.request_id == part.request_id && a.server == part.server
+}
+
+/// The picture once the last part is in.
+pub fn TitlePreviewAssembly.add(mut a: TitlePreviewAssembly, part: TitlePreviewPart)
+    -> Option<TitlePreviewPicture> fails { WireError } {
+    if !a.expects(part) { fail bad_preview("request_id") }
+    if (try part.validate()) is .Err(why) {
+        a.closed = true
+        a.png = []
+        fail why
+    }
+    let first = part.part == 0
+    let same = part.part == a.next && part.input == a.input && part.width == a.width && part.height == a.height &&
+        part.live_revision >= a.base_revision &&
+        (first || (part.bytes == a.bytes && part.live_revision == a.live_revision))
+    if !same {
+        a.closed = true
+        a.png = []
+        fail bad_preview("part")
+    }
+    if first {
+        a.bytes = part.bytes
+        a.live_revision = part.live_revision
+        a.warnings = part.warnings.clone()
+        a.warnings_truncated = part.warnings_truncated
+    }
+    for b in part.data.raw { a.png.push(b) }
+    a.next += 1
+    if a.next < part.parts { return .None }
+    a.closed = true
+    .Some(TitlePreviewPicture {
+        input: a.input, live_revision: a.live_revision, width: a.width, height: a.height,
+        png: std.mem.take(mut a.png), warnings: std.mem.take(mut a.warnings), warnings_truncated: a.warnings_truncated,
+    })
+}

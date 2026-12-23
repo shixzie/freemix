@@ -1,0 +1,152 @@
+namespace freemix.server
+
+priv fn pd_request(id: str) -> freemix.protocol.TitlePreviewRequest {
+    freemix.protocol.TitlePreviewRequest {
+        request_id: id.clone(), input: freemix.protocol.WireInputId { value: 2 }, base_revision: 0, fields: [],
+        width: 640, height: 360,
+    }
+}
+
+priv fn pd_picture(bytes: u64) -> freemix.protocol.TitlePreviewPicture {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+        0, 0, 2, 128, 0, 0, 1, 104]
+    while png.len() < bytes { png.push((png.len() % 251).to_u8()) }
+    freemix.protocol.TitlePreviewPicture {
+        input: freemix.protocol.WireInputId { value: 2 }, live_revision: 0, width: 640, height: 360, png,
+        warnings: [], warnings_truncated: false,
+    }
+}
+
+priv fn pd_session(mut core: ServerCore, role: freemix.protocol.Role, web: bool) -> u64 fails { AdmissionError } {
+    let grant = Option<RoleGrant>.Some(RoleGrant.new(9, .Admin))
+    let entry = if web { admit_web_session(mut core, grant, 0)? } else { admit_session(mut core, grant, 0)? }
+    let index = find_session_index(core, entry.session_id) ?? 0
+    let server = test_server_identity()
+    let _ = prepare_handshake(mut core, index, test_handshake_request(role), 1)
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: role, permissions: [], capabilities: test_caps(),
+        server: server.clone(), current_revision: 7,
+        outcome: .Resume { cursor: freemix.protocol.ResumeCursor { server, revision: 7 } },
+    }
+    assert complete_handshake(mut core, index, freemix.ingress.HandshakeReply { response, initial: .None }, 2) == .Active
+    let _ = take_outbound(mut core, entry.session_id)
+    index
+}
+
+priv fn pd_answer(core: ServerCore, index: u64, id: str, bytes: u64) -> TitlePreviewAnswer {
+    let caller = core.sessions[index].caller ?? freemix.ingress.CallerContext { principal_id: 0, session_id: 0, role: .Viewer }
+    TitlePreviewAnswer { caller, request_id: id.clone(), result: .Ok(pd_picture(bytes)) }
+}
+
+/// Accepts everything but the request "busy".
+priv layer PreviewHostStub: TitlePreviewHost {
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> {
+        if request.request_id == "busy" { .Some(.Busy) } else { .None }
+    }
+    fn finished_previews() -> Vec<TitlePreviewAnswer> { [] }
+}
+
+test "preview delivery: only a control session with title rights reaches the host" {
+    let core = ready_core(test_config())?
+    let admin = pd_session(mut core, .Admin, false)?
+    let web = pd_session(mut core, .Admin, true)?
+    let viewer = pd_session(mut core, .Viewer, false)?
+    provide { PreviewHostStub } {
+        let id = core.sessions[admin].id
+        let report = dispatch_title_preview(mut core, admin, id, pd_request("p1"), 3)
+        assert report.outcome is .Handled && take_outbound(mut core, id).lines.is_empty()
+        let _ = dispatch_title_preview(mut core, admin, id, pd_request("busy"), 3)
+        let lines = take_outbound(mut core, id).lines
+        assert lines.len() == 1
+        let .Error(message) = freemix.protocol.decode_server_line(lines[0])? else { assert false; return }
+        assert message.request_id == .Some("busy") && message.error.code == "resource_exhausted" && message.error.retryable
+        for index in [web, viewer] {
+            let other = core.sessions[index].id
+            assert dispatch_title_preview(mut core, index, other, pd_request("p1"), 3).outcome == .Refused { code: "permission_denied" }
+        }
+    }
+    let id = core.sessions[admin].id
+    provide { TitlePreviewHost.Unavailable } {
+        assert dispatch_title_preview(mut core, admin, id, pd_request("p1"), 3).outcome == .Refused { code: "unavailable" }
+    }
+}
+
+test "preview delivery: framed requests are private and a lower line cap refuses the complete answer" {
+    let core = ready_core(test_config())?
+    let admin = pd_session(mut core, .Admin, false)?
+    let web = pd_session(mut core, .Admin, true)?
+    let request = freemix.protocol.encode_client_line(.TitlePreviewRequest(pd_request("mine")))?
+    let id = core.sessions[admin].id
+    let other = core.sessions[web].id
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PreviewHostStub } {
+            assert dispatch_managed_line(mut core, id, request, 5).authority_invoked
+            assert !dispatch_managed_line(mut core, other, request, 5).authority_invoked
+        }
+    }
+    assert take_outbound(mut core, id).lines.is_empty()
+    let .Error(why) = freemix.protocol.decode_server_line(take_outbound(mut core, other).lines[0])? else { assert false; return }
+    assert why.request_id == .Some("mine") && why.error.code == "permission_denied"
+    core.config.max_line_bytes = 4096
+    deliver_title_previews(mut core, [pd_answer(core, admin, "mine", 64 * 1024)], 6)
+    let lines = take_outbound(mut core, id).lines
+    assert lines.len() == 1 && lines[0].len() <= 4096
+    let .Error(size) = freemix.protocol.decode_server_line(lines[0])? else { assert false; return }
+    assert size.request_id == .Some("mine") && !size.error.retryable
+    let parts = pd_picture(512).parts(test_server_identity(), "mine")?
+    assert enqueue_server_message_at(mut core, web, .TitlePreviewPart(parts[0].clone()), 7) == .InvalidMessage
+    assert take_outbound(mut core, other).lines.is_empty()
+}
+
+test "preview delivery: an answer reaches only the session that asked, whole and in order" {
+    let core = ready_core(test_config())?
+    let one = pd_session(mut core, .Admin, false)?
+    let two = pd_session(mut core, .Admin, false)?
+    let picture = pd_picture(freemix.protocol.MAX_TITLE_PREVIEW_BYTES)
+    deliver_title_previews(mut core, [pd_answer(core, one, "p1", freemix.protocol.MAX_TITLE_PREVIEW_BYTES)], 3)
+    assert core.sessions[two].outbound.is_empty() && core.sessions[one].outbound.bytes_match()
+    let id = core.sessions[one].id
+    let lines = take_outbound(mut core, id).lines
+    assert lines.len() == 32
+    let join = freemix.protocol.TitlePreviewAssembly.new(pd_request("p1"), test_server_identity())
+    let done: Option<freemix.protocol.TitlePreviewPicture> = .None
+    for line in lines {
+        assert line.contains("TitlePreviewPart")
+        let .TitlePreviewPart(part) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+        done = join.add(part)?
+    }
+    assert done == .Some(picture)
+
+    // Another role, a closed session or a reused id gets nothing.
+    let changed = pd_answer(core, one, "p2", 100)
+    changed.caller.role = .Operator
+    let gone = pd_answer(core, one, "p3", 100)
+    gone.caller.session_id = 999
+    deliver_title_previews(mut core, [move changed, move gone], 4)
+    assert core.sessions[one].outbound.is_empty() && core.sessions[two].outbound.is_empty()
+}
+
+test "preview delivery: a slow session is refused the picture and stays connected" {
+    let core = ready_core(test_config())?
+    let index = pd_session(mut core, .Admin, false)?
+    let full = freemix.protocol.MAX_TITLE_PREVIEW_BYTES
+    deliver_title_previews(mut core, [pd_answer(core, index, "p1", full), pd_answer(core, index, "p2", full)], 3)
+    assert core.sessions[index].state is .Active && !core.sessions[index].overflowed_durable
+    let id = core.sessions[index].id
+    let lines = take_outbound(mut core, id).lines
+    assert lines.len() == 33
+    let .Error(message) = freemix.protocol.decode_server_line(lines[32])? else { assert false; return }
+    assert message.request_id == .Some("p2") && message.error.retryable
+    // One that can never fit, or is not a picture, says so for good.
+    core.config.max_outbound_messages = 8
+    let broken = pd_answer(core, index, "p4", 100)
+    broken.result = .Ok(freemix.protocol.TitlePreviewPicture { width: 320, ..pd_picture(100) })
+    deliver_title_previews(mut core, [pd_answer(core, index, "p3", full), move broken], 4)
+    let refused = take_outbound(mut core, id).lines
+    assert refused.len() == 2
+    for line in refused {
+        let .Error(why) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+        assert !why.error.retryable
+    }
+}

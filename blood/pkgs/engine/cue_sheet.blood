@@ -198,6 +198,8 @@ priv struct CueRun {
     selected: Option<freemix.types.InputId>
     budget: u64
     used: u64
+    /// Started from a browser: hidden title fields do not exist for it.
+    public_only: bool
     takes: u64 = 0
     depth: u64 = 0
 }
@@ -296,7 +298,7 @@ priv fn cue_free_channel(show: ShowState) -> Result<u8, freemix.command.Rejectio
 
 /// Maps one saved action to its engine command, or refuses it.
 priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targets: Option<freemix.model.TargetBindings>,
-    frame: u64) -> Result<EngineCommand, freemix.command.Rejection> {
+    frame: u64, public_only: bool) -> Result<EngineCommand, freemix.command.Rejection> {
     match action {
         .Take { input } => .Ok(.TakeInput { input: cue_bound(input, targets)? }),
         .Cut => .Ok(.Cut),
@@ -317,7 +319,9 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
             match update {
                 .Set { value } => .Ok(.SetTitleField { input: id, field, value: .Number(value) }),
                 .Delta { delta } => {
-                    if show.title_by_input(id) is .Some(title) && title.runtime.value(field) is .Some(.Number(now)) {
+                    // The range of a hidden number would tell that it exists.
+                    let hidden = public_only && title_field_hidden(show, id, field)
+                    if !hidden && show.title_by_input(id) is .Some(title) && title.runtime.value(field) is .Some(.Number(now)) {
                         let limit: i64 = 999_999_999_999
                         if (delta >= 0 && now > limit - delta) || (delta < 0 && now < -limit - delta) {
                             return .Err(reject_invalid("field", "out_of_range", "the title number would leave its range"))
@@ -335,19 +339,20 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
         .Overlay { channel, input } => .Ok(.TakeOverlay { channel: channel.to_u8(), source: cue_bound(input, targets)? }),
         .AudioMute { input, muted } => .Ok(.SetStripMute { input: cue_bound(input, targets)?, muted }),
         .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
-        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame }),
+        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, public_only }),
         .Page { .. } | .Script { .. } | .Wait { .. } | .Delay { .. } =>
             .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
     }
 }
 
-priv fn cue_step_command(show: ShowState, list: u64, fired: freemix.automation.FiredCueAction, frame: u64)
+priv fn cue_step_command(show: ShowState, list: u64, fired: freemix.automation.FiredCueAction, frame: u64,
+    public_only: bool)
     -> Result<EngineCommand, freemix.command.Rejection> {
     let index = cue_row(show, list)?
     let row = show.cues[index].clone()
     if row.saved is .Some(saved) {
         if saved.cue(fired.cue) is .Some(cue) && fired.step < cue.actions.len() {
-            return cue_saved_command(show, cue.actions[fired.step], row.targets, frame)
+            return cue_saved_command(show, cue.actions[fired.step], row.targets, frame, public_only)
         }
         return .Err(reject_conflict("cue", "cue_changed", "the cue no longer has this action"))
     }
@@ -369,8 +374,9 @@ priv fn cue_takes_program(command: EngineCommand) -> bool {
 }
 
 priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.FiredCueAction) -> Result<(), freemix.command.Rejection> {
-    let command = cue_step_command(run.show, list, fired, run.frame)?
+    let command = cue_step_command(run.show, list, fired, run.frame, run.public_only)?
     if command is .CueControl { list: to, operation: .Go { cue }, .. } { return cue_run_go(mut run, to, cue) }
+    let command = visible_cue_command(run.show, command, run.public_only)?
     if cue_takes_program(command) {
         run.takes += 1
         if run.takes > 1 {
@@ -406,6 +412,9 @@ priv fn cue_run_go(mut run: CueRun, list: u64, cue: Option<u64>) -> Result<(), f
     row.targets = targets
     row.fault_issue = .None
     if row.state.armed.is_none() { row.armed_targets = .None }
+    // Any wait this GO leaves behind is its own.
+    row.public_only = run.public_only
+    cue_settle_restriction(mut row)
     let held_armed = row.held is .Some(h) && h.armed is .Some(a) && firing.fired.contains(a.cue)
     cue_drop_held(mut row, true, held_armed)
     run.show.cues[index] = row
@@ -435,6 +444,8 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
     let .Some(due) = freemix.automation.CueStack.due(row.state) else { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
     if due.0 > run.frame { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
     let armed = due.1 == .Armed
+    // The timer that is due brings its own restriction, not the list's other one.
+    run.public_only = run.public_only || (if armed { row.armed_public_only } else { row.public_only })
     let at_cue = if armed { row.state.armed.map { move a => a.cue } } else { row.state.pending.map { move p => p.cue } }
     let at_step = if !armed && row.state.pending is .Some(p) { p.step } else { 0 }
     let stop = CueStop { why: cue_stack_refusal(.NothingDue { frame: run.frame }), cue: at_cue ?? 0, step: at_step }
@@ -446,6 +457,11 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
             if next.state.fault.is_none() { next.fault_issue = .None }
             if armed { next.targets = row.armed_targets }
             if next.state.armed.is_none() { next.armed_targets = .None }
+            next.public_only = run.public_only
+            cue_settle_restriction(mut next)
+            // An armed GO replaces a held wait like any other GO.
+            let held_armed = next.held is .Some(h) && h.armed is .Some(a) && firing.fired.contains(a.cue)
+            cue_drop_held(mut next, armed, held_armed)
             run.show.cues[index] = next
             match cue_run_firing(mut run, row.list, firing) {
                 .Ok(_) => return .Ok(cue_plan_of(run, row.list, before)),
@@ -458,6 +474,7 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
     row.state = row.stack.fail(row.state, due.1, stop.cue, stop.step)
     row.fault_issue = .Some(if stop.why.fields.is_empty() { "refused" } else { stop.why.fields[0].code.clone() })
     if armed { row.armed_targets = .None }
+    cue_settle_restriction(mut row)
     let plan = cue_state_plan(original, index, row, run.frame)
     if stop.over_budget { plan.events.push(.CueBudgetExhausted { list: row.list }) }
     plan.refusal = .Some(stop.why)
@@ -468,10 +485,13 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
 /// is `Err`. A due step that cannot run is `Ok` with `refusal` set: commit
 /// it, so the fault is recorded and the step does not come back.
 /// `selected` is the firing console's input. `used` counts the actions other
-/// lists already ran on this frame.
+/// lists already ran on this frame. With `public_only` a browser asked: the
+/// run, and every timer it leaves, cannot reach hidden title fields.
 pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
-    selected: Option<freemix.types.InputId> = .None, used: u64 = 0) -> Result<CuePlan, freemix.command.Rejection> {
-    let run = CueRun { show: show.clone(), commands: [], events: [], frame, selected, used, budget: MAX_AUTOMATION_ACTIONS_PER_TICK }
+    selected: Option<freemix.types.InputId> = .None, used: u64 = 0, public_only: bool = false)
+    -> Result<CuePlan, freemix.command.Rejection> {
+    let run = CueRun { show: show.clone(), commands: [], events: [], frame, selected, used, public_only,
+        budget: MAX_AUTOMATION_ACTIONS_PER_TICK }
     let index = match cue_row(show, list) {
         .Ok(index) => index,
         .Err(why) => {
@@ -488,7 +508,7 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
             return .Ok(cue_plan_of(run, list, used))
         },
         .Advance => return plan_cue_advance(run, index),
-        .Confirm => return plan_cue_confirm(show, list, frame),
+        .Confirm => return plan_cue_confirm(show, list, frame, public_only),
         .Standby { cue } => match (try row.stack.standby(row.state, cue)) {
             .Ok(state) => row.state = state,
             .Err(why) => return .Err(cue_stack_refusal(why)),
@@ -520,20 +540,23 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
                 .Err(why) => return .Err(cue_stack_refusal(why)),
             }
             row.armed_targets = targets
+            row.armed_public_only = public_only
             cue_drop_held(mut row, false, true)
         },
     }
+    cue_settle_restriction(mut row)
     .Ok(cue_state_plan(show, index, row, frame))
 }
 
 /// Applies a planned operation to the reducer's draft. A GO gets a full
 /// budget of its own; timers share what earlier plans left of the frame.
 priv fn apply_cue_plan(mut show: ShowState, list: u64, operation: CueOperation, frame: u64,
-    selected: Option<freemix.types.InputId>, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    selected: Option<freemix.types.InputId>, mut events: Vec<EngineEvent>,
+    public_only: bool = false) -> Result<(), freemix.command.Rejection> {
     let spent = show.action_budget_used
     let on_frame = if show.cue_budget_frame == frame { show.cue_budget_used } else { 0 }
     let used = if operation is .Advance { std.num.max(spent, on_frame) } else { spent }
-    let plan = plan_cue(show, list, operation, frame, selected, used)?
+    let plan = plan_cue(show, list, operation, frame, selected, used, public_only)?
     show = plan.show.clone()
     show.action_budget_used = spent + plan.actions
     if plan.actions > 0 {
@@ -636,8 +659,10 @@ pub fn cue_reachable_actions(show: ShowState, list: u64, cue: Option<u64>)
 // ------------------------------- timers across a restart -------------------------------
 
 /// Starts the timers an earlier run left, with the time they had left
-/// counted from `frame`. Only an operator may ask for this.
-pub fn plan_cue_confirm(show: ShowState, list: u64, frame: u64) -> Result<CuePlan, freemix.command.Rejection> {
+/// counted from `frame`. Only an operator may ask for this. The timers it
+/// starts get the rights of whoever confirms; one already running keeps its own.
+pub fn plan_cue_confirm(show: ShowState, list: u64, frame: u64, public_only: bool = false)
+    -> Result<CuePlan, freemix.command.Rejection> {
     let index = cue_row(show, list)?
     let row = show.cues[index].clone()
     let .Some(held) = row.held.clone() else {
@@ -649,10 +674,12 @@ pub fn plan_cue_confirm(show: ShowState, list: u64, frame: u64) -> Result<CuePla
     if held.waiting is .Some(w) {
         row.state.pending = .Some(freemix.automation.CuePendingStep { cue: w.cue, step: w.action,
             due_frame: frame + (w.due_frame - held.frame) })
+        row.public_only = public_only
     }
     if held.armed is .Some(a) {
         row.state.armed = .Some(freemix.automation.CueArmedGo { cue: a.cue, due_frame: frame + (a.due_frame - held.frame) })
         row.armed_targets = a.targets
+        row.armed_public_only = public_only
     }
     row.held = .None
     .Ok(cue_state_plan(show, index, row, frame))
@@ -671,6 +698,8 @@ pub fn hold_cue_timers(mut show: ShowState, frame: u64) {
         row.state.pending = .None
         row.state.armed = .None
         row.armed_targets = .None
+        // Whoever confirms decides the restriction anew.
+        cue_settle_restriction(mut row)
         show.cues[i] = row
     }
 }

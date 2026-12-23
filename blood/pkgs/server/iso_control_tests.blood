@@ -1,0 +1,79 @@
+namespace freemix.server
+
+priv layer IsoSessionRig: IsoHost {
+    fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
+        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> {
+        let server = test_server_identity()
+        if request.request_id == "wrong" { server.log_id = "another" }
+        let reports = caller.role.allows_transition() || request.request_id == "unsafe"
+        let lane = freemix.protocol.IsoDeskLane {
+            input: freemix.protocol.WireInputId { value: 1 }, sound: .None, state: .Failed, reason: .Some("low_space"),
+            complete: false, ticks: 0, gaps: 0, silent: 0, committed_frames: 0, muxed_bytes: 0, backup: false,
+            space: if reports { .Some(freemix.protocol.IsoLaneSpace { needed_bytes: 123, free_bytes: .Some(2) }) } else { .None },
+        }
+        .Some(.Ok(freemix.protocol.IsoDeskStatus {
+            request_id: request.request_id.clone(), server, revision: 10, run: 9, take: 1, pending: false,
+            closing: false, state: .Failed, first_frame: .None, skipped: 0, lanes: [lane],
+        }))
+    }
+
+    fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        assert caller.role.allows_transition() && caller.session_id != 0 && now_ms == 10
+        assert request.command == .Start { run: 9, after: 1 } && request.deadline_ms == .Some(5)
+        .Some(.Accepted { id: request.request_id.clone(), revision: 10, scheduled_frame: .None })
+    }
+}
+
+priv fn iso_desk_line(id: str) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: id.clone() }))?
+}
+
+priv fn iso_order_line() -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.IsoControlRequest(freemix.protocol.IsoControlRequest {
+        request_id: "start", idempotency_key: "repeat", expected_revision: .Some(10), deadline_ms: .Some(5),
+        command: .Start { run: 9, after: 1 },
+    }))?
+}
+
+test "iso control: status never advances the cursor, only recording roles can reach the reservation" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { IsoSessionRig } {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Viewer, .Audio, .Graphics, .Replay] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                let result = dispatch_managed_line(mut core, id, iso_desk_line("read")?, 9)
+                assert result.authority_invoked && core.sessions[0].current_revision == 7
+                let lines = take_outbound(mut core, id).lines
+                let .IsoDesk(page) = freemix.protocol.decode_server_line(lines[0])? else { assert false; return }
+                assert page.request_id == "read" && page.revision == 10 && page.lanes[0].space.is_some() == role.allows_transition()
+                let report = dispatch_managed_line(mut core, id, iso_order_line()?, 10)
+                assert report.authority_invoked == role.allows_transition()
+                let ack = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                if role.allows_transition() { assert ack is .Accepted { id: "start", revision: 10, .. } }
+                else { assert ack is .Rejected { id: "start", code: "forbidden", .. } }
+                assert core.sessions[0].current_revision == 7
+                assert dispatch_managed_line(mut core, id, iso_desk_line("wrong")?, 11).outcome == .Refused { code: "internal" }
+                if !role.allows_transition() {
+                    assert dispatch_managed_line(mut core, id, iso_desk_line("unsafe")?, 12).outcome == .Refused { code: "internal" }
+                    for line in take_outbound(mut core, id).lines { assert !line.contains("needed_bytes") }
+                }
+            }
+        }
+    }
+}
+
+test "iso control: unmounted desks refuse, status and commands share the same rate limit" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
+        let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+        let _ = take_outbound(mut core, id)
+        assert dispatch_managed_line(mut core, id, iso_desk_line("read")?, 1).outcome == .Refused { code: "unavailable" }
+        let _ = take_outbound(mut core, id)
+        let _ = dispatch_managed_line(mut core, id, iso_order_line()?, 2)
+        assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { code: "unavailable", .. }
+        assert dispatch_managed_line(mut core, id, iso_order_line()?, 3).outcome is .RateLimited { .. }
+        assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { code: "resource_exhausted", .. }
+    }
+}

@@ -112,7 +112,7 @@ test "host import: the foreground commits, recovers and replays once while the w
         let _ = freemix.control.save_control_project(mut core)?
         let admin = import_admin()
         let cmd = import_two()
-        provide { DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+        provide { DetachedWorkers, DaemonControlLayer(core, new_media()), ImportDesk(files) } {
             assert freemix.ingress.Authority.submit(admin, cmd)? is .Rejected { reason: .Some(.PermissionDenied), .. }
             assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none()
             assert freemix.server.ImportHost.import_owner() == .Some(admin)
@@ -149,7 +149,7 @@ test "host import: the foreground commits, recovers and replays once while the w
             freemix.protocol.WireImportItem { input: bun_wire_input(8), uri: IMPORT_ONE },
         ] })
         assert plan_import(back, files, admin, changed, 9) is .Err(.Rejected { reason: .Some(.Conflict), .. })
-        provide { DaemonControlLayer(back, new_media()), ImportDesk(files) } {
+        provide { DetachedWorkers, DaemonControlLayer(back, new_media()), ImportDesk(files) } {
             let cut = bun_command("cut", "load", .Cut)
             assert freemix.ingress.Authority.submit(admin, cut)? is .Rejected { id: "cut", reason: .Some(.Conflict), .. }
             assert DaemonMaintenance.revision() == 1
@@ -165,7 +165,7 @@ test "host import: stale revisions, lost session, timeout, replaced files and re
             let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
             let cmd = import_two()
             cmd.deadline_ms = .Some(10)
-            provide { DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+            provide { DetachedWorkers, DaemonControlLayer(core, new_media()), ImportDesk(files) } {
                 assert freemix.server.ImportHost.begin_import(import_admin(), cmd, 1).is_none()
                 if mode == 5 { std.sys.Fs.write_atomic(IMPORT_TWO, b"new movie")? }
                 let batch = staged_notice()?
@@ -215,7 +215,7 @@ test "host import: a definite journal refusal discards copies and a lost append 
             let _ = freemix.control.save_control_project(mut core)?
             let admin = import_admin()
             let cmd = import_two()
-            provide { ImportJournalFault(lost), DaemonControlLayer(core, new_media()), ImportDesk(files) } {
+            provide { DetachedWorkers, ImportJournalFault(lost), DaemonControlLayer(core, new_media()), ImportDesk(files) } {
                 assert freemix.server.ImportHost.begin_import(admin, cmd, 1).is_none()
                 let batch = staged_notice()?
                 let result = freemix.server.ImportHost.finish_import(true, 2)
@@ -245,7 +245,7 @@ test "host import: structured worker has capacity one and shutdown unblocks both
                 assert !ImportQueue.offer(move job)
             }
             if mode == 1 { ImportQueue.cancel() }
-            provide { DaemonControlLayer(core, new_media()) } {
+            provide { DetachedWorkers, DaemonControlLayer(core, new_media()) } {
                 let (ok, joined) = scope {
                     let worker = fork {
                         provide { StorageReadings([.Some(IMPORT_SPACE), .Some(IMPORT_SPACE)]) } {
@@ -276,7 +276,7 @@ test "host import: a refused host row does not suppress a valid bundle row or di
             freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: "/private/not-granted.mov" },
             freemix.protocol.WireImportItem { input: bun_wire_input(5), uri: "asset://roll.mp4" },
         ] })
-        provide { DaemonControlLayer(core, new_media()), ImportDesk([]) } {
+        provide { DetachedWorkers, DaemonControlLayer(core, new_media()), ImportDesk([]) } {
             assert freemix.server.ImportHost.begin_import(import_admin(), cmd, 1) is .Some(.Accepted { revision: 1, .. })
             assert ImportQueue.owner().is_none()
             let snap = freemix.ingress.Authority.snapshot()?

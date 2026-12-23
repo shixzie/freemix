@@ -1,0 +1,113 @@
+namespace freemix.control
+
+// Browser sessions firing cues and shortcuts through the authority. The title
+// is `tk_show()`: input 2, field 3 is hidden and there is no field 8.
+
+priv fn cx_caller(web: bool) -> freemix.ingress.CallerContext {
+    let caller = pc_caller(.Admin)
+    caller.web = web
+    caller
+}
+
+priv fn cx_text(field: u64, text: str) -> freemix.model.CueAction { .TitleText { input: cw_fix(2), field, text: text.clone() } }
+
+priv fn cx_core(lists: Vec<Vec<freemix.model.Cue>>, shortcuts: Vec<freemix.model.ShortcutAction> = [])
+    -> ControlCore fails { freemix.model.ModelError } {
+    let show = tk_show()
+    show.cues = cw_show(lists).cues
+    for i in 0..shortcuts.len() {
+        show.shortcuts.push(freemix.model.Shortcut { id: i + 1, name: "Key ${i + 1}", action: shortcuts[i].clone() })
+    }
+    desk_core(show)?
+}
+
+priv fn cx_send(mut core: ControlCore, id: str, payload: freemix.protocol.CommandPayload, web: bool)
+    -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let now = core.now_ms
+    control_submit_at(mut core, cx_caller(web), pc_cmd(id, id, payload), now)?
+}
+
+priv fn cx_hidden(core: ControlCore) -> str {
+    if core.show().titles[0].runtime.value(freemix.titles.FieldId.new(3)) is .Some(.Text(text)) { text.clone() } else { "" }
+}
+
+test "cue visibility: a browser's cue and shortcut get the answer of a field that does not exist" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let fires: Vec<freemix.protocol.CommandPayload> = [
+            .Cue { operation: cw_go(1) }, .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } },
+            .Shortcut { operation: .Invoke { shortcut: 2, selected: .None } }, .Shortcut { operation: .Invoke { shortcut: 3, selected: .None } },
+        ]
+        for fire in fires {
+            let answers: Vec<freemix.protocol.CommandResult> = []
+            for field in [3u64, 8] {
+                let core = cx_core([[cw_cue(1, [cx_text(1, "open"), cx_text(field, "leak")])]], [
+                    .Actions { actions: [cx_text(1, "open"), cx_text(field, "leak")] },
+                    .Actions { actions: [.Cue { list: 1, cue: 1 }] }, .Cue { list: 1, operation: .Go { cue: .None } },
+                ])?
+                let _ = tick_control(mut core, 1, 33)
+                let before = core.show()
+                let answer = cx_send(mut core, "fire", fire, true)?
+                assert answer is .Rejected { .. } && core.revision() == 0 && core.batches.is_empty() && core.show() == before
+                assert !std.json.encode(answer).contains("secret") && !std.json.encode(answer).contains("Field 3")
+                answers.push(answer)
+                if field == 3 {
+                    // The same command from the console runs.
+                    assert cx_send(mut core, "console", fire, false)? is .Accepted { .. } && cx_hidden(core) == "leak"
+                }
+            }
+            assert answers[0] == answers[1]
+        }
+    }
+}
+
+test "cue visibility: the frame clock keeps a browser's wait and armed GO restricted" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let lists: Vec<Vec<freemix.model.Cue>> = [[cw_cue(1, [cx_text(1, "open"), .Wait { frames: 2 }, .Cue { list: 2, cue: 1 }])],
+            [cw_cue(1, [cx_text(3, "leak")])]]
+        let starts: Vec<freemix.protocol.CommandPayload> = [
+            .Cue { operation: cw_go(1) }, .Cue { operation: .Arm { list: 1, cue: .None, in_ms: 1, selected: .None } },
+            .Shortcut { operation: .Invoke { shortcut: 1, selected: .None } },
+        ]
+        for start in starts {
+            for web in [true, false] {
+                let core = cx_core(lists, [.Cue { list: 1, operation: .Go { cue: .None } }])?
+                let _ = tick_control(mut core, 1, 33)
+                assert cx_send(mut core, "start", start, web)? is .Accepted { .. }
+                // A console command in between lends the browser nothing.
+                let _ = tick_control(mut core, 2, 66)
+                assert cx_send(mut core, "other", .Cue { operation: .Skip { list: 2 } }, false)? is .Accepted { .. }
+                for frame in 3..=6 { let _ = tick_control(mut core, frame, frame * 33) }
+                assert cx_hidden(core) == (if web { "secret" } else { "leak" })
+                let row = core.show().cues[0].clone()
+                assert row.state.fault.is_some() == web && row.state.pending.is_none() && !row.public_only && !row.armed_public_only
+            }
+        }
+    }
+}
+
+test "cue visibility: timers come back held and run with the rights of whoever confirms them" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for started in [true, false] {
+            for web in [true, false] {
+                let core = cx_core([[cw_cue(1, [.Wait { frames: 3 }, cx_text(3, "leak")])]])?
+                let _ = tick_control(mut core, 1, 33)
+                assert cx_send(mut core, "start", .Cue { operation: cw_go(1) }, started)? is .Accepted { .. }
+                // What the project file keeps, loaded again.
+                let .Ok(sheets) = cue_sheets_to_save(core.show()) else { assert false; return }
+                let show = tk_show()
+                show.cues = freemix.engine.restore_cue_sheets(show, sheets.lists, sheets.cursors)
+                let back = desk_core(show)?
+                for frame in 10..=20 { let _ = tick_control(mut back, frame, frame * 33) }
+                assert back.revision() == 0 && cx_hidden(back) == "secret" && back.show().cues[0].held.is_some()
+                let confirm: freemix.protocol.CommandPayload = .Cue { operation: .Confirm { list: 1 } }
+                let ack = cx_send(mut back, "confirm", confirm, web)?
+                assert ack is .Accepted { .. } && back.show().cues[0].public_only == web
+                // Sending it again, from anywhere, neither restarts nor frees it.
+                assert cx_send(mut back, "confirm", confirm, !web)? == ack && back.show().cues[0].public_only == web
+                let _ = tick_control(mut back, 23, 759)
+                assert cx_hidden(back) == (if web { "secret" } else { "leak" })
+            }
+        }
+    }
+}

@@ -1,0 +1,90 @@
+namespace freemix.engine
+
+// Cues and shortcuts fired from a browser. Title fields that are not exposed
+// do not exist for such a run, however it reaches them: at once, through a
+// cue it fires, after a wait, or from an armed GO. The restriction belongs to
+// the timer it was started with (`ShowCueList.public_only` to the wait and
+// `armed_public_only` to the armed GO), never to the list.
+
+/// True only for a field the title has and does not expose.
+pub fn title_field_hidden(show: ShowState, input: freemix.types.InputId, field: freemix.titles.FieldId) -> bool {
+    let .Some(at) = show.title_index(input) else { return false }
+    let .Some(i) = show.titles[at].runtime.scene.fields.field_index(field) else { return false }
+    !show.titles[at].runtime.scene.fields.definitions[i].exposed
+}
+
+/// An ID the title has no field for.
+priv fn unused_title_field(show: ShowState, input: freemix.types.InputId) -> freemix.titles.FieldId {
+    let id: u64 = 1
+    if show.title_index(input) is .Some(at) {
+        while show.titles[at].runtime.scene.fields.field_index(freemix.titles.FieldId.new(id)).is_some() { id += 1 }
+    }
+    freemix.titles.FieldId.new(id)
+}
+
+/// The same edit with every hidden field replaced by one that does not
+/// exist, or none when it names no hidden field.
+priv fn without_hidden_fields(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
+    match command {
+        .SetTitleField { input, field, value } => {
+            if !title_field_hidden(show, input, field) { return .None }
+            .Some(.SetTitleField { input, field: unused_title_field(show, input), value: value.clone() })
+        },
+        .TitleAdjustNumber { input, field, add, value } => {
+            if !title_field_hidden(show, input, field) { return .None }
+            .Some(.TitleAdjustNumber { input, field: unused_title_field(show, input), add, value })
+        },
+        .SetTitleFields { input, expected_revision, fields } => {
+            if !(fields.any { f => title_field_hidden(show, input, f.field) }) { return .None }
+            let unused = unused_title_field(show, input)
+            let out = fields.map { f =>
+                freemix.titles.FieldUpdate.new(if title_field_hidden(show, input, f.field) { unused } else { f.field }, f.value.clone())
+            }
+            .Some(.SetTitleFields { input, expected_revision, fields: out })
+        },
+        _ => .None,
+    }
+}
+
+/// What a run may do with `command`, checked before anything is applied.
+/// With `public_only` a write to a hidden field gets the very answer a field
+/// that does not exist would get, and whatever the command fires in turn is
+/// restricted as well. Without it the command comes back as it is.
+priv fn visible_cue_command(show: ShowState, command: EngineCommand, public_only: bool)
+    -> Result<EngineCommand, freemix.command.Rejection> {
+    if !public_only { return .Ok(command.clone()) }
+    if without_hidden_fields(show, command) is .Some(missing) {
+        let trial = show.clone()
+        let events: Vec<EngineEvent> = []
+        let _ = reduce_command(mut trial, missing, mut events, false)?
+        return .Err(reject_not_found("field", "unknown_field", "title has no such field"))
+    }
+    .Ok(restrict_to_public(command))
+}
+
+/// Marks a command that fires cues as sent from a browser. Hosts apply it to
+/// a browser's plan; it can add the restriction and never lifts it.
+pub fn restrict_to_public(command: EngineCommand) -> EngineCommand {
+    match command {
+        .CueControl { list, operation, frame, selected, .. } =>
+            .CueControl { list, operation, frame, selected, public_only: true },
+        .FireShortcut { shortcut, frame, selected, .. } => .FireShortcut { shortcut, frame, selected, public_only: true },
+        _ => command.clone(),
+    }
+}
+
+/// Whether an operation must go through `plan_cue`, which alone keeps track
+/// of who started a timer. Lists set by command use it too while a browser
+/// is involved, so a restricted timer never reaches the plain stack.
+priv fn cue_needs_plan(row: ShowCueList, operation: CueOperation, public_only: bool) -> bool {
+    row.saved.is_some() || row.held.is_some() || operation is .Confirm || public_only || cue_row_restricted(row)
+}
+
+/// A timer of this list was started from a browser.
+priv fn cue_row_restricted(row: ShowCueList) -> bool { row.public_only || row.armed_public_only }
+
+/// A restriction ends with its own timer.
+priv fn cue_settle_restriction(mut row: ShowCueList) {
+    if row.state.pending.is_none() { row.public_only = false }
+    if row.state.armed.is_none() { row.armed_public_only = false }
+}

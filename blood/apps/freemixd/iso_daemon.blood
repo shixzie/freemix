@@ -60,6 +60,14 @@ priv struct IsoDesk {
     flat: Vec<u8> = []
     colour: u32 = 0
     mono: Vec<f32> = []
+    /// Tells this process's takes from an earlier one's, which had the same
+    /// numbers. Set it at startup from fresh randomness; at 0 every operator
+    /// command is refused.
+    run: u64 = 0
+    /// An operator's stop, for `poll_iso` to carry out.
+    halt: bool = false
+    /// Shutdown has begun; operators can start nothing more.
+    closed: bool = false
 }
 
 priv fn iso_sink_token(error: freemix.live_sink.SinkError) -> str {
@@ -137,6 +145,7 @@ priv fn start_iso(mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.
     desk.group = .None
     desk.take += 1
     desk.stopping = false
+    desk.halt = false
     desk.aborted = false
     desk.first = .None
     desk.tick = 0
@@ -150,7 +159,9 @@ priv fn start_iso(mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.
     }
 }
 
-/// Operator intent. A new take gets numbered files, `name-002.mp4` onwards.
+/// The daemon's own intent; `false` is its shutdown and closes the desk to
+/// operators, who use `iso_submit`. A new take gets numbered files,
+/// `name-002.mp4` onwards.
 priv fn request_iso(mut desk: IsoDesk, on: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
     if desk.plans.is_empty() { return }
     if on {
@@ -158,6 +169,7 @@ priv fn request_iso(mut desk: IsoDesk, on: bool, now_ms: u64) needs { freemix.li
         if !busy { desk.requested = true }
     } else {
         desk.requested = false
+        desk.closed = true
         stop_iso(mut desk, now_ms)
     }
 }
@@ -299,6 +311,10 @@ priv fn feed_iso(
 /// stop deadline they are killed; one that will not die is left to the sink
 /// layer, so shutdown always ends.
 priv fn poll_iso(mut desk: IsoDesk, now_ms: u64) -> bool needs { freemix.live_sink.Sinks } {
+    if desk.halt {
+        desk.halt = false
+        stop_iso(mut desk, now_ms)
+    }
     let .Some(g) = desk.group.take() else { return false }
     g.poll()
     if desk.stopping && !g.finished() && now_ms >= desk.deadline_ms {

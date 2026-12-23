@@ -77,7 +77,7 @@ test "replay: the daemon drains a disconnected operator's disk command before ch
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
-                provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let end = scope {
                         let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                         assert replay_ready()

@@ -1,0 +1,317 @@
+namespace freemix.engine
+
+priv const CV_LIMIT: i64 = 999_999_999_999
+
+priv fn cv_id(id: u64) -> freemix.titles.FieldId { freemix.titles.FieldId.new(id) }
+
+/// Input 2 is a title: 1 text, 2 number, 3 hidden text, 4 hidden number at
+/// the top of its range. It has no field 5.
+priv fn cv_title(show: ShowState) -> ShowState {
+    let out = show.clone()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1280u32, 720u32,
+        freemix.titles.COLOR_BLACK)
+    let defaults: Vec<freemix.titles.FieldValue> = [.Text("Guest"), .Number(0), .Text("secret"), .Number(CV_LIMIT)]
+    for i in 0..defaults.len() {
+        template.fields.push(freemix.titles.FieldDefinition.new(cv_id(i + 1), "Field ${i + 1}", defaults[i]))
+        template.fields[i].exposed = i < 2
+    }
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { assert false; return out }
+    out.inputs[1].source = .Title
+    out.titles.push(ShowTitle { input: cs_in(2), runtime, template_id: 1, on_air_channel: .None })
+    out
+}
+
+priv fn cv_show(lists: Vec<freemix.model.CueList>, cursors: Vec<freemix.model.CueCursor> = []) -> ShowState {
+    cv_title(cs_show(lists, cursors))
+}
+
+priv fn cv_text(field: u64, text: str) -> freemix.model.CueAction { .TitleText { input: cs_fix(2), field, text: text.clone() } }
+
+priv fn cv_add(field: u64, delta: i64) -> freemix.model.CueAction {
+    .TitleNumber { input: cs_fix(2), field, update: .Delta { delta } }
+}
+
+priv fn cv_reads(show: ShowState, field: u64, text: str) -> bool {
+    show.titles[0].runtime.value(cv_id(field)) == .Some(.Text(text.clone()))
+}
+
+priv fn cv_number(show: ShowState, field: u64) -> i64 {
+    if show.titles[0].runtime.value(cv_id(field)) is .Some(.Number(n)) { n } else { -1 }
+}
+
+priv fn cv_plan(show: ShowState, list: u64, operation: CueOperation, frame: u64, web: bool)
+    -> CuePlan fails { freemix.command.Rejection } {
+    match plan_cue(show, list, operation, frame, .None, 0, web) { .Ok(plan) => plan, .Err(why) => fail why }
+}
+
+priv fn cv_refusal(show: ShowState, operation: CueOperation, web: bool) -> Option<freemix.command.Rejection> {
+    match plan_cue(show, 1, operation, 1, .None, 0, web) { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
+}
+
+test "cue visibility: a browser's GO cannot tell a hidden field from one that does not exist" {
+    let kinds: Vec<(u64, freemix.model.CueAction, freemix.model.CueAction)> = [
+        (3, cv_text(3, "leak"), cv_text(5, "leak")),
+        (4, cv_text(4, "leak"), cv_text(5, "leak")),
+        (4, .TitleNumber { input: cs_fix(2), field: 4, update: .Set { value: 7 } }, .TitleNumber { input: cs_fix(2), field: 5, update: .Set { value: 7 } }),
+        // The hidden number is at its limit, and field 3 is not a number.
+        (4, cv_add(4, 1), cv_add(5, 1)),
+        (4, cv_add(4, -1), cv_add(5, -1)),
+        (3, cv_add(3, 1), cv_add(5, 1)),
+    ]
+    for locked in [false, true] {
+        for row in kinds {
+            let before: Vec<freemix.model.CueAction> = [.AudioMute { input: cs_fix(3), muted: true }, cv_text(1, "open")]
+            if locked { let _ = before.try_remove(1) }
+            let hidden = before.clone()
+            hidden.push(row.1.clone())
+            let missing = before.clone()
+            missing.push(row.2.clone())
+            let show = cv_show([cs_list(1, [cs_cue(1, hidden)])])
+            let other = cv_show([cs_list(1, [cs_cue(1, missing)])])
+            show.inputs[1].locked = locked
+            other.inputs[1].locked = locked
+            let original = show.clone()
+            let answer = cv_refusal(show, .Go { cue: .None }, true)
+            assert answer.is_some() && answer == cv_refusal(other, .Go { cue: .None }, true)
+            // A console sees no difference for a field that is really missing.
+            assert answer == cv_refusal(other, .Go { cue: .None }, false) && show == original
+        }
+    }
+    let show = cv_show([cs_list(1, [cs_cue(1, [cv_text(1, "open"), cv_add(2, 5), cv_text(3, "console"), cv_add(4, -9)])])])
+    let plan = cv_plan(show, 1, .Go { cue: .None }, 1, false)?
+    assert cv_reads(plan.show, 1, "open") && cv_reads(plan.show, 3, "console") && cv_number(plan.show, 4) == CV_LIMIT - 9
+    let open = cv_show([cs_list(1, [cs_cue(1, [cv_text(1, "open"), cv_add(2, 5)])])])
+    let web = cv_plan(open, 1, .Go { cue: .None }, 1, true)?
+    assert cv_reads(web.show, 1, "open") && cv_number(web.show, 2) == 5 && !web.show.cues[0].public_only
+}
+
+test "cue visibility: the guard covers batches and passes the restriction to whatever fires next" {
+    let show = cv_show([])
+    let batch: Vec<freemix.titles.FieldUpdate> = [freemix.titles.FieldUpdate.new(cv_id(1), .Text("a")), freemix.titles.FieldUpdate.new(cv_id(3), .Text("b"))]
+    let write: EngineCommand = .SetTitleFields { input: cs_in(2), expected_revision: 0, fields: batch.clone() }
+    batch[1].field = cv_id(5)
+    let absent: EngineCommand = .SetTitleFields { input: cs_in(2), expected_revision: 0, fields: batch }
+    let .Err(why) = visible_cue_command(show, write, true) else { assert false; return }
+    assert step(show, absent).rejection == .Some(why)
+    assert visible_cue_command(show, write, false) == .Ok(write.clone()) && visible_cue_command(show, absent, true) == .Ok(absent.clone())
+    // A stale batch answers as stale, whatever it names.
+    let late: EngineCommand = .SetTitleFields { input: cs_in(2), expected_revision: 9, fields: [freemix.titles.FieldUpdate.new(cv_id(3), .Text("b"))] }
+    let .Err(stale) = visible_cue_command(show, late, true) else { assert false; return }
+    assert stale.fields[0].code == "revision_conflict"
+    let fire: EngineCommand = .CueControl { list: 4, operation: .Go { cue: .Some(2) }, frame: 9, selected: .Some(cs_in(3)) }
+    let key: EngineCommand = .FireShortcut { shortcut: 4, frame: 9, selected: .Some(cs_in(3)) }
+    assert visible_cue_command(show, fire, false) == .Ok(fire.clone()) && visible_cue_command(show, key, false) == .Ok(key.clone())
+    assert visible_cue_command(show, fire, true) ==
+        .Ok(.CueControl { list: 4, operation: .Go { cue: .Some(2) }, frame: 9, selected: .Some(cs_in(3)), public_only: true })
+    assert visible_cue_command(show, key, true) == .Ok(.FireShortcut { shortcut: 4, frame: 9, selected: .Some(cs_in(3)), public_only: true })
+    assert visible_cue_command(show, .Cut, true) == .Ok(.Cut) && restrict_to_public(restrict_to_public(fire)) == restrict_to_public(fire)
+    // No title at all is not a hidden field.
+    assert !title_field_hidden(show, cs_in(3), cv_id(3)) && !title_field_hidden(show, cs_in(2), cv_id(5)) && title_field_hidden(show, cs_in(2), cv_id(3))
+}
+
+test "cue visibility: waits, follows and nested cues keep the browser's restriction without asking again" {
+    let direct: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [cv_text(1, "open"), .Wait { frames: 2 }, cv_text(3, "leak")])])]
+    let follow: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [cv_text(1, "open"), .Wait { frames: 2 }], true), cs_cue(2, [cv_text(3, "leak")])])]
+    let nested: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [cv_text(1, "open"), .Wait { frames: 2 }, .Cue { list: 2, cue: 1 }])]),
+        cs_list(2, [cs_cue(1, [cv_text(3, "leak")])])]
+    for lists in [direct, follow, nested] {
+        for web in [true, false] {
+            let going = cv_plan(cv_show(lists), 1, .Go { cue: .None }, 1, web)?.show
+            assert cv_reads(going, 1, "open") && going.cues[0].public_only == web
+            let end = cv_plan(going, 1, .Advance, 3, false)?
+            assert end.refusal.is_some() == web && cv_reads(end.show, 3, if web { "secret" } else { "leak" })
+            assert end.show.cues[0].state.fault.is_some() == web && next_cue_frame(end.show).is_none()
+            assert !end.show.cues.any { row => cue_row_restricted(row) }
+        }
+    }
+    // The wait of a list that another one fired belongs to the same browser.
+    let far: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Cue { list: 2, cue: 1 }])]),
+        cs_list(2, [cs_cue(1, [.Wait { frames: 2 }, .Cue { list: 3, cue: 1 }])]), cs_list(3, [cs_cue(1, [.Wait { frames: 2 }, cv_text(3, "leak")])])]
+    for web in [true, false] {
+        let show = cv_plan(cv_show(far), 1, .Go { cue: .None }, 1, web)?.show
+        assert show.cues.map { row => row.public_only } == [false, web, false]
+        show = cv_plan(show, 2, .Advance, 3, false)?.show
+        assert show.cues.map { row => row.public_only } == [false, false, web]
+        let end = tick_frame(show, EngineRuntime.new(), 5, 165)
+        assert cv_reads(end.show, 3, if web { "secret" } else { "leak" }) && end.diagnostics.is_empty() != web
+    }
+}
+
+test "cue visibility: a hidden field and a missing one leave the same fault after a wait" {
+    let faults: Vec<ShowCueList> = []
+    for field in [3u64, 5] {
+        let show = cv_show([cs_list(1, [cs_cue(1, [.Wait { frames: 1 }, cv_text(field, "leak")])])])
+        let out = cv_plan(cv_plan(show, 1, .Go { cue: .None }, 1, true)?.show, 1, .Advance, 2, false)?
+        assert out.events == [.CueStateChanged { list: 1 }] && out.commands.is_empty()
+        out.show.cues[0].saved = .None
+        faults.push(out.show.cues[0].clone())
+    }
+    assert faults[0] == faults[1] && faults[0].fault_issue.is_some()
+}
+
+test "cue visibility: the wait and the armed GO of one list keep their own owners" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 10 }, cv_text(3, "waited")]), cs_cue(2, [cv_text(3, "armed")]),
+        cs_cue(3, [.Wait { frames: 1 }, cv_text(3, "later")])])]
+    for web in [true, false] {
+        // One of the two is a browser's, the other is the console's.
+        let running = cv_plan(cv_show(lists), 1, .Go { cue: .Some(1) }, 1, !web)?.show
+        let both = cv_plan(running, 1, .Arm { cue: .Some(2), due_frame: 5 }, 2, web)?.show
+        assert both.cues[0].public_only == !web && both.cues[0].armed_public_only == web
+        let fired = cv_plan(both, 1, .Advance, 5, false)?
+        assert fired.refusal.is_some() == web && cv_reads(fired.show, 3, if web { "secret" } else { "armed" })
+        assert !fired.show.cues[0].armed_public_only
+        if web {
+            // The refused GO left the console's wait running with its rights.
+            assert !fired.show.cues[0].public_only
+            assert cv_reads(cv_plan(fired.show, 1, .Advance, 11, false)?.show, 3, "waited")
+        } else { assert next_cue_frame(fired.show).is_none() && !fired.show.cues[0].public_only }
+        // The wait goes first when both are due, and the GO stays armed.
+        let late = cv_plan(running, 1, .Arm { cue: .Some(2), due_frame: 11 }, 2, web)?.show
+        let first = cv_plan(late, 1, .Advance, 11, false)?
+        assert first.refusal.is_some() == !web && cv_reads(first.show, 3, if web { "waited" } else { "secret" })
+        assert first.show.cues[0].armed_public_only == web && !first.show.cues[0].public_only
+        assert cv_plan(first.show, 1, .Advance, 11, false)?.refusal.is_some() == web
+        // Firing hands the armed GO's restriction to the wait it starts.
+        let chain = cv_plan(running, 1, .Arm { cue: .Some(3), due_frame: 5 }, 2, web)?.show
+        chain = cv_plan(chain, 1, .Advance, 5, false)?.show
+        assert chain.cues[0].public_only == web && cv_plan(chain, 1, .Advance, 6, false)?.refusal.is_some() == web
+        // Whoever arms or goes last owns the timer; stop and reset end both.
+        let taken = cv_plan(both, 1, .Arm { cue: .Some(2), due_frame: 6 }, 3, !web)?.show
+        assert taken.cues[0].armed_public_only == !web
+        assert cv_plan(both, 1, .Go { cue: .Some(1) }, 3, web)?.show.cues[0].public_only == web
+        for operation in [CueOperation.Stop, .Reset] {
+            assert !cue_row_restricted(cv_plan(both, 1, operation, 3, true)?.show.cues[0])
+        }
+        for operation in [CueOperation.Back, .Skip, .Standby { cue: 2 }] {
+            let moved = cv_plan(both, 1, operation, 3, web)?.show.cues[0].clone()
+            assert moved.public_only == !web && moved.armed_public_only == web
+        }
+    }
+}
+
+test "cue visibility: after a restart only a confirm starts timers, with the rights of whoever confirms" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 10 }, cv_text(3, "waited")]), cs_cue(2, [cv_text(3, "armed")])])]
+    for started in [true, false] {
+        let running = cv_plan(cv_show(lists), 1, .Go { cue: .Some(1) }, 1, started)?.show
+        running = cv_plan(running, 1, .Arm { cue: .Some(2), due_frame: 31 }, 1, started)?.show
+        let .Ok(saved) = saved_cue_sheets(running, 1) else { assert false; return }
+        let back = cv_show(saved.lists, saved.cursors)
+        let held = running.clone()
+        hold_cue_timers(mut held, 1)
+        assert held.cues == back.cues && !cue_row_restricted(back.cues[0])
+        for frame in [2u64, 11, 31, 900] {
+            assert plan_cue(back, 1, .Advance, frame).is_err()
+            assert cv_reads(tick_frame(back, EngineRuntime.new(), frame, frame * 33).show, 3, "secret")
+        }
+        for web in [true, false] {
+            let on = cv_plan(back, 1, .Confirm, 100, web)?.show
+            assert on.cues[0].public_only == web && on.cues[0].armed_public_only == web
+            let waited = cv_plan(on, 1, .Advance, 110, false)?
+            assert waited.refusal.is_some() == web && cv_reads(waited.show, 3, if web { "secret" } else { "waited" })
+            let armed = cv_plan(waited.show, 1, .Advance, 130, false)?
+            assert armed.refusal.is_some() == web && cv_reads(armed.show, 3, if web { "secret" } else { "armed" })
+            // A newer wait keeps its owner; the confirm only starts the held GO.
+            let newer = cv_plan(back, 1, .Go { cue: .Some(1) }, 50, !web)?.show
+            assert newer.cues[0].held is .Some(h) && h.waiting.is_none() && h.armed.is_some()
+            let mixed = cv_plan(newer, 1, .Confirm, 51, web)?.show
+            assert mixed.cues[0].public_only == !web && mixed.cues[0].armed_public_only == web
+            assert cv_plan(mixed, 1, .Advance, 60, false)?.refusal.is_some() == !web
+            // And the other way round, with only the wait still held.
+            let rearmed = cv_plan(back, 1, .Arm { cue: .Some(2), due_frame: 90 }, 50, !web)?.show
+            let other = cv_plan(rearmed, 1, .Confirm, 51, web)?.show
+            assert other.cues[0].public_only == web && other.cues[0].armed_public_only == !web
+        }
+    }
+}
+
+test "cue visibility: an armed GO that fires replaces a held wait, and a refused one leaves it held" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 10 }, .Overlay { channel: 1, input: .Preview }]),
+        cs_cue(2, [.Wait { frames: 4 }, cv_text(1, "new")]), cs_cue(3, [cv_text(3, "leak")])])]
+    let running = cv_plan(cv_show(lists), 1, .Go { cue: .Some(1) }, 1, false)?.show
+    hold_cue_timers(mut running, 1)
+    let armed = cv_plan(running, 1, .Arm { cue: .Some(2), due_frame: 5 }, 2, true)?.show
+    let fired = cv_plan(armed, 1, .Advance, 5, false)?.show
+    // Confirming the old wait would now overwrite the browser's new one.
+    assert fired.cues[0].held.is_none() && fired.cues[0].public_only && next_cue_frame(fired) == .Some(9)
+    assert plan_cue(fired, 1, .Confirm, 6).is_err()
+    let bad = cv_plan(running, 1, .Arm { cue: .Some(3), due_frame: 5 }, 2, true)?.show
+    let refused = cv_plan(bad, 1, .Advance, 5, false)?
+    assert refused.refusal.is_some() && refused.show.cues[0].held == running.cues[0].held && refused.show.cues[0].targets == running.cues[0].targets
+}
+
+test "cue visibility: lists set by command take the planned path while a browser is involved" {
+    let one = freemix.types.CueId { value: 1 }
+    let steps: Vec<freemix.automation.CueStep> = [.Wait(2), .Action(.CueGo { cue: one })]
+    let show = cv_show([cs_list(1, [cs_cue(1, [cv_text(3, "leak")])])])
+    show = step(show, .SetCueList { list: 2, cues: [freemix.automation.StackCue.new(1, "Fire", steps, false)] }).show
+    let go: CueOperation = .Go { cue: .None }
+    assert !cue_needs_plan(show.cues[1], go, false) && cue_needs_plan(show.cues[1], go, true) && cue_needs_plan(show.cues[0], go, false)
+    for web in [true, false] {
+        let waiting = cv_plan(show, 2, go, 1, web)?.show
+        assert cue_needs_plan(waiting.cues[1], .Advance, false) == web
+        let end = cv_plan(waiting, 2, .Advance, 3, false)?
+        assert end.refusal.is_some() == web && cv_reads(end.show, 3, if web { "secret" } else { "leak" })
+    }
+}
+
+test "cue visibility: no order of browser and console operations lends a timer the wrong rights" {
+    // This path reaches the native title renderer. Generate the same input
+    // stream explicitly so a VM-only property runner cannot skip the case.
+    for seed in 0..32 {
+        let t = std.tape.fresh(seed)
+        cv_check_owners(mut t)
+    }
+}
+
+priv fn cv_check_owners(mut t: std.Tape) needs { std.test.Asserts } {
+    // Every hidden write adds one, so a write can never go unseen.
+    let show = cv_show([cs_list(1, [
+        cs_cue(1, [cv_add(2, 1), .Wait { frames: 2 }, cv_add(4, 1), .Wait { frames: 1 }, cv_add(4, 1)], true), cs_cue(2, [cv_add(4, 1)]),
+        cs_cue(3, [.Wait { frames: 3 }, cv_add(2, 1)]),
+    ])])
+    show = step(show, .SetTitleField { input: cs_in(2), field: cv_id(4), value: .Number(0) }).show
+    let wait: Option<bool> = .None
+    let armed: Option<bool> = .None
+    let frame: u64 = 1
+    for _ in 0..60 {
+        frame += t.uint_span(0, 2)
+        let web = t.uint_span(0, 1) == 1
+        let cue: Option<u64> = .Some(t.uint_span(1, 3))
+        let pick = t.uint_span(0, 9)
+        let operation: CueOperation = match pick {
+            0 | 1 => .Go { cue },
+            2 | 3 => .Arm { cue, due_frame: frame + t.uint_span(1, 4) },
+            4 => .Stop,
+            5 => .Confirm,
+            _ => .Advance,
+        }
+        if pick == 6 && t.uint_span(0, 3) == 0 {
+            hold_cue_timers(mut show, frame)
+            wait = .None
+            armed = .None
+        }
+        let due = freemix.automation.CueStack.due(show.cues[0].state)
+        let by_armed = due is .Some(d) && d.1 == .Armed
+        // Advance comes from the clock, which has no rights of its own.
+        let asked = web && !(operation is .Advance)
+        let owner = if operation is .Advance { (if by_armed { armed } else { wait }) ?? false } else { web }
+        let held = show.cues[0].held.clone()
+        let .Ok(plan) = plan_cue(show, 1, operation, frame, .None, 0, asked) else { continue }
+        if owner { assert cv_number(plan.show, 4) == cv_number(show, 4) }
+        let row = plan.show.cues[0].clone()
+        match operation {
+            .Go { .. } => wait = .Some(web),
+            .Arm { .. } => armed = .Some(web),
+            .Confirm => if held is .Some(h) {
+                if h.waiting.is_some() { wait = .Some(web) }
+                if h.armed.is_some() { armed = .Some(web) }
+            },
+            .Advance => if plan.refusal.is_none() { wait = .Some(owner) },
+            _ => {},
+        }
+        if row.state.pending.is_none() { wait = .None }
+        if row.state.armed.is_none() { armed = .None }
+        assert row.public_only == (wait ?? false) && row.armed_public_only == (armed ?? false)
+        show = plan.show
+    }
+}

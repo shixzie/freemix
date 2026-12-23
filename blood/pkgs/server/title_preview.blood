@@ -1,0 +1,101 @@
+namespace freemix.server
+
+/// A finished preview, for the session that asked. It may be gone by now.
+pub struct TitlePreviewAnswer {
+    pub caller: freemix.ingress.CallerContext
+    pub request_id: str
+    pub result: Result<freemix.protocol.TitlePreviewPicture, freemix.protocol.TitlePreviewFault>
+}
+
+/// Draws title previews away from the session thread.
+pub service TitlePreviewHost default TitlePreviewHost.Unavailable {
+    /// None means a worker has the request, and `finished_previews` will answer
+    /// it exactly once. The host checks the caller's rights and the draft.
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault>
+    /// Never blocks. Each picture still matches the live title.
+    fn finished_previews() -> Vec<TitlePreviewAnswer>
+}
+
+pub layer TitlePreviewHost.Unavailable: TitlePreviewHost {
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> { .Some(.Unavailable) }
+    fn finished_previews() -> Vec<TitlePreviewAnswer> { [] }
+}
+
+priv fn preview_lines(picture: freemix.protocol.TitlePreviewPicture, server: freemix.protocol.ServerIdentity, id: str)
+    -> Vec<str> fails { freemix.protocol.WireError } {
+    let out: Vec<str> = []
+    let parts = picture.parts(server, id)?
+    for part in move parts { out.push(freemix.protocol.encode_server_line(.TitlePreviewPart(part))?) }
+    move out
+}
+
+priv fn refuse_preview(mut core: ServerCore, index: u64, id: str, fault: freemix.protocol.TitlePreviewFault, now_ms: u64) {
+    enqueue_error_message(mut core, index, .Some(id.clone()), fault.code().token(), fault.message(), fault.retryable(), now_ms)
+}
+
+/// Costs one command of the session's budget. Browsers are always refused.
+priv fn dispatch_title_preview(mut core: ServerCore, index: u64, session_id: u64,
+    request: freemix.protocol.TitlePreviewRequest, now_ms: u64) -> SubmitReport needs { TitlePreviewHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let fault: Option<freemix.protocol.TitlePreviewFault> = .Some(.Denied)
+    if core.sessions[index].caller is .Some(caller) && !caller.web && !core.sessions[index].web &&
+        (caller.role.allows_edit() || caller.role.allows_transition()) {
+        fault = TitlePreviewHost.begin_preview(caller, request)
+    }
+    let .Some(why) = fault else { return dispatch_report(core, session_id, .Handled, true) }
+    refuse_preview(mut core, index, id, why, now_ms)
+    dispatch_report(core, session_id, .Refused { code: why.code().token() }, false)
+}
+
+/// Why the lines may not join the queue. Overflowing it would disconnect the
+/// session, so a picture leaves half of it for the show's own events. Telemetry
+/// does not count: it makes room by itself.
+priv fn preview_room(core: ServerCore, index: u64, lines: [str]) -> Option<freemix.protocol.TitlePreviewFault> {
+    let bytes: u64 = 0
+    for line in lines {
+        if line.len() > core.config.max_line_bytes { return .Some(.TooLarge) }
+        bytes += line.len()
+    }
+    let most = core.config.max_outbound_messages / 2
+    let most_bytes = core.config.max_outbound_bytes / 2
+    if lines.len() > most || bytes > most_bytes { return .Some(.TooLarge) }
+    let count = lines.len()
+    for record in core.sessions[index].outbound.records {
+        if !(record.kind is .Durable) { continue }
+        count += 1 + record.following.len()
+        bytes += record.bytes
+    }
+    if count > most || bytes > most_bytes { .Some(.Busy) } else { .None }
+}
+
+/// Sends each answer whole or not at all, and only to the very session, with
+/// the very rights, that asked.
+priv fn deliver_title_previews(mut core: ServerCore, answers: [TitlePreviewAnswer], now_ms: u64) {
+    for answer in answers {
+        let .Some(i) = find_session_index(core, answer.caller.session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || core.sessions[i].web ||
+            core.sessions[i].caller != .Some(answer.caller) { continue }
+        let .Some(server) = core.sessions[i].server.clone() else { continue }
+        let picture = match answer.result {
+            .Ok(picture) => picture,
+            .Err(why) => {
+                refuse_preview(mut core, i, answer.request_id, why, now_ms)
+                continue
+            },
+        }
+        let .Ok(lines) = (try preview_lines(picture, server, answer.request_id)) else {
+            refuse_preview(mut core, i, answer.request_id, .Internal, now_ms)
+            continue
+        }
+        if preview_room(core, i, lines) is .Some(why) {
+            refuse_preview(mut core, i, answer.request_id, why, now_ms)
+            continue
+        }
+        for line in lines { let _ = enqueue_encoded_at(mut core, i, .Durable, line) }
+    }
+}

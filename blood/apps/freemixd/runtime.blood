@@ -45,8 +45,10 @@ pub service DaemonMaintenance {
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
-    freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost
-    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk } {
+    freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
+        TitlePreviewQueue } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
@@ -107,6 +109,23 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         -> Option<freemix.protocol.CueDeskMessage> {
         state.with { core => freemix.control.editor_cue(core, request) }
     }
+
+    fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
+        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> {
+        state.with { core => .Some(iso_status(media, core, caller, request)) }
+    }
+
+    fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        state.with { mut core => .Some(iso_submit(media, mut core, caller, request, now_ms)) }
+    }
+
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> {
+        begin_title_preview(state, media, caller, request)
+    }
+
+    fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> { finish_title_previews(state) }
 
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }

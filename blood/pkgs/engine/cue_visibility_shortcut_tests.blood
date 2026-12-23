@@ -1,0 +1,92 @@
+namespace freemix.engine
+
+// The same restriction through the reducer: shortcuts, cue commands and the
+// frame clock.
+
+priv fn cv_key(show: ShowState, action: freemix.model.ShortcutAction, web: bool, frame: u64 = 1) -> StepOutcome {
+    step(cs_shortcut(show, action), .FireShortcut { shortcut: 1, frame, public_only: web })
+}
+
+test "cue visibility: a browser's shortcut cannot write a hidden field or fire a cue that does" {
+    let show = cv_show([cs_list(1, [cs_cue(1, [cv_text(3, "leak")])])])
+    let mute: freemix.model.CueAction = .AudioMute { input: cs_fix(3), muted: true }
+    let actions: Vec<freemix.model.ShortcutAction> = [
+        .Actions { actions: [mute.clone(), cv_text(3, "leak")] },
+        .Actions { actions: [mute.clone(), .Cue { list: 1, cue: 1 }] },
+        .Cue { list: 1, operation: .Go { cue: .None } },
+    ]
+    let missing = cv_key(show, .Actions { actions: [mute.clone(), cv_text(5, "leak")] }, true)
+    for action in actions {
+        let web = cv_key(show, action, true)
+        assert !web.accepted() && web.events.is_empty() && web.show == cs_shortcut(show, action) && web.rejection == missing.rejection
+        assert cv_reads(cv_key(show, action, false).show, 3, "leak")
+    }
+    for delta in [1i64, -1] {
+        let web = cv_key(show, .Actions { actions: [mute.clone(), cv_add(4, delta)] }, true)
+        assert !web.accepted() && web.rejection == cv_key(show, .Actions { actions: [mute.clone(), cv_add(5, delta)] }, true).rejection
+        assert cv_number(web.show, 4) == CV_LIMIT
+    }
+    assert cv_number(cv_key(show, .Actions { actions: [cv_add(4, -1)] }, false).show, 4) == CV_LIMIT - 1
+    let fine = cv_key(show, .Actions { actions: [cv_text(1, "open"), cv_add(2, 3)] }, true)
+    assert fine.accepted() && cv_reads(fine.show, 1, "open") && cv_number(fine.show, 2) == 3
+}
+
+test "cue visibility: other steps that fail do not tell a hidden field from a missing one" {
+    // The first refusal a missing field meets is also the one a hidden field meets.
+    let show = cv_show([])
+    show.inputs[3].lifecycle.closed = true
+    let closed: freemix.model.CueAction = .Take { input: cs_fix(4) }
+    let unbound: freemix.model.CueAction = .Take { input: .Selected }
+    for hidden in [cv_text(3, "leak"), cv_add(4, 1)] {
+        let missing = if hidden is .TitleText { .. } { cv_text(5, "leak") } else { cv_add(5, 1) }
+        for other in [closed.clone(), unbound.clone()] {
+            let first = cv_key(show, .Actions { actions: [other.clone(), hidden.clone()] }, true)
+            assert !first.accepted() && first.rejection == cv_key(show, .Actions { actions: [other.clone(), missing.clone()] }, true).rejection
+            let last = cv_key(show, .Actions { actions: [hidden.clone(), other.clone()] }, true)
+            assert !last.accepted() && last.rejection == cv_key(show, .Actions { actions: [missing.clone(), other.clone()] }, true).rejection
+        }
+    }
+}
+
+test "cue visibility: timers a browser starts by shortcut or command stay restricted on the clock" {
+    let show = cv_show([cs_list(1, [cs_cue(1, [.Wait { frames: 2 }, cv_text(3, "leak")])])])
+    for web in [true, false] {
+        let starts: Vec<StepOutcome> = [
+            cv_key(show, .Cue { list: 1, operation: .Go { cue: .None } }, web),
+            cv_key(show, .Actions { actions: [.Cue { list: 1, cue: 1 }] }, web),
+            step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 1, public_only: web }),
+        ]
+        for start in starts {
+            assert start.accepted() && start.show.cues[0].public_only == web
+            let submitted = step(start.show, .CueControl { list: 1, operation: .Advance, frame: 3 })
+            let ticked = tick_frame(start.show, EngineRuntime.new(), 3, 99)
+            for end in [submitted.show, ticked.show] {
+                assert cv_reads(end, 3, if web { "secret" } else { "leak" }) && end.cues[0].state.fault.is_some() == web
+            }
+        }
+        let armed = step(show, .CueControl { list: 1, operation: .Arm { cue: .None, due_frame: 4 }, frame: 1, public_only: web }).show
+        assert armed.cues[0].armed_public_only == web
+        armed = step(armed, .CueControl { list: 1, operation: .Advance, frame: 4 }).show
+        hold_cue_timers(mut armed, 4)
+        let on = step(armed, .CueControl { list: 1, operation: .Confirm, frame: 9, public_only: !web })
+        assert on.accepted() && on.show.cues[0].public_only == !web
+        assert cv_reads(tick_frame(on.show, EngineRuntime.new(), 11, 363).show, 3, if web { "leak" } else { "secret" })
+    }
+}
+
+test "cue visibility: a list set by command cannot carry a browser past the restriction" {
+    let fire: freemix.automation.CueStep = .Action(.CueGo { cue: freemix.types.CueId { value: 1 } })
+    let show = cv_show([cs_list(1, [cs_cue(1, [cv_text(3, "leak")])])])
+    show = step(show, .SetCueList { list: 2, cues: [freemix.automation.StackCue.new(1, "Now", [fire.clone()], false),
+        freemix.automation.StackCue.new(2, "Later", [.Wait(2), fire], false)] }).show
+    for web in [true, false] {
+        let now = step(show, .CueControl { list: 2, operation: .Go { cue: .Some(1) }, frame: 1, public_only: web })
+        assert now.accepted() == !web && cv_reads(now.show, 3, if web { "secret" } else { "leak" })
+        let later = step(show, .CueControl { list: 2, operation: .Go { cue: .Some(2) }, frame: 1, public_only: web })
+        assert later.accepted() && later.show.cues[1].public_only == web
+        for end in [tick_frame(later.show, EngineRuntime.new(), 3, 99).show,
+            step(later.show, .CueControl { list: 2, operation: .Advance, frame: 3 }).show] {
+            assert cv_reads(end, 3, if web { "secret" } else { "leak" })
+        }
+    }
+}

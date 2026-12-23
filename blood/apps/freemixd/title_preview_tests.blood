@@ -1,0 +1,159 @@
+namespace freemixd_main
+
+// In memory only: a synthetic title, no bundle, codec, device or socket.
+
+priv service PreviewShow {
+    fn change(edit: PreviewEdit)
+}
+
+@derive(Copy, Eq)
+priv enum PreviewEdit { Values, Reopen, Close, Remove, OtherLease }
+
+priv fn preview_state(core: freemix.control.ControlCore) -> std.sync.Mutex<freemix.control.ControlCore> {
+    std.sync.Mutex.new(core.clone())
+}
+
+/// The two methods that DaemonControlLayer gets.
+priv layer PreviewRig(core: freemix.control.ControlCore, move initial: MediaState): freemix.server.TitlePreviewHost, PreviewShow
+    needs { TitlePreviewQueue } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = preview_state(core)
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
+
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> { begin_title_preview(state, media, caller, request) }
+    fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> { finish_title_previews(state) }
+
+    fn change(edit: PreviewEdit) {
+        if edit == .OtherLease {
+            media.with { mut live => live.roster.titles.push(TitleLease {
+                ticket: InputTicket { input: freemix.types.InputId { value: 2 }, generation: 77 }, pictures: [], fonts: [], stamps: [],
+            }) }
+            return
+        }
+        state.with { mut core => core.engine.runtime_update { mut show =>
+            match edit {
+                .Values => { show.titles[0].runtime.scene.fields.revision += 1 },
+                .Reopen => { show.inputs[1].generation += 1 },
+                .Close => { show.inputs[1].lifecycle.closed = true },
+                _ => { show.titles = [] },
+            }
+        } }
+    }
+}
+
+priv fn preview_core() -> freemix.control.ControlCore fails { freemix.model.ModelError, freemix.titles.InstantiateError } {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 64u32, 32u32,
+        freemix.titles.COLOR_BLACK)
+    let color = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Color", .Color(freemix.titles.COLOR_RED))
+    color.exposed = true
+    let logo = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(2), "Logo", .Image("asset://private/logo.png"))
+    logo.exposed = false
+    template.fields = [color, logo]
+    let box = freemix.titles.Element.new_shape(freemix.titles.ElementId.new(1), "Box", freemix.titles.Bounds.new(0, 0, 64, 32),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE))
+    box.color_field = .Some(freemix.titles.FieldId.new(1))
+    template.elements = [box, freemix.titles.Element.new_image(freemix.titles.ElementId.new(2), "Logo",
+        freemix.titles.Bounds.new(48, 0, 16, 16), freemix.titles.FieldId.new(2), freemix.titles.COLOR_GREEN)]
+    let input = freemix.types.InputId { value: 2 }
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))?
+    show.inputs[1].source = .Title
+    show.titles.push(freemix.engine.ShowTitle { input, runtime, template_id: 1, on_air_channel: .None })
+    let base = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Preview")?
+    freemix.control.ControlCore.new(show, freemix.control.project_from_show(base, show), freemix.control.ControlConfig.demo())
+}
+
+priv fn preview_caller(session: u64) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: session, role: .Admin }
+}
+
+priv fn preview_request(id: str) -> freemix.protocol.TitlePreviewRequest {
+    freemix.protocol.TitlePreviewRequest {
+        request_id: id.clone(), input: freemix.protocol.WireInputId { value: 2 }, base_revision: 0, width: 64, height: 32,
+        fields: [freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: 1 },
+            value: .Color { red: 0, green: 0, blue: 255, alpha: 255 } }],
+    }
+}
+
+test "preview delivery: a draft goes from request to picture without changing the show or naming an asset" {
+    provide { TitlePreviewQueue.Live } {
+        let core = preview_core()?
+        provide { PreviewRig(core, new_media()) } {
+            let caller = preview_caller(7)
+            let request = preview_request("p1")
+            assert freemix.server.TitlePreviewHost.begin_preview(caller, request) == .None
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            assert title_preview_step()
+            let answers = freemix.server.TitlePreviewHost.finished_previews()
+            assert answers.len() == 1 && answers[0].caller == caller && answers[0].request_id == "p1"
+            let .Ok(picture) = answers[0].result else { assert false; return }
+            assert picture.warnings == [freemix.protocol.WireTitlePreviewWarning.MissingImage { element: 2, field: .None }].to_vec()
+
+            let server = freemix.control.ControlConfig.demo().server
+            let join = freemix.protocol.TitlePreviewAssembly.new(request, server)
+            let done: Option<freemix.protocol.TitlePreviewPicture> = .None
+            for part in picture.parts(server, "p1")? {
+                assert !std.json.encode(part).contains("private")
+                done = join.add(part)?
+            }
+            let .Some(whole) = done else { assert false; return }
+            let pixels = image.decode(whole.png, image.Caps {})?
+            assert pixels.w == 64 && pixels.h == 32
+            assert pixels.pixels[0] == 0 && pixels.pixels[1] == 0 && pixels.pixels[2] == 255
+            // The show still has the saved color, so the same base works again.
+            assert freemix.server.TitlePreviewHost.begin_preview(caller, request) == .None
+        }
+    }
+}
+
+test "preview delivery: a title changed, reopened, closed or removed while drawing sends no picture" {
+    for edit in [PreviewEdit.Values, .Reopen, .Close, .Remove] {
+        provide { TitlePreviewQueue.Live } {
+            let core = preview_core()?
+            provide { PreviewRig(core, new_media()) } {
+                assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(7), preview_request("p1")) == .None
+                PreviewShow.change(edit)
+                assert title_preview_step()
+                let answers = freemix.server.TitlePreviewHost.finished_previews()
+                assert answers.len() == 1 && answers[0].result is .Err(.Stale)
+            }
+        }
+    }
+    provide { TitlePreviewQueue.Live } {
+        let core = preview_core()?
+        provide { PreviewRig(core, new_media()) } {
+            PreviewShow.change(.OtherLease)
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(7), preview_request("p1")) == .Some(.Stale)
+        }
+    }
+}
+
+test "preview delivery: places are bounded, returned after refusals and gone once closed" {
+    provide { TitlePreviewQueue.Live } {
+        let core = preview_core()?
+        provide { PreviewRig(core, new_media()) } {
+            // Refused drafts take no place.
+            let stale = preview_request("p0")
+            stale.base_revision = 5
+            for _ in 0..3 { assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(1), stale) == .Some(.Stale) }
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(1), preview_request("p1")) == .None
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(1), preview_request("p2")) == .Some(.Busy)
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(2), preview_request("p3")) == .None
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(3), preview_request("p4")) == .Some(.Busy)
+            assert title_preview_step()
+            // Drawn but not yet taken still counts.
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(3), preview_request("p4")) == .Some(.Busy)
+            assert freemix.server.TitlePreviewHost.finished_previews().len() == 1
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(3), preview_request("p4")) == .None
+            TitlePreviewQueue.close()
+            assert !title_preview_step()
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(1), preview_request("p5")) == .Some(.Unavailable)
+        }
+    }
+    provide { TitlePreviewQueue.Off } {
+        let core = preview_core()?
+        provide { PreviewRig(core, new_media()) } {
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(1), preview_request("p1")) == .Some(.Unavailable)
+        }
+    }
+}

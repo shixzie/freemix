@@ -1,0 +1,56 @@
+namespace freemix.protocol
+
+priv fn iso_cursor_at(take: u64, state: IsoTakeState) -> IsoCursor {
+    IsoCursor { run: 9, take, pending: false, closing: false, state }
+}
+
+test "iso control: a command applies to one take of one run and never to the next" {
+    let off = iso_cursor_at(0, .Off)
+    let start: IsoCommand = .Start { run: 9, after: 0 }
+    assert off.fault(start) is .None
+    assert off.fault(.Stop { run: 9, take: 1 }) == .Some(.Stale)
+    let pending = IsoCursor { pending: true, ..off }
+    assert pending.fault(start) == .Some(.Busy) && pending.fault(.Stop { run: 9, take: 1 }) is .None
+    let live = iso_cursor_at(1, .Recording)
+    // The same start again, and a new one while this take runs.
+    assert live.fault(start) == .Some(.Stale) && live.fault(.Start { run: 9, after: 1 }) == .Some(.Busy)
+    assert live.fault(.Stop { run: 9, take: 1 }) is .None
+    for state in [IsoTakeState.Draining, .Finished, .Failed] {
+        let c = iso_cursor_at(1, state)
+        assert c.fault(.Stop { run: 9, take: 1 }) == .Some(.Ended)
+        assert c.fault(.Start { run: 9, after: 1 }) == if state == .Draining { .Some(IsoFault.Finishing) } else { .None }
+    }
+    // A late stop for take 1 leaves take 2 alone, as does one from before a restart.
+    assert iso_cursor_at(2, .Recording).fault(.Stop { run: 9, take: 1 }) == .Some(.Stale)
+    assert live.fault(.Stop { run: 8, take: 1 }) == .Some(.Stale) && off.fault(.Start { run: 8, after: 0 }) == .Some(.Stale)
+    let closing = IsoCursor { closing: true, ..iso_cursor_at(1, .Finished) }
+    assert closing.fault(.Start { run: 9, after: 1 }) == .Some(.Closing)
+    assert off.fault(.Start { run: 0, after: 0 }) == .Some(.Invalid) && off.fault(.Stop { run: 9, take: 0 }) == .Some(.Invalid)
+    assert IsoFault.Finishing.retryable() && !IsoFault.Stale.retryable()
+}
+
+test "iso control: requests and statuses round-trip and refuse anything that is not a token" {
+    let req = IsoControlRequest { request_id: "a", idempotency_key: "k", expected_revision: .None, deadline_ms: .Some(5),
+        command: .Stop { run: 9, take: 1 } }
+    req.validate()?
+    assert std.json.decode<IsoControlRequest>(std.json.encode(req))? == req
+    let bad = req.clone()
+    bad.idempotency_key = "two words"
+    assert (try bad.validate()).is_err()
+    let lane = IsoDeskLane { input: WireInputId { value: 2 }, sound: .None, state: .Failed, reason: .Some("low_space"),
+        complete: false, ticks: 0, gaps: 0, silent: 0, committed_frames: 0, muxed_bytes: 0, backup: false,
+        space: .Some(IsoLaneSpace { needed_bytes: 9, free_bytes: .None }) }
+    let status = IsoDeskStatus { request_id: "a", revision: 3, run: 9, take: 1, pending: false, closing: false, state: .Failed,
+        server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" },
+        first_frame: .None, skipped: 0, lanes: [lane.clone()] }
+    status.validate()?
+    assert std.json.decode<IsoDeskStatus>(std.json.encode(status))? == status
+    for why in ["/iso/wide.mp4", "", "Low space"] {
+        let leak = status.clone()
+        leak.lanes[0].reason = .Some(why.clone())
+        assert (try leak.validate()).is_err()
+    }
+    let twice = status.clone()
+    twice.lanes.push(lane.clone())
+    assert (try twice.validate()).is_err()
+}

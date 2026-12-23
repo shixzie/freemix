@@ -275,6 +275,8 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .TitleDesk(_)
         | .MixerDesk(_)
         | .CueDesk(_)
+        | .IsoDesk(_)
+        | .TitlePreviewPart(_)
         | .SceneLayout(_)
         | .ScreenCaptureTargets(_)
         | .WebAccess(_)

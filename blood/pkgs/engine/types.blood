@@ -360,6 +360,10 @@ pub struct ShowCueList {
     /// Inputs bound by the last GO, and by the armed GO.
     pub targets: Option<freemix.model.TargetBindings> = .None
     pub armed_targets: Option<freemix.model.TargetBindings> = .None
+    /// The running cue and an armed GO can belong to different callers.
+    /// Check exposure again when each delayed action reaches the reducer.
+    pub public_only: bool = false
+    pub armed_public_only: bool = false
     /// Issue token of the refusal behind `state.fault`.
     pub fault_issue: Option<str> = .None
 }
@@ -705,10 +709,11 @@ pub enum EngineCommand {
     // --- cues, shortcuts, scripts ---
     SetCueList { list: u64, cues: Vec<freemix.automation.StackCue> }
     /// `selected` is the input selected on the console that sends this.
-    CueControl { list: u64, operation: CueOperation, frame: u64, selected: Option<freemix.types.InputId> = .None }
+    CueControl { list: u64, operation: CueOperation, frame: u64, selected: Option<freemix.types.InputId> = .None,
+        public_only: bool = false }
     SetShortcut { shortcut: freemix.model.Shortcut }
     RemoveShortcut { shortcut: u64 }
-    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None }
+    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false }
     SetScript { script: u64, name: str, source: str }
     RemoveScript { script: u64 }
     RunScript { script: u64, frame: u64 }

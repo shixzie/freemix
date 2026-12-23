@@ -1,0 +1,70 @@
+namespace freemix.studio_admin
+
+priv fn tv_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log" }
+}
+
+priv fn tv_wish(input: u64, text: str) -> Option<TitlePreviewWish> {
+    .Some(TitlePreviewWish {
+        input: freemix.protocol.WireInputId { value: input }, base_revision: 0, width: 640, height: 360,
+        fields: [freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: 1 },
+            value: .Text { text: text.clone() } }],
+    })
+}
+
+priv fn tv_parts(request: freemix.protocol.TitlePreviewRequest) -> Vec<freemix.protocol.TitlePreviewPart>
+    fails { freemix.protocol.WireError } {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+        0, 0, 2, 128, 0, 0, 1, 104]
+    while png.len() < 40_000 { png.push(1) }
+    let picture = freemix.protocol.TitlePreviewPicture {
+        input: request.input, live_revision: 0, width: 640, height: 360, png, warnings: [], warnings_truncated: false,
+    }
+    picture.parts(tv_server(), request.request_id)?
+}
+
+test "preview delivery: the editor has one request open and ends on the latest draft" {
+    let s = TitlePreviewSync.new("n")?
+    s.want(tv_wish(2, "A"))
+    assert s.next(0) == .None
+    s.connect(tv_server())
+    let .Some(first) = s.next(0) else { assert false; return }
+    s.want(tv_wish(2, "AB"))
+    s.want(tv_wish(2, "ABC"))
+    assert s.next(1_000) == .None
+    let parts = tv_parts(first)?
+    assert parts.len() == 2 && s.receive(parts[0], 1_000) == .More && s.receive(parts[1], 1_000) == .Ready
+    // The older draft of the same title is shown, but not as the latest.
+    assert s.picture().is_some() && !s.current()
+    let .Some(second) = s.next(1_000) else { assert false; return }
+    assert second.fields[0].value == .Text { text: "ABC" } && second.request_id != first.request_id
+    assert s.receive(parts[0], 1_001) == .Ignored
+    for part in tv_parts(second)? { let _ = s.receive(part, 1_100) }
+    assert s.current() && s.next(9_000) == .None
+    // Another title never shows this one's picture.
+    s.want(tv_wish(3, "ABC"))
+    assert s.picture() == .None && !s.current()
+}
+
+test "preview delivery: the editor retries what may pass and waits for a change otherwise" {
+    let s = TitlePreviewSync.new("n")?
+    s.connect(tv_server())
+    s.want(tv_wish(2, "A"))
+    let .Some(first) = s.next(0) else { assert false; return }
+    assert !s.refuse("other", "no", true, 0) && s.refuse(first.request_id, "busy", true, 0)
+    assert s.problem() == "busy" && s.next(499) == .None
+    let .Some(second) = s.next(500) else { assert false; return }
+    assert s.refuse(second.request_id, "stale", false, 600)
+    assert s.next(60_000) == .None && s.problem() == "stale"
+    s.want(tv_wish(2, "B"))
+    assert s.problem().is_empty()
+    let .Some(third) = s.next(60_000) else { assert false; return }
+    // An answer that never comes, then one from before a reconnect.
+    assert s.next(69_999) == .None && s.next(70_000) == .None && !s.problem().is_empty()
+    let .Some(fourth) = s.next(70_500) else { assert false; return }
+    assert fourth.request_id != third.request_id
+    s.disconnect()
+    s.connect(tv_server())
+    for part in tv_parts(fourth)? { assert s.receive(part, 70_600) == .Ignored }
+    assert s.next(70_600).is_some()
+}

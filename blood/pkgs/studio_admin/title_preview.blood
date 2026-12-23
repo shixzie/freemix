@@ -1,0 +1,190 @@
+namespace freemix.studio_admin
+
+// The title editor's draft picture (GX-006). It does no I/O and reads no
+// clock. The host gives it the latest draft, sends the request `next` returns,
+// and feeds it the parts and errors that come back. One request is open at a
+// time, so typing never piles up drawings; the last draft always wins.
+
+priv const TV_ANSWER_MS: u64 = 10_000
+// Between requests while the draft keeps changing.
+priv const TV_GAP_MS: u64 = 250
+priv const TV_RETRY_MS: u64 = 500
+priv const TV_RETRY_MAX_MS: u64 = 8_000
+
+@derive(Eq)
+pub struct TitlePreviewWish {
+    pub input: freemix.protocol.WireInputId
+    pub base_revision: u64
+    pub fields: Vec<freemix.protocol.WireTitleField>
+    pub width: u16
+    pub height: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum TitlePreviewReceipt {
+    /// Not of the request in flight. Nothing was done.
+    Ignored
+    /// More parts are to come.
+    More
+    /// A new picture.
+    Ready
+    /// It cannot be right. It is asked again after a delay.
+    Rejected
+}
+
+priv struct TvFlight {
+    id: str
+    at: u64
+    wish: TitlePreviewWish
+    join: freemix.protocol.TitlePreviewAssembly
+}
+
+pub struct TitlePreviewSync {
+    nonce: str
+    serial: u64 = 0
+    version: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    wish: Option<TitlePreviewWish> = .None
+    // The wish has not been answered.
+    due: bool = false
+    flight: Option<TvFlight> = .None
+    picture: Option<freemix.protocol.TitlePreviewPicture> = .None
+    // The draft the picture shows.
+    shown: Option<TitlePreviewWish> = .None
+    not_before: u64 = 0
+    failures: u64 = 0
+    problem: str = ""
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn TitlePreviewSync.new(nonce: str) -> TitlePreviewSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-draft${std.u64.MAX}")?
+    TitlePreviewSync { nonce: nonce.clone() }
+}
+
+/// Changes whenever any value below may have changed.
+pub fn TitlePreviewSync.version(s: TitlePreviewSync) -> u64 { s.version }
+
+/// The last picture of the title being edited, perhaps of an earlier draft.
+pub fn TitlePreviewSync.picture(s: TitlePreviewSync) -> Option<freemix.protocol.TitlePreviewPicture> { s.picture.clone() }
+
+/// Whether the picture shows the latest draft.
+pub fn TitlePreviewSync.current(s: TitlePreviewSync) -> bool { s.shown.is_some() && s.shown == s.wish }
+
+/// Why the latest draft has no picture, or empty.
+pub fn TitlePreviewSync.problem(s: TitlePreviewSync) -> str { s.problem.clone() }
+
+/// Call with every new connection. A picture of another server is dropped.
+pub fn TitlePreviewSync.connect(mut s: TitlePreviewSync, server: freemix.protocol.ServerIdentity) {
+    if s.server != .Some(server.clone()) { tv_forget(mut s) }
+    s.server = .Some(server.clone())
+    tv_restart(mut s)
+}
+
+pub fn TitlePreviewSync.disconnect(mut s: TitlePreviewSync) {
+    s.server = .None
+    tv_forget(mut s)
+    tv_restart(mut s)
+}
+
+/// The draft to show, or none. Safe to call on every pass.
+pub fn TitlePreviewSync.want(mut s: TitlePreviewSync, wish: Option<TitlePreviewWish>) {
+    if s.wish == wish { return }
+    let same = match (s.wish, wish) { (.Some(a), .Some(b)) => a.input == b.input, _ => false }
+    if !same { tv_forget(mut s) }
+    s.wish = wish.clone()
+    s.due = wish.is_some()
+    s.failures = 0
+    s.problem = ""
+    s.version += 1
+}
+
+priv fn tv_forget(mut s: TitlePreviewSync) {
+    s.picture = .None
+    s.shown = .None
+    s.version += 1
+}
+
+priv fn tv_restart(mut s: TitlePreviewSync) {
+    s.flight = .None
+    s.due = s.wish.is_some()
+    s.failures = 0
+    s.not_before = 0
+    s.problem = ""
+}
+
+// A failure of an older draft says nothing about the latest one.
+priv fn tv_fail(mut s: TitlePreviewSync, wish: TitlePreviewWish, reason: str, again: bool, now_ms: u64) {
+    if s.wish != .Some(wish.clone()) { return }
+    s.problem = reason.clone()
+    s.due = again
+    s.not_before = now_ms.saturating_add(std.num.min(TV_RETRY_MS << std.num.min(s.failures, 4).to_u32(), TV_RETRY_MAX_MS))
+    s.failures = s.failures.saturating_add(1)
+    s.version += 1
+}
+
+/// The next request, at most one at a time. It counts as sent from here on.
+pub fn TitlePreviewSync.next(mut s: TitlePreviewSync, now_ms: u64) -> Option<freemix.protocol.TitlePreviewRequest> {
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < TV_ANSWER_MS { return .None }
+        let late = f.wish.clone()
+        s.flight = .None
+        tv_fail(mut s, late, "The daemon did not draw the title in time.", true, now_ms)
+    }
+    let .Some(server) = s.server.clone() else { return .None }
+    let .Some(wish) = s.wish.clone() else { return .None }
+    if !s.due || now_ms < s.not_before { return .None }
+    s.serial += 1
+    let request = freemix.protocol.TitlePreviewRequest {
+        request_id: "${s.nonce}-draft${s.serial}", input: wish.input, base_revision: wish.base_revision,
+        fields: wish.fields.clone(), width: wish.width, height: wish.height,
+    }
+    if (try request.validate()).is_err() {
+        tv_fail(mut s, wish, "The draft cannot be shown.", false, now_ms)
+        return .None
+    }
+    s.due = false
+    s.not_before = now_ms.saturating_add(TV_GAP_MS)
+    s.flight = .Some(TvFlight {
+        id: request.request_id.clone(), at: now_ms, wish, join: freemix.protocol.TitlePreviewAssembly.new(request, server),
+    })
+    .Some(request)
+}
+
+pub fn TitlePreviewSync.receive(mut s: TitlePreviewSync, part: freemix.protocol.TitlePreviewPart, now_ms: u64)
+    -> TitlePreviewReceipt {
+    let .Some(f) = s.flight.take() else { return .Ignored }
+    if !f.join.expects(part) {
+        s.flight = .Some(move f)
+        return .Ignored
+    }
+    match (try f.join.add(part)) {
+        .Ok(.None) => {
+            s.flight = .Some(move f)
+            .More
+        },
+        .Ok(.Some(picture)) => {
+            // Of a title no longer being edited.
+            if !(s.wish is .Some(wish) && wish.input == picture.input) { return .Ignored }
+            s.picture = .Some(picture)
+            s.shown = .Some(f.wish.clone())
+            s.failures = 0
+            s.problem = ""
+            s.version += 1
+            .Ready
+        },
+        .Err(_) => {
+            tv_fail(mut s, f.wish, "The daemon sent a picture Studio cannot use.", true, now_ms)
+            .Rejected
+        },
+    }
+}
+
+/// The daemon answered with an error. False when it is not about the request
+/// in flight. One that is not retryable waits for the next change of the draft.
+pub fn TitlePreviewSync.refuse(mut s: TitlePreviewSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    let wish = if s.flight is .Some(f) && f.id == request_id { f.wish.clone() } else { return false }
+    s.flight = .None
+    tv_fail(mut s, wish, reason, retryable, now_ms)
+    true
+}

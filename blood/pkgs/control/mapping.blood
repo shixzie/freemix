@@ -297,8 +297,16 @@ pub fn command_payload_to_engine_plan(
         .Scene { edit } => scene_plan(edit),
         .Title { operation } => title_plan(show, operation, web),
         .Mixer { operation } => mixer_plan(operation, show),
-        .Cue { operation } => cue_desk_plan(show, operation, now_frame),
-        .Shortcut { operation } => shortcut_plan(operation, show, now_frame),
+        .Cue { operation } => {
+            let plan = cue_desk_plan(show, operation, now_frame)?
+            if web { plan.commands = plan.commands.map { cmd => freemix.engine.restrict_to_public(cmd) } }
+            .Ok(plan)
+        },
+        .Shortcut { operation } => {
+            let plan = shortcut_plan(operation, show, now_frame)?
+            if web { plan.commands = plan.commands.map { cmd => freemix.engine.restrict_to_public(cmd) } }
+            .Ok(plan)
+        },
         .ReorderInputs { inputs } => {
             match wire_inputs(inputs.clone()) {
                 .Ok(ids) => .Ok(ControlCommandPlan {

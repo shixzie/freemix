@@ -20,7 +20,7 @@ test "daemon Stingers: generated readiness, disabled fallback, frame zero and re
         let slot = freemix.protocol.WireStingerSlotId { number: 8 }
         let op = bun_operator()
         let fire = stinger_call("fire", .Stinger { slot, duration_frames: 4 })
-        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
             for n in 1..=3 {
                 let policy: freemix.protocol.StingerMissingMediaFallback = if n == 1 { .KeepProgram } else if n == 2 { .Fade } else { .Cut }
                 let edit = stinger_call("slot-${n}", slot_op(n.to_u8(), 4, false, policy))
@@ -62,7 +62,7 @@ test "daemon Stingers: generated readiness, disabled fallback, frame zero and re
             assert DaemonMaintenance.checkpoint()? == 8
         }
         let recovered = freemix.control.recover_control_core(config, root)?
-        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(recovered, new_media()) } {
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(recovered, new_media()) } {
             assert freemix.ingress.Authority.submit(op, fire)? is .Accepted { revision: 8, .. }
             let s = freemix.ingress.Authority.snapshot()?
             assert s.stingers[3].readiness == .Ready && s.stingers[2].readiness == .NotRequested
@@ -154,7 +154,7 @@ test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only a
                 let ordinary = live.feeds[0].handle
                 let editor = freemix.ingress.CallerContext { principal_id: 55, session_id: 55, role: .Admin }
                 let slot = freemix.protocol.WireStingerSlotId { number: 1 }
-                provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let before = freemix.ingress.Authority.snapshot()?
                     assert before.stingers[0].readiness == .Missing && before.stingers[1].readiness == .Missing
                     let not_ready = stinger_call("early", .Stinger { slot, duration_frames: 14 })

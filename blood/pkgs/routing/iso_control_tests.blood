@@ -1,0 +1,38 @@
+namespace freemix.routing
+
+priv fn ib_status(take: u64, state: freemix.protocol.IsoTakeState) -> freemix.protocol.IsoDeskStatus {
+    let lane = freemix.protocol.IsoDeskLane { input: freemix.protocol.WireInputId { value: 2 }, sound: .None, state: .Recording,
+        reason: .None, complete: false, ticks: 30, gaps: 1, silent: 0, committed_frames: 25, muxed_bytes: 900, backup: true,
+        space: .None }
+    freemix.protocol.IsoDeskStatus { request_id: "a", revision: 3, run: 9, take, pending: false, closing: false, state,
+        server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" },
+        first_frame: .Some(50), skipped: 0, lanes: [lane] }
+}
+
+test "iso control: the grammar has no way to name a file or a camera" {
+    let good: Vec<(str, IsoBoardAction)> = [("iso", .Status), ("iso status", .Status), ("iso help", .Help), ("iso start", .Start),
+        ("iso stop", .Stop { take: .None }), ("iso stop 3", .Stop { take: .Some(3) })]
+    for row in good {
+        assert parse_iso_board(std.text.split_whitespace(row.0))? == row.1
+        assert (row.1.role() == .Operator) == (row.1 is .Start | .Stop { .. })
+    }
+    for bad in ["isotope", "iso start SECRET", "iso stop 0", "iso stop SECRET", "iso stop 1 2", "iso SECRET", "iso status 1"] {
+        let .Err(e) = (try parse_iso_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+}
+
+test "iso control: commands are bound to the take that was seen" {
+    let idle = ib_status(0, .Off)
+    assert bind_iso_board(idle, .Start) == .Ok(.Start { run: 9, after: 0 })
+    assert bind_iso_board(idle, .Stop { take: .None }) == .Err(.Ended)
+    idle.pending = true
+    assert bind_iso_board(idle, .Stop { take: .None }) == .Ok(.Stop { run: 9, take: 1 })
+    let live = ib_status(2, .Recording)
+    assert bind_iso_board(live, .Stop { take: .None }) == .Ok(.Stop { run: 9, take: 2 })
+    assert bind_iso_board(live, .Stop { take: .Some(1) }) == .Err(.Stale)
+    assert bind_iso_board(live, .Start) == .Err(.Busy) && bind_iso_board(live, .Status) == .Err(.Invalid)
+    assert iso_board_text(live) == "ISO take 2 recording first_frame=50\n  input 2 recording frames=30 committed=25 bytes=900 gaps=1 backup\n"
+    live.lanes = []
+    assert bind_iso_board(live, .Start) == .Err(.NotGranted) && iso_board_text(live).contains("No camera")
+}

@@ -1,0 +1,81 @@
+namespace freemix.control
+
+priv fn iso_req(id: str, key: str, command: freemix.protocol.IsoCommand) -> freemix.protocol.IsoControlRequest {
+    freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: key.clone(),
+        expected_revision: .None, deadline_ms: .None, command }
+}
+
+test "iso control: only Record may act, and a reservation outlives a crash without a project revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "iso.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Operator)
+        let req = iso_req("one", "private-key", .Start { run: 9, after: 0 })
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+            assert check_iso_action(core, pc_caller(role), req, 1) is .Err(.Rejected { code: "forbidden", .. })
+            assert authorize_iso_status(core, pc_caller(role), "s").is_ok()
+        }
+        let late = req.clone()
+        late.deadline_ms = .Some(1)
+        assert check_iso_action(core, op, late, 2) is .Err(.Rejected { code: "deadline_exceeded", .. })
+        late.deadline_ms = .None
+        late.expected_revision = .Some(7)
+        assert check_iso_action(core, op, late, 2) is .Err(.Rejected { code: "revision_conflict", .. })
+        // A refusal by the desk leaves nothing behind, so the key stays usable.
+        let .Ok(early) = check_iso_action(core, op, req, 2) else { assert false; return }
+        assert refuse_iso_action(core, early, .Finishing) is .Rejected { code: "unavailable", retryable: true, .. }
+        assert core.journal_sequence == 0
+        let .Ok(ticket) = check_iso_action(core, op, req, 3) else { assert false; return }
+        let .Ok(permit) = reserve_iso_action(mut core, ticket, 3) else { assert false; return }
+        // One ticket cannot act twice.
+        assert reserve_iso_action(mut core, ticket, 3) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert !std.sys.Fs.read_text(freemix.persistence.journal_path(root))?.contains("private-key")
+        let crashed = recover_control_core(cfg, root)?
+        assert check_iso_action(crashed, op, req, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        let result = finish_iso_action(mut core, permit, .None, 5)
+        assert result is .Accepted { id: "one", revision: 0, scheduled_frame: .None }
+        assert finish_iso_action(mut core, permit, .Some(.Stale), 6) == result
+        let _ = save_control_project(mut core)?
+        let back = recover_control_core(cfg, root)?
+        assert back.revision() == 0 && back.events_page(0, 10).batches.is_empty()
+        let again = iso_req("two", "private-key", .Start { run: 9, after: 0 })
+        assert check_iso_action(back, op, again, 7) is .Err(.Accepted { id: "two", revision: 0, .. })
+        let other = iso_req("three", "private-key", .Stop { run: 9, take: 1 })
+        assert check_iso_action(back, op, other, 7) is .Err(.Rejected { id: "three", code: "conflict", .. })
+        assert check_iso_action(back, pc_caller(.Viewer), again, 7) is .Err(.Rejected { code: "forbidden", .. })
+        // Another operator's identical key is another request.
+        let second = freemix.ingress.CallerContext { principal_id: 99, ..op }
+        let .Ok(ticket) = check_iso_action(back, second, other, 8) else { assert false; return }
+        let .Ok(permit) = reserve_iso_action(mut back, ticket, 8) else { assert false; return }
+        let refused = finish_iso_action(mut back, permit, .Some(.Ended), 9)
+        assert refused is .Rejected { code: "conflict", retryable: false, .. }
+        let last = recover_control_core(cfg, root)?
+        assert check_iso_action(last, second, other, 10) is .Err(saved) && saved == refused
+    }
+}
+
+test "iso control: without a journal nothing is granted, and a lost outcome is never repeated" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "iso-lost.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(1, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Admin)
+        let req = iso_req("stop", "k", .Stop { run: 9, take: 1 })
+        let .Ok(ticket) = check_iso_action(core, op, req, 1) else { assert false; return }
+        provide { NoReplayWrites } {
+            assert reserve_iso_action(mut core, ticket, 1) is .Err(.Rejected { code: "unavailable", retryable: true, .. })
+        }
+        assert core.journal_sequence == 0
+        let .Ok(ticket) = check_iso_action(core, op, req, 2) else { assert false; return }
+        let .Ok(permit) = reserve_iso_action(mut core, ticket, 2) else { assert false; return }
+        provide { NoReplayWrites } {
+            assert finish_iso_action(mut core, permit, .None, 3) is .Rejected { code: "unavailable", retryable: false, .. }
+        }
+        let back = recover_control_core(cfg, root)?
+        assert check_iso_action(back, op, req, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert back.revision() == 0
+    }
+}

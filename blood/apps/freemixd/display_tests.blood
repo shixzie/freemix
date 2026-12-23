@@ -127,7 +127,7 @@ test "display: live edits from empty, undo and hot-plug keep physical identifier
             let started = start_displays(options, p)?
             assert started && freemix.presenter.Presenter.routes().is_empty()
             track_displays(mut live, options, p, started)
-            provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
+            provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
                 let before = freemix.server.DisplayCatalog.inventory(0)
                 assert before.presenter && before.settings is .Some(s) && s.saved.is_empty() && s.revision == 0
                 assert freemix.ingress.Authority.submit(bun_operator(), set)? is .Rejected { .. }

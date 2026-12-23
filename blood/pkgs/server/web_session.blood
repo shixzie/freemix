@@ -5,7 +5,7 @@ pub const MAX_WEB_SESSIONS: u64 = 16
 
 /// Pictures are never relayed to browsers.
 priv fn web_receives(message: freemix.protocol.ServerMessage) -> bool {
-    !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_))
+    !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_) | .TitlePreviewPart(_))
 }
 
 /// Filtering is per recipient at enqueue, including handshake replay. Keep
@@ -35,6 +35,8 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
     -> str fails { freemix.protocol.WireError } {
     let denied = freemix.protocol.WireError.InvalidStructure { detail: "editor reply not suitable for this session" }
     match message {
+        .TitlePreviewPart(_) => if web || (!role.allows_edit() && !role.allows_transition()) { fail denied },
+        .IsoDesk(page) => if !(role is .Operator | .Admin) && (page.lanes.any { lane => lane.space.is_some() }) { fail denied },
         .TitleDesk(page) => {
             if !role.allows_edit() && !role.allows_transition() { fail denied }
             // Do not try to renumber a private page. The authority must

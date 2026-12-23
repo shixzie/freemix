@@ -1,0 +1,36 @@
+namespace freemix.control
+
+/// A checked draft, not yet laid over the title.
+pub struct TitlePreviewDraft {
+    pub input: freemix.types.InputId
+    /// The picture must be refused if the title has any unexposed field.
+    pub exposed_only: bool
+    pub updates: Vec<freemix.titles.FieldUpdate>
+}
+
+/// Checks a draft by the rules that `title_plan` commits one by. Previewing
+/// changed fields needs the right to edit; an on-air operator may preview a
+/// title as it is. `show` must be the state the picture is prepared from.
+pub fn title_preview_draft(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.TitlePreviewRequest) -> Result<TitlePreviewDraft, freemix.protocol.TitlePreviewFault> {
+    let edits = caller.role.allows_edit()
+    if caller.web || (!edits && !caller.role.allows_transition()) { return .Err(.Denied) }
+    if (try request.validate()).is_err() { return .Err(.Invalid) }
+    if !edits && !request.fields.is_empty() { return .Err(.Denied) }
+    let input = freemix.types.InputId { value: request.input.value }
+    let index = match title_index(show, input) {
+        .Ok(i) => i,
+        .Err(why) => return .Err(if why.reason == .Some(.Unavailable) { .NotReady } else { .UnknownTitle }),
+    }
+    let live = show.titles[index].runtime.scene.fields
+    // First, so that no later refusal says anything about a hidden value.
+    if !edits && (live.definitions.any { d => !d.exposed }) { return .Err(.Hidden) }
+    match title_updates(live, request.base_revision, request.fields, !edits) {
+        .Ok(updates) => .Ok(TitlePreviewDraft { input, exposed_only: !edits, updates }),
+        .Err(why) => .Err(match why.reason {
+            .Some(.Conflict) => .Stale,
+            .Some(.NotFound) => .UnknownField,
+            _ => .Invalid,
+        }),
+    }
+}

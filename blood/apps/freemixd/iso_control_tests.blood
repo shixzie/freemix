@@ -1,0 +1,96 @@
+namespace freemixd_main
+
+priv fn iso_call(id: str, command: freemix.protocol.IsoCommand) -> freemix.protocol.IsoControlRequest {
+    freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None, command }
+}
+
+/// One media tick and one output service pass.
+priv fn iso_step(media: std.sync.Mutex<MediaState>, mut show: freemix.engine.ShowState, p: freemix.model.Project)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    show.current_frame += 1
+    media.with { mut live =>
+        feed_iso(mut live.iso, show, p, [], [], 1600)
+        let _ = poll_iso(mut live.iso, 0)
+    }
+}
+
+test "iso control: operators stop and start takes, and no retry reaches the next one" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("iso.freemix"), p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let live = new_media()
+        live.iso = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true, run: 77 }
+        let media = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+        let viewer = freemix.ingress.CallerContext { principal_id: 2, session_id: 13, role: .Viewer }
+        let ask = freemix.protocol.IsoDeskRequest { request_id: "s" }
+        let .Ok(s) = iso_status(media, core, viewer, ask) else { assert false; return }
+        assert s.run == 77 && s.take == 0 && s.pending && s.state == .Off && s.lanes.len() == 2
+        iso_step(media, mut show, p)
+        let stop = iso_call("stop-1", .Stop { run: 77, take: 1 })
+        assert iso_submit(media, mut core, viewer, stop, 80) is .Rejected { code: "forbidden", .. }
+        assert iso_submit(media, mut core, op, iso_call("x", .Stop { run: 76, take: 1 }), 80) is .Rejected { code: "conflict", .. }
+        assert iso_submit(media, mut core, op, iso_call("y", .Start { run: 77, after: 1 }), 80) is .Rejected { code: "conflict", .. }
+        assert core.journal_sequence == 0
+        assert iso_submit(media, mut core, op, stop, 81) is .Accepted { id: "stop-1", revision: 0, .. }
+        // Accepted but not yet carried out by the output service.
+        let start = iso_call("start-2", .Start { run: 77, after: 1 })
+        assert iso_submit(media, mut core, op, start, 81) is .Rejected { code: "unavailable", retryable: true, .. }
+        iso_step(media, mut show, p)
+        let .Ok(s) = iso_status(media, core, viewer, ask) else { assert false; return }
+        s.validate()?
+        assert s.state == .Finished && s.lanes[0].complete && s.lanes[0].ticks == 2 && s.revision == 0
+        assert !std.json.encode(s).contains("/") && !std.json.encode(s).contains("wide")
+        // The refused start may use its key again.
+        assert iso_submit(media, mut core, op, start, 83) is .Accepted { .. }
+        iso_step(media, mut show, p)
+        // Both orders again, by key and under a new one: take 2 records on.
+        assert iso_submit(media, mut core, op, stop, 84) is .Accepted { .. }
+        assert iso_submit(media, mut core, op, start, 84) is .Accepted { .. }
+        assert iso_submit(media, mut core, op, iso_call("new", stop.command), 84) is .Rejected { code: "conflict", .. }
+        iso_step(media, mut show, p)
+        let .Ok(s) = iso_status(media, core, op, ask) else { assert false; return }
+        assert s.take == 2 && s.state == .Recording && !s.pending && s.lanes[0].ticks == 2
+        assert core.revision() == 0 && core.journal_sequence == 4
+    }
+}
+
+test "iso control: a take can be cancelled before it opens and none starts during shutdown" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        IsoCalls(false, 1000), IsoSpace(.Some(5)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("iso.freemix"), p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+        let viewer = freemix.ingress.CallerContext { principal_id: 2, session_id: 13, role: .Viewer }
+        let ask = freemix.protocol.IsoDeskRequest { request_id: "s" }
+        let bare = std.sync.Mutex.new(new_media())
+        defer { let _ = std.sync.Mutex.into_inner(move bare) }
+        assert iso_submit(bare, mut core, op, iso_call("none", .Start { run: 5, after: 0 }), 5) is .Rejected { code: "unavailable", .. }
+        assert iso_status(bare, core, viewer, ask) is .Ok(s) && s.lanes.is_empty()
+        let live = new_media()
+        live.iso = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true, run: 5 }
+        let media = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        assert iso_submit(media, mut core, op, iso_call("cancel", .Stop { run: 5, take: 1 }), 6) is .Accepted { .. }
+        iso_step(media, mut show, p)
+        assert iso_status(media, core, op, ask) is .Ok(s) && s.take == 0 && !s.pending
+        assert iso_submit(media, mut core, op, iso_call("go", .Start { run: 5, after: 0 }), 7) is .Accepted { .. }
+        iso_step(media, mut show, p)
+        // Accepted, but the status tells that no camera had room. Only a
+        // session that may record sees how much.
+        assert iso_status(media, core, op, ask) is .Ok(s) && s.state == .Failed && s.lanes[0].space is .Some(_)
+        assert iso_status(media, core, viewer, ask) is .Ok(s) && s.lanes[0].reason == .Some("low_space") && s.lanes[0].space is .None
+        let before = core.journal_sequence
+        media.with { mut live => request_iso(mut live.iso, false, 9) }
+        assert iso_submit(media, mut core, op, iso_call("late", .Start { run: 5, after: 1 }), 9) is .Rejected { code: "unavailable", retryable: false, .. }
+        iso_step(media, mut show, p)
+        assert iso_status(media, core, op, ask) is .Ok(s) && s.closing && s.take == 1 && core.journal_sequence == before
+    }
+}

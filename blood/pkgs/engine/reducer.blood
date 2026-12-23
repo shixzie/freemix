@@ -1316,8 +1316,8 @@ fn apply_command_body(
             events.push(EngineEvent.CueListSet { list })
             .Ok(.None)
         }
-        .CueControl { list, operation, frame, selected } => {
-            apply_cue_control(mut show, list, operation, frame, selected, mut events)?
+        .CueControl { list, operation, frame, selected, public_only } => {
+            apply_cue_control(mut show, list, operation, frame, selected, mut events, public_only)?
             .Ok(.None)
         }
         .SetShortcut { shortcut } => {
@@ -1343,8 +1343,8 @@ fn apply_command_body(
             events.push(EngineEvent.ShortcutSet { shortcut })
             .Ok(.None)
         }
-        .FireShortcut { shortcut, frame, selected } => {
-            apply_shortcut_fire(mut show, shortcut, frame, selected, mut events)?
+        .FireShortcut { shortcut, frame, selected, public_only } => {
+            apply_shortcut_fire(mut show, shortcut, frame, selected, mut events, public_only)?
             .Ok(.Some(frame))
         }
         .SetScript { script, name, source } => {
@@ -2338,13 +2338,14 @@ fn apply_cue_control(
     frame: u64,
     selected: Option<freemix.types.InputId>,
     mut events: Vec<EngineEvent>,
+    public_only: bool,
 ) -> Result<(), freemix.command.Rejection> {
     let index = match show.cue_list_index(list) {
         .Some(i) => i,
         .None => return .Err(reject_not_found("list", "unknown_cue_list", "cue list ${list} does not exist"))
     }
-    if show.cues[index].saved.is_some() || show.cues[index].held.is_some() || operation is .Confirm {
-        return apply_cue_plan(mut show, list, operation, frame, selected, mut events)
+    if cue_needs_plan(show.cues[index], operation, public_only) {
+        return apply_cue_plan(mut show, list, operation, frame, selected, mut events, public_only)
     }
     let stack = show.cues[index].stack.clone()
     let state = show.cues[index].state.clone()
@@ -2440,6 +2441,7 @@ fn apply_shortcut_fire(
     frame: u64,
     selected: Option<freemix.types.InputId>,
     mut events: Vec<EngineEvent>,
+    public_only: bool,
 ) -> Result<(), freemix.command.Rejection> {
     let index = match show.shortcut_index(shortcut) {
         .Some(i) => i,
@@ -2459,7 +2461,10 @@ fn apply_shortcut_fire(
                 }
             }
             for command in commands {
-                let _ = reduce_command(mut show, command, mut events, false)?
+                // Guard in execution order. A field's existence must never
+                // change which earlier failing step a browser hears about.
+                let allowed = visible_cue_command(show, command, public_only)?
+                let _ = reduce_command(mut show, allowed, mut events, false)?
             }
         }
         .Cue { list, operation } => {
@@ -2470,7 +2475,7 @@ fn apply_shortcut_fire(
                 .Skip => .Skip,
                 .Reset => .Reset,
             }
-            let command = EngineCommand.CueControl { list, operation: mapped, frame, selected }
+            let command = EngineCommand.CueControl { list, operation: mapped, frame, selected, public_only }
             let _ = reduce_command(mut show, command, mut events, false)?
         }
         .Script { script } => {

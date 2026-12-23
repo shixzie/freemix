@@ -1,0 +1,108 @@
+namespace freemixd_main
+
+// Peer control of the ISO desk. It only sets intent. The media tick opens a
+// take and the output service stops one, because only they own the encoders.
+
+/// Process identity for the take guards. A clock reset must not resurrect a
+/// stop from an earlier process. All 53 bits still round-trip in browser JSON.
+priv fn new_iso_run() -> Option<u64> needs { std.sys.Random } {
+    let .Ok(bytes) = (try std.sys.Random.bytes(7)) else { return .None }
+    if bytes.len() != 7 { return .None }
+    let run: u64 = 16 + (bytes[0].to_u64() % 16)
+    for i in 1..7 { run = run * 256 + bytes[i].to_u64() }
+    .Some(run)
+}
+
+priv fn iso_take_state(token: str) -> freemix.protocol.IsoTakeState {
+    match token {
+        "off" => .Off, "recording" => .Recording, "draining" => .Draining, "finished" => .Finished, _ => .Failed,
+    }
+}
+
+priv fn iso_lane_state(token: str) -> freemix.protocol.IsoLaneState {
+    match token {
+        "off" => .Off, "source_missing" => .SourceMissing, "recording" => .Recording, "congested" => .Congested,
+        "draining" => .Draining, "finished" => .Finished, _ => .Failed,
+    }
+}
+
+priv fn iso_cursor(desk: IsoDesk) -> freemix.protocol.IsoCursor {
+    let state = iso_take_state(if describe_iso(desk) is .Some(r) { r.state } else { "off" })
+    if desk.halt && state == .Recording { state = .Draining }
+    freemix.protocol.IsoCursor { run: desk.run, take: desk.take, pending: desk.requested, closing: desk.closed, state }
+}
+
+priv fn iso_fault(desk: IsoDesk, cmd: freemix.protocol.IsoCommand) -> Option<freemix.protocol.IsoFault> {
+    if desk.plans.is_empty() { return .Some(.NotGranted) }
+    iso_cursor(desk).fault(cmd)
+}
+
+/// Checks again and sets the intent, or does nothing.
+priv fn apply_iso(mut desk: IsoDesk, cmd: freemix.protocol.IsoCommand) -> Option<freemix.protocol.IsoFault> {
+    if iso_fault(desk, cmd) is .Some(why) { return .Some(why) }
+    match cmd {
+        .Start { .. } => desk.requested = true,
+        .Stop { take, .. } => if take == desk.take { desk.halt = true } else { desk.requested = false },
+    }
+    .None
+}
+
+/// Call with exclusive access to the authority, as for replay. The media lock
+/// is not held during the journal writes. `Accepted` means the desk took the
+/// order; whether each camera records or finalizes is in the status.
+priv fn iso_submit(
+    media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.IsoControlRequest, now_ms: u64,
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let ticket = match freemix.control.check_iso_action(core, caller, req, now_ms) {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let early = media.with { live => iso_fault(live.iso, req.command) }
+    if early is .Some(why) { return freemix.control.refuse_iso_action(core, ticket, why) }
+    let permit = match freemix.control.reserve_iso_action(mut core, ticket, now_ms) {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let fault = media.with { mut live => apply_iso(mut live.iso, req.command) }
+    freemix.control.finish_iso_action(mut core, permit, fault, now_ms)
+}
+
+/// Free space is only for sessions that may record.
+priv fn iso_desk_status(desk: IsoDesk, server: freemix.protocol.ServerIdentity, revision: u64, request: str, records: bool)
+    -> freemix.protocol.IsoDeskStatus {
+    let c = iso_cursor(desk)
+    let lanes: Vec<freemix.protocol.IsoDeskLane> = []
+    if describe_iso(desk) is .Some(report) {
+        for r in report.lanes {
+            let space: Option<freemix.protocol.IsoLaneSpace> = .None
+            if records && r.needed_bytes is .Some(needed_bytes) {
+                space = .Some(freemix.protocol.IsoLaneSpace { needed_bytes, free_bytes: r.free_bytes })
+            }
+            let sound: Option<freemix.protocol.WireInputId> = .None
+            if r.sound is .Some(value) { sound = .Some(freemix.protocol.WireInputId { value }) }
+            lanes.push(freemix.protocol.IsoDeskLane {
+                input: freemix.protocol.WireInputId { value: r.input }, sound, state: iso_lane_state(r.state),
+                reason: r.reason.clone(), complete: r.complete, ticks: r.ticks, gaps: r.gaps, silent: r.silent,
+                committed_frames: r.committed_frames, muxed_bytes: r.muxed_bytes, backup: r.backup, space,
+            })
+        }
+    }
+    freemix.protocol.IsoDeskStatus {
+        request_id: request.clone(), server: server.clone(), revision, run: c.run, take: c.take, pending: c.pending,
+        closing: c.closing, state: c.state, first_frame: desk.first, skipped: desk.skipped, lanes: move lanes,
+    }
+}
+
+/// Any role that may view status. A daemon without ISO grants answers with no
+/// lanes. `Err` is the refusal to send.
+priv fn iso_status(
+    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.IsoDeskRequest,
+) -> Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if freemix.control.authorize_iso_status(core, caller, req.request_id) is .Err(answer) { return .Err(answer) }
+    let status = media.with { live =>
+        iso_desk_status(live.iso, core.server, core.revision(), req.request_id, caller.role.allows_transition())
+    }
+    .Ok(move status)
+}

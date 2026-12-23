@@ -119,7 +119,7 @@ pub fn dispatch_managed_line(
     line: str,
     now_ms: u64,
 ) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors } {
+    freemix.ingress.Editors, IsoHost, TitlePreviewHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -399,6 +399,9 @@ pub fn dispatch_managed_line(
         .TitleDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Title(request), now_ms),
         .MixerDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Mixer(request), now_ms),
         .CueDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Cue(request), now_ms),
+        .IsoDeskRequest(request) => dispatch_iso_status(mut core, index, session_id, request, now_ms),
+        .IsoControlRequest(request) => dispatch_iso_control(mut core, index, session_id, request, now_ms),
+        .TitlePreviewRequest(request) => dispatch_title_preview(mut core, index, session_id, request, now_ms),
         .ScreenCaptureTargetsRequest(request) => {
             refuse_unsupported(
                 mut core,

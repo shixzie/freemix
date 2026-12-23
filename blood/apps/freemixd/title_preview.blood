@@ -1,0 +1,234 @@
+namespace freemixd_main
+
+// Title previews for control sessions (GX-006). The foreground checks a draft
+// under the authority lock, releases it, and then copies the few assets the
+// draft draws under the media lock. The worker gets only that copy: it holds
+// no lock and reaches neither the show, the media state nor a device.
+
+/// Previews waiting, being drawn or not yet sent. Each can hold 24 MiB.
+priv const MAX_PREVIEW_JOBS: u64 = 2
+
+pub struct TitlePreviewWork {
+    caller: freemix.ingress.CallerContext
+    request_id: str
+    ticket: InputTicket
+    snapshot: freemix.live_video.TitlePreviewSnapshot
+}
+
+pub struct TitlePreviewDone {
+    caller: freemix.ingress.CallerContext
+    request_id: str
+    ticket: InputTicket
+    result: Result<freemix.live_video.TitlePreview, freemix.live_video.TitlePreviewError>
+}
+
+/// One foreground producer and one worker. A session has one place at a time
+/// and keeps it until its answer is taken, so `finish` always has room.
+pub shareable service TitlePreviewQueue default TitlePreviewQueue.Off {
+    /// Takes the session's place, before any work is done for it.
+    fn reserve(session: u64) -> Option<freemix.protocol.TitlePreviewFault>
+    /// Gives back a place that got no work.
+    fn release(session: u64)
+    fn offer(move work: TitlePreviewWork) -> bool
+    /// Blocks. None once closed, also when work is left.
+    fn next() -> Option<TitlePreviewWork>
+    fn finish(move done: TitlePreviewDone) -> bool
+    fn take() -> Option<TitlePreviewDone>
+    fn close()
+}
+
+pub layer TitlePreviewQueue.Off: TitlePreviewQueue {
+    fn reserve(session: u64) -> Option<freemix.protocol.TitlePreviewFault> { .Some(.Unavailable) }
+    fn release(session: u64) {}
+    fn offer(move work: TitlePreviewWork) -> bool { false }
+    fn next() -> Option<TitlePreviewWork> { .None }
+    fn finish(move done: TitlePreviewDone) -> bool { false }
+    fn take() -> Option<TitlePreviewDone> { .None }
+    fn close() {}
+}
+
+priv struct PreviewPlaces {
+    sessions: Vec<u64> = []
+    closed: bool = false
+}
+
+priv fn preview_places() -> std.sync.Mutex<PreviewPlaces> { std.sync.Mutex.new(PreviewPlaces {}) }
+priv fn preview_jobs() -> std.sync.Channel<TitlePreviewWork> { std.sync.Channel.new<TitlePreviewWork>(MAX_PREVIEW_JOBS) }
+priv fn preview_answers() -> std.sync.Channel<TitlePreviewDone> { std.sync.Channel.new<TitlePreviewDone>(MAX_PREVIEW_JOBS) }
+priv fn release_preview_jobs(move ch: std.sync.Channel<TitlePreviewWork>) { std.sync.Channel.release(move ch) }
+priv fn release_preview_answers(move ch: std.sync.Channel<TitlePreviewDone>) { std.sync.Channel.release(move ch) }
+
+pub layer TitlePreviewQueue.Live: TitlePreviewQueue {
+    let places: std.sync.Mutex<PreviewPlaces> = preview_places()
+    let jobs: std.sync.Channel<TitlePreviewWork> = preview_jobs()
+    let answers: std.sync.Channel<TitlePreviewDone> = preview_answers()
+    defer release_preview_jobs(move jobs)
+    defer release_preview_answers(move answers)
+
+    fn reserve(session: u64) -> Option<freemix.protocol.TitlePreviewFault> {
+        places.with { mut p =>
+            if p.closed { Option<freemix.protocol.TitlePreviewFault>.Some(.Unavailable) }
+            else if p.sessions.len() >= MAX_PREVIEW_JOBS || p.sessions.contains(session) { .Some(.Busy) }
+            else {
+                p.sessions.push(session)
+                .None
+            }
+        }
+    }
+    fn release(session: u64) { places.with { mut p => p.sessions.retain { s => s != session } } }
+    fn offer(move work: TitlePreviewWork) -> bool { jobs.try_send(move work).is_ok() }
+    fn next() -> Option<TitlePreviewWork> {
+        let .Some(work) = (try jobs.recv()).ok() else { return .None }
+        let closed = places.with { p => p.closed }
+        if closed { return .None }
+        .Some(move work)
+    }
+    fn finish(move done: TitlePreviewDone) -> bool { answers.try_send(move done).is_ok() }
+    fn take() -> Option<TitlePreviewDone> {
+        let .Some(done) = answers.try_recv().ok() else { return .None }
+        let session = done.caller.session_id
+        places.with { mut p => p.sessions.retain { s => s != session } }
+        .Some(move done)
+    }
+    fn close() {
+        places.with { mut p => { p.closed = true } }
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
+}
+
+priv fn preview_fault(why: freemix.live_video.TitlePreviewError) -> freemix.protocol.TitlePreviewFault {
+    match why {
+        .InvalidSize | .TooManyFields => .Invalid,
+        .UnknownTitle(_) => .UnknownTitle,
+        .NotReady(_) => .NotReady,
+        .HiddenFields => .Hidden,
+        .Update(.RevisionConflict { .. } | .StaleField { .. }) => .Stale,
+        .Update(.UnknownField(_)) => .UnknownField,
+        .Update(_) => .Invalid,
+        .CanvasTooLarge | .TooComplex | .AssetsTooLarge => .TooLarge,
+        .Render | .Encode => .Internal,
+    }
+}
+
+/// A checked draft and the generation of the title it came from.
+priv struct PreparedPreview {
+    ticket: InputTicket
+    job: freemix.live_video.TitlePreviewJob
+}
+
+/// Under the authority lock.
+priv fn prepare_preview(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.TitlePreviewRequest) -> Result<PreparedPreview, freemix.protocol.TitlePreviewFault> {
+    let draft = match freemix.control.title_preview_draft(show, caller, request) {
+        .Ok(draft) => draft,
+        .Err(why) => return .Err(why),
+    }
+    let .Some(row) = show.input_index(draft.input) else { return .Err(.UnknownTitle) }
+    let ticket = input_ticket(show.inputs[row])
+    if !owns_input(show, ticket) { return .Err(.NotReady) }
+    let audience: freemix.live_video.TitlePreviewAudience = if draft.exposed_only { .ExposedOnly } else { .Operator }
+    match (try freemix.live_video.prepare_title_preview_for(show, audience, draft.input, request.base_revision,
+        draft.updates, request.width.to_u64(), request.height.to_u64())) {
+        .Ok(job) => .Ok(PreparedPreview { ticket, job }),
+        .Err(why) => .Err(preview_fault(why)),
+    }
+}
+
+/// Under the media lock. Assets leased to another generation of the title are
+/// not the ones the draft was checked against.
+priv fn copy_preview(live: MediaState, move prepared: PreparedPreview, caller: freemix.ingress.CallerContext, request_id: str)
+    -> Result<TitlePreviewWork, freemix.protocol.TitlePreviewFault> {
+    let ticket = prepared.ticket
+    if (live.roster.titles.any { lease => lease.ticket.input == ticket.input && lease.ticket != ticket }) { return .Err(.Stale) }
+    match (try live.video.snapshot_title_preview(move prepared.job)) {
+        .Ok(snapshot) => .Ok(TitlePreviewWork { caller, request_id: request_id.clone(), ticket, snapshot }),
+        .Err(why) => .Err(preview_fault(why)),
+    }
+}
+
+priv fn queue_preview(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+    -> Option<freemix.protocol.TitlePreviewFault> needs { TitlePreviewQueue } {
+    let checked = state.with { core => prepare_preview(freemix.engine.authority_show_view(core.engine), caller, request) }
+    let prepared = match checked {
+        .Ok(prepared) => prepared,
+        .Err(why) => return .Some(why),
+    }
+    // The authority lock is free again. The two are never held together here.
+    let copied = media.with { live => copy_preview(live, move prepared, caller, request.request_id) }
+    let work = match copied {
+        .Ok(work) => work,
+        .Err(why) => return .Some(why),
+    }
+    if TitlePreviewQueue.offer(move work) { .None } else { .Some(.Unavailable) }
+}
+
+/// `TitlePreviewHost.begin_preview` of the layer that owns both locks.
+priv fn begin_title_preview(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+    -> Option<freemix.protocol.TitlePreviewFault> needs { TitlePreviewQueue } {
+    if TitlePreviewQueue.reserve(caller.session_id) is .Some(why) { return .Some(why) }
+    let fault = queue_preview(state, media, caller, request)
+    if fault.is_some() { TitlePreviewQueue.release(caller.session_id) }
+    fault
+}
+
+priv fn wire_preview(made: freemix.live_video.TitlePreview) -> freemix.protocol.TitlePreviewPicture {
+    freemix.protocol.TitlePreviewPicture {
+        input: freemix.protocol.WireInputId { value: made.input.value }, live_revision: made.live_revision,
+        width: made.width.to_u16(), height: made.height.to_u16(), png: made.png.clone(),
+        warnings: made.warnings.map { w => match w {
+            .MissingImage { element, field } => freemix.protocol.WireTitlePreviewWarning.MissingImage { element, field },
+            .FontFallback { element } => .FontFallback { element },
+            .MissingGlyph { element } => .MissingGlyph { element },
+        } },
+        warnings_truncated: made.warnings_truncated,
+    }
+}
+
+/// Whether the title is still the one that was drawn, with the same values.
+priv fn preview_current(show: freemix.engine.ShowState, ticket: InputTicket, revision: u64) -> bool {
+    let .Some(i) = show.title_index(ticket.input) else { return false }
+    owns_input(show, ticket) && show.titles[i].runtime.scene.fields.revision == revision
+}
+
+/// `TitlePreviewHost.finished_previews` of the layer that owns the authority.
+priv fn finish_title_previews(state: std.sync.Mutex<freemix.control.ControlCore>)
+    -> Vec<freemix.server.TitlePreviewAnswer> needs { TitlePreviewQueue } {
+    let out: Vec<freemix.server.TitlePreviewAnswer> = []
+    while TitlePreviewQueue.take() is .Some(done) {
+        let result: Result<freemix.protocol.TitlePreviewPicture, freemix.protocol.TitlePreviewFault> = match done.result {
+            .Ok(made) => {
+                let current = state.with { core =>
+                    preview_current(freemix.engine.authority_show_view(core.engine), done.ticket, made.live_revision)
+                }
+                if current { .Ok(wire_preview(made)) } else { .Err(.Stale) }
+            },
+            .Err(why) => .Err(preview_fault(why)),
+        }
+        out.push(freemix.server.TitlePreviewAnswer { caller: done.caller, request_id: done.request_id.clone(), result: move result })
+    }
+    move out
+}
+
+priv fn draw_preview(move snapshot: freemix.live_video.TitlePreviewSnapshot)
+    -> freemix.live_video.TitlePreview fails { freemix.live_video.TitlePreviewError } {
+    let drawn = freemix.live_video.TitlePreviewSnapshot.draw(move snapshot)?
+    freemix.live_video.DrawnTitlePreview.finish(move drawn)?
+}
+
+/// Draws one preview. False once the queue is closed.
+priv fn title_preview_step() -> bool needs { TitlePreviewQueue } {
+    let .Some(work) = TitlePreviewQueue.next() else { return false }
+    let caller = work.caller
+    let ticket = work.ticket
+    let request_id = work.request_id.clone()
+    let result = try draw_preview(move work.snapshot)
+    TitlePreviewQueue.finish(TitlePreviewDone { caller, request_id, ticket, result: move result })
+}
+
+/// Runs until `TitlePreviewQueue.close`, which waits for at most one drawing.
+priv fn title_preview_worker() needs { TitlePreviewQueue } {
+    while title_preview_step() {}
+}
