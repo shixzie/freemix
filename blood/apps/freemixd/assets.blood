@@ -2,7 +2,7 @@ namespace freemixd_main
 
 /// Never include a URL, device selector, path, credential or child stderr in a
 /// diagnostic sent to a client. The input number identifies the failing row.
-priv struct MediaError { message: str }
+priv struct MediaError { message: str, absent_asset: bool = false }
 
 priv fn input_error(id: freemix.types.InputId, reason: str) -> MediaError {
     MediaError { message: "input ${id.value}: ${reason}" }
@@ -17,11 +17,15 @@ priv fn asset_path(root: str, uri: str, id: freemix.types.InputId) -> str
     }
     let path = std.path.join(root, freemix.persistence.ASSETS_DIRECTORY)
     for segment in key.split("/") {
-        let stat = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "missing asset directory") }
+        let stat = std.sys.Fs.lstat(path) catch {
+            e => fail MediaError { message: "input ${id.value}: missing asset directory", absent_asset: e.kind == .NotFound }
+        }
         if stat.kind != .Dir { fail input_error(id, "unsafe asset directory") }
         path = std.path.join(path, segment)
     }
-    let info = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "asset is missing") }
+    let info = std.sys.Fs.lstat(path) catch {
+        e => fail MediaError { message: "input ${id.value}: asset is missing", absent_asset: e.kind == .NotFound }
+    }
     if info.kind != .File || info.len == 0 { fail input_error(id, "expected a nonempty regular asset file") }
     path
 }

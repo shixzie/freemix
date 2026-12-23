@@ -7,6 +7,14 @@ pub struct StingerSound {
     pub samples: Vec<f32>
 }
 
+pub fn valid_stinger_samples(samples: [f32]) -> bool {
+    if samples.len() % 2 != 0 { return false }
+    for v in samples {
+        if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { return false }
+    }
+    true
+}
+
 @derive(Copy)
 priv struct ClipCue {
     input: freemix.types.InputId
@@ -44,11 +52,7 @@ priv fn clip_cues(a: LiveAudio, show: freemix.engine.ShowState, tracks: [Stinger
                 track = .Some(j)
                 let start = std.num.min(first * 2, tracks[j].samples.len())
                 let end = std.num.min(start + n, tracks[j].samples.len())
-                for v in tracks[j].samples[start..end] {
-                    if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE {
-                        fail RenderError.Source { input }
-                    }
-                }
+                if !valid_stinger_samples(tracks[j].samples[start..end]) { fail RenderError.Source { input } }
             }
             if track.is_none() { fail RenderError.Source { input } }
         } else if generated {

@@ -25,6 +25,7 @@ priv fn commit_media_steps(
     core.engine.runtime_update { mut show =>
         for step in steps {
             match step {
+                .Stinger { slot, available } => settle_stinger(mut show, slot, available),
                 .Reloaded { input, playback } => {
                     if show.media_index(input) is .Some(i) { show.media[i].playback = playback.clone() }
                 },

@@ -1,0 +1,286 @@
+namespace freemixd_main
+
+/// One entry per distinct requested movie. Never expose asset paths,
+/// process handles or decoder diagnostics over the network.
+@derive(Eq, Show, std.Json)
+pub struct StingerBuffer {
+    pub input: u64
+    pub generation: u64
+    pub state: str = "queued"
+    pub frames: u64 = 0
+    pub samples: u64 = 0
+    pub padded: u64 = 0
+    pub bytes: u64 = 0
+    pub fault: Option<str> = .None
+}
+
+priv struct StingerLoad {
+    input: freemix.types.InputId
+    uri: str
+    settings: freemix.model.MediaPlaybackSettings
+    report: StingerBuffer
+    reader: Option<u64> = .None
+    rate: freemix.types.FrameRate
+    frames: Vec<freemix.types.RawVideo> = []
+    samples: Vec<f32> = []
+}
+
+priv struct StingerPool {
+    loads: Vec<StingerLoad> = []
+    tracks: Vec<freemix.live_audio.StingerSound> = []
+    bytes: u64 = 0
+    generation: u64 = 0
+}
+
+priv fn frame_authority(core: freemix.control.ControlCore, live: MediaState) -> std.sync.Mutex<freemix.control.ControlCore> {
+    let state = core.clone()
+    state.engine.runtime_update { mut show => show.switcher.stinger_on_next_tick = true }
+    settle_cached_stingers(mut state, live)
+    std.sync.Mutex.new(move state)
+}
+
+priv fn settle_stinger(mut show: freemix.engine.ShowState, slot: u8, available: bool) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let _ = freemix.engine.apply_switcher(mut show, .PreloadStinger { slot, media_available: available }, mut events)
+}
+
+priv fn settle_cached_stingers(mut core: freemix.control.ControlCore, live: MediaState) {
+    let steps: Vec<MediaStep> = []
+    stinger_changes(live, freemix.engine.authority_show_view(core.engine), core.project_template, mut steps)
+    if steps.is_empty() { return }
+    core.engine.runtime_update { mut show =>
+        for step in steps {
+            if step is .Stinger { slot, available } { settle_stinger(mut show, slot, available) }
+        }
+    }
+}
+
+priv fn stinger_available(live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    input: freemix.types.InputId) -> bool {
+    let .Some(i) = show.input_index(input) else { return false }
+    if show.inputs[i].lifecycle.closed { return false }
+    match show.inputs[i].source {
+        .Color { .. } => true,
+        .Bars => {
+            // The engine also uses Bars as the placeholder for unsupported
+            // model variants. A placeholder cannot arm a real input.
+            for row in project.inputs {
+                if row.id != input { continue }
+                if row.kind is .Simulated { .. } { return true }
+                if row.kind is .Image { .. } && live.native {
+                    return live.frames.any { picture => picture.input == input.value }
+                }
+                return false
+            }
+            false
+        }
+        .Title => show.title_index(input).is_some(),
+        .Media { asset_uri } => {
+            let .Some(key) = requested_movie(show, input) else { return false }
+            live.stingers.loads.any { clip => clip.input == input && clip.uri == asset_uri &&
+                clip.rate == show.frame_rate && clip.settings == key && clip.report.state == "ready" }
+        }
+        _ => false,
+    }
+}
+
+priv fn stinger_changes(live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    mut steps: Vec<MediaStep>) {
+    for i in 0..show.switcher.stingers.len() {
+        let slot = show.switcher.stingers[i]
+        let .Some(desc) = slot.descriptor else { continue }
+        if !desc.preload { continue }
+        let available = stinger_available(live, show, project, desc.media_input)
+        if available && slot.preload_state == .Ready || !available && slot.preload_state == .Missing { continue }
+        steps.push(.Stinger { slot: (i+1).to_u8(), available })
+    }
+}
+
+priv fn requested_movie(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Option<freemix.model.MediaPlaybackSettings> {
+    let .Some(row) = show.input_index(input) else { return .None }
+    if show.inputs[row].lifecycle.closed || !(show.inputs[row].source is .Media { .. }) { return .None }
+    let .Some(settings) = show.inputs[row].playback else { return .None }
+    if settings.is_growing() || show.media_list_index(input).is_some() { return .None }
+    for slot in show.switcher.stingers {
+        if slot.descriptor is .Some(d) && d.media_input == input && d.preload {
+            return .Some(freemix.engine.stinger_settings(settings))
+        }
+    }
+    .None
+}
+
+priv fn close_clip_reader(mut clip: StingerLoad) needs { freemix.live_source.Sources } {
+    if clip.reader.take() is .Some(id) { let _ = try freemix.live_source.Sources.close(id) }
+}
+
+priv fn retire_clip(mut pool: StingerPool, mut cache: freemix.live_video.Cache, index: u64)
+    needs { freemix.live_source.Sources } {
+    let .Some(clip) = pool.loads.try_remove(index) else { return }
+    close_clip_reader(mut clip)
+    cache.drop_stinger(clip.input)
+    for i in 0..pool.tracks.len() {
+        if pool.tracks[i].input == clip.input { let _ = pool.tracks.try_remove(i); break }
+    }
+    pool.bytes -= clip.report.bytes
+    let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+}
+
+priv fn close_stingers(mut pool: StingerPool, mut cache: freemix.live_video.Cache) needs { freemix.live_source.Sources } {
+    while !pool.loads.is_empty() { retire_clip(mut pool, mut cache, 0) }
+}
+
+/// A new explicit preload retries a failed reader once. An idempotent
+/// replay, unrelated command or repeated tick never starts a decoder.
+priv fn retry_stinger(mut pool: StingerPool, input: u64) {
+    for clip in mut pool.loads {
+        if clip.input.value != input || clip.report.state != "failed" { continue }
+        pool.generation = pool.generation.wrapping_add(1)
+        clip.report = StingerBuffer { input, generation: pool.generation }
+    }
+}
+
+priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], clip: StingerLoad)
+    -> u64 needs { freemix.live_source.Sources, std.sys.Fs } fails { freemix.live_source.SourceError } {
+    let input = clip.input
+    let .Some(i) = show.input_index(input) else { fail freemix.live_source.SourceError.NotFound }
+    let .Media { asset_uri } = show.inputs[i].source else { fail freemix.live_source.SourceError.InvalidSpec }
+    let .Some(m) = show.media_index(input) else { fail freemix.live_source.SourceError.NotFound }
+    for feed in feeds {
+        if feed.id != input || feed.closed { continue }
+        let .Some(binding) = feed.movie else { continue }
+        // Only the original validated bundle asset may open a second reader.
+        if binding.uri != asset_uri || binding.canvas.rate != show.frame_rate { fail freemix.live_source.SourceError.InvalidSpec }
+        if !same_movie(binding, input) { fail freemix.live_source.SourceError.NotFound }
+        let playback = freemix.engine.configured_playback(show.media[m].playback, clip.settings) catch {
+            _ => fail freemix.live_source.SourceError.InvalidSpec
+        }
+        let spec = movie_spec(binding, playback, clip.settings, false) catch {
+            _ => fail freemix.live_source.SourceError.InvalidSpec
+        }
+        spec.require_video = true
+        spec.buffer_frames = 4
+        return freemix.live_source.Sources.open(spec)?
+    }
+    fail freemix.live_source.SourceError.NotFound
+}
+
+/// Stage at most one additional FFmpeg reader at a time. There is no
+/// synchronous probe, seek, wait or decode in the frame callback.
+priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources, std.sys.Fs } {
+    let i = 0u64
+    while i < live.stingers.loads.len() {
+        let input = live.stingers.loads[i].input
+        let bound = show.input_index(input) is .Some(k) && show.inputs[k].source is .Media { asset_uri } &&
+            asset_uri == live.stingers.loads[i].uri && live.stingers.loads[i].rate == show.frame_rate
+        if !bound || requested_movie(show, input) != .Some(live.stingers.loads[i].settings) {
+            retire_clip(mut live.stingers, mut live.video, i)
+        } else { i += 1 }
+    }
+    for slot in show.switcher.stingers {
+        let .Some(desc) = slot.descriptor else { continue }
+        if !desc.preload { continue }
+        let input = desc.media_input
+        if (live.stingers.loads.any { clip => clip.input == input }) { continue }
+        let .Some(settings) = requested_movie(show, input) else { continue }
+        let .Some(row) = show.input_index(input) else { continue }
+        let .Media { asset_uri } = show.inputs[row].source else { continue }
+        live.stingers.generation = live.stingers.generation.wrapping_add(1)
+        let generation = live.stingers.generation
+        live.stingers.loads.push(StingerLoad { input, uri: asset_uri.clone(), settings, rate: show.frame_rate,
+            report: StingerBuffer { input: input.value, generation } })
+    }
+    if (live.stingers.loads.any { clip => clip.reader.is_some() }) { return }
+    for clip in mut live.stingers.loads {
+        if clip.report.state != "queued" { continue }
+        match (try open_stinger(show, live.feeds, clip)) {
+            .Ok(id) => {
+                clip.reader = .Some(id)
+                clip.report.state = "loading"
+            }
+            .Err(error) => {
+                clip.report.state = "failed"
+                clip.report.fault = .Some(std.text.show(error))
+            }
+        }
+        break
+    }
+}
+
+/// Read at most four ready blocks per turn. A complete immutable clip lets
+/// simultaneous takes re-cue to any ordinal without a seek on the deadline.
+/// Reserve the retained RGBA and PCM together with the live decoder queues.
+priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
+    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    for _ in 0..4 {
+        let next = (clip.report.frames + 1) * 48_000 * clip.rate.den / clip.rate.num
+        let samples = next - clip.report.samples
+        let block = freemix.live_source.Sources.read(id, samples)?
+        match block.state {
+            .Buffering => return false,
+            .Playing => (),
+            .Ended => {
+                if clip.frames.is_empty() { fail freemix.live_source.SourceError.Empty }
+                return true
+            }
+            .Failed { error } | .Recovering { error, .. } => fail error,
+            .Paused => fail freemix.live_source.SourceError.InvalidSpec,
+        }
+        let .Some(frame) = block.image.take() else { fail freemix.live_source.SourceError.MissingStream }
+        let .Some(sound) = block.audio.take() else { fail freemix.live_source.SourceError.MissingStream }
+        if sound.len() != samples * 2 || !freemix.live_audio.valid_stinger_samples(sound) {
+            fail freemix.live_source.SourceError.UnsupportedMedia
+        }
+        let charge = frame.data.len() + sound.len() * 4
+        if clip.report.frames >= 3600 || bytes + charge > freemix.live_video.STINGER_PICTURE_LIMIT {
+            fail freemix.live_source.SourceError.Capacity
+        }
+        freemix.live_source.Sources.reserve_stinger_bytes(bytes + charge)?
+        bytes += charge
+        clip.report.bytes += charge
+        clip.report.frames += 1
+        clip.report.samples = next
+        clip.report.padded += block.padded
+        clip.frames.push(move frame)
+        for v in sound { clip.samples.push(v) }
+    }
+    false
+}
+
+priv fn current_movie(feeds: [Feed], clip: StingerLoad) -> bool needs { std.sys.Fs } {
+    for feed in feeds {
+        if feed.id == clip.input && !feed.closed && feed.movie is .Some(movie) {
+            return movie.uri == clip.uri && same_movie(movie, clip.input)
+        }
+    }
+    false
+}
+
+priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache, feeds: [Feed])
+    needs { freemix.live_source.Sources, std.sys.Fs } {
+    for clip in mut pool.loads {
+        let .Some(id) = clip.reader else { continue }
+        let result = try load_blocks(mut clip, mut pool.bytes, id)
+        if result is .Ok(false) { return }
+        close_clip_reader(mut clip)
+        if result is .Ok(true) && !current_movie(feeds, clip) { result = .Err(.NotFound) }
+        let fault = if result is .Err(error) { error } else { freemix.live_source.SourceError.InvalidSpec }
+        if result is .Ok(true) {
+            let frames: Vec<freemix.types.RawVideo> = []
+            std.mem.swap(mut frames, mut clip.frames)
+            if video.install_stinger(clip.input, move frames) {
+                let samples: Vec<f32> = []
+                std.mem.swap(mut samples, mut clip.samples)
+                pool.tracks.push(freemix.live_audio.StingerSound { input: clip.input, samples: move samples })
+                clip.report.state = "ready"
+                return
+            }
+        }
+        pool.bytes -= clip.report.bytes
+        let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+        clip.frames = []
+        clip.samples = []
+        clip.report = StingerBuffer { input: clip.input.value, generation: clip.report.generation,
+            state: "failed", fault: .Some(std.text.show(fault)) }
+        return
+    }
+}

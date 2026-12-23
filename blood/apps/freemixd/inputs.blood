@@ -188,9 +188,11 @@ priv fn open_movie(
     uri: str, settings: freemix.model.MediaPlaybackSettings, paused: bool, canvas: freemix.live_source.Canvas,
 ) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
     let path = asset_path(root, uri, id)?
+    let original = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "asset changed during preparation") }
     let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
     let playback = transport(info, settings, canvas.rate, paused) catch { error => fail input_error(id, std.text.show(error)) }
-    let binding = MovieBinding { path, canvas }
+    let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
+    if !settings.is_growing() && !same_movie(binding, id) { fail input_error(id, "asset changed during preparation") }
     let spec = movie_spec(binding, playback, settings, paused)?
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
@@ -291,7 +293,20 @@ priv fn prepare_inputs(
             .Media { asset_uri, playback } => {
                 if show.media_list_index(id) is .Some(i) {
                     open_list(mut live, root, mut show.media_lists[i], paused, canvas)?
-                } else { open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas)? }
+                } else {
+                    open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas) catch {
+                        error => {
+                            // A missing optional clip has an explicit fallback. Bad
+                            // paths, symlinks and unreadable decoders still fail.
+                            if !error.absent_asset || !(p.stingers.any { s => s.media_input == id }) ||
+                                show.current_program() == .Some(id) || show.current_preview() == .Some(id) {
+                                fail error
+                            }
+                            live.missing_movies.push(FeedStatus { input: id.value, kind: "media", state: "failed",
+                                fault: .Some("NotFound"), settings: .Some(playback) })
+                        }
+                    }
+                }
             },
             .Image { config: picture } => {
                 still_bytes += canvas.width * canvas.height * 4

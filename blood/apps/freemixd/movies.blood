@@ -3,6 +3,17 @@ namespace freemixd_main
 priv struct MovieBinding {
     path: str
     canvas: freemix.live_source.Canvas
+    uri: str = ""
+    root: str = ""
+    original: Option<std.sys.Stat> = .None
+}
+
+/// A preload may happen much later than the ordinary reader's first open.
+/// Recheck the bundle path and identity on both sides of that decode.
+priv fn same_movie(binding: MovieBinding, input: freemix.types.InputId) -> bool needs { std.sys.Fs } {
+    let .Some(original) = binding.original else { return false }
+    let .Ok(path) = (try asset_path(binding.root, binding.uri, input)) else { return false }
+    path == binding.path && (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat == original
 }
 
 @derive(Copy, Eq, Show, std.Json)

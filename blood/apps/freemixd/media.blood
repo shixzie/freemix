@@ -26,6 +26,10 @@ pub struct AudioStatus {
     pub skipped_ticks: u64 = 0
     pub peak_dbfs: f32 = -120.0
     pub rms_dbfs: f32 = -120.0
+    /// Linear peaks of this Program block after the output fade. Unlike the
+    /// Master meters above these have no peak hold or decay.
+    pub program_peak_left: f32 = 0.0
+    pub program_peak_right: f32 = 0.0
     pub integrated_lufs: Option<f64> = .None
     pub momentary_lufs: Option<f64> = .None
     pub short_term_lufs: Option<f64> = .None
@@ -47,6 +51,8 @@ pub struct MediaState {
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
+    missing_movies: Vec<FeedStatus> = []
+    stingers: StingerPool = StingerPool {}
     cameras: Cameras = Cameras {}
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0
@@ -113,11 +119,11 @@ priv fn render_audio(
     // Only a structural edit requires rebuilding the strip graph.
     let report = try {
         mixer.reconcile_outputs(project)?
-        mixer.render(show, sources)?
+        mixer.render_with_stingers(show, sources, live.stingers.tracks)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
             mixer = mixer.rebuild(project, show)?
-            mixer.render(show, sources)?
+            mixer.render_with_stingers(show, sources, live.stingers.tracks)?
         },
         error => fail error,
     }
@@ -132,7 +138,10 @@ priv fn render_audio(
     status.true_peak_dbtp = report.loudness.true_peak_dbtp
     status.error = .None
     status.inputs.clear()
-    live.levels.master = wall_level(freemix.live_audio.stereo_peaks(mixer.program()))
+    let peaks = freemix.live_audio.stereo_peaks(mixer.program())
+    status.program_peak_left = peaks.left
+    status.program_peak_right = peaks.right
+    live.levels.master = wall_level(peaks)
     live.levels.inputs.clear()
     live.levels.mixes.clear()
     for row in show.inputs {

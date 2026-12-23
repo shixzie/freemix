@@ -38,7 +38,7 @@ pub service DaemonMaintenance {
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk } {
-    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+    let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
 
     fn handshake(
@@ -65,7 +65,23 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() {
             scoped.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
         }
-        let result = freemix.control.control_submit(state, caller, scoped)?
+        let result = state.with_try { mut core =>
+            let now = core.now_ms
+            let before = core.revision()
+            let reply = freemix.control.control_submit_at(mut core, caller, scoped, now)?
+            // A generator or a shared resident clip can be fired by the very
+            // next command. Decoder work itself runs only at a frame or I/O turn.
+            if core.revision() != before && cmd.payload is .Bank { operation: .ConfigureStinger { .. } } |
+                .Undo { .. } | .Redo { .. } {
+                media.with { mut live =>
+                    if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
+                        retry_stinger(mut live.stingers, media_input.value)
+                    }
+                    settle_cached_stingers(mut core, live)
+                }
+            }
+            move reply
+        }
         // A changed PIN or disabled publication takes effect before the next
         // HTTP socket poll, even between two widely spaced video frames.
         if result is .Accepted { .. } && cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } {

@@ -5,6 +5,7 @@ pub struct MediaStatus {
     pub native: bool
     pub frame: u64
     pub inputs: Vec<FeedStatus>
+    pub stinger_buffers: Vec<StingerBuffer> = []
     pub destinations: Vec<DestinationStatus>
     pub title_diagnostics: u64
     pub audio_error: Option<str>
@@ -23,10 +24,12 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     let diagnostics = live.video.title_diagnostics().len()
     for output in live.output_caches { diagnostics += output.rasters.title_diagnostics().len() }
     let inputs = live.feeds.map { feed => feed.status.clone() }
+    for status in live.missing_movies { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
         inputs: move inputs,
+        stinger_buffers: live.stingers.loads.map { item => item.report.clone() },
         destinations: live.destinations.map { slot => slot.status.clone() },
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
@@ -60,6 +63,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
 /// Feedback from a single frame. Automatic list steps go through the same
 /// persistence boundary as operator commands; clock updates are volatile.
 pub enum MediaStep {
+    Stinger { slot: u8, available: bool }
     Delivered(freemix.types.InputId)
     Reloaded { input: freemix.types.InputId, playback: freemix.playback.MediaPlayback }
     Measured { input: freemix.types.InputId, available: u64, complete: bool }
@@ -88,7 +92,9 @@ pub layer MediaDriver.Generated: MediaDriver {
         now_ms: u64) -> Vec<MediaStep> {
         advance_media(mut live, show, project, [])
         freemix.live_video.advance_mixes(mut live.video, show, project, live.frames)
-        []
+        let steps: Vec<MediaStep> = []
+        stinger_changes(live, show, project, mut steps)
+        move steps
     }
 
     fn service_io(mut live: MediaState, draining: bool) -> bool {
@@ -254,7 +260,8 @@ priv fn receive(
         return
     }
     let input = show.inputs[index]
-    if input.lifecycle.closed {
+    let changed = feed.movie is .Some(movie) && !(input.source is .Media { asset_uri } && asset_uri == movie.uri)
+    if input.lifecycle.closed || changed {
         close_feed(mut feed)
         if feed.video { clear_picture(mut frames, id.value) }
         return
@@ -308,6 +315,14 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []
+    let missing = 0u64
+    while missing < live.missing_movies.len() {
+        let id = freemix.types.InputId { value: live.missing_movies[missing].input }
+        if show.input_index(id) is .Some(i) && show.inputs[i].source is .Media { .. } { missing += 1 }
+        else { let _ = live.missing_movies.try_remove(missing) }
+    }
+    if live.native { reconcile_stingers(mut live, show) }
+    stinger_changes(live, show, project, mut delivered)
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
     helper_tick(mut live.cameras, show, project.settings.video, mut live.frames, mut blocks, samples, now_ms)
     for feed in mut live.feeds {
@@ -369,6 +384,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             withdraw_publications(mut live.delivery)
             let ok = live.meters.error is .None
             if !stop_helpers(mut live.cameras) { ok = false }
+            close_stingers(mut live.stingers, mut live.video)
             for feed in mut live.feeds {
                 if feed.status.state == "failed" { ok = false }
                 close_feed(mut feed)
@@ -376,7 +392,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             return service_outputs(mut live, true) && ok
         }
         poll_helpers(mut live.cameras)
-        if !live.feeds.is_empty() { freemix.live_source.Sources.poll(2) }
+        if !live.feeds.is_empty() {
+            freemix.live_source.Sources.poll(2)
+            pump_stingers(mut live.stingers, mut live.video, live.feeds)
+        }
         let ok = service_outputs(mut live, false)
         if has_listeners(live.delivery) {
             let now = std.sys.Clock.now() / 1_000_000
