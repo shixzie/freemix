@@ -8,6 +8,7 @@ priv enum Action {
     Guides, GuideBus(bool), Crop(u64), CropNext, ActionSafe, TitleSafe, CenterMark, Fainter, Stronger,
     Scope(u64), ScopeNext, ScopeBus(bool), ScopeCycle(bool),
     Sampler, SampleBus(bool), SampleAt(bool, u64, u64), SampleMove(i64, i64),
+    Check(u64), CheckNext, CheckBus(bool), Compare, SplitAt(u64), SplitMove(i64), Grab(bool), GrabChecked, DropReference,
     Devices, Pair(u64), CancelPair, Reveal, CopyLink, Trust, Revoke(u64), DevicesBack, DevicesMore
 }
 
@@ -214,21 +215,22 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
     .Some(value)
 }
 
-@derive(Copy, Eq, Show)
-priv enum Job { Status(bool), Send(Command), Monitor(bool, Inquiry), Audio }
+// `reference` travels once per grab; the worker keeps it.
+priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Audio }
 
 priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8>, study: Study }, Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
     needs { http.Client, std.sys.Clock } {
+    let bench = Bench {}
     while (try jobs.recv()) is .Ok(job) {
-        let reply = match job {
+        let reply = match move job {
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
             .Send(command) => Reply.Done(perform(endpoint, command)),
-            .Monitor(program, ask) => {
+            .Monitor { program, ask, reference } => {
                 let png = monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" })
-                let found = study(png.view_of(), program, ask)
+                let found = inspect(mut bench, png, program, ask, move reference)
                 Reply.Monitor { program, png: move png, study: move found }
             },
             .Audio => Reply.Audio(levels(endpoint)),

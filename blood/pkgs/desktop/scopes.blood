@@ -15,7 +15,9 @@ priv const MONITOR_COLOR: freemix.types.ColorMetadata = freemix.types.ColorMetad
 }
 
 @derive(Copy, Eq, Show)
-priv struct Inquiry { priv scope: u64 = 0, priv sample: bool = false, priv x: u64 = 0, priv y: u64 = 0 }
+priv struct Inquiry { priv scope: u64 = 0, priv sample: bool = false, priv x: u64 = 0, priv y: u64 = 0,
+    // The picture check and split, and the last answer the window kept.
+    priv check: u64 = 0, priv compare: bool = false, priv split: u64 = 0, priv reference: u64 = 0, priv have: u64 = 0 }
 
 @derive(Copy, Eq, Show)
 priv struct Sample {
@@ -31,7 +33,18 @@ priv struct Sample {
 }
 
 // `scope` is the kind that was asked for; `chart` is empty if there is none.
-priv struct Study { priv scope: u64 = 0, priv chart: Vec<u8> = [], priv sample: Option<Sample> = .None }
+priv struct Study {
+    priv scope: u64 = 0
+    priv chart: Vec<u8> = []
+    priv sample: Option<Sample> = .None
+    // The checked or split picture, and whether the one on screen is still right.
+    priv view: Vec<u8> = []
+    priv view_same: bool = false
+    priv asked: Inquiry = Inquiry {}
+    priv serial: u64 = 0
+    // Nothing changed since the answer the window already has.
+    priv same: bool = false
+}
 
 priv fn inquiry(look: Look, program: bool) -> Inquiry {
     Inquiry {
@@ -41,18 +54,10 @@ priv fn inquiry(look: Look, program: bool) -> Inquiry {
     }
 }
 
+// One answer without a memory of earlier frames.
 priv fn study(png: [u8], program: bool, ask: Inquiry) -> Study {
-    let out = Study { scope: ask.scope }
-    if (ask.scope == 0 && !ask.sample) || png.len() == 0 { return out }
-    let picture = try { image.decode(png, image.Caps.default())? } catch { _ => return out }
-    let w = picture.w.to_u64()
-    let h = picture.h.to_u64()
-    if w == 0 || h == 0 || picture.pixels.len() != w * h * 4 { return out }
-    if ask.sample { out.sample = take_sample(picture.pixels.view_of(), w, h, program, ask) }
-    if ask.scope > 0 {
-        out.chart = try { draw_scope(picture.pixels.view_of(), w, h, ask.scope)? } catch { _ => Vec.new() }
-    }
-    out
+    let bench = Bench {}
+    inspect(mut bench, png.to_vec(), program, ask, .None)
 }
 
 priv fn draw_scope(pixels: [u8], w: u64, h: u64, scope: u64) -> Vec<u8> fails { freemix.color.ScopeError, CanvasError } {
@@ -118,6 +123,7 @@ priv fn chart(pixels: [u8], w: u64, h: u64, scope: u64) -> CanvasImage fails { f
     match scope {
         1 => waveform_chart(pixels, w, h)?,
         2 => parade_chart(pixels, w, h)?,
+        4 => histogram_chart(pixels, w, h)?,
         _ => vector_chart(pixels, w, h)?,
     }
 }
@@ -159,6 +165,39 @@ priv fn parade_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemi
                     glow(mut out, left + x, CHART_LEVELS - 1 - level, if plane == 0 { v } else { dim },
                         if plane == 1 { v } else { dim }, if plane == 2 { v } else { dim })
                 }
+            }
+        }
+    }
+    out
+}
+
+// Dark to bright from left to right. Channels add up, so gray areas are white,
+// and the luma outline runs on top. Square roots keep a large flat area from
+// pressing everything else to the floor.
+priv fn histogram_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemix.color.ScopeError } {
+    let columns = 256u64
+    let histogram = freemix.color.histogram_rgba(pixels, w, h, freemix.color.HistogramConfig { bins: columns, color: MONITOR_COLOR })?
+    let out = chart_blank(columns, CHART_LEVELS)
+    for i in 0..5 {
+        for y in 0..CHART_LEVELS { glow(mut out, i * (columns - 1) / 4, y, 44, 48, 56) }
+    }
+    let channels: [freemix.color.HistogramChannel; 4] = [.Red, .Green, .Blue, .Luma]
+    let peak = 1u32
+    for channel in channels {
+        for count in histogram.bins(channel) { peak = std.num.max(peak, count) }
+    }
+    for i in 0..4 {
+        let bins = histogram.bins(channels[i])
+        for x in 0..columns {
+            if bins[x] == 0 { continue }
+            let part = (bins[x].to_f64() / peak.to_f64()).sqrt()
+            let tall = std.num.max((part * CHART_LEVELS.to_f64()).to_u64(), 1)
+            if i == 3 {
+                glow(mut out, x, CHART_LEVELS - tall, 255, 255, 255)
+                continue
+            }
+            for y in 0..tall {
+                glow(mut out, x, CHART_LEVELS - 1 - y, if i == 0 { 150 } else { 0 }, if i == 1 { 130 } else { 0 }, if i == 2 { 170 } else { 0 })
             }
         }
     }

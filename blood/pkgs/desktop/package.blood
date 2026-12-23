@@ -35,7 +35,7 @@ Package {
             "initWithTitle:action:keyEquivalent:", "setKeyEquivalentModifierMask:", "addItem:", "setSubmenu:",
             "setMainMenu:", "itemAtIndex:", "submenu", "performActionForItemAtIndex:", "generalPasteboard",
             "clearContents", "setString:forType:", "setAccessibilityElement:", "setAccessibilityRole:",
-            "setAccessibilityLabel:", "accessibilityLabel", "isEqualToString:",
+            "setAccessibilityLabel:", "setAccessibilityHelp:", "setToolTip:", "accessibilityLabel", "isEqualToString:",
         ]
         macos: Link { frameworks: ["AppKit", "Foundation"] }
     }

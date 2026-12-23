@@ -226,6 +226,11 @@ pub extern service AppKit {
     priv fn ax_role(view: Obj, role: Obj);
     @objc("setAccessibilityLabel:")
     priv fn ax_label(view: Obj, label: Obj);
+    @objc("setAccessibilityHelp:")
+    priv fn ax_help(view: Obj, text: Obj);
+    // Views and menu items.
+    @objc("setToolTip:")
+    priv fn tip(view: Obj, text: Option<Obj>);
     @objc("accessibilityLabel")
     priv fn ax_label_of(view: Obj) -> Option<Obj>;
     @objc("isEqualToString:")

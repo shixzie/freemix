@@ -1,0 +1,317 @@
+namespace freemix.desktop
+
+// Reference split and picture checks for one operator monitor. The result is an
+// extra view above that monitor's picture: the picture, its scope and its
+// sampler stay those of the live signal, and nothing is sent to the daemon.
+//
+// All pixel work runs on the monitor's worker. A frame that did not change is
+// not even decoded, and a plain reference split is drawn once, not per frame.
+
+priv const CHECK_NAMES: [str; 4] = ["Off", "Mono", "Exposure", "Clipping"]
+// Zebra from 95% and crushed shadows up to 3% of full scale luma.
+priv const CLIP_HIGH: u8 = 242
+priv const CLIP_LOW: u8 = 8
+// The longest side that is composed, whatever the monitor sends.
+priv const CHECK_SIDE: u64 = 640
+
+// A picture held in this window's memory only.
+priv struct Reference { priv png: Vec<u8> = [], priv serial: u64 = 0 }
+
+// What the extra view shows, so it can be withdrawn when that is no longer asked.
+@derive(Copy, Eq)
+priv struct Veil {
+    priv shown: bool = false
+    priv program: bool = false
+    priv check: u64 = 0
+    priv compare: bool = false
+    priv reference: u64 = 0
+}
+
+priv struct Raster { priv w: u64 = 0, priv h: u64 = 0, priv rgba: Vec<u8> = [] }
+
+// A worker's memory between two frames.
+priv struct Bench {
+    priv png: Vec<u8> = []
+    priv ask: Inquiry = Inquiry {}
+    priv serial: u64 = 0
+    priv reference: Raster = Raster {}
+    // The reference at the live picture's size.
+    priv fitted: Raster = Raster {}
+}
+
+priv fn checking(look: Look, program: bool) -> bool {
+    look.check_program == program && (look.check > 0 || look.compare)
+}
+
+// ---- State -----------------------------------------------------------------
+
+// A view note never covers a failed or unconfirmed command, nor a prompt.
+priv fn mention(mut desk: Desk, tone: Tone, text: str) {
+    if desk.tone != .Bad && desk.confirm is .None { say(mut desk, tone, text) }
+}
+
+priv fn grab(mut desk: Desk, mut reference: Reference, traffic: Traffic, program: bool) -> bool {
+    let bus = if program { "Program" } else { "Preview" }
+    let shown = if program { desk.program_image } else { desk.preview_image }
+    let size = if program { traffic.program.png.len() } else { traffic.preview.png.len() }
+    if !shown || size == 0 {
+        mention(mut desk, .Warn, "No ${bus} picture to grab")
+        return false
+    }
+    reference.png = if program { traffic.program.png.clone() } else { traffic.preview.png.clone() }
+    reference.serial += 1
+    let source = match desk.status {
+        .Some(status) => input_name(status, if program { traffic.program.shown.program } else { traffic.preview.shown.preview }),
+        .None => "",
+    }
+    desk.held = "${bus} ${source}"
+    mention(mut desk, .Good, "${bus} picture grabbed as reference")
+    true
+}
+
+/// Returns true when `action` belonged to the reference picture.
+priv fn compare_action(mut desk: Desk, mut reference: Reference, traffic: Traffic, action: Action) -> bool {
+    let target = desk.look.check_program
+    match action {
+        .Grab(program) => { let _ = grab(mut desk, mut reference, traffic, program) },
+        .GrabChecked => { let _ = grab(mut desk, mut reference, traffic, target) },
+        .Compare => {
+            // The first comparison starts from the picture on screen.
+            let ready = desk.look.compare || reference.png.len() > 0
+                || grab(mut desk, mut reference, traffic, target)
+            if ready { desk.look.compare = !desk.look.compare }
+        },
+        .DropReference => {
+            reference.png = []
+            desk.held = ""
+            desk.look.compare = false
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn split_to(at: u64, by: i64) -> u64 {
+    let next = at.to_i64() + by
+    if next < 0 { 0 } else if next > 10_000 { 10_000 } else { next.to_u64() }
+}
+
+// Everything the worker needs to know. Two equal questions about equal pictures
+// have equal answers.
+priv fn question(look: Look, program: bool, reference: Reference) -> Inquiry {
+    let ask = inquiry(look, program)
+    if checking(look, program) {
+        ask.check = look.check
+        ask.compare = look.compare
+        if look.compare {
+            ask.split = look.split
+            ask.reference = reference.serial
+        }
+    }
+    ask
+}
+
+// The monitor whose divider follows the mouse. A sampler there takes the clicks.
+priv fn divider_spot(desk: Desk, pictures: Spots) -> Rect {
+    let look = desk.look
+    if !look.compare || (look.sampler && look.sample_program == look.check_program) { return no_box() }
+    if look.check_program { return pictures.program }
+    if desk.admin.open { no_box() } else { pictures.preview }
+}
+
+priv fn slide(spot: Rect, p: Point) -> Action {
+    if !inside(spot, p) { return .Idle }
+    .SplitAt(split_to(((p.x - spot.x) / spot.w * 10_000.0).to_u64(), 0))
+}
+
+// ---- Words -----------------------------------------------------------------
+
+priv fn check_text(desk: Desk) -> str {
+    let look = desk.look
+    let text = if look.check_program { "CHECK PROGRAM" } else { "CHECK PREVIEW" }
+    if look.compare { text.push("   ·   left: reference ${desk.held}, right: live   ·   , . or drag moves the split") }
+    match look.check {
+        1 => text.push("   ·   monochrome luma"),
+        2 => text.push("   ·   purple < 6 %, blue < 25, green < 50, yellow < 75, orange < 92, red above"),
+        3 => text.push("   ·   red stripes ≥ 95 %, blue ≤ 3 %"),
+        _ => (),
+    }
+    text
+}
+
+/// What a scope or comparison control does, in English and Spanish. Other
+/// actions explain themselves and return an empty text.
+priv fn action_hint(action: Action) -> str {
+    match action {
+        .Scope(4) => "Shows how many pixels have each brightness, for luma, red, green and blue. / Muestra cuántos píxeles tienen cada nivel de brillo: luma, rojo, verde y azul.",
+        .Compare => "Shows the grabbed reference on the left and the live picture on the right, only in this window. / Muestra la referencia a la izquierda y la imagen en vivo a la derecha, solo en esta ventana.",
+        .GrabChecked => "Keeps the checked monitor's picture in memory as the reference. / Guarda en memoria la imagen del monitor comprobado como referencia.",
+        .Grab(true) => "Keeps the Program picture in memory as the reference. / Guarda en memoria la imagen de Programa como referencia.",
+        .Grab(false) => "Keeps the Preview picture in memory as the reference. / Guarda en memoria la imagen de Previo como referencia.",
+        .DropReference => "Forgets the reference and ends the comparison. / Olvida la referencia y termina la comparación.",
+        .Check(0) => "Shows the picture without a check. / Muestra la imagen sin comprobación.",
+        .Check(1) => "Shows only brightness, to compare exposure without color. / Muestra solo el brillo, para comparar la exposición sin color.",
+        .Check(2) => "Colors the picture by brightness level. / Colorea la imagen según el nivel de brillo.",
+        .Check(3) => "Marks highlights near clipping and crushed shadows. / Marca las altas luces casi recortadas y las sombras sin detalle.",
+        .CheckNext => "Changes the picture check: monochrome, exposure colors, clipping or off. The outputs do not change. / Cambia la comprobación: monocromo, colores de exposición, recorte o ninguna. Las salidas no cambian.",
+        .CheckBus(true) => "Checks and compares on the Program monitor. / Comprueba y compara en el monitor de Programa.",
+        .CheckBus(false) => "Checks and compares on the Preview monitor. / Comprueba y compara en el monitor de Previo.",
+        .SplitMove(_) => "Moves the line between the reference and the live picture. / Mueve la línea entre la referencia y la imagen en vivo.",
+        _ => "",
+    }
+}
+
+// Three buttons at the right end of the input bank's heading, ending at `right`.
+priv const CHECK_BUTTONS: f64 = 256.0
+
+priv fn check_tiles(mut tiles: Vec<Tile>, desk: Desk, right: f64, y: f64) {
+    let look = desk.look
+    let short = if look.check_program { "PGM" } else { "PVW" }
+    let bus = if look.check_program { "Program" } else { "Preview" }
+    let grab = tile(box_at(right - 252.0, y, 60.0, 26.0), .GrabChecked, "Grab  K", "", BUTTON, WHITE, 11.0)
+    grab.spoken = if desk.held.len > 0 { "Grab ${bus} as reference, now ${desk.held}" } else { "Grab ${bus} as reference" }
+    grab.hint = action_hint(.GrabChecked)
+    tiles.push(move grab)
+    let compare = tile(box_at(right - 188.0, y, 92.0, 26.0), .Compare, if look.compare { "Compare ✓" } else { "Compare ${short}" },
+        "", BUTTON, if look.compare { GOLD } else { WHITE }, 11.0)
+    compare.spoken = "Compare reference with live ${bus}, ${if look.compare { "on" } else { "off" }}"
+    compare.hint = action_hint(.Compare)
+    tiles.push(move compare)
+    let check = tile(box_at(right - 92.0, y, 92.0, 26.0), .CheckNext, if look.check > 0 { CHECK_NAMES[look.check].clone() } else { "Check ${short}" },
+        "", BUTTON, if look.check > 0 { GOLD } else { WHITE }, 11.0)
+    check.spoken = "${bus} picture check, ${CHECK_NAMES[look.check]}"
+    check.hint = action_hint(.CheckNext)
+    tiles.push(move check)
+}
+
+// ---- Pixels ----------------------------------------------------------------
+
+// A decoded picture no longer than CHECK_SIDE, or an empty one.
+priv fn open_picture(png: [u8]) -> Raster {
+    let picture = try { image.decode(png, image.Caps.default())? } catch { _ => return Raster {} }
+    let w = picture.w.to_u64()
+    let h = picture.h.to_u64()
+    if w == 0 || h == 0 || picture.pixels.len() != w * h * 4 { return Raster {} }
+    Raster { w, h, rgba: move picture.pixels }
+}
+
+priv fn bounded(move r: Raster) -> Raster {
+    let step = std.num.max((r.w + CHECK_SIDE - 1) / CHECK_SIDE, (r.h + CHECK_SIDE - 1) / CHECK_SIDE)
+    if step <= 1 { return r }
+    let (w, h, rgba) = thin(r.rgba.view_of(), r.w, r.h, step)
+    Raster { w, h, rgba: move rgba }
+}
+
+// The reference on a `w` by `h` picture. Another shape keeps its own aspect
+// between black bars, so a portrait reference is never stretched.
+priv fn fit_reference(r: Raster, w: u64, h: u64) -> Raster {
+    if r.w == 0 || r.h == 0 { return Raster {} }
+    if r.w == w && r.h == h { return Raster { w, h, rgba: r.rgba.clone() } }
+    let wide = r.w * h >= w * r.h
+    let fw = if wide { w } else { std.num.max((r.w * h + r.h / 2) / r.h, 1) }
+    let fh = if wide { std.num.max((r.h * w + r.w / 2) / r.w, 1) } else { h }
+    let left = (w - fw) / 2
+    let top = (h - fh) / 2
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let to = (y * w + x) * 4
+            out[to + 3] = 255
+            if x < left || y < top || x >= left + fw || y >= top + fh { continue }
+            let from = ((y - top) * r.h / fh * r.w + (x - left) * r.w / fw) * 4
+            for c in 0..3 { out[to + c] = r.rgba[from + c] }
+        }
+    }
+    Raster { w, h, rgba: move out }
+}
+
+priv fn band_color(luma: u8) -> [u8; 3] {
+    match freemix.color.false_color_band(luma) {
+        .Purple => [120, 40, 170],
+        .Blue => [40, 90, 220],
+        .Green => [50, 170, 80],
+        .Yellow => [230, 210, 60],
+        .Orange => [240, 140, 40],
+        .Red => [230, 40, 50],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn treat(check: u64, r: u8, g: u8, b: u8, stripe: bool) -> [u8; 3] {
+    if check == 0 { return [r, g, b] }
+    let luma = freemix.color.scope_luma_code(r, g, b, MONITOR_COLOR)
+    match check {
+        1 => [luma, luma, luma],
+        2 => band_color(luma),
+        _ => if luma >= CLIP_HIGH && stripe { [230, 30, 40] } else if luma <= CLIP_LOW { [30, 60, 230] } else { [r, g, b] },
+    }
+}
+
+// Without a check only the reference side is opaque; the live picture below
+// shows through, so the result does not depend on the live frame.
+priv fn compose(live: Raster, reference: Raster, ask: Inquiry) -> CanvasImage {
+    let w = live.w
+    let h = live.h
+    let cut = if ask.compare { (w * ask.split + 5_000) / 10_000 } else { 0u64 }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for y in 0..h {
+        for x in 0..(if ask.check == 0 { cut } else { w }) {
+            let at = (y * w + x) * 4
+            let stripe = (x + y) % 8 < 4
+            let c = if x < cut { treat(ask.check, reference.rgba[at], reference.rgba[at + 1], reference.rgba[at + 2], stripe) }
+                else { treat(ask.check, live.rgba[at], live.rgba[at + 1], live.rgba[at + 2], stripe) }
+            out[at] = c[0]
+            out[at + 1] = c[1]
+            out[at + 2] = c[2]
+            out[at + 3] = 255
+        }
+    }
+    CanvasImage { width: w.to_u32(), height: h.to_u32(), rgba: move out }
+}
+
+// ---- Worker ----------------------------------------------------------------
+
+// Answers one question about one picture. `fresh` is a new reference, sent once.
+// `ask.have` names the last answer the window kept: if nothing changed since,
+// the answer is only `same`.
+priv fn inspect(mut bench: Bench, png: Vec<u8>, program: bool, ask: Inquiry, move fresh: Option<Vec<u8>>) -> Study {
+    if move fresh is .Some(bytes) {
+        bench.reference = bounded(open_picture(bytes.view_of()))
+        bench.fitted = Raster {}
+    }
+    let out = Study { scope: ask.scope, asked: Inquiry { have: 0, ..ask } }
+    if png.len() == 0 { return out }
+    if ask.scope == 0 && !ask.sample && ask.check == 0 && !ask.compare {
+        bench.png = []
+        return out
+    }
+    let known = ask.have != 0 && ask.have == bench.serial
+    if known && out.asked == bench.ask && bench.png == png {
+        out.serial = bench.serial
+        out.same = true
+        return out
+    }
+    let before = bench.ask
+    bench.png = png.clone()
+    bench.ask = out.asked
+    bench.serial += 1
+    out.serial = bench.serial
+    let live = open_picture(png.view_of())
+    if live.w == 0 { return out }
+    if ask.sample { out.sample = take_sample(live.rgba.view_of(), live.w, live.h, program, ask) }
+    live = bounded(move live)
+    if ask.scope > 0 {
+        out.chart = try { draw_scope(live.rgba.view_of(), live.w, live.h, ask.scope)? } catch { _ => Vec.new() }
+    }
+    if ask.check == 0 && !ask.compare { return out }
+    let sized = !ask.compare || (bench.fitted.w == live.w && bench.fitted.h == live.h)
+    if !sized { bench.fitted = fit_reference(bench.reference, live.w, live.h) }
+    if ask.compare && bench.fitted.w == 0 { return out }
+    if known && sized && ask.check == 0 && before.check == 0 && before.compare
+        && before.split == ask.split && before.reference == ask.reference {
+        out.view_same = true
+        return out
+    }
+    out.view = try { compose(live, bench.fitted, ask).to_png()? } catch { _ => Vec.new() }
+    out
+}

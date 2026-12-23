@@ -21,7 +21,12 @@ priv struct Feed {
     priv due: u64 = 0
     priv expires: u64 = 0
     priv buses: Buses = Buses { preview: 0, program: 0 }
+    // The tally of the picture on screen, which outlives a take by a moment.
+    priv shown: Buses = Buses { preview: 0, program: 0 }
     priv png: Vec<u8> = []
+    // The last measurement kept from this lane, and the reference its worker holds.
+    priv have: u64 = 0
+    priv reference: u64 = 0
 }
 
 // The scope picture on screen and what it measures.
@@ -38,6 +43,7 @@ priv struct Traffic {
     priv preview: Feed
     priv program: Feed
     priv chart: Chart = Chart {}
+    priv veil: Veil = Veil {}
 }
 
 // Offscreen sessions run `script` one settled action at a time for at least `hold` ns.
@@ -63,15 +69,19 @@ priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { A
 }
 
 // Wait up to one frame for the first event.
-priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>, spots: Spots, wait: f64) -> Option<Action> needs { AppKit } {
+priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>, spots: Spots, divider: Rect, wait: f64) -> Option<Action> needs { AppKit } {
     let until = AppKit.until(AppKit.date_class(), wait)
     let .Some(event) = AppKit.next_event(app, std.u64.MAX, until, mode, true) else { return .None }
     let action = event_action(win, event, tiles)
     if action == .Idle {
         let ours = match AppKit.owner(event) { .Some(owner) => owner.raw == win.raw, .None => false }
         let kind = AppKit.kind(event)
-        // A press or a drag on a picture places the sampler.
-        if ours && (kind == 1 || kind == 6) { action = pick(spots, AppKit.point(event)) }
+        // A press or a drag on a picture places the sampler or the split.
+        if ours && (kind == 1 || kind == 6) {
+            let point = AppKit.point(event)
+            action = pick(spots, point)
+            if action == .Idle { action = slide(divider, point) }
+        }
         // Unused keys would only make AppKit beep.
         if action == .Idle && (kind != 10 || !ours) { AppKit.send(app, event) }
     }
@@ -109,6 +119,7 @@ priv fn show_frame(mut feed: Feed, view: Obj, shown: bool, move png: Vec<u8>, de
     let spent = now - feed.began
     feed.due = if spent * 2 > 40 * MS { now + spent } else { feed.began + 40 * MS }
     feed.expires = now + STALE
+    feed.shown = feed.buses
     if shown && feed.png == png { return true }
     let ok = install(view, png.view_of())
     feed.png = move png
@@ -131,38 +142,89 @@ priv fn renew(mut feed: Feed, now: u64) {
     if feed.expires > limit { feed.expires = limit }
 }
 
-priv fn ask(mut feed: Feed, jobs: std.sync.Channel<Job>, program: bool, desk: Desk, now: u64) {
+priv fn ask(mut feed: Feed, jobs: std.sync.Channel<Job>, program: bool, desk: Desk, reference: Reference, now: u64) {
     if feed.busy || !desk.online || now < feed.due { return }
     feed.buses = buses(desk)
     feed.began = now
-    if jobs.try_send(.Monitor(program, inquiry(desk.look, program))) is .Ok(_) { feed.busy = true }
+    let ask = question(desk.look, program, reference)
+    ask.have = feed.have
+    let fresh = ask.compare && feed.reference != reference.serial
+    let sent: Option<Vec<u8>> = if fresh { .Some(reference.png.clone()) } else { .None }
+    if jobs.try_send(.Monitor { program, ask, reference: move sent }) is .Ok(_) {
+        feed.busy = true
+        if fresh { feed.reference = reference.serial }
+    }
 }
 
 // Takes a measurement only together with the picture it was made from.
-priv fn adopt(mut desk: Desk, mut chart: Chart, view: Obj, program: bool, move study: Study) -> bool needs { AppKit } {
-    let Study { scope, chart: png, sample } = move study
-    if scoped(desk.look, program) && scope == desk.look.scope && png.len() > 0 && chart.png != png {
-        if install(view, png.view_of()) { chart = Chart { kind: scope, program, png: move png } }
+priv fn adopt(mut desk: Desk, mut traffic: Traffic, canvas: Surface, reference: Reference, program: bool, move study: Study) -> bool
+    needs { AppKit } {
+    if study.same { return false }
+    let look = desk.look
+    // An answer to an older question may still be useful, but is not kept as current.
+    let whole = study.asked == question(look, program, reference)
+    let Study { scope, chart: png, sample, view, view_same, asked, serial, .. } = move study
+    if scoped(look, program) && scope == look.scope && traffic.chart.png != png {
+        if png.len() > 0 && install(canvas.scope, png.view_of()) {
+            traffic.chart = Chart { kind: scope, program, png: move png }
+        } else { whole = false }
     }
-    if desk.look.sampler && desk.look.sample_program == program && desk.sample != sample {
+    if checking(look, program) && view_same {
+        // The picture it refers to may have been withdrawn in the meantime.
+        if !traffic.veil.shown || !veil_fits(traffic.veil, look, reference) { whole = false }
+    } else if checking(look, program) {
+        let next = Veil { shown: true, program, check: asked.check, compare: asked.compare, reference: asked.reference }
+        if veil_fits(next, look, reference) && view.len() > 0 && install(canvas.veil, view.view_of()) {
+            traffic.veil = next
+        } else {
+            // Never leave an older frame's check over a newer picture.
+            if traffic.veil.shown { AppKit.image(canvas.veil, .None) }
+            traffic.veil = Veil {}
+            whole = false
+        }
+    }
+    let have = if whole { serial } else { 0u64 }
+    if program { traffic.program.have = have } else { traffic.preview.have = have }
+    if look.sampler && look.sample_program == program && desk.sample != sample {
         desk.sample = sample
         return true
     }
     false
 }
 
+// The split position is left out: a drag keeps the last picture until the next.
+priv fn veil_fits(veil: Veil, look: Look, reference: Reference) -> bool {
+    checking(look, veil.program) && veil.check == look.check && veil.compare == look.compare
+        && (!veil.compare || veil.reference == reference.serial)
+}
+
 // Measurements never outlive their picture or the question they answer.
-priv fn retire(mut desk: Desk, mut chart: Chart, view: Obj) -> bool needs { AppKit } {
+priv fn retire(mut desk: Desk, mut traffic: Traffic, canvas: Surface, reference: Reference) -> bool needs { AppKit } {
     let look = desk.look
+    let dropped = false
     let live = if look.scope_program { desk.program_image } else { desk.preview_image }
-    if chart.png.len() > 0 && (!live || chart.kind != look.scope || chart.program != look.scope_program) {
-        AppKit.image(view, .None)
-        chart = Chart {}
+    if traffic.chart.png.len() > 0 && (!live || traffic.chart.kind != look.scope || traffic.chart.program != look.scope_program) {
+        AppKit.image(canvas.scope, .None)
+        traffic.chart = Chart {}
+        dropped = true
+    }
+    if traffic.veil.shown {
+        let under = if traffic.veil.program { desk.program_image } else { desk.preview_image }
+        if !under || !veil_fits(traffic.veil, look, reference) {
+            AppKit.image(canvas.veil, .None)
+            traffic.veil = Veil {}
+            dropped = true
+        }
     }
     let sampled = look.sampler && (if look.sample_program { desk.program_image } else { desk.preview_image })
-    if sampled || desk.sample is .None { return false }
-    desk.sample = .None
-    true
+    let clear = !sampled && desk.sample is .Some(_)
+    if clear { desk.sample = .None }
+    if dropped || clear {
+        // The next answers must be complete.
+        traffic.preview.have = 0
+        traffic.program.have = 0
+    }
+    clear
 }
 
 priv fn look_marks(look: Look, spots: Spots) -> Vec<Mark> {
@@ -172,7 +234,7 @@ priv fn look_marks(look: Look, spots: Spots) -> Vec<Mark> {
     out
 }
 
-priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, now: u64) -> bool
+priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, reference: Reference, now: u64) -> bool
     needs { AppKit } {
     let dirty = false
     while lanes.replies.try_recv() is .Ok(reply) {
@@ -217,7 +279,7 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                     if on != desk.preview_image { dirty = true }
                     desk.preview_image = on
                 }
-                if kept && adopt(mut desk, mut traffic.chart, canvas.scope, program, move study) { dirty = true }
+                if kept && adopt(mut desk, mut traffic, canvas, reference, program, move study) { dirty = true }
             },
             .Audio(levels) => {
                 traffic.metering = false
@@ -259,11 +321,17 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     if !offscreen { AppKit.main_menu(app, menu.bar) }
     let traffic = Traffic { preview: Feed {}, program: Feed {} }
     let pictures = Spots { preview: no_box(), program: no_box() }
+    let reference = Reference {}
+    let veil_box = no_box()
+    // What the window was last drawn for.
+    let painted = desk.look
+    let marked = desk.look
     let marks = look_marks(desk.look, pictures)
     paint_marks(canvas, [], marks)
     let started = std.sys.Clock.now()
     let step = 0u64
     let shown_left = 0u64
+    let ticked = false
     let done = false
     while offscreen || AppKit.visible(win) || AppKit.minimized(win) || AppKit.hidden(app) {
         let pool = AppKit.pool()
@@ -274,7 +342,8 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         let quit = false
         let actions: Vec<Action> = []
         for _ in 0..32 {
-            let .Some(action) = pump(app, win, mode, tiles, sample_spots(desk, pictures.preview, pictures.program), wait) else { break }
+            let .Some(action) = pump(app, win, mode, tiles, sample_spots(desk, pictures.preview, pictures.program),
+                divider_spot(desk, pictures), wait) else { break }
             wait = 0.0
             // A click is resolved against the tiles that were on screen.
             actions.push(action)
@@ -282,6 +351,10 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         for action in actions {
+            if compare_action(mut desk, mut reference, traffic, action) {
+                changed = true
+                continue
+            }
             if look_action(mut desk.look, action) {
                 changed = true
                 continue
@@ -347,7 +420,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
                 changed = true
             }
         }
-        if receive(mut desk, mut traffic, canvas, lanes, now) { changed = true }
+        if receive(mut desk, mut traffic, canvas, lanes, reference, now) { changed = true }
         if desk.follow is .Some(_) && desk.pending is .None {
             dispatch(mut desk, mut traffic, lanes, follow_up(mut desk))
             changed = true
@@ -357,25 +430,36 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if preview != desk.preview_image || program != desk.program_image { changed = true }
         desk.preview_image = preview
         desk.program_image = program
-        if retire(mut desk, mut traffic.chart, canvas.scope) { changed = true }
+        if retire(mut desk, mut traffic, canvas, reference) { changed = true }
 
         let current = AppKit.bounds(root)
         if changed || current.w != area.w || current.h != area.h {
             area = current
             let next = layout(desk, area)
-            paint(root, canvas, tiles, next, desk.look)
+            paint(root, canvas, tiles, next, desk.look, painted)
+            painted = desk.look
             tiles = move next
             paint_bars(canvas, meter_bars(desk, area))
         }
         // Picture sizes can change without any other change.
-        pictures = Spots {
+        let boxes = Spots {
             preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),
             program: picture_box(monitor_box(desk.look, tiles[3].rect, true), traffic.program.png, desk.program_image),
         }
-        let next_marks = look_marks(desk.look, pictures)
-        paint_marks(canvas, marks, next_marks)
-        marks = move next_marks
-        tick_menu(mut menu, desk.look)
+        if boxes != pictures || desk.look != marked || !ticked {
+            pictures = boxes
+            marked = desk.look
+            let next_marks = look_marks(desk.look, pictures)
+            paint_marks(canvas, marks, next_marks)
+            marks = move next_marks
+            tick_menu(mut menu, desk.look)
+            ticked = true
+        }
+        let over = if !traffic.veil.shown { no_box() } else if traffic.veil.program { pictures.program } else { pictures.preview }
+        if over != veil_box {
+            veil_box = over
+            AppKit.frame(canvas.veil, over)
+        }
         AppKit.update(app)
 
         // A covered, hidden or minimized window keeps its tally but fetches no media.
@@ -387,8 +471,8 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             desk.admin.busy = lanes.devices.try_send(move action) is .Ok(_)
         }
         if watching {
-            ask(mut traffic.preview, lanes.preview, false, desk, now)
-            ask(mut traffic.program, lanes.program, true, desk, now)
+            ask(mut traffic.preview, lanes.preview, false, desk, reference, now)
+            ask(mut traffic.program, lanes.program, true, desk, reference, now)
             if desk.online && !traffic.metering && now >= traffic.meter_at {
                 if lanes.audio.try_send(.Audio) is .Ok(_) { traffic.metering = true }
             }

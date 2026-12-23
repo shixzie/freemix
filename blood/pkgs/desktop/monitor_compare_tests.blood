@@ -1,0 +1,238 @@
+namespace freemix.desktop
+
+// Pure state and pixels: no window, network or file.
+
+priv fn flat(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _ in 0..w * h { for c in [r, g, b, 255u8] { rgba.push(c) } }
+    let shot = CanvasImage { width: w.to_u32(), height: h.to_u32(), rgba: move rgba }
+    shot.to_png() ?? Vec.new()
+}
+
+priv fn rgba_at(png: Vec<u8>, x: u64, y: u64) -> [u8; 4] {
+    let r = open_picture(png.view_of())
+    let at = (y * r.w + x) * 4
+    [r.rgba[at], r.rgba[at + 1], r.rgba[at + 2], r.rgba[at + 3]]
+}
+
+priv fn pictures_on() -> Traffic {
+    let shown = Buses { preview: 42, program: 41 }
+    Traffic {
+        preview: Feed { png: flat(8, 4, 20, 30, 40), shown }, program: Feed { png: flat(8, 4, 200, 30, 40), shown },
+    }
+}
+
+test "monitor compare: histogram places brightness and joins the scope cycle" {
+    let gray: Vec<u8> = Vec.filled(16 * 16 * 4, 128u8)
+    let drawn = chart(gray.view_of(), 16, 16, 4)?
+    assert drawn.is_valid() && drawn.width == 256 && drawn.height == 128
+    // Every pixel is in column 128, full height, and the columns beside it are empty.
+    assert drawn.rgba[(127 * 256 + 128) * 4 + 1] > 130 && drawn.rgba[128 * 4] == 255
+    assert drawn.rgba[(127 * 256 + 126) * 4 + 1] == 8 && drawn.rgba[126 * 4] == 6
+    assert valid_png(study(flat(9, 16, 10, 200, 90).view_of(), true, Inquiry { scope: 4 }).chart.view_of())
+    let look = Look {}
+    for kind in 1..5 { assert look_action(mut look, .ScopeNext) && look.scope == kind }
+    assert look_action(mut look, .ScopeNext) && look.scope == 0
+    assert look_action(mut look, .Scope(4)) && checked(look, .Scope(4)) && !look_action(mut look, .Scope(5))
+}
+
+test "monitor compare: the split shows the reference left and leaves the live side untouched" {
+    let bench = Bench {}
+    let ask = Inquiry { compare: true, split: 2_500, reference: 1 }
+    let out = inspect(mut bench, flat(8, 4, 20, 30, 40), false, ask, .Some(flat(8, 4, 200, 100, 50)))
+    assert valid_png(out.view.view_of()) && dimension(out.view.view_of(), 16) == 8 && dimension(out.view.view_of(), 20) == 4
+    assert rgba_at(out.view, 1, 3) == [200u8, 100, 50, 255] && rgba_at(out.view, 2, 0)[3] == 0
+    ask.split = 0
+    let none = inspect(mut bench, flat(8, 4, 20, 30, 40), false, ask, .None)
+    assert rgba_at(none.view, 0, 0)[3] == 0
+    ask.split = 10_000
+    let all = inspect(mut bench, flat(8, 4, 20, 30, 40), false, ask, .None)
+    assert rgba_at(all.view, 7, 0) == [200u8, 100, 50, 255]
+    // A check treats both sides and then covers the whole picture.
+    ask.split = 5_000
+    ask.check = 1
+    let mono = inspect(mut bench, flat(8, 4, 255, 0, 0), false, ask, .None)
+    assert rgba_at(mono.view, 7, 0) == [54u8, 54, 54, 255]
+    let left = rgba_at(mono.view, 0, 0)
+    assert left[0] == left[1] && left[1] == left[2] && left[0] > 100
+    // Without a readable reference there is no split to show.
+    let broken = Bench {}
+    assert inspect(mut broken, flat(8, 4, 1, 2, 3), false, ask, .Some([1u8, 2].to_vec())).view.len() == 0
+}
+
+test "monitor compare: unchanged frames cost nothing and a plain split is drawn once" {
+    let bench = Bench {}
+    let a = flat(8, 4, 20, 30, 40)
+    let ask = Inquiry { scope: 4, sample: true, compare: true, split: 5_000, reference: 1 }
+    let first = inspect(mut bench, a, false, ask, .Some(flat(8, 4, 200, 100, 50)))
+    assert !first.same && first.serial == 1 && first.view.len() > 0 && first.chart.len() > 0
+    ask.have = first.serial
+    let again = inspect(mut bench, a, false, ask, .None)
+    assert again.same && again.serial == 1 && again.view.len() == 0 && again.chart.len() == 0
+    // A window that lost the answer gets all of it again.
+    ask.have = 0
+    let full = inspect(mut bench, a, false, ask, .None)
+    assert !full.same && !full.view_same && full.view.len() > 0 && full.chart == first.chart
+    // A new live frame is measured, but the reference side stays as it is.
+    ask.have = full.serial
+    let next = inspect(mut bench, flat(8, 4, 90, 30, 40), false, ask, .None)
+    assert !next.same && next.view_same && next.view.len() == 0 && next.chart != first.chart
+    // The split, the size and a new reference each need a new drawing.
+    ask.have = next.serial
+    ask.split = 6_000
+    let slid = inspect(mut bench, flat(8, 4, 90, 30, 40), false, ask, .None)
+    assert !slid.view_same && slid.view.len() > 0
+    ask.have = slid.serial
+    let sized = inspect(mut bench, flat(4, 8, 90, 30, 40), false, ask, .None)
+    assert !sized.view_same && dimension(sized.view.view_of(), 20) == 8
+    ask.have = sized.serial
+    ask.reference = 2
+    let regrabbed = inspect(mut bench, flat(4, 8, 90, 30, 40), false, ask, .Some(flat(4, 8, 1, 2, 3)))
+    assert rgba_at(regrabbed.view, 0, 0) == [1u8, 2, 3, 255]
+    // Checked pictures follow every live frame.
+    ask.check = 2
+    ask.have = regrabbed.serial
+    let checked_view = inspect(mut bench, flat(4, 8, 90, 30, 40), false, ask, .None)
+    ask.have = checked_view.serial
+    let moving = inspect(mut bench, flat(4, 8, 250, 250, 250), false, ask, .None)
+    assert !moving.view_same && moving.view.len() > 0 && moving.view != checked_view.view
+}
+
+test "monitor compare: checks mark levels and leave good exposure alone in clipping mode" {
+    assert treat(0, 1, 2, 3, true) == [1u8, 2, 3]
+    assert treat(1, 0, 255, 0, false) == [182u8, 182, 182]
+    assert treat(2, 0, 0, 0, false) == band_color(0) && treat(2, 255, 255, 255, false) == [230u8, 40, 50]
+    let bands: Vec<[u8; 3]> = []
+    for luma in [0u8, 40, 100, 160, 210, 250] {
+        assert !bands.contains(band_color(luma))
+        bands.push(band_color(luma))
+    }
+    assert treat(3, 120, 90, 60, true) == [120u8, 90, 60]
+    assert treat(3, 255, 255, 255, true) == [230u8, 30, 40] && treat(3, 255, 255, 255, false) == [255u8, 255, 255]
+    assert treat(3, 4, 4, 4, false) == [30u8, 60, 230]
+}
+
+test "monitor compare: another shape keeps its aspect and large pictures are bounded" {
+    let reference = open_picture(flat(9, 16, 200, 100, 50).view_of())
+    let fitted = fit_reference(reference, 32, 16)
+    assert fitted.w == 32 && fitted.h == 16
+    let lit = 0u64
+    for x in 0..32 { if fitted.rgba[(8 * 32 + x) * 4] == 200 { lit += 1 } }
+    assert lit == 9 && fitted.rgba[8 * 32 * 4] == 0 && fitted.rgba[8 * 32 * 4 + 3] == 255
+    let tall = fit_reference(open_picture(flat(32, 16, 200, 100, 50).view_of()), 9, 18)
+    let rows = 0u64
+    for y in 0..18 { if tall.rgba[(y * 9 + 4) * 4] == 200 { rows += 1 } }
+    assert rows == 5
+    let bench = Bench {}
+    let out = inspect(mut bench, flat(1_300, 6, 10, 20, 30), true, Inquiry { check: 1 }, .None)
+    assert dimension(out.view.view_of(), 16) <= CHECK_SIDE && valid_png(out.view.view_of())
+}
+
+test "monitor compare: comparing grabs once, names its source and sends nothing" {
+    let desk = online(4)
+    let reference = Reference {}
+    let empty = Traffic { preview: Feed {}, program: Feed {} }
+    assert compare_action(mut desk, mut reference, empty, .Compare)
+    assert !desk.look.compare && desk.note == "No Preview picture to grab" && reference.serial == 0
+    let traffic = pictures_on()
+    desk.preview_image = true
+    desk.program_image = true
+    assert compare_action(mut desk, mut reference, traffic, .Compare)
+    assert desk.look.compare && reference.serial == 1 && reference.png == traffic.preview.png && desk.held == "Preview Camera 2"
+    assert compare_action(mut desk, mut reference, traffic, .Compare) && !desk.look.compare
+    // The reference stays for the next comparison.
+    assert compare_action(mut desk, mut reference, traffic, .Compare) && desk.look.compare && reference.serial == 1
+    // Program as reference for matching the next camera on Preview.
+    assert compare_action(mut desk, mut reference, traffic, .Grab(true)) && desk.held == "Program Camera 1"
+    assert reference.png == traffic.program.png && question(desk.look, false, reference).reference == 2
+    assert question(desk.look, true, reference) == inquiry(desk.look, true)
+    assert compare_action(mut desk, mut reference, traffic, .DropReference)
+    assert !desk.look.compare && desk.held == "" && reference.png.len() == 0
+    // A view note never covers an unconfirmed command.
+    say(mut desk, .Bad, "Cut UNCONFIRMED")
+    assert compare_action(mut desk, mut reference, traffic, .GrabChecked) && desk.note == "Cut UNCONFIRMED"
+    for action in [Action.Check(1), .CheckNext, .CheckBus(true), .SplitAt(1), .SplitMove(1)] {
+        assert !compare_action(mut desk, mut reference, traffic, action)
+        assert next_command(mut desk, action) is .None && look_action(mut desk.look, action)
+    }
+    for action in [Action.Compare, .Grab(true), .GrabChecked, .DropReference] {
+        assert next_command(mut desk, action) is .None && desk.pending is .None && !look_action(mut desk.look, action)
+    }
+    assert !compare_action(mut desk, mut reference, traffic, .Cut)
+}
+
+test "monitor compare: an old answer is withdrawn when the question changes" {
+    let look = Look { compare: true, check: 1 }
+    let reference = Reference { serial: 3 }
+    let veil = Veil { shown: true, check: 1, compare: true, reference: 3 }
+    assert veil_fits(veil, look, reference)
+    look.split = 100
+    assert veil_fits(veil, look, reference)
+    assert !veil_fits(veil, look, Reference { serial: 4 })
+    look.check = 2
+    assert !veil_fits(veil, look, reference)
+    look.check = 1
+    look.check_program = true
+    assert !veil_fits(veil, look, reference) && !veil_fits(veil, Look {}, reference)
+}
+
+test "monitor compare: keys, mouse and divider follow the split and older keys stay" {
+    assert shortcut(8, 0, false) == .Compare && shortcut(40, 0, false) == .GrabChecked && shortcut(46, 0, false) == .CheckNext
+    assert shortcut(43, 0, true) == .SplitMove(-200) && shortcut(47, 0, false) == .SplitMove(200) && shortcut(8, 0, true) == .Idle
+    assert shortcut(8, 0x20000, false) == .CenterMark && shortcut(46, 0x100000, false) == .Minimize
+    assert shortcut(5, 0, false) == .Guides && shortcut(13, 0, false) == .ScopeNext && shortcut(34, 0, false) == .Sampler
+    assert shortcut(49, 0, false) == .Cut && shortcut(43, 0x100000, false) == .Idle
+    let desk = online(2)
+    let pictures = Spots { preview: box_at(20.0, 100.0, 320.0, 180.0), program: box_at(400.0, 100.0, 320.0, 180.0) }
+    let at = Point { x: 100.0, y: 200.0 }
+    assert slide(divider_spot(desk, pictures), at) == .Idle && look_action(mut desk.look, .SplitMove(200)) && desk.look.split == 5_000
+    desk.look.compare = true
+    assert slide(divider_spot(desk, pictures), at) == .SplitAt(2_500)
+    let _ = look_action(mut desk.look, .SplitAt(2_500))
+    let marks: Vec<Mark> = []
+    monitor_marks(mut marks, desk.look, false, pictures.preview)
+    assert marks.len() == MARKS && marks[MARKS - 1].rect == box_at(100.0, 100.0, 2.0, 180.0)
+    for _ in 0..60 { let _ = look_action(mut desk.look, .SplitMove(200)) }
+    assert desk.look.split == 10_000
+    marks.clear()
+    monitor_marks(mut marks, desk.look, false, pictures.preview)
+    assert marks[MARKS - 1].rect.x == 338.0
+    // A sampler on the same monitor and the Devices panel take the clicks.
+    desk.look.sampler = true
+    desk.look.sample_program = false
+    assert divider_spot(desk, pictures) == no_box()
+    desk.look.sampler = false
+    desk.admin.open = true
+    assert divider_spot(desk, pictures) == no_box()
+}
+
+test "monitor compare: buttons are reachable, spoken and explained in two languages" {
+    let desk = online(9)
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1400.0 }] {
+        let tiles = layout(desk, box_at(0.0, 0.0, size.w, size.h))
+        let found = 0u64
+        for item in tiles {
+            let r = item.rect
+            if item.action == .Compare || item.action == .GrabChecked || item.action == .CheckNext {
+                found += 1
+                assert speak(item).contains("Preview") && item.hint.contains(" / ")
+            }
+            assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+        }
+        assert found == 3
+    }
+    let explained = 0u64
+    for entry in entries() {
+        if entry.menu == "Compare" || entry.title == "Histogram" {
+            explained += 1
+            assert action_hint(entry.action).contains(" / ")
+        }
+    }
+    assert explained == 15 && action_hint(.Cut) == ""
+    desk.look.check = 3
+    desk.look.compare = true
+    desk.held = "Program Camera 1"
+    assert check_text(desk).starts_with("CHECK PREVIEW   ·   left: reference Program Camera 1, right: live")
+    assert monitor_label(desk.look, false) == "Preview monitor, reference on the left, Clipping check"
+    assert monitor_label(desk.look, true) == "Program monitor"
+}

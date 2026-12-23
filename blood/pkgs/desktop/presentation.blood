@@ -21,6 +21,8 @@ priv struct Tile {
     priv size: f64
     // Replaces the visible text for VoiceOver where that is too terse.
     priv spoken: str = ""
+    // A tooltip and VoiceOver help, in English and Spanish.
+    priv hint: str = ""
 }
 
 priv fn box_at(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -45,7 +47,7 @@ priv fn hit(tiles: Vec<Tile>, point: Point) -> Action {
 
 priv fn same(a: Tile, b: Tile) -> bool {
     a.action == b.action && a.bg == b.bg && a.ink == b.ink && a.size == b.size
-        && a.title == b.title && a.subtitle == b.subtitle && a.spoken == b.spoken
+        && a.title == b.title && a.subtitle == b.subtitle && a.spoken == b.spoken && a.hint == b.hint
         && a.rect.x == b.rect.x && a.rect.y == b.rect.y && a.rect.w == b.rect.w && a.rect.h == b.rect.h
 }
 
@@ -165,7 +167,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     let more = last_page(desk) > 0
     tiles.push(tile(box_at(18.0, nav, 110.0, 26.0), .Previous, "←  Previous", "", PANEL,
         if more && desk.page > 0 { WHITE } else { 0x4b5768 }, 12.0))
-    tiles.push(tile(box_at(136.0, nav, w - 236.0, 26.0), .Idle,
+    tiles.push(tile(box_at(136.0, nav, w - 236.0 - CHECK_BUTTONS, 26.0), .Idle,
         "INPUTS   ${desk.page + 1} / ${last_page(desk) + 1}   ·   1–8 to preview", "", CANVAS, DIM, 12.0))
     tiles.push(tile(box_at(w - 92.0, nav, 110.0, 26.0), .Next, "Next  →", "", PANEL,
         if desk.page < last_page(desk) { WHITE } else { 0x4b5768 }, 12.0))
@@ -175,8 +177,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         tiles.push(overlay_tile(desk, (slot + 1).to_u8(), box_at(cx, 44.0, col, 34.0)))
     }
     tiles.push(tile(box_at(18.0, 81.0, w, 19.0), .Idle,
-        if desk.look.sampler { sample_text(desk) } else { "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it" },
-        "", CANVAS, if desk.look.sampler { WHITE } else { DIM }, 11.0))
+        if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it" },
+        "", CANVAS, if desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
     let footer = if desk.pending is .Some(command) && desk.now > desk.sent_at + 150_000_000 {
         "Sending ${describe(command)}…"
     } else if desk.note.len > 0 { desk.note.clone() } else if live { "Ready" } else { "Controls resume when the daemon is back" }
@@ -186,6 +188,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     tiles.push(tile(box_at(w - 82.0, 6.0, 100.0, 30.0), .Clear, "Clear    Esc", "", PANEL, DIM, 12.0))
     look_tiles(mut tiles, desk.look, false, 18.0 + half - 3.0, h - 84.0)
     look_tiles(mut tiles, desk.look, true, 18.0 + half * 2.0 + 9.0, h - 84.0)
+    check_tiles(mut tiles, desk, w - 100.0, nav)
     panel_layout(mut tiles, desk, area)
     tiles
 }

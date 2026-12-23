@@ -8,14 +8,15 @@ namespace freemix.desktop
 // Aspect crops, each the largest centered cut of the picture.
 priv const CROPS: [(u64, u64); 6] = [(0, 0), (9, 16), (4, 5), (1, 1), (4, 3), (16, 9)]
 priv const CROP_NAMES: [str; 6] = ["Full Frame", "9:16", "4:5", "1:1", "4:3", "16:9"]
-priv const SCOPE_NAMES: [str; 4] = ["Off", "Waveform", "Parade", "Vector"]
+priv const SCOPE_NAMES: [str; 5] = ["Off", "Waveform", "Parade", "Vector", "Histogram"]
 priv const SCOPE_VECTOR: u64 = 3
 // Fractions by strength. The strongest shade leaves only the crop visible.
 priv const SHADE_ALPHA: [f64; 4] = [0.35, 0.55, 0.75, 1.0]
 priv const LINE_ALPHA: [f64; 4] = [0.35, 0.6, 0.85, 1.0]
-priv const MARKS: u64 = 22
+priv const MARKS: u64 = 23
 priv const CAPTION_BUTTONS: f64 = 148.0
 
+@derive(Copy, Eq)
 priv struct Look {
     priv preview: bool = false
     priv program: bool = false
@@ -31,6 +32,11 @@ priv struct Look {
     // Basis points of the picture from its upper left corner.
     priv sample_x: u64 = 5_000
     priv sample_y: u64 = 5_000
+    // The picture check and the reference split share one monitor.
+    priv check: u64 = 0
+    priv compare: bool = false
+    priv check_program: bool = false
+    priv split: u64 = 5_000
 }
 
 priv fn guided(look: Look, program: bool) -> bool { if program { look.program } else { look.preview } }
@@ -69,14 +75,20 @@ priv fn look_action(mut look: Look, action: Action) -> bool {
         .CenterMark => look.center = reveal_guides(mut look) || !look.center,
         .Fainter => if look.strength > 0 { look.strength -= 1 },
         .Stronger => if look.strength < 3 { look.strength += 1 },
-        .Scope(kind) if kind < 4 => look.scope = kind,
-        .ScopeNext => look.scope = (look.scope + 1) % 4,
+        .Scope(kind) if kind < 5 => look.scope = kind,
+        .ScopeNext => look.scope = (look.scope + 1) % 5,
         .ScopeBus(program) => look.scope_program = program,
         .ScopeCycle(program) => if look.scope == 0 || look.scope_program != program {
             // The scope moves to this monitor before it changes kind.
             look.scope_program = program
             if look.scope == 0 { look.scope = 1 }
-        } else { look.scope = (look.scope + 1) % 4 },
+        } else { look.scope = (look.scope + 1) % 5 },
+        .Check(kind) if kind < 4 => look.check = kind,
+        .CheckNext => look.check = (look.check + 1) % 4,
+        .CheckBus(program) => look.check_program = program,
+        .SplitAt(at) => look.split = split_to(at, 0),
+        // The keys only act while the split is visible.
+        .SplitMove(by) => if look.compare { look.split = split_to(look.split, by) },
         .Sampler => look.sampler = !look.sampler,
         .SampleBus(program) => {
             look.sample_program = program
@@ -110,6 +122,9 @@ priv fn checked(look: Look, action: Action) -> bool {
         .CenterMark => look.center,
         .Scope(kind) => look.scope == kind,
         .ScopeBus(program) => look.scope_program == program,
+        .Check(kind) => look.check == kind,
+        .CheckBus(program) => look.check_program == program,
+        .Compare => look.compare,
         .Sampler => look.sampler,
         .SampleBus(program) => look.sample_program == program,
         _ => false,
@@ -216,6 +231,10 @@ priv fn monitor_marks(mut out: Vec<Mark>, look: Look, program: bool, picture: Re
     let x = picture.x + picture.w * look.sample_x.to_f64() / 10_000.0
     let y = picture.y + picture.h * (1.0 - look.sample_y.to_f64() / 10_000.0)
     ring(mut out, sampled, box_at(x - 5.0, y - 5.0, 10.0, 10.0), 0xff4fd8, 1.0)
+    if look.compare && look.check_program == program && picture.w > 4.0 {
+        let at = std.f64.min(picture.w * look.split.to_f64() / 10_000.0, picture.w - 2.0)
+        out.push(Mark { rect: box_at(picture.x + at, picture.y, 2.0, picture.h), color: WHITE, alpha: 1.0 })
+    } else { hidden_marks(mut out, 1) }
 }
 
 priv fn inside(r: Rect, p: Point) -> bool {
@@ -224,7 +243,7 @@ priv fn inside(r: Rect, p: Point) -> bool {
 
 // Pictures that take sampler clicks: none while it is off, and no Preview while
 // the Devices panel covers it.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Spots { priv preview: Rect, priv program: Rect }
 
 priv fn sample_spots(desk: Desk, preview: Rect, program: Rect) -> Spots {
@@ -254,6 +273,10 @@ priv fn monitor_label(look: Look, program: bool) -> str {
         if look.center { text.push(", center mark") }
     }
     if look.sampler && look.sample_program == program { text.push(", pixel sampler") }
+    if checking(look, program) {
+        if look.compare { text.push(", reference on the left") }
+        if look.check > 0 { text.push(", ${CHECK_NAMES[look.check]} check") }
+    }
     text
 }
 
@@ -269,6 +292,7 @@ priv fn look_tiles(mut tiles: Vec<Tile>, look: Look, program: bool, right: f64, 
     let name = if live { SCOPE_NAMES[look.scope].clone() } else { "Scope" }
     let scope = tile(box_at(right - 74.0, y, 74.0, 28.0), .ScopeCycle(program), name,
         "", BUTTON, if live { GOLD } else { WHITE }, 11.0)
+    scope.hint = "Changes the measurement: waveform, RGB parade, vectorscope, histogram or off. / Cambia la medición: forma de onda, desfile RGB, vectorscopio, histograma o ninguna."
     scope.spoken = "${bus} color scope ${if live { SCOPE_NAMES[look.scope] } else { "off" }}"
     tiles.push(move scope)
 }

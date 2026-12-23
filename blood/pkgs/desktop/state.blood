@@ -31,6 +31,8 @@ priv struct Desk {
     priv levels: Option<Levels> = .None
     priv look: Look = Look {}
     priv sample: Option<Sample> = .None
+    // Where the comparison reference came from; empty without one.
+    priv held: str = ""
     priv admin: Admin
 }
 
@@ -241,6 +243,11 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
             _ => .Idle,
         }
     }
+    // So do the comma and period, which move the reference split.
+    if flags & 0x1e0000 == 0 {
+        if code == 43 { return .SplitMove(-200) }
+        if code == 47 { return .SplitMove(200) }
+    }
     if repeated { return .Idle }
     if flags & 0x100000 != 0 {
         if flags & 0x40000 != 0 { return if code == 3 { Action.FullScreen } else { Action.Idle } }
@@ -264,6 +271,7 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
         49 => .Cut, 3 | 36 | 76 => .Mix, 17 => .Style, 2 => .Speed, 11 => .Black,
         15 => .Refresh, 53 => .Clear, 123 => .Previous, 124 => .Next,
         5 => .Guides, 33 => .Fainter, 30 => .Stronger, 13 => .ScopeNext, 34 => .Sampler,
+        8 => .Compare, 40 => .GrabChecked, 46 => .CheckNext,
         _ => .Idle,
     }
 }
