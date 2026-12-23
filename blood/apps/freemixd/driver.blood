@@ -46,6 +46,8 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
 /// persistence boundary as operator commands; clock updates are volatile.
 pub enum MediaStep {
     Delivered(freemix.types.InputId)
+    Reloaded { input: freemix.types.InputId, playback: freemix.playback.MediaPlayback }
+    Measured { input: freemix.types.InputId, available: u64, complete: bool }
     Advance { input: freemix.types.InputId, from: u32 }
     ListEnded(freemix.types.InputId)
 }
@@ -119,11 +121,12 @@ priv fn clear_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64) {
 
 /// Cue generations distinguish a repeated seek from uninterrupted playback.
 /// A hold at the out point must retain the last picture actually delivered.
-priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, paused: bool)
+priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freemix.engine.ShowInput, mut steps: Vec<MediaStep>)
     needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
-    let pause = paused
+    let pause = input.lifecycle.paused
     if show.media_index(feed.id) is .Some(i) {
         let slot = show.media[i]
+        if input.playback is .Some(settings) && reload_movie(mut feed, slot, settings, pause, mut steps)? { return }
         let playback = slot.playback
         let speed = (playback.rate.numerator.saturating_mul(10_000) / playback.rate.denominator).to_u32()
         let mute = playback.audio_policy == .Mute
@@ -132,15 +135,19 @@ priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, paused: bool
             feed.speed = speed
             feed.muted_at_speed = mute
         }
-        if feed.cue != slot.cue_generation || (playback.state == .Stopped && feed.status.state == "playing") {
+        let rewind = playback.live_edge_offset > 0 && playback.loop_count() != feed.loops
+        if feed.cue != slot.cue_generation || rewind || (playback.state == .Stopped && feed.status.state == "playing") {
             let frame = playback.position().value.saturating_sub(playback.trim_in)
             let at = source_ms(frame, playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
             freemix.live_source.Sources.seek(feed.handle, 0, at)?
             feed.cue = slot.cue_generation
+            feed.loops = playback.loop_count()
             feed.queue.clear()
         }
         feed.hold = playback.state == .Ended
-        pause = pause || playback.state != .Playing
+        // A waiting transport consumes nothing until a complete block arrives.
+        // Pausing the reader here would prevent it from ever resuming.
+        pause = pause || (playback.state != .Playing && playback.state != .Waiting)
     }
     if pause != feed.paused {
         if pause { freemix.live_source.Sources.pause(feed.handle)? }
@@ -194,7 +201,7 @@ priv fn receive(
         if feed.video { clear_picture(mut frames, id.value) }
         return
     }
-    if feed.list is .None { sync_reader(mut feed, show, input.lifecycle.paused)? }
+    if feed.list is .None { sync_reader(mut feed, show, input, mut delivered)? }
     if feed.hold {
         feed.status.state = "ended"
         return
@@ -218,8 +225,13 @@ priv fn receive(
     feed.status.dropped = status.dropped
     feed.status.reconnects = status.reconnects
     if show.media_index(id) is .Some(i) {
+        if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
         if block.state == .Playing { delivered.push(.Delivered(id)) }
         if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }
+        if block.state == .Buffering && status.growth is .Some(g) && g.refreshes > 0 && !g.complete &&
+            show.media[i].playback.position().value + 1 >= show.media[i].playback.playable_end().value {
+            feed.status.state = "waiting"
+        }
     }
     if block.audio.take() is .Some(data) {
         audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })

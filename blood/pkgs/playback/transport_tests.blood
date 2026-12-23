@@ -390,6 +390,21 @@ test "media playback trim validation and growing live edge" {
     assert (try m.seek(FrameIndex.new(9))).is_err()
 }
 
+test "growing playback can cue ahead of initial measurement without relaxing seek" {
+    let m = MediaPlayback.new(media_config(1, false))?
+    m.set_live_edge_offset(2)
+    m.cue_growing(FrameIndex.new(30))?
+    m.play()
+    assert m.position().value == 30 && m.tick().state == .Waiting
+    assert (try m.seek(FrameIndex.new(35))).is_err()
+    assert (try m.cue_growing(FrameIndex.new(35))).is_err()
+    m.update_source(40, false)?
+    let ready = m.tick()
+    assert ready.state == .Playing && ready.frame == .Some(FrameIndex.new(30))
+    let closed = MediaPlayback.new(media_config(10, true))?
+    assert (try closed.cue_growing(FrameIndex.new(9))).is_err()
+}
+
 test "media playback audio plans and resampling" {
     let track = AudioTrack {
         stream_index: 1,

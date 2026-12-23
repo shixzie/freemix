@@ -25,6 +25,18 @@ priv fn commit_media_steps(
     core.engine.runtime_update { mut show =>
         for step in steps {
             match step {
+                .Reloaded { input, playback } => {
+                    if show.media_index(input) is .Some(i) { show.media[i].playback = playback.clone() }
+                },
+                .Measured { input, available, complete } => {
+                    if show.media_index(input) is .Some(i) {
+                        let original = show.media[i].playback.pending_events.len()
+                        let _ = try show.media[i].playback.update_source(available, complete)
+                        // The HTTP projection already carries growth. Do not
+                        // accumulate a second event per refresh while paused.
+                        show.media[i].playback.pending_events.truncate(original)
+                    }
+                },
                 .Delivered(id) => {
                     if show.media_index(id) is .Some(i) && show.media[i].provider_clock {
                         let _ = show.media[i].playback.tick()

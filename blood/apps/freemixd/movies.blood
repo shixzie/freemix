@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+priv struct MovieBinding {
+    path: str
+    canvas: freemix.live_source.Canvas
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GrowthReport {
+    pub available_frames: u64
+    pub complete: bool
+    pub refreshes: u64
+    pub idle_refreshes: u32
+}
+
+priv fn movie_spec(
+    binding: MovieBinding, playback: freemix.playback.MediaPlayback,
+    settings: freemix.model.MediaPlaybackSettings, paused: bool,
+) -> freemix.live_source.SourceSpec fails { MediaError } {
+    let rate = playback.source_rate
+    let clip = clip_range(binding.path, rate, settings.trim_in, settings.trim_out)?
+    let growth: Option<freemix.live_source.Growth> = .None
+    if settings.live_edge_offset_frames is .Some(offset) {
+        let ms = (offset.to_u64() * rate.den * 1000 + rate.num - 1) / rate.num
+        growth = .Some(freemix.live_source.Growth {
+            edge_offset_ms: ms, idle_refreshes: settings.idle_completion_refreshes,
+        })
+    }
+    freemix.live_source.SourceSpec {
+        input: .Clips { clips: [clip], repeat: settings.end_action == .Loop && growth is .None },
+        video: .Some(binding.canvas), audio: true, paused, audio_stream: playback.selected_audio,
+        speed_basis_points: settings.speed_basis_points, mute_at_speed: settings.audio_speed_policy == .Mute,
+        growth,
+    }
+}
+
+/// Saved settings and the open reader can disagree after an edit or an
+/// undo. Reconcile both with the new transport in one bounded replacement.
+/// A failed replacement never frees the old decoder or its buffered frames.
+priv fn reload_movie(
+    mut feed: Feed, slot: freemix.engine.ShowMedia, settings: freemix.model.MediaPlaybackSettings,
+    paused: bool, mut steps: Vec<MediaStep>,
+) -> bool needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let .Some(binding) = feed.movie else { return false }
+    let .Some(applied) = feed.status.settings else { return false }
+    let changed = applied.trim_in != settings.trim_in || applied.trim_out != settings.trim_out ||
+        applied.audio_stream != settings.audio_stream || (applied.end_action == .Loop) != (settings.end_action == .Loop)
+    if !changed && !freemix.engine.media_reload_required(slot, settings) {
+        feed.status.settings = .Some(settings)
+        return false
+    }
+    let next = freemix.engine.configured_playback(slot.playback, settings) catch {
+        _ => fail freemix.live_source.SourceError.InvalidSpec
+    }
+    let pause = paused || (next.state != .Playing && next.state != .Waiting)
+    let spec = movie_spec(binding, next, settings, pause) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+    let frame = next.position().value.saturating_sub(next.trim_in)
+    let at = source_ms(frame, next.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+    freemix.live_source.Sources.reconfigure(feed.handle, spec, 0, at)?
+    feed.cue = slot.cue_generation
+    feed.loops = next.loop_count()
+    feed.speed = spec.speed_basis_points
+    feed.muted_at_speed = spec.mute_at_speed
+    feed.paused = pause
+    feed.hold = next.state == .Ended
+    feed.queue.clear()
+    feed.status.settings = .Some(settings)
+    steps.push(.Reloaded { input: slot.input, playback: move next })
+    true
+}
+
+/// Split the product before multiplying to allow fractional timebases up to
+/// the accepted source-rate limit without overflowing a 64-bit timestamp.
+priv fn measured_frames(us: u64, rate: freemix.types.FrameRate) -> u64 fails { freemix.live_source.SourceError } {
+    if us > 1_000_000_000_000 || rate.den == 0 || rate.den > 100_000 || rate.num > rate.den * 1000 {
+        fail freemix.live_source.SourceError.InvalidSpec
+    }
+    let whole = us / 1_000_000 * rate.num
+    let part = (us % 1_000_000 * rate.num + rate.den * 500_000) / 1_000_000
+    (whole + part) / rate.den
+}
+
+priv fn note_growth(
+    mut feed: Feed, player: freemix.playback.MediaPlayback, measured: freemix.live_source.GrowthStatus,
+    mut steps: Vec<MediaStep>,
+) fails { freemix.live_source.SourceError } {
+    if measured.refreshes == 0 { return }
+    let available = std.num.max(player.available_frames(), measured_frames(measured.available_us, player.source_rate)?)
+    if player.denominator > std.u64.MAX / available { fail freemix.live_source.SourceError.InvalidSpec }
+    feed.status.growth = .Some(GrowthReport {
+        available_frames: available, complete: measured.complete,
+        refreshes: measured.refreshes, idle_refreshes: measured.idle_refreshes,
+    })
+    if !player.is_complete() && (available > player.available_frames() || measured.complete) {
+        steps.push(.Measured { input: feed.id, available, complete: measured.complete })
+    }
+}

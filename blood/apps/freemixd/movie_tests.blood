@@ -1,0 +1,69 @@
+namespace freemixd_main
+
+test "native movie: a growing clip uses the settled edge and leaves looping to the transport" {
+    let rate = freemix.types.FrameRate { num: 30_000, den: 1001 }
+    let canvas = freemix.live_source.Canvas { width: 96, height: 64, rate }
+    let binding = MovieBinding { path: "/show/assets/clip.mkv", canvas }
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: rate, output_rate: rate, complete: false, available_frames: 1,
+        audio_tracks: [], selected_audio: .None,
+    })?
+    let settings = freemix.model.MediaPlaybackSettings {
+        trim_in: 3, end_action: .Loop, live_edge_offset_frames: .Some(2), idle_completion_refreshes: 10,
+    }
+    let spec = movie_spec(binding, playback, settings, false)?
+    assert spec.growth == .Some(freemix.live_source.Growth { edge_offset_ms: 67, idle_refreshes: 10 })
+    assert spec.input is .Clips { repeat: false, .. }
+    assert measured_frames(1_001_000, rate)? == 30
+    assert measured_frames(1_000_000_000_000, freemix.types.FrameRate { num: 100_000_000, den: 100_000 })? == 1_000_000_000
+    assert (try measured_frames(std.u64.MAX, rate)).is_err()
+}
+
+test "native movie: an admin trim replaces the open decoder once and undo restores the old reader" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("freemix-reload")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let root = "${std.test.TempDir.path(tmp)}/show.freemix"
+                std.sys.Fs.make_dir_all("${root}/assets")?
+                assert list_movie("${root}/assets/a.mkv", "blue", 540)?
+                let p = test_list_project()?
+                p.media_lists = []
+                let options = opt_serve(["serve", root.clone(), "--native-media", "--port", "8115"])?
+                let core = freemix.control.ControlCore.from_project(control_config_for(options, p), p)?
+                let live = prepare_media(mut core, options)?
+                let show = freemix.engine.authority_show(core.engine)
+                let initial = show.clone()
+                let id = show.inputs[0].id
+                let handle = live.feeds[0].handle
+                let before = freemix.live_source.Sources.status(handle)?.generation
+                let edit = freemix.engine.step(show, .SetMediaPlayback {
+                    input: id, settings: freemix.model.MediaPlaybackSettings {
+                        trim_in: 3, trim_out: .Some(18), end_action: .Loop, audio_stream: .Some(1),
+                    },
+                })
+                assert edit.accepted() && edit.show.media_reload_inputs() == [id].to_vec()
+                show = edit.show
+                let steps: Vec<MediaStep> = []
+                sync_reader(mut live.feeds[0], show, show.inputs[0], mut steps)?
+                let after = freemix.live_source.Sources.status(handle)?
+                assert after.generation == before + 1 && after.duration_ms == .Some(500)
+                assert steps.len() == 1
+                if steps[0] is .Reloaded { playback, .. } { show.media[0].playback = playback.clone() }
+                assert show.media_reload_inputs().is_empty()
+                sync_reader(mut live.feeds[0], show, show.inputs[0], mut steps)?
+                assert steps.len() == 1 && freemix.live_source.Sources.status(handle)?.generation == after.generation
+                sync_reader(mut live.feeds[0], initial, initial.inputs[0], mut steps)?
+                assert steps.len() == 2 && freemix.live_source.Sources.status(handle)?.generation == after.generation + 1
+                assert live.feeds[0].status.settings == initial.inputs[0].playback
+                assert freemix.live_source.Sources.list() == [handle].to_vec()
+                close_feed(mut live.feeds[0])
+            }
+        }
+    }
+}

@@ -829,6 +829,18 @@ pub fn MediaPlayback.seek_time(mut m: MediaPlayback, time: RationalSeconds) -> (
     m.seek(FrameIndex.new(frame))?
 }
 
+/// A recorder may not yet have written the configured start frame. Arm it
+/// once at open, without making an ordinary seek past the live edge legal.
+pub fn MediaPlayback.cue_growing(mut m: MediaPlayback, frame: FrameIndex) fails { MediaControlError } {
+    let limit = m.trim_out ?? 4_294_967_296
+    if m.complete || m.output_tick != 0 || m.state != .Stopped || frame.value < m.trim_in || frame.value >= limit {
+        fail MediaControlError.SeekOutOfRange { requested: frame.value, start: m.trim_in, end: limit }
+    }
+    if m.denominator == 0 || frame.value > std.u64.MAX / m.denominator { fail MediaControlError.TimelineOverflow }
+    reposition(mut m, frame.value)
+    if frame.value >= m.end_frame() { m.state = .Waiting }
+}
+
 pub fn MediaPlayback.set_trim(
     mut m: MediaPlayback,
     in_frame: FrameIndex,

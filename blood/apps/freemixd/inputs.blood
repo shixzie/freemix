@@ -13,6 +13,8 @@ pub struct FeedStatus {
     pub advance_fault: bool = false
     pub position_ms: u64 = 0
     pub duration_ms: Option<u64> = .None
+    pub growth: Option<GrowthReport> = .None
+    pub settings: Option<freemix.model.MediaPlaybackSettings> = .None
     pub buffered: u64 = 0
     pub dropped: u64 = 0
     pub underruns: u64 = 0
@@ -34,6 +36,8 @@ priv struct Feed {
     queue: Vec<freemix.types.RawVideo> = []
     delay: u64 = 0
     list: Option<ListReader> = .None
+    movie: Option<MovieBinding> = .None
+    loops: u64 = 0
 }
 
 priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fails { MediaError } {
@@ -134,12 +138,14 @@ priv fn transport(
         if seconds > duration { duration = seconds }
     }
     if settings.audio_stream is .Some(index) { selected = .Some(index) }
-    if !std.f64.is_finite(duration) || duration <= 0.0 || duration > 1.0e6 ||
+    if !std.f64.is_finite(duration) || (!settings.is_growing() && duration <= 0.0) || duration > 1.0e6 ||
         rate.den == 0 || rate.den > 100_000 || rate.num < rate.den || rate.num > rate.den * 1000 ||
         (!picture && tracks.is_empty()) {
         fail freemix.playback.MediaControlError.NothingPlayable
     }
-    let frames = std.num.max<u64>(1, (duration * rate.fps() + 0.5).to_u64())
+    // A recorder's provisional container duration can be absent or refer to
+    // unfinished packets. Only the asynchronous measurement may extend it.
+    let frames = if settings.is_growing() { 1u64 } else { std.num.max<u64>(1, (duration * rate.fps() + 0.5).to_u64()) }
     let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
         source_rate: rate, output_rate: output, available_frames: frames,
         complete: !settings.is_growing(), audio_tracks: move tracks, selected_audio: selected,
@@ -153,8 +159,12 @@ priv fn transport(
     playback.set_end_action(match settings.end_action { .Loop => .Loop, .Stop => .Stop, .Hold => .HoldLastFrame })
     playback.set_audio_policy(if settings.audio_speed_policy == .Mute { .Mute } else { .Resample })
     if settings.end_trigger_lead_frames > 0 { playback.set_end_trigger_lead(.Some(settings.end_trigger_lead_frames.to_u64())) }
-    if settings.live_edge_offset_frames is .Some(offset) { playback.set_live_edge_offset(offset.to_u64()) }
-    if settings.start_frame > settings.trim_in { playback.seek(freemix.playback.FrameIndex.new(settings.start_frame))? }
+    if settings.live_edge_offset_frames is .Some(offset) {
+        playback.set_live_edge_offset(offset.to_u64())
+        playback.cue_growing(freemix.playback.FrameIndex.new(std.num.max(settings.trim_in, settings.start_frame)))?
+    } else if settings.start_frame > settings.trim_in {
+        playback.seek(freemix.playback.FrameIndex.new(settings.start_frame))?
+    }
     playback.play()
     if paused { playback.pause() }
     move playback
@@ -177,17 +187,15 @@ priv fn open_movie(
     mut live: MediaState, mut show: freemix.engine.ShowState, root: str, id: freemix.types.InputId,
     uri: str, settings: freemix.model.MediaPlaybackSettings, paused: bool, canvas: freemix.live_source.Canvas,
 ) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
-    if settings.is_growing() { fail input_error(id, "growing-file refresh is unavailable") }
     let path = asset_path(root, uri, id)?
     let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
     let playback = transport(info, settings, canvas.rate, paused) catch { error => fail input_error(id, std.text.show(error)) }
-    let clip = clip_range(path, playback.source_rate, settings.trim_in, settings.trim_out)?
-    let spec = freemix.live_source.SourceSpec {
-        input: .Clips { clips: [clip], repeat: settings.end_action == .Loop },
-        video: .Some(canvas), audio: true, paused, audio_stream: playback.selected_audio,
-        speed_basis_points: settings.speed_basis_points, mute_at_speed: settings.audio_speed_policy == .Mute,
-    }
+    let binding = MovieBinding { path, canvas }
+    let spec = movie_spec(binding, playback, settings, paused)?
     let handle = open_feed(mut live, id, "media", spec, true)?
+    let last = live.feeds.len() - 1
+    live.feeds[last].movie = .Some(move binding)
+    live.feeds[last].status.settings = .Some(settings)
     if playback.position().value > settings.trim_in {
         let initial = source_ms(playback.position().value - settings.trim_in, playback.source_rate)?
         freemix.live_source.Sources.seek(handle, 0, initial) catch { _ => fail input_error(id, "invalid initial frame") }
