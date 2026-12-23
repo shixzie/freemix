@@ -16,6 +16,15 @@ priv fn fade(mut frame: freemix.types.RawVideo, position: u32) fails { VideoErro
 @budget(max_heap_allocs: 0)
 priv fn over_black(mut data: [u8]) {
     let i: u64 = 0
+    // Most sources are opaque. Check four alpha bytes per load and only
+    // revisit the covered prefix if it really contains transparent pixels.
+    let least = std.simd.u8x16.splat(255)
+    while i + 16 <= data.len() {
+        least = std.simd.u8x16.min(least, std.simd.u8x16.load(data, i))
+        i += 16
+    }
+    let a = least.to_array()
+    if a[3] != 255 || a[7] != 255 || a[11] != 255 || a[15] != 255 { i = 0 }
     while i + 4 <= data.len() {
         let a = data[i+3]
         if a != 255 {
@@ -132,11 +141,11 @@ priv fn switched(
         // the media input's frame at the requested clip position.
         let side = if plan.base() == .Program { from } else { to }
         let base = bus_source(mut cache, c, show, project, sources, side, depth + 1)?
-        let media = stinger_frame(mut cache, c, show, project, sources, desc.media_input, num, den, depth + 1)?
-        media.data = try { freemix.video.premultiply_rgba8(media.data, c.width.to_u32(), c.height.to_u32())? }
-            catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
-        return try { freemix.compositor.execute_stinger_frame(plan, base, base, media)? }
-            catch { e => fail VideoError.Stinger(e) }
+        if !paint_cached_stinger(cache, c, show, desc.media_input, num, mut base)? {
+            let media = stinger_frame(mut cache, c, show, project, sources, desc.media_input, num, den, depth + 1)?
+            paint_stinger(mut base, media)?
+        } else { visit(mut cache, depth + 1)? }
+        return move base
     }
     if num == 0 { return bus_source(mut cache, c, show, project, sources, from, depth + 1)? }
     if geometric(kind) is .Some(shape) {

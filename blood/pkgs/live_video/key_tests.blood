@@ -1,0 +1,41 @@
+namespace freemix.live_video
+
+test "Stinger key: packed source-over is byte exact across all alpha, foreground and background pairs" {
+    let dst: Vec<u8> = []
+    let src: Vec<u8> = []
+    let expected: Vec<u8> = []
+    for a in 0..256 {
+        for v in 0..256 {
+            let n = v.to_u8()
+            let p = freemix.compositor.Rgba8.new(n, 255-n, 97, a.to_u8())
+            let q = freemix.compositor.Rgba8.new(255-n, 152, n, 255)
+            let ref = freemix.compositor.source_over(freemix.compositor.premultiply_pixel(p), q)
+            for b in [p.r, p.g, p.b, p.a] { src.push(b) }
+            for b in [q.r, q.g, q.b, q.a] { dst.push(b) }
+            for b in [ref.r, ref.g, ref.b, ref.a] { expected.push(b) }
+        }
+    }
+    key_over_opaque(mut dst, src)
+    assert dst == expected
+}
+
+test "Stinger key: odd widths, transparent fronts and the scalar tail match the reference" (seed: u64, mut t: std.Tape) {
+    for count in 0..25 {
+        let dst: Vec<u8> = []
+        let src: Vec<u8> = []
+        for _ in 0..count {
+            for _ in 0..4 { src.push(t.uint_span(0, 255).to_u8()) }
+            for _ in 0..3 { dst.push(t.uint_span(0, 255).to_u8()) }
+            dst.push(255)
+        }
+        let against_black = src.clone()
+        over_black(mut against_black)
+        let result = dst.clone()
+        key_over_opaque(mut result, src)
+        for i in 0..count {
+            let p = freemix.compositor.premultiply_pixel(freemix.compositor.pixel_at(src, i*4))
+            assert freemix.compositor.pixel_at(against_black, i*4) == freemix.compositor.Rgba8.new(p.r,p.g,p.b,255)
+            assert freemix.compositor.pixel_at(result, i*4) == freemix.compositor.source_over(p, freemix.compositor.pixel_at(dst, i*4))
+        }
+    }
+}

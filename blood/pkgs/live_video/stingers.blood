@@ -40,6 +40,71 @@ pub fn Cache.install_stinger(mut cache: Cache, input: freemix.types.InputId,
     true
 }
 
+// Scale two packed eight-bit channels per lane independently. The largest
+// product plus both rounding terms is 65407, so neither half carries into
+// the next one. This is exactly floor((channel * alpha + 127) / 255).
+@inline
+@overflow(wrap)
+priv fn scale_pair(pair: simd<u32, 4>, alpha: simd<u32, 4>) -> simd<u32, 4> {
+    let mask = std.simd.u32x4.splat(0x00ff00ff)
+    let biased = (pair & mask) * alpha + std.simd.u32x4.splat(0x00800080)
+    let rounded = biased + (std.simd.u32x4.rotate_right(biased, 8) & mask)
+    std.simd.u32x4.rotate_right(rounded, 8) & mask
+}
+
+/// Compose straight RGBA over the opaque Program side. Preserve the reference
+/// compositor's separate rounding of foreground and background contributions.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn key_over_opaque(mut dst: [u8], src: [u8]) {
+    let full = std.simd.u32x4.splat(255)
+    let opaque = std.simd.u32x4.splat(0xff000000)
+    let i = 0u64
+    while i + 16 <= dst.len() {
+        let fg = std.simd.u32x4.load(src, i)
+        let bg = std.simd.u32x4.load(dst, i)
+        let a = std.simd.u32x4.rotate_left(fg, 8) & full
+        let inv = full - a
+        let rb = scale_pair(fg, a) + scale_pair(bg, inv)
+        let green = scale_pair(std.simd.u32x4.rotate_right(fg, 8), a) +
+            scale_pair(std.simd.u32x4.rotate_right(bg, 8), inv)
+        let out = opaque | rb | std.simd.u32x4.rotate_left(green & full, 8)
+        out.store(mut dst, i)
+        i += 16
+    }
+    while i + 4 <= dst.len() {
+        let fg = freemix.compositor.premultiply_pixel(freemix.compositor.pixel_at(src, i))
+        let bg = freemix.compositor.pixel_at(dst, i)
+        freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, bg))
+        i += 4
+    }
+}
+
+priv fn paint_stinger(mut base: freemix.types.RawVideo, media: freemix.types.RawVideo) fails { VideoError } {
+    if base.format.dims != media.format.dims || base.format.pixel != .Rgba8 || media.format.pixel != .Rgba8 ||
+        base.data.len() != media.data.len() || base.data.len() != base.format.dims.pixels() * 4 {
+        fail VideoError.InvalidCanvas
+    }
+    key_over_opaque(mut base.data, media.data)
+}
+
+/// Full-size ungraded reads borrow the exact clip ordinal. No per-take
+/// scratch picture and no second traversal to premultiply the clip.
+priv fn paint_cached_stinger(cache: Cache, c: Canvas, show: freemix.engine.ShowState,
+    input: freemix.types.InputId, ordinal: u32, mut base: freemix.types.RawVideo) -> bool fails { VideoError } {
+    let .Some(i) = show.input_index(input) else { return false }
+    if !(show.inputs[i].source is .Media { .. }) || (show.grading.inputs.any { g => g.input == input }) { return false }
+    for clip in cache.stingers {
+        if clip.input != input { continue }
+        let index = std.num.min(ordinal.to_u64(), clip.frames.len() - 1)
+        let d = clip.frames[index].format.dims
+        if d.width != c.width || d.height != c.height { return false }
+        paint_stinger(mut base, clip.frames[index])?
+        return true
+    }
+    false
+}
+
 priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64)
     -> freemix.types.RawVideo needs { Raster } fails { VideoError } {

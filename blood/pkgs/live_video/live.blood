@@ -211,6 +211,11 @@ priv fn visit(mut cache: Cache, depth: u64) fails { VideoError } {
 priv fn solid(c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
     let data = Vec.filled(c.width * c.height * 4, a)
     let i: u64 = 0
+    let pixels = std.simd.u8x16.from_array([r,g,b,a, r,g,b,a, r,g,b,a, r,g,b,a])
+    while i + 16 <= data.len() {
+        pixels.store(mut data, i)
+        i += 16
+    }
     while i < data.len() {
         data[i] = r
         data[i+1] = g
