@@ -1,0 +1,324 @@
+/// Row kernels between a declared signal and the canonical working light:
+/// linear BT.2020 RGB, premultiplied alpha, interleaved `f32` RGBA. Working
+/// value 1.0 is reference white, 100 cd/m2 for PQ.
+///
+/// Signals here are range-expanded (0 black, 1 white; chroma centred on 0).
+/// Nothing clips: codes beyond nominal black and white, wide-gamut negatives
+/// and highlights all survive until a code is finally written. Only PQ, which
+/// is undefined past its ends, is held to [0, 1].
+namespace freemix.color
+
+/// Row-major 3x3 matrix in `f64`, so a round trip stays inside `f32` rounding.
+@derive(Copy, Eq, Show)
+pub struct FloatMatrix { pub m: [f64; 9] }
+
+pub fn FloatMatrix.identity() -> FloatMatrix {
+    FloatMatrix { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn FloatMatrix.apply(t: FloatMatrix, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let m = t.m
+    (m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
+}
+
+pub fn FloatMatrix.mul(a: FloatMatrix, b: FloatMatrix) -> FloatMatrix {
+    let out: [f64; 9] = [0.0; 9]
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i * 3 + j] = a.m[i * 3] * b.m[j] + a.m[i * 3 + 1] * b.m[3 + j] + a.m[i * 3 + 2] * b.m[6 + j]
+        }
+    }
+    FloatMatrix { m: out }
+}
+
+/// The inverse of a well-conditioned matrix.
+priv fn float_inverse(t: FloatMatrix) -> FloatMatrix {
+    let m = t.m
+    let a = m[4] * m[8] - m[5] * m[7]
+    let b = m[5] * m[6] - m[3] * m[8]
+    let c = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * a + m[1] * b + m[2] * c
+    FloatMatrix { m: [
+        a / d, (m[2] * m[7] - m[1] * m[8]) / d, (m[1] * m[5] - m[2] * m[4]) / d,
+        b / d, (m[0] * m[8] - m[2] * m[6]) / d, (m[2] * m[3] - m[0] * m[5]) / d,
+        c / d, (m[1] * m[6] - m[0] * m[7]) / d, (m[0] * m[4] - m[1] * m[3]) / d] }
+}
+
+// CIE 1931 xy of red, green, blue and white.
+priv fn chromaticities(p: freemix.types.ColorPrimaries) -> [f64; 8] {
+    match p {
+        .Rec709 | .Srgb => [0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290]
+        .DisplayP3 => [0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290]
+        .Rec2020 => [0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290]
+        .AcesAP1 => [0.713, 0.293, 0.165, 0.830, 0.128, 0.044, 0.32168, 0.33767]
+    }
+}
+
+priv fn white_xyz(c: [f64; 8]) -> (f64, f64, f64) { (c[6] / c[7], 1.0, (1.0 - c[6] - c[7]) / c[7]) }
+
+priv fn rgb_to_xyz(c: [f64; 8]) -> FloatMatrix {
+    let m = FloatMatrix { m: [
+        c[0] / c[1], c[2] / c[3], c[4] / c[5],
+        1.0, 1.0, 1.0,
+        (1.0 - c[0] - c[1]) / c[1], (1.0 - c[2] - c[3]) / c[3], (1.0 - c[4] - c[5]) / c[5]] }
+    let (x, y, z) = white_xyz(c)
+    let (r, g, b) = float_inverse(m).apply(x, y, z)
+    m.mul(FloatMatrix { m: [r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b] })
+}
+
+/// Linear RGB of `source` to linear RGB of `destination`. White maps to white:
+/// ACES (D60) is adapted with Bradford.
+pub fn float_primaries_matrix(
+    source: freemix.types.ColorPrimaries, destination: freemix.types.ColorPrimaries,
+) -> FloatMatrix {
+    let from = chromaticities(source)
+    let to = chromaticities(destination)
+    if from == to { return FloatMatrix.identity() }
+    let xyz = rgb_to_xyz(from)
+    if from[6] != to[6] || from[7] != to[7] {
+        let cone = FloatMatrix { m: [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296] }
+        let (fx, fy, fz) = white_xyz(from)
+        let (tx, ty, tz) = white_xyz(to)
+        let (fl, fm, fs) = cone.apply(fx, fy, fz)
+        let (tl, tm, ts) = cone.apply(tx, ty, tz)
+        let scale = FloatMatrix { m: [tl / fl, 0.0, 0.0, 0.0, tm / fm, 0.0, 0.0, 0.0, ts / fs] }
+        xyz = float_inverse(cone).mul(scale).mul(cone).mul(xyz)
+    }
+    float_inverse(rgb_to_xyz(to)).mul(xyz)
+}
+
+/// One side of the pipeline: a declared RGB signal and how it meets the
+/// working light. Build it once per frame.
+@derive(Copy)
+pub struct FloatSignal {
+    priv transfer: color.Transfer
+    /// Working light per unit of the transfer function's own linear light.
+    priv scale: f64
+    priv bounded: bool
+    priv to_working: FloatMatrix
+    priv from_working: FloatMatrix
+    priv premultiplied: bool
+}
+
+/// `alpha` says whether the stored signal was multiplied by alpha after its
+/// transfer function, which is how integer premultiplied video is stored.
+pub fn FloatSignal.new(meta: freemix.types.ColorMetadata, alpha: freemix.types.AlphaMode) -> FloatSignal {
+    let pq = meta.transfer == .Pq
+    FloatSignal {
+        transfer: to_color_transfer(meta.transfer)
+        scale: if pq { 100.0 } else { 1.0 }
+        bounded: pq
+        to_working: float_primaries_matrix(meta.primaries, .Rec2020)
+        from_working: float_primaries_matrix(.Rec2020, meta.primaries)
+        premultiplied: alpha == .Premultiplied
+    }
+}
+
+/// The signal grades, keys and effects are authored in: BT.709, full range.
+pub fn float_grading_metadata() -> freemix.types.ColorMetadata {
+    freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn float_alpha(a: f32) -> f32 {
+    if !(a > 0.0) { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn signal_light(s: FloatSignal, v: f64) -> f64 {
+    let x = if s.bounded { std.f64.clamp(v, 0.0, 1.0) } else { v }
+    s.transfer.decode(x) * s.scale
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn light_signal(s: FloatSignal, v: f64) -> f64 {
+    if s.bounded { return s.transfer.encode(std.f64.clamp(v / s.scale, 0.0, 1.0)) }
+    s.transfer.encode(v)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn store_working(s: FloatSignal, mut row: [f32], i: u64, r: f64, g: f64, b: f64, a: f32) {
+    let (x, y, z) = s.to_working.apply(r, g, b)
+    let k = a.to_f64()
+    row[i] = (x * k).to_f32()
+    row[i + 1] = (y * k).to_f32()
+    row[i + 2] = (z * k).to_f32()
+    row[i + 3] = a
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn clear_pixel(mut row: [f32], i: u64) {
+    row[i] = 0.0
+    row[i + 1] = 0.0
+    row[i + 2] = 0.0
+    row[i + 3] = 0.0
+}
+
+/// Expanded RGB signal to working light, in place. A transparent pixel holds
+/// no light. Non-finite samples read as zero.
+@budget(max_heap_allocs: 0)
+pub fn FloatSignal.decode_row(s: FloatSignal, mut row: [f32]) {
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        let a = float_alpha(row[i + 3])
+        if a == 0.0 {
+            clear_pixel(mut row, i)
+        } else {
+            let k: f64 = if s.premultiplied { 1.0 / a.to_f64() } else { 1.0 }
+            let r = signal_light(s, row[i].to_f64() * k)
+            let g = signal_light(s, row[i + 1].to_f64() * k)
+            let b = signal_light(s, row[i + 2].to_f64() * k)
+            store_working(s, mut row, i, r, g, b, a)
+        }
+        i += 4
+    }
+}
+
+/// Working light to expanded RGB signal, in place and unclipped.
+@budget(max_heap_allocs: 0)
+pub fn FloatSignal.encode_row(s: FloatSignal, mut row: [f32]) {
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        let a = float_alpha(row[i + 3])
+        if a == 0.0 {
+            clear_pixel(mut row, i)
+        } else {
+            let k = a.to_f64()
+            let (r, g, b) = s.from_working.apply(row[i].to_f64() / k, row[i + 1].to_f64() / k, row[i + 2].to_f64() / k)
+            let m: f64 = if s.premultiplied { k } else { 1.0 }
+            row[i] = (light_signal(s, r) * m).to_f32()
+            row[i + 1] = (light_signal(s, g) * m).to_f32()
+            row[i + 2] = (light_signal(s, b) * m).to_f32()
+            row[i + 3] = a
+        }
+        i += 4
+    }
+}
+
+/// Light of each 8-bit code, given the expanded level of all 256 codes. With
+/// `decode_codes` this replaces three powers per pixel by three reads and
+/// yields the same bits as `decode_row`.
+pub fn FloatSignal.code_table(s: FloatSignal, levels: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(levels.len())
+    for v in levels { out.push(signal_light(s, v.to_f64())) }
+    out
+}
+
+/// Whether `decode_codes` applies: stored alpha must be straight.
+pub fn FloatSignal.uses_table(s: FloatSignal) -> bool { !s.premultiplied }
+
+/// Straight packed 8-bit pixels to working light. `order` holds the byte
+/// offsets of red, green, blue and alpha inside a pixel.
+@budget(max_heap_allocs: 0)
+pub fn FloatSignal.decode_codes(s: FloatSignal, table: [f64], src: [u8], order: [u64; 4], mut row: [f32]) {
+    let i: u64 = 0
+    while i + 4 <= row.len() && i + 4 <= src.len() {
+        let a = src[i + order[3]].to_f32() / 255.0
+        if a == 0.0 { clear_pixel(mut row, i) } else {
+            store_working(s, mut row, i, table[src[i + order[0]].to_u64()], table[src[i + order[1]].to_u64()],
+                table[src[i + order[2]].to_u64()], a)
+        }
+        i += 4
+    }
+}
+
+priv fn float_luma_weights(matrix: freemix.types.MatrixCoefficients) -> (f64, f64) {
+    match matrix {
+        .Bt709 => (0.2126, 0.0722)
+        .Bt2020Ncl => (0.2627, 0.0593)
+        .Bt470Bg | .Smpte170M => (0.299, 0.114)
+        .Fcc => (0.30, 0.11)
+    }
+}
+
+/// Expanded Y'CbCr(A) to R'G'B'(A), in place.
+@budget(max_heap_allocs: 0)
+pub fn ycbcr_row_to_rgb(mut row: [f32], matrix: freemix.types.MatrixCoefficients) {
+    let (kr, kb) = float_luma_weights(matrix)
+    let kg = 1.0 - kr - kb
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        let y = row[i].to_f64()
+        let blue = 2.0 * (1.0 - kb) * row[i + 1].to_f64()
+        let red = 2.0 * (1.0 - kr) * row[i + 2].to_f64()
+        row[i] = (y + red).to_f32()
+        row[i + 1] = (y - (kr * red + kb * blue) / kg).to_f32()
+        row[i + 2] = (y + blue).to_f32()
+        i += 4
+    }
+}
+
+/// R'G'B'(A) to expanded Y'CbCr(A), in place.
+@budget(max_heap_allocs: 0)
+pub fn rgb_row_to_ycbcr(mut row: [f32], matrix: freemix.types.MatrixCoefficients) {
+    let (kr, kb) = float_luma_weights(matrix)
+    let kg = 1.0 - kr - kb
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        let r = row[i].to_f64()
+        let b = row[i + 2].to_f64()
+        let y = kr * r + kg * row[i + 1].to_f64() + kb * b
+        row[i] = y.to_f32()
+        row[i + 1] = ((b - y) / (2.0 * (1.0 - kb))).to_f32()
+        row[i + 2] = ((r - y) / (2.0 * (1.0 - kr))).to_f32()
+        i += 4
+    }
+}
+
+// The reference gain stage reflected through zero, so colours outside BT.709
+// keep their hue. Equal to `apply_gains_rgb` for ordinary signals.
+@inline @budget(max_heap_allocs: 0)
+priv fn signed_gain(v: f32, gain: f32) -> f32 {
+    let out = srgb_oetf(srgb_eotf(v.abs()) * gain)
+    if v < 0.0 { -out } else { out }
+}
+
+/// The compiled grade on a continuous signal. Unlike `CompiledGrade.evaluate`
+/// the result is not clipped. RGB curves, hue curves and LUTs are defined on
+/// [0, 1] and still confine their own input.
+@budget(max_heap_allocs: 0)
+pub fn CompiledGrade.evaluate_float(g: CompiledGrade, rgb: color.Rgb) -> color.Rgb {
+    if g.identity { return rgb }
+    let out = rgb
+    if g.gains_active {
+        out = color.Rgb.new(signed_gain(rgb.r, g.gains[0]), signed_gain(rgb.g, g.gains[1]), signed_gain(rgb.b, g.gains[2]))
+    }
+    if g.wheels_active { out = apply_wheel_coeffs(out, g.wheel_coeffs) }
+    if g.contrast_active { out = apply_contrast_rgb(out, g.contrast_slope, g.contrast_pivot) }
+    compiled_secondary(g, out)
+}
+
+/// Grades a working row in place. `signal` must be `FloatSignal.new` of
+/// `float_grading_metadata()` with straight alpha.
+pub fn CompiledGrade.apply_working_row(g: CompiledGrade, signal: FloatSignal, mut row: [f32]) {
+    if g.identity { return }
+    signal.encode_row(mut row)
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        if row[i + 3] > 0.0 {
+            let out = g.evaluate_float(color.Rgb.new(row[i], row[i + 1], row[i + 2]))
+            row[i] = out.r
+            row[i + 1] = out.g
+            row[i + 2] = out.b
+        }
+        i += 4
+    }
+    signal.decode_row(mut row)
+}
+
+/// Tone maps a working row in place on straight light.
+pub fn tone_map_working_row(policy: ToneMapPolicy, mut row: [f32]) fails { ToneMapError } {
+    if policy is .None { return }
+    let i: u64 = 0
+    while i + 4 <= row.len() {
+        let a = float_alpha(row[i + 3])
+        if a > 0.0 {
+            let out = tone_map_rgb(color.Rgb.new(row[i] / a, row[i + 1] / a, row[i + 2] / a), policy)?
+            row[i] = out.r * a
+            row[i + 1] = out.g * a
+            row[i + 2] = out.b * a
+        }
+        i += 4
+    }
+}

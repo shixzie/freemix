@@ -1,0 +1,722 @@
+namespace freemix.live_video
+
+// The live show drawn in light (SW-009). Same scenes, buses, overlays and
+// geometry as `render`, but each source is decoded once by its own metadata
+// to linear BT.2020 `f32`, everything blends there at 4:4:4, and codes are
+// rounded once, when the finished picture is written.
+//
+// Opt in by calling this in place of `render`. It is the look that changes,
+// not only the precision: a half fade is half the light, so mixes and soft
+// edges are brighter than in the code-value blend of `render`. Grades, keys
+// and effects are still authored on the BT.709 signal and run on it, in float.
+//
+// Refused, so the caller can fall back to `render`: Fly, Cube, CubeZoom,
+// FlyRotate and CrossZoom moves (and Merge on overlays), and MultiViews. Pictures other parts of the
+// cache keep as RGBA8 enter at 8 bits: titles, holds, mix and bus feeds, and
+// Stinger clips.
+
+@derive(Copy)
+pub struct FloatOptions {
+    pub pixel: freemix.types.PixelFormat = .Rgba8
+    /// What the finished picture is encoded as, and labelled.
+    pub color: freemix.types.ColorMetadata = freemix.types.ColorMetadata {
+        primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full
+    }
+    pub tone_map: freemix.color.ToneMapPolicy = .None
+    pub siting: freemix.video.ChromaSiting = .Left
+    /// The readers in this app label full-range RGBA8 as `BT709_LIMITED`.
+    /// Leave this off to read exactly that label as full range. Every other
+    /// label, and every other pixel format, is always believed.
+    pub trust_rgba8_range: bool = false
+}
+
+/// Peak bytes of working pictures one render may hold.
+pub const FLOAT_PICTURE_LIMIT: u64 = 1024 * 1024 * 1024
+
+priv struct FloatRun {
+    options: FloatOptions
+    /// The signal grades, keys and effects run on.
+    signal: freemix.color.FloatSignal
+    /// Finished pictures waiting on this branch of the walk.
+    held: u64 = 0
+}
+
+priv fn float_run(options: FloatOptions) -> FloatRun {
+    FloatRun { options, signal: freemix.color.FloatSignal.new(freemix.color.float_grading_metadata(), .Straight) }
+}
+
+priv fn float_unsupported(detail: str) -> VideoError {
+    VideoError.Composite(freemix.compositor.CompositorError.UnsupportedPixelFormat { detail: detail.clone() })
+}
+
+priv fn float_failure(e: freemix.compositor.FloatError) -> VideoError {
+    match e {
+        .Plan(inner) => VideoError.Composite(inner.clone())
+        .Unsupported { detail } => float_unsupported(detail)
+        .Layout { expected, actual } => VideoError.Composite(freemix.compositor.CompositorError.BufferLayout { expected, actual })
+    }
+}
+
+priv fn float_video_failure(e: freemix.video.VideoError) -> VideoError {
+    VideoError.Render(freemix.render.RenderError.Video(e.clone()))
+}
+
+// Each step needs at most a picture, its crop or signal and one more scratch
+// on top of what the walk already holds.
+priv fn float_room(run: FloatRun, c: Canvas) -> () fails { VideoError } {
+    if (run.held + 3) * c.width * c.height * 16 > FLOAT_PICTURE_LIMIT { fail VideoError.GraphLimit }
+}
+
+priv fn float_solid(run: FloatRun, c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.compositor.FloatPicture fails { VideoError } {
+    float_room(run, c)?
+    let px: [f32; 4] = [r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0, a.to_f32() / 255.0]
+    run.signal.decode_row(mut px)
+    freemix.compositor.FloatPicture.solid(c.width, c.height, px)
+}
+
+/// Decodes `area` of a stored straight-alpha frame to `width x height` light,
+/// picking the pixels `scale_nearest_rgba8` picks. Scratch is one line.
+/// `own` marks pictures this package drew: always full-range RGBA8.
+priv fn float_decode(
+    run: FloatRun, f: freemix.types.RawVideo, area: Option<freemix.compositor.CropRect>, width: u64, height: u64, own: bool,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    freemix.video.float_check(f) catch { e => fail float_video_failure(e) }
+    let format = f.format
+    let whole = freemix.compositor.CropRect.new(0, 0, format.dims.width, format.dims.height)
+    let r = area ?? whole
+    if width == 0 || height == 0 || !r.is_valid(whole.width, whole.height) { fail VideoError.InvalidCanvas }
+    let eight = format.pixel == .Rgba8
+    let mislabelled = eight && !run.options.trust_rgba8_range && format.color == freemix.types.BT709_LIMITED
+    let range = if (own && eight) || mislabelled { freemix.types.SignalRange.Full } else { format.color.range }
+    let signal = freemix.color.FloatSignal.new(format.color, .Straight)
+    let out = freemix.compositor.FloatPicture.solid(width, height, [0.0, 0.0, 0.0, 0.0])
+    let stride = width * 4
+    let picked: Vec<u8> = []
+    let table: Vec<f64> = []
+    let line: Vec<f32> = []
+    let order = freemix.video.float_byte_order(format.pixel)
+    if order is .Some(_) {
+        picked = Vec.filled(stride, 0u8)
+        table = signal.code_table(freemix.video.float_code_levels(range))
+    } else { line = Vec.filled(whole.width * 4, 0.0f32) }
+    let last: Option<u64> = .None
+    for y in 0..height {
+        let sy = r.y + std.num.min(y * r.height / height, r.height - 1)
+        let at = y * stride
+        if last == .Some(sy) {
+            for i in 0..stride { out.data[at + i] = out.data[at - stride + i] }
+            continue
+        }
+        last = .Some(sy)
+        if order is .Some(bytes) {
+            for x in 0..width {
+                let from = (sy * whole.width + r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
+                for k in 0..4 { picked[x * 4 + k] = f.data[from + k] }
+            }
+            signal.decode_codes(table, picked, bytes, mut out.data[at..at + stride])
+            continue
+        }
+        freemix.video.float_signal_row(f, sy, range, run.options.siting, mut line) catch { e => fail float_video_failure(e) }
+        for x in 0..width {
+            let from = (r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
+            for k in 0..4 { out.data[at + x * 4 + k] = line[from + k] }
+        }
+        if freemix.video.float_is_ycbcr(format.pixel) {
+            freemix.color.ycbcr_row_to_rgb(mut out.data[at..at + stride], format.color.matrix)
+        }
+        signal.decode_row(mut out.data[at..at + stride])
+    }
+    move out
+}
+
+priv fn float_own(run: FloatRun, c: Canvas, f: freemix.types.RawVideo) -> freemix.compositor.FloatPicture fails { VideoError } {
+    float_room(run, c)?
+    float_decode(run, f, .None, c.width, c.height, true)?
+}
+
+/// `area` of a working picture at another size, by nearest pixel.
+priv fn float_resize(
+    p: freemix.compositor.FloatPicture, r: freemix.compositor.CropRect, width: u64, height: u64,
+) -> freemix.compositor.FloatPicture {
+    let out = freemix.compositor.FloatPicture.solid(width, height, [0.0, 0.0, 0.0, 0.0])
+    for y in 0..height {
+        let sy = r.y + std.num.min(y * r.height / height, r.height - 1)
+        for x in 0..width {
+            let from = (sy * p.width + r.x + std.num.min(x * r.width / width, r.width - 1)) * 4
+            let to = (y * width + x) * 4
+            for k in 0..4 { out.data[to + k] = p.data[from + k] }
+        }
+    }
+    move out
+}
+
+priv fn float_provided(sources: [freemix.render.SourceFrame], id: freemix.types.InputId) -> Option<u64> fails { VideoError } {
+    let found: Option<u64> = .None
+    for i in 0..sources.len() {
+        if sources[i].input != id.value { continue }
+        if found is .Some(_) { fail VideoError.DuplicateFrame(id.value) }
+        found = .Some(i)
+        let d = sources[i].frame.format.dims
+        if !valid_size(d.width, d.height) || (try freemix.video.float_check(sources[i].frame)).is_err() {
+            fail VideoError.InvalidFrame(id.value)
+        }
+    }
+    found
+}
+
+priv fn float_graded(
+    mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, scope: u8, owner: u64,
+    source: freemix.model.GradeSource, move p: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let spec = freemix.render.GradeSpec.new(resolve_grade(show.grading, source)?, 0)
+    if spec.is_identity() { return move p }
+    let key = freemix.render.grade_cache_key(scope, owner, spec.clone())
+    let grade = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
+    grade.apply_working_row(run.signal, mut p.data)
+    move p
+}
+
+priv fn float_input_grade(
+    mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, id: freemix.types.InputId, move p: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    for item in show.grading.inputs {
+        if item.input == id { return float_graded(mut cache, run, show, 1, id.value, item.source, move p)? }
+    }
+    move p
+}
+
+// Straight BT.709 signal in, straight BT.709 signal out.
+priv fn float_effects(
+    move signal: Vec<f32>, w: u64, h: u64, area: Canvas, effects: [freemix.model.LayerEffect], refusal: VideoError,
+) -> Vec<f32> fails { VideoError } {
+    if effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail refusal.clone() }
+    for effect in effects {
+        let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else { fail refusal.clone() }
+        if parsed is .Blur { radius: n } { parsed = .Blur { radius: std.num.min(radius(area, n), w) } }
+        signal = freemix.compositor.apply_float_effect(signal, w, h, parsed) catch { e => fail float_failure(e) }
+    }
+    move signal
+}
+
+priv fn float_alias(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let crop = alias_crop(c, row)?
+    let id = show.inputs[source].id
+    if float_provided(sources, id)? is .Some(i) {
+        return float_decode(run, sources[i].frame, alias_region(c, crop, sources[i].frame.format.dims), c.width, c.height, false)?
+    }
+    let direct = c
+    direct.shared = true
+    let whole = float_source(mut cache, mut run, direct, show, project, sources, id, depth + 1)?
+    let .Some(r) = alias_region(c, crop, freemix.types.VideoDimensions { width: c.width, height: c.height }) else { return move whole }
+    float_resize(whole, r, c.width, c.height)
+}
+
+// `alias_cut`'s rectangle on a raster of any size.
+priv fn alias_region(
+    c: Canvas, crop: Option<freemix.model.CropRect>, d: freemix.types.VideoDimensions,
+) -> Option<freemix.compositor.CropRect> {
+    let .Some(r) = crop else { return .None }
+    .Some(freemix.compositor.CropRect.new(
+        r.x.to_u64() * d.width / c.design.width, r.y.to_u64() * d.height / c.design.height,
+        std.num.max(1u64, r.width.to_u64() * d.width / c.design.width),
+        std.num.max(1u64, r.height.to_u64() * d.height / c.design.height)))
+}
+
+priv fn float_alias_look(
+    run: FloatRun, c: Canvas, row: freemix.engine.ShowInput, move p: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let .Some(.Alias { effects, opacity: level, mask, .. }) = row.saved_kind else { return move p }
+    let area = c
+    if alias_crop(c, row)? is .Some(r) {
+        area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
+    }
+    if !effects.is_empty() {
+        run.signal.encode_row(mut p.data)
+        p.data = float_effects(move p.data, c.width, c.height, area, effects, VideoError.InvalidAlias(row.id.value))?
+        run.signal.decode_row(mut p.data)
+    }
+    let shape = mask_area(area, mask)
+    if shape is .None && level == 255 { return move p }
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let k = level.to_f32() / 255.0 * freemix.compositor.mask_factor(x, y, shape).to_f32() / 255.0
+            let i = (y * c.width + x) * 4
+            for n in 0..4 { p.data[i + n] = p.data[i + n] * k }
+        }
+    }
+    move p
+}
+
+/// `source_frame` in light. The result is premultiplied and canvas sized.
+priv fn float_source(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    visit(mut cache, depth)?
+    float_room(run, c)?
+    let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
+    let row = show.inputs[index]
+    if row.lifecycle.closed { return float_solid(run, c, 0, 0, 0, 0)? }
+    let local = c
+    local.shared = false
+    let held: Option<freemix.compositor.FloatPicture> = .None
+    if !c.clip_local && !c.shared {
+        if row.lifecycle.paused { local.frame = std.num.min(row.held_at, c.frame) }
+        if paused_picture(cache.paused, show, row, c)? is .Some(f) {
+            held = .Some(float_decode(run, f, .None, c.width, c.height, false)?)
+        }
+    }
+    if is_alias(row) {
+        let source = acquisition(show, index)?
+        if source.closed { return float_solid(run, c, 0, 0, 0, 0)? }
+        let picture = if held.take() is .Some(p) { move p }
+            else { float_alias(mut cache, mut run, local, show, project, sources, row, source.row, depth)? }
+        return float_input_grade(mut cache, run, show, id, float_alias_look(run, c, row, move picture)?)?
+    }
+    if held.take() is .Some(p) { return float_input_grade(mut cache, run, show, id, move p)? }
+    let raw = if bus_feed(row) is .Some(feed) {
+        if c.clip_local { local.frame = c.tick }
+        float_own(run, c, bus_picture(cache.mixes.buses, local, feed)?)?
+    } else if float_provided(sources, id)? is .Some(i) {
+        float_decode(run, sources[i].frame, .None, c.width, c.height, false)?
+    } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
+        return float_solid(run, c, 0, 0, 0, 0)?
+    } else {
+        match row.source {
+            .Color { r, g, b, a } => float_solid(run, c, r, g, b, a)?
+            .Bars => float_own(run, c, bars(mut cache, local, project, id.value)?)?
+            .Scene { scene } => float_scene(mut cache, mut run, local, show, project, sources, scene, depth + 1)?
+            .Title => {
+                let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
+                float_own(run, c, title_picture(mut cache, c, show.titles[t].runtime.scene, show.titles[t].runtime.playback)?)?
+            }
+            _ => fail VideoError.ProviderRequired(id.value)
+        }
+    }
+    if c.shared { return move raw }
+    float_input_grade(mut cache, run, show, id, move raw)?
+}
+
+// `prepared_layer` on the float signal: crop, key, mask, matte, then effects.
+priv fn float_prepared(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, move source: freemix.compositor.FloatPicture, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let area = layer_area(c, show, layer)?
+    let crop = crop_rect(area, layer)?
+    let p = move source
+    if crop is .Some(r) { p = float_resize(p, r, r.width, r.height) }
+    let w = p.width
+    let h = p.height
+    run.signal.encode_row(mut p.data)
+    let mask = mask_rect(area, layer)
+    if layer.key is .Some(key) {
+        try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
+        let r = key.refinement()
+        let choke = radius(c, (if r.choke < 0 { 0i32 - r.choke } else { r.choke }).to_u64()).to_i64()
+        let refinement = freemix.compositor.MatteRefinement {
+            clip_black: r.clip_black, clip_white: r.clip_white,
+            choke: if r.choke < 0 { 0i64 - choke } else { choke },
+            edge_softness: radius(c, r.edge_softness.to_u64()),
+            despill: match r.despill {
+                .Off => .Off
+                .Green { strength } => .Green(strength)
+                .Blue { strength } => .Blue(strength)
+            }
+        }
+        let spill: Option<freemix.compositor.KeySpec> = .None
+        let matte = match key {
+            .Chroma(k) => {
+                let spec: freemix.compositor.KeySpec = .Chroma(freemix.compositor.ChromaKey.new(
+                    freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
+                spill = .Some(spec)
+                freemix.compositor.float_key_matte(p.data, spec, false)
+            }
+            .Luma(k) => freemix.compositor.float_key_matte(p.data,
+                .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)), false)
+            .Fill(k) => {
+                run.held += 1
+                let picture = float_source(mut cache, mut run, c, show, project, sources, k.key_input, depth + 1)?
+                run.held -= 1
+                if crop is .Some(r) { picture = float_resize(picture, r, r.width, r.height) }
+                run.signal.encode_row(mut picture.data)
+                freemix.compositor.float_key_matte(picture.data,
+                    .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)), k.channel == .Alpha)
+            }
+        }
+        freemix.compositor.apply_float_matte(mut p.data, w, h, move matte, spill, refinement, mask) catch { e => fail float_failure(e) }
+    } else if mask is .Some(_) {
+        freemix.compositor.apply_float_matte(mut p.data, w, h, Vec.filled(w * h, 1.0f32), .None,
+            freemix.compositor.MatteRefinement {}, mask) catch { e => fail float_failure(e) }
+    }
+    if layer.matte is .Some(matte) {
+        let polygon = matte_polygon(layer, matte)?
+        let cover = freemix.compositor.float_matte_coverage(polygon, w, h, radius(c, matte.feather.to_u64())) catch { e => fail float_failure(e) }
+        for i in 0..w * h { p.data[i * 4 + 3] = p.data[i * 4 + 3] * cover[i] }
+    }
+    p.data = float_effects(move p.data, w, h, c, layer.effects, VideoError.InvalidLayer(layer.id.value))?
+    run.signal.decode_row(mut p.data)
+    move p
+}
+
+priv fn float_paint(
+    c: Canvas, mut out: freemix.compositor.FloatPicture, layer: freemix.compositor.LayerSpec,
+    p: freemix.compositor.FloatPicture, gain: f32,
+) -> () fails { VideoError } {
+    freemix.compositor.paint_float_layer(mut out.data, c.width, c.height, 0, layer, p, gain) catch { e => fail float_failure(e) }
+}
+
+/// `scene_frame` in light. Layers are painted as they are read, so a scene
+/// holds one canvas and one layer, not all of them.
+priv fn float_scene(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    visit(mut cache, depth)?
+    let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
+    let bg = show.scenes[index].background
+    let out = float_solid(run, c, bg.red, bg.green, bg.blue, bg.alpha)?
+    let at: Option<freemix.animation.ClipPosition> =
+        if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
+    for n in draw_order(show.scenes[index].layers) {
+        if !show.scenes[index].layers[n].enabled { continue }
+        let area = layer_area(c, show, show.scenes[index].layers[n])?
+        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        run.held += 1
+        let p = match layer.source {
+            .Input { id: input } => float_source(mut cache, mut run, c, show, project, sources, input, depth + 1)?
+            .Scene { id: child } => float_scene(mut cache, mut run, c, show, project, sources, child, depth + 1)?
+        }
+        let spec = layer_spec(c, 0, layer)
+        if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
+            spec.crop = crop_rect(area, layer)?
+            spec.mask = mask_rect(area, layer)
+        } else {
+            p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move p, depth)?
+        }
+        run.held -= 1
+        for item in show.grading.layers {
+            if item.target.scene == id && item.target.layer == layer.id {
+                p = float_graded(mut cache, run, show, 2, id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.id.value, item.source, move p)?
+                break
+            }
+        }
+        let gain = layer.opacity.to_f32() / 255.0
+        if layer.key is .Some(key) && key.refinement().light_wrap > 0 {
+            let r = key.refinement()
+            let placed = float_solid(run, c, 0, 0, 0, 0)?
+            float_paint(c, mut placed, spec, p, 1.0)?
+            let reach = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
+            let wrapped = freemix.compositor.float_light_wrap(placed, out, r.light_wrap.to_f32() / 255.0, reach) catch { e => fail float_failure(e) }
+            float_paint(c, mut out, full_layer(c), wrapped, gain)?
+            continue
+        }
+        float_paint(c, mut out, spec, p, gain)?
+    }
+    move out
+}
+
+priv fn full_layer(c: Canvas) -> freemix.compositor.LayerSpec {
+    freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied }
+}
+
+priv fn float_bus_source(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    match source {
+        .Input(id) => {
+            let p = float_source(mut cache, mut run, c, show, project, sources, id, depth)?
+            p.over_black()
+            move p
+        }
+        .Mix(number) => {
+            if !freemix.switcher.mix_configured(show.switcher, number) { fail VideoError.MissingBus }
+            float_own(run, c, previous_picture(cache.mixes, c, number)?)?
+        }
+    }
+}
+
+// Clips, titles and aliases use the 8-bit reader, which owns their clocks.
+priv fn float_stinger(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let .Some(i) = show.input_index(input) else { fail VideoError.MissingInput(input.value) }
+    if is_alias(show.inputs[i]) || show.inputs[i].source is .Title || plays_clip(show.inputs[i]) {
+        let f = provide { Raster.Cpu } { stinger_frame(mut cache, c, show, project, sources, input, ordinal, duration, depth)? }
+        return float_own(run, c, f)?
+    }
+    let local = c
+    local.clip_local = true
+    if show.inputs[i].source is .Bars { local.frame = ordinal.to_u64() }
+    float_source(mut cache, mut run, local, show, project, sources, input, depth)?
+}
+
+priv fn float_switched(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    visit(mut cache, depth)?
+    let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
+        (bar.kind, bar.from, bar.to, bar.mix_numerator(), bar.mix_denominator())
+    } else if mix.transition is .Some(taken) {
+        (taken.kind, taken.from, taken.to, taken.mix_numerator(), taken.duration_frames)
+    } else {
+        return float_bus_source(mut cache, mut run, c, show, project, sources, mix.program, depth + 1)?
+    }
+    if den == 0 || num > den { fail VideoError.InvalidTime }
+    if num == den { return float_bus_source(mut cache, mut run, c, show, project, sources, to, depth + 1)? }
+    if kind is .Stinger { slot } {
+        let .Some(state) = show.switcher.stinger_slot(slot) else { fail VideoError.UnsupportedTransition(kind) }
+        let .Some(desc) = state.descriptor else { fail VideoError.UnsupportedTransition(kind) }
+        let cut = if mix.transition is .Some(taken) { taken.cut_point_frames } else { desc.cut_point_frames }
+        let plan = freemix.compositor.StingerFramePlan.compile(num, den, cut) catch { _ => fail VideoError.InvalidTime }
+        let side = if plan.base() == .Program { from } else { to }
+        let base = float_bus_source(mut cache, mut run, c, show, project, sources, side, depth + 1)?
+        run.held += 1
+        let media = float_stinger(mut cache, mut run, c, show, project, sources, desc.media_input, num, den, depth + 1)?
+        run.held -= 1
+        float_paint(c, mut base, full_layer(c), media, 1.0)?
+        return move base
+    }
+    if num == 0 { return float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)? }
+    // Perspective moves fail here, before either side is drawn.
+    if geometric(kind) is .Some(_) { fail VideoError.UnsupportedTransition(kind) }
+    let effect = transition(kind)?
+    let left = float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)?
+    run.held += 1
+    let right = float_bus_source(mut cache, mut run, c, show, project, sources, to, depth + 1)?
+    run.held -= 1
+    let plan = freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
+    freemix.compositor.float_transition(plan, move left, right) catch { e => fail float_failure(e) }
+}
+
+// `keyed` and `overlays`: channels blend straight onto the opaque bus.
+priv fn float_keyed(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, only: Option<Vec<bool>>,
+    move base: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    run.held += 1
+    if mix.number != 1 {
+        for n in 0..mix.keys.len() {
+            let .Some(key) = mix.keys[n] else { continue }
+            if key.opacity == 0 { continue }
+            if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
+            let p = match key.source {
+                .Input(id) => float_source(mut cache, mut run, c, show, project, sources, id, 1)?
+                .Mix(_) => float_bus_source(mut cache, mut run, c, show, project, sources, key.source, 1)?
+            }
+            float_paint(c, mut base, full_layer(c), p, key.opacity.to_f32() / 255.0)?
+        }
+        run.held -= 1
+        return move base
+    }
+    for n in 0..show.switcher.overlays.len() {
+        if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
+        let ch = show.switcher.overlays[n]
+        let .Some(id) = ch.source else { continue }
+        if !ch.shows(id) || ch.opacity == 0 { continue }
+        let position: freemix.render.OverlayPosition = match ch.position {
+            .FullFrame => .FullFrame
+            .TopLeft => .TopLeft
+            .TopRight => .TopRight
+            .BottomLeft => .BottomLeft
+            .BottomRight => .BottomRight
+        }
+        let border: freemix.render.OverlayBorder = match ch.border {
+            .None => .None
+            .ThinWhite => .ThinWhite
+            .ThickWhite => .ThickWhite
+        }
+        let (x, y, w, h) = freemix.render.overlay_geometry(c.width, c.height, position)
+        let layer = freemix.compositor.LayerSpec {
+            translation_x: x, translation_y: y, scale_width: w, scale_height: h, alpha_mode: .Premultiplied,
+            inset_border_width: freemix.render.overlay_border_px(border, w, h)
+        }
+        if ch.motion() is .Some(m) {
+            if overlay_geometric(m.kind) is .Some(_) { fail VideoError.UnsupportedOverlay(m.kind) }
+            layer = overlay_motion(c, layer, m)?
+            if layer.scale_width == 0 || layer.scale_height == 0 { continue }
+            if layer.mask is .Some(mask) && (mask.width == 0 || mask.height == 0) {
+                continue
+            }
+            // As `paint_overlay`: the wipe also hides the border it has not reached.
+            if layer.mask is .Some(mask) && layer.inset_border_width > 0 {
+                let placed = float_solid(run, c, 0, 0, 0, 0)?
+                let whole = layer
+                whole.mask = .None
+                float_paint(c, mut placed, whole, float_source(mut cache, mut run, c, show, project, sources, id, 0)?, 1.0)?
+                overlay_reveal(c, mut placed, layer, mask)
+                float_paint(c, mut base, full_layer(c), placed, ch.opacity.to_f32() / 255.0)?
+                continue
+            }
+        }
+        let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
+        float_paint(c, mut base, layer, p, ch.opacity.to_f32() / 255.0)?
+    }
+    run.held -= 1
+    move base
+}
+
+// Clears the part of a placed overlay whose source pixels `mask` hides.
+priv fn overlay_reveal(
+    c: Canvas, mut placed: freemix.compositor.FloatPicture, layer: freemix.compositor.LayerSpec, mask: freemix.compositor.RectMask,
+) {
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let lx = x.to_i64() - layer.translation_x
+            let ly = y.to_i64() - layer.translation_y
+            let inside = lx >= 0 && ly >= 0 && lx < layer.scale_width.to_i64() && ly < layer.scale_height.to_i64()
+            if inside && freemix.compositor.mask_factor(lx.to_u64() * c.width / layer.scale_width,
+                ly.to_u64() * c.height / layer.scale_height, .Some(mask)) != 0 { continue }
+            for k in 0..4 { placed.data[(y * c.width + x) * 4 + k] = 0.0 }
+        }
+    }
+}
+
+priv fn float_program_look(
+    mut cache: Cache, run: FloatRun, show: freemix.engine.ShowState, move p: freemix.compositor.FloatPicture, black: u32, grade: bool,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    if grade && show.grading.program is .Some(g) { p = float_graded(mut cache, run, show, 0, 0, g, move p)? }
+    let end = freemix.switcher.FADE_TO_BLACK_DENOMINATOR
+    if black > end { fail VideoError.InvalidTime }
+    if black > 0 { p.fade_to_black((end - black).to_f32() / end.to_f32()) }
+    move p
+}
+
+priv fn float_bus(
+    mut cache: Cache, options: FloatOptions, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> (freemix.compositor.FloatPicture, Canvas) fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    let run = float_run(options)
+    let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
+    let out = match bus {
+        .Scene(id) => {
+            let p = float_scene(mut cache, mut run, c, show, project, sources, id, 0)?
+            p.over_black()
+            move p
+        }
+        .Input(id) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(id), 0)?
+        .Preview => {
+            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+            float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+        }
+        .Program | .Mix(_) => {
+            let number = if bus is .Mix(n) { n } else { 1u8 }
+            let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+            let base = float_switched(mut cache, mut run, c, show, project, sources, selected, 0)?
+            let p = float_keyed(mut cache, mut run, c, show, project, sources, selected, .None, move base)?
+            float_program_look(mut cache, run, show, move p, selected.fade_to_black.position, true)?
+        }
+    }
+    (move out, c)
+}
+
+/// Writes working light as `options` asks: tone map, primaries, transfer,
+/// matrix, 4:2:0 if the format has it, range, and the one rounding. The
+/// format of the result states exactly that encoding.
+priv fn float_write(
+    c: Canvas, options: FloatOptions, p: freemix.compositor.FloatPicture,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let format = freemix.sim.sim_video_format(c.width, c.height, c.rate)
+    format.pixel = options.pixel
+    format.color = options.color
+    let writer = freemix.video.FloatWriter.new(format, options.siting) catch { e => fail float_video_failure(e) }
+    let signal = freemix.color.FloatSignal.new(options.color, .Straight)
+    let line: Vec<f32> = Vec.filled(c.width * 4, 0.0f32)
+    for y in 0..c.height {
+        for i in 0..line.len() { line[i] = p.data[y * line.len() + i] }
+        freemix.color.tone_map_working_row(options.tone_map, mut line) catch { _ => fail VideoError.Encode }
+        signal.encode_row(mut line)
+        if freemix.video.float_is_ycbcr(options.pixel) { freemix.color.rgb_row_to_ycbcr(mut line, options.color.matrix) }
+        writer.push(line) catch { e => fail float_video_failure(e) }
+    }
+    (move writer).finish(c.rate.pts_ns(c.frame), freemix.sim.sim_frame_duration_ns(c.rate, c.frame)) catch { e => fail float_video_failure(e) }
+}
+
+/// `render` through the float pipeline. `sources` may hold any
+/// `PixelFormat`, straight alpha, each read by its own colour metadata.
+/// Pictures are opaque, with the show's PTS and duration.
+pub fn render_float(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let (p, c) = float_bus(mut cache, options, show, project, sources, bus, width, height)?
+    float_write(c, options, p)?
+}
+
+/// The same picture before output encoding: linear BT.2020, for scopes and
+/// for writing one render in several formats with `encode_float`.
+pub fn render_light(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64, options: FloatOptions,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let (p, _) = float_bus(mut cache, options, show, project, sources, bus, width, height)?
+    move p
+}
+
+/// Writes a `render_light` picture of the show's current frame.
+pub fn encode_float(
+    show: freemix.engine.ShowState, picture: freemix.compositor.FloatPicture, options: FloatOptions,
+) -> freemix.types.RawVideo fails { VideoError } {
+    if !valid_size(picture.width, picture.height) || picture.data.len() != picture.width * picture.height * 4 ||
+        show.frame_rate.num == 0 || show.frame_rate.den == 0 { fail VideoError.InvalidCanvas }
+    let dims = freemix.types.VideoDimensions { width: picture.width, height: picture.height }
+    let c = Canvas { width: dims.width, height: dims.height, design: dims, rate: show.frame_rate, frame: show.current_frame }
+    float_write(c, options, picture)?
+}
+
+/// `render_output` for an output that shows a single feed: its overlays, the
+/// program grade and its own fade. MultiViews are refused.
+pub fn render_output_float(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64, options: FloatOptions,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let scene: Option<freemix.types.SceneId> = .None
+    for output in project.outputs { if output.id == id { scene = .Some(output.video_source) } }
+    let .Some(fallback) = scene else { fail VideoError.MissingOutput(id.value) }
+    let index: Option<u64> = .None
+    for i in 0..project.logical_outputs.len() {
+        if project.logical_outputs[i].output != id { continue }
+        if index is .Some(_) { fail VideoError.InvalidOutput(id.value) }
+        index = .Some(i)
+    }
+    let .Some(at) = index else { return render_float(mut cache, show, project, sources, .Scene(fallback), width, height, options)? }
+    let config = project.logical_outputs[at]
+    let bus: Bus = match config.source {
+        .Program => .Program
+        .Preview => .Preview
+        .Input { input } => .Input(input)
+        .Mix { number } => if number == 1 { .Program } else { .Mix(number.to_u8()) }
+        .MultiView { .. } => fail float_unsupported("a MultiView output in float")
+    }
+    let channels = output_channels(show, id, config.overlays)?
+    let c = begin(mut cache, show, project, width, height)?
+    let run = float_run(options)
+    let number: u8 = if bus is .Mix(n) { n } else { 1 }
+    let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+    let black: u32 = 0
+    let out = match bus {
+        .Program | .Mix(_) => {
+            if !project.fade_to_black_excluded_outputs.contains(id) {
+                black = if number == 1 { show.output_fade(id, mix.fade_to_black).position } else { mix.fade_to_black.position }
+            }
+            float_switched(mut cache, mut run, c, show, project, sources, mix, 0)?
+        }
+        .Preview => {
+            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+            float_bus_source(mut cache, mut run, c, show, project, sources, source, 0)?
+        }
+        .Input(input) => float_bus_source(mut cache, mut run, c, show, project, sources, .Input(input), 0)?
+        .Scene(_) => fail VideoError.InvalidOutput(id.value)
+    }
+    out = float_keyed(mut cache, mut run, c, show, project, sources, mix, .Some(move channels), move out)?
+    out = float_program_look(mut cache, run, show, move out, black, true)?
+    float_write(c, options, out)?
+}

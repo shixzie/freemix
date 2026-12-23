@@ -1,0 +1,190 @@
+namespace freemix.color
+
+priv fn fp_near(a: f32, b: f64, tolerance: f64) -> bool { (a.to_f64() - b).abs() <= tolerance }
+
+priv fn fp_meta(p: freemix.types.ColorPrimaries, t: freemix.types.TransferFunction) -> freemix.types.ColorMetadata {
+    freemix.types.ColorMetadata { primaries: p, transfer: t, matrix: .Bt709, range: .Full }
+}
+
+priv fn fp_transfers() -> [freemix.types.TransferFunction; 7] {
+    [.Srgb, .Rec709, .Gamma22, .Gamma24, .Linear, .Pq, .Hlg]
+}
+
+test "float pipeline: primaries match published BT.2087 and P3 matrices and keep white" {
+    // ITU-R BT.2087-0, BT.709 to BT.2020.
+    let known: [f64; 9] = [0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956]
+    let m = float_primaries_matrix(.Rec709, .Rec2020).m
+    for i in 0..9 { assert (m[i] - known[i]).abs() < 6.0e-5 }
+    // Display P3 to BT.709: the familiar 1.2249 / -0.2249 first row.
+    let p = float_primaries_matrix(.DisplayP3, .Rec709).m
+    let p3: [f64; 9] = [1.2249, -0.2249, 0.0, -0.0420, 1.0420, 0.0, -0.0196, -0.0786, 1.0983]
+    for i in 0..9 { assert (p[i] - p3[i]).abs() < 1.0e-4 }
+    // ACEScg to BT.709 with Bradford adaptation, as published by the ACES project.
+    let a = float_primaries_matrix(.AcesAP1, .Rec709).m
+    let aces: [f64; 9] = [1.70505, -0.62179, -0.08326, -0.13026, 1.14080, -0.01055, -0.02400, -0.12897, 1.15297]
+    for i in 0..9 { assert (a[i] - aces[i]).abs() < 2.0e-4 }
+    let all: [freemix.types.ColorPrimaries; 5] = [.Rec709, .Srgb, .DisplayP3, .Rec2020, .AcesAP1]
+    for from in all {
+        for to in all {
+            let (r, g, b) = float_primaries_matrix(from, to).apply(1.0, 1.0, 1.0)
+            assert (r - 1.0).abs() < 1.0e-9 && (g - 1.0).abs() < 1.0e-9 && (b - 1.0).abs() < 1.0e-9
+        }
+    }
+}
+
+test "float pipeline: decoding reaches published light levels" {
+    // One grey per curve, so the primaries cannot matter.
+    let cases: [(freemix.types.TransferFunction, f32, f64); 9] = [
+        (.Srgb, 0.5, 0.214041), (.Rec709, 0.5, 0.259589), (.Gamma22, 0.5, 0.217638), (.Gamma24, 0.5, 0.189465),
+        (.Linear, 0.5, 0.5),
+        // BT.2408: 58.1% PQ is 203 cd/m2 and 50.8% is 100 cd/m2; full code is 10 000.
+        (.Pq, 0.5807, 2.03), (.Pq, 1.0, 100.0),
+        // HLG: 0.5 is 1/12 scene light and 75% is 0.2650 (BT.2408 reference white).
+        (.Hlg, 0.5, 0.0833333), (.Hlg, 0.75, 0.26496)]
+    for case in cases {
+        let row: [f32; 4] = [case.1, case.1, case.1, 1.0]
+        FloatSignal.new(fp_meta(.Rec709, case.0), .Straight).decode_row(mut row)
+        for i in 0..3 { assert fp_near(row[i], case.2, 2.0e-3 * std.f64.max(case.2, 0.01)) }
+    }
+}
+
+test "float pipeline: pure BT.709 red lands on its BT.2020 coordinates and half alpha premultiplies light" {
+    let s = FloatSignal.new(fp_meta(.Rec709, .Rec709), .Straight)
+    let row: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.5]
+    s.decode_row(mut row)
+    assert fp_near(row[0], 0.6274, 1.0e-4) && fp_near(row[1], 0.0691, 1.0e-4) && fp_near(row[2], 0.0164, 1.0e-4)
+    for i in 4..8 { assert fp_near(row[i], 0.5, 1.0e-6) }
+    // Stored premultiplied, the same half-covered white is signal 0.5.
+    let stored: [f32; 4] = [0.5, 0.5, 0.5, 0.5]
+    let p = FloatSignal.new(fp_meta(.Rec709, .Rec709), .Premultiplied)
+    p.decode_row(mut stored)
+    for i in 0..4 { assert fp_near(stored[i], 0.5, 1.0e-6) }
+    p.encode_row(mut stored)
+    for i in 0..4 { assert fp_near(stored[i], 0.5, 1.0e-6) }
+}
+
+test "float pipeline: every signal survives a round trip" (seed: u64, mut t: std.Tape) {
+    let primaries: [freemix.types.ColorPrimaries; 5] = [.Rec709, .Srgb, .DisplayP3, .Rec2020, .AcesAP1]
+    for p in primaries {
+        for f in fp_transfers() {
+            for mode in [freemix.types.AlphaMode.Straight, freemix.types.AlphaMode.Premultiplied] {
+                let s = FloatSignal.new(fp_meta(p, f), mode)
+                let a = t.uint_span(100, 1000).to_f32() / 1000.0
+                let k: f32 = if mode == .Premultiplied { a } else { 1.0 }
+                let row: [f32; 4] = [0.0, 0.0, 0.0, a]
+                // Stay off exact black, where a power law has no useful slope.
+                for i in 0..3 { row[i] = t.uint_span(50, 1000).to_f32() / 1000.0 * k }
+                let back = row
+                s.decode_row(mut back)
+                s.encode_row(mut back)
+                for i in 0..4 { assert (back[i] - row[i]).abs() < 2.0e-5 }
+            }
+        }
+    }
+}
+
+test "float pipeline: excursions outside nominal range are not clipped" {
+    let s = FloatSignal.new(fp_meta(.Rec709, .Rec709), .Straight)
+    let row: [f32; 8] = [1.09, 1.05, 1.02, 1.0, -0.05, 0.4, 1.08, 1.0]
+    let back = row
+    s.decode_row(mut back)
+    assert back[0] > 1.0
+    s.encode_row(mut back)
+    for i in 0..8 { assert (back[i] - row[i]).abs() < 1.0e-5 }
+}
+
+test "float pipeline: transparent and non-finite pixels carry no light" {
+    let s = FloatSignal.new(fp_meta(.Srgb, .Srgb), .Premultiplied)
+    let row: [f32; 12] = [0.9, 0.9, 0.9, 0.0, std.f32.NAN, std.f32.INFINITY, 0.0, 1.0, 1.0, 1.0, 1.0, std.f32.NAN]
+    s.decode_row(mut row)
+    for i in 0..12 { assert std.f32.is_finite(row[i]) }
+    for i in 0..4 { assert row[i] == 0.0 && row[8 + i] == 0.0 }
+    assert row[7] == 1.0 && row[4] == 0.0
+}
+
+test "float pipeline: the 8-bit table equals the general decoder bit for bit" (seed: u64, mut t: std.Tape) {
+    let levels: Vec<f32> = []
+    for i in 0..256 { levels.push(i.to_f32() / 255.0) }
+    for f in fp_transfers() {
+        let s = FloatSignal.new(fp_meta(.DisplayP3, f), .Straight)
+        assert s.uses_table()
+        let table = s.code_table(levels)
+        let src: Vec<u8> = []
+        for _ in 0..64 { src.push(t.uint_span(0, 255).to_u8()) }
+        let slow: Vec<f32> = []
+        // Bytes are stored blue first.
+        for i in 0..16 { for k in [2u64, 1, 0, 3] { slow.push(src[i * 4 + k].to_f32() / 255.0) } }
+        let fast: Vec<f32> = Vec.filled(64, 0.0f32)
+        s.decode_codes(table, src, [2, 1, 0, 3], mut fast)
+        s.decode_row(mut slow)
+        assert fast == slow
+    }
+}
+
+test "float pipeline: YCbCr primaries match each standard's matrix and round trip" (seed: u64, mut t: std.Tape) {
+    let luma: [(freemix.types.MatrixCoefficients, f64, f64); 5] = [
+        (.Bt709, 0.2126, 0.0722), (.Bt2020Ncl, 0.2627, 0.0593), (.Bt470Bg, 0.299, 0.114),
+        (.Smpte170M, 0.299, 0.114), (.Fcc, 0.30, 0.11)]
+    for case in luma {
+        let row: [f32; 12] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        rgb_row_to_ycbcr(mut row, case.0)
+        // Red has Cr = +0.5, blue has Cb = +0.5 and white is neutral.
+        assert fp_near(row[0], case.1, 1.0e-6) && fp_near(row[2], 0.5, 1.0e-6)
+        assert fp_near(row[4], case.2, 1.0e-6) && fp_near(row[5], 0.5, 1.0e-6)
+        assert fp_near(row[8], 1.0, 1.0e-6) && fp_near(row[9], 0.0, 1.0e-6) && fp_near(row[10], 0.0, 1.0e-6)
+        for _ in 0..32 {
+            let rgb: [f32; 4] = [0.0, 0.0, 0.0, 0.25]
+            for i in 0..3 { rgb[i] = t.uint_span(0, 1200).to_f32() / 1000.0 - 0.1 }
+            let back = rgb
+            rgb_row_to_ycbcr(mut back, case.0)
+            ycbcr_row_to_rgb(mut back, case.0)
+            for i in 0..4 { assert (back[i] - rgb[i]).abs() < 1.0e-6 }
+        }
+    }
+}
+
+test "float pipeline: grades agree with the reference inside range and keep highlights outside it" (seed: u64, mut t: std.Tape) {
+    let grade = Grade.identity()
+    grade.white_balance = WhiteBalance.new(300, -120)
+    grade.exposure_millistops = 400
+    grade.contrast = Contrast.new(150, 5000)
+    grade.saturation_permille = 1300
+    let g = CompiledGrade.new(grade, .None)?
+    for _ in 0..200 {
+        let v = color.Rgb.new(t.uint_span(0, 1000).to_f32() / 1000.0, t.uint_span(0, 1000).to_f32() / 1000.0, t.uint_span(0, 1000).to_f32() / 1000.0)
+        let expected = evaluate_grade(grade, .None, v)
+        let got = clamp01_rgb(g.evaluate_float(v))
+        assert (got.r - expected.r).abs() < 1.0e-6 && (got.g - expected.g).abs() < 1.0e-6 && (got.b - expected.b).abs() < 1.0e-6
+    }
+    // One stop up is twice the light, past reference white.
+    let stop = Grade.identity()
+    stop.exposure_millistops = 1000
+    let up = CompiledGrade.new(stop, .None)?.evaluate_float(color.Rgb.new(1.0, 1.0, 1.0))
+    assert fp_near(up.r, 1.055 * std.f64.pow(2.0, 1.0 / 2.4) - 0.055, 1.0e-5)
+    let row: [f32; 8] = [0.2, 0.3, 0.1, 0.5, 3.0, 2.0, 1.5, 1.0]
+    let same = row
+    CompiledGrade.identity().apply_working_row(FloatSignal.new(float_grading_metadata(), .Straight), mut same)
+    assert same == row
+}
+
+test "float pipeline: grading ignores coverage" {
+    let grade = Grade.identity()
+    grade.contrast = Contrast.new(400, 5000)
+    let g = CompiledGrade.new(grade, .None)?
+    let s = FloatSignal.new(float_grading_metadata(), .Straight)
+    let full: [f32; 4] = [0.4, 0.3, 0.2, 1.0]
+    let part: [f32; 4] = [0.1, 0.075, 0.05, 0.25]
+    g.apply_working_row(s, mut full)
+    g.apply_working_row(s, mut part)
+    assert part[3] == 0.25
+    for i in 0..3 { assert (part[i] * 4.0 - full[i]).abs() < 1.0e-6 }
+}
+
+test "float pipeline: tone mapping is a no-op when off and brings a peak to white" {
+    let row: [f32; 8] = [10.0, 10.0, 10.0, 1.0, 5.0, 5.0, 5.0, 0.5]
+    let same = row
+    tone_map_working_row(.None, mut same)?
+    assert same == row
+    tone_map_working_row(.Reinhard { source_peak_nits: 1000.0, target_peak_nits: 100.0 }, mut row)?
+    for i in 0..3 { assert fp_near(row[i], 1.0, 1.0e-5) && fp_near(row[4 + i], 0.5, 1.0e-5) }
+}

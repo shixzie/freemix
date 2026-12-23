@@ -1,0 +1,264 @@
+namespace freemix.compositor
+
+priv fn fc_near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+priv fn fc_px(p: FloatPicture, x: u64, y: u64) -> [f32; 4] {
+    let i = (y * p.width + x) * 4
+    [p.data[i], p.data[i + 1], p.data[i + 2], p.data[i + 3]]
+}
+
+priv fn fc_layer(x: i64, y: i64, w: u64, h: u64) -> LayerSpec {
+    LayerSpec { translation_x: x, translation_y: y, scale_width: w, scale_height: h }
+}
+
+priv fn fc_plan(w: u64, h: u64, move layers: Vec<LayerSpec>) -> RenderPlan {
+    RenderPlan { width: w, height: h, background: Rgba8.transparent(), target: .Program, layers: move layers, safe_areas: [],
+        center_cross: CenterCross {} }
+}
+
+// Bytes as a picture whose "light" is simply code / 255.
+priv fn fc_from(bytes: [u8], w: u64, h: u64) -> FloatPicture {
+    let data: Vec<f32> = Vec.with_capacity<f32>(bytes.len())
+    for b in bytes { data.push(b.to_f32() / 255.0) }
+    FloatPicture { width: w, height: h, data: move data }
+}
+
+priv fn fc_video(bytes: [u8], w: u64, h: u64) -> freemix.types.RawVideo {
+    freemix.types.RawVideo { data: bytes.to_vec(), pts_ns: 0, duration_ns: 1, format: freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_25, pixel: .Rgba8,
+        scan: .Progressive, color: freemix.types.BT709_LIMITED } }
+}
+
+priv fn fc_noise(mut t: std.Tape, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count * 4)
+    for _ in 0..count {
+        let a = t.uint_span(0, 3) * 85
+        for _ in 0..3 { out.push(t.uint_span(0, a).to_u8()) }
+        out.push(a.to_u8())
+    }
+    out
+}
+
+test "float pipeline: blend modes match their closed forms, with light above white intact" {
+    let s: [f32; 4] = [0.3, 2.0, 0.0, 0.5]
+    let d: [f32; 4] = [0.8, 0.4, 0.2, 0.8]
+    let want: [(BlendMode, [f32; 4]); 4] = [
+        (.Normal, [0.7, 2.2, 0.1, 0.9]), (.Add, [1.1, 2.4, 0.2, 1.0]),
+        // s(1 - da) + d(1 - sa) + sd, by hand.
+        (.Multiply, [0.7, 1.4, 0.1, 0.9]), (.Screen, [0.86, 1.6, 0.2, 0.9])]
+    for case in want {
+        let out = d
+        blend_float_line(mut out, s, 1.0, case.0)
+        for i in 0..4 { assert fc_near(out[i], case.1[i], 1.0e-6) }
+    }
+    let half = d
+    blend_float_line(mut half, s, 0.5, .Normal)
+    assert fc_near(half[1], 1.0 + 0.4 * 0.75, 1.0e-6) && fc_near(half[3], 0.25 + 0.8 * 0.75, 1.0e-6)
+}
+
+test "float pipeline: sixty-four faint layers accumulate exactly where 8 bits lose them" {
+    let layers: Vec<LayerSpec> = []
+    for _ in 0..64 { layers.push(LayerSpec { opacity_bp: 10, ..fc_layer(0, 0, 1, 1) }) }
+    let white = FloatPicture.solid(1, 1, [1.0, 1.0, 1.0, 1.0])
+    let out = compose_float(fc_plan(1, 1, layers.clone()), [0.0, 0.0, 0.0, 1.0], [white])?
+    // 1 - (1 - 0.001)^64
+    assert fc_near(out.data[0], 0.062021, 1.0e-5) && fc_near(out.data[3], 1.0, 1.0e-6)
+    let plan = fc_plan(1, 1, move layers)
+    plan.background = Rgba8.new(0, 0, 0, 255)
+    assert compose_cpu(plan, [fc_video([255, 255, 255, 255], 1, 1)])?.data[0] == 0
+}
+
+// A fixed sequence for tests too large for the property runner.
+priv struct FcDice { state: u64 }
+
+priv fn FcDice.uint_span(mut d: FcDice, low: u64, high: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    low + (d.state >> 33) % (high - low + 1)
+}
+
+test "float pipeline: geometry agrees with the 8-bit reference for every turn, crop, mask and tilt" {
+    let t = FcDice { state: 9 }
+    let turns: [QuarterTurn; 4] = [.Deg0, .Deg90, .Deg180, .Deg270]
+    for round in 0..48 {
+        let bytes: Vec<u8> = []
+        for _ in 0..35u64 {
+            let a = t.uint_span(0, 3) * 85
+            for _ in 0..3u64 { bytes.push(t.uint_span(0, a).to_u8()) }
+            bytes.push(a.to_u8())
+        }
+        let layer = fc_layer(t.uint_span(0, 8).to_i64() - 4, t.uint_span(0, 8).to_i64() - 4, t.uint_span(1, 14), t.uint_span(1, 14))
+        layer.rotation = turns[round % 4]
+        layer.alpha_mode = .Premultiplied
+        if round % 3 == 1 { layer.crop = .Some(CropRect.new(1, 1, 4, 3)) }
+        if round % 5 == 2 { layer.mask = .Some(RectMask { x: 1, y: 0, width: 2, height: 2, invert: round % 2 == 0 }) }
+        if round % 4 == 3 { layer.rotation_millidegrees = t.uint_span(1, 359_999).to_i64() }
+        if round % 7 == 5 { layer.inset_border_width = 1 }
+        if round % 6 == 4 { layer.sampling = .Bilinear }
+        let plan = fc_plan(11, 9, [layer])
+        let expected = compose_cpu(plan, [fc_video(bytes, 7, 5)])?
+        let got = compose_float(plan, [0.0, 0.0, 0.0, 0.0], [fc_from(bytes, 7, 5)])?
+        // Point samples are the same texel; interpolation may differ by its 8-bit weights.
+        let tolerance: f32 = if layer.rotation_millidegrees != 0 || layer.sampling == .Bilinear { 2.6 / 255.0 } else { 1.0e-6 }
+        for i in 0..got.data.len() { assert fc_near(got.data[i], expected.data[i].to_f32() / 255.0, tolerance) }
+    }
+}
+
+test "float pipeline: bands painted apart are the whole picture bit for bit" (seed: u64, mut t: std.Tape) {
+    let source = fc_from(fc_noise(mut t, 6 * 6), 6, 6)
+    let tilted = LayerSpec { rotation_millidegrees: 31_000, opacity_bp: 7777, ..fc_layer(1, 2, 9, 7) }
+    let matte = GarbageMatte.new([MattePoint.new(0, 0), MattePoint.new(1000, 0), MattePoint.new(500, 1000)], false)?.with_feather(3)?
+    let plan = fc_plan(10, 9, [tilted, LayerSpec { matte: .Some(matte), blend_mode: .Screen, ..fc_layer(-2, 1, 12, 8) }])
+    let back: [f32; 4] = [0.1, 0.2, 0.3, 1.0]
+    let whole = compose_float(plan, back, [source.clone()])?
+    let at: u64 = 0
+    while at < 9 {
+        let rows = std.num.min(t.uint_span(1, 4), 9 - at)
+        let band: Vec<f32> = Vec.filled(rows * 40, 9.0f32)
+        compose_float_band(plan, back, [source.clone()], mut band, at)?
+        assert band == whole.data[at * 40..(at + rows) * 40].to_vec()
+        at += rows
+    }
+}
+
+test "float pipeline: bilinear light between black and white is a straight ramp" {
+    let source = FloatPicture { width: 2, height: 1, data: [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0] }
+    let layer = LayerSpec { sampling: .Bilinear, ..fc_layer(0, 0, 8, 1) }
+    let out = compose_float(fc_plan(8, 1, [layer]), [0.0, 0.0, 0.0, 0.0], [source])?
+    let want: [f32; 8] = [0.0, 0.0, 0.125, 0.375, 0.625, 0.875, 1.0, 1.0]
+    for x in 0..8 { assert fc_near(fc_px(out, x, 0)[0], want[x], 1.0e-6) && fc_near(fc_px(out, x, 0)[3], 1.0, 1.0e-6) }
+}
+
+test "float pipeline: keys, guides and bad layouts are refused, never approximated" {
+    let one = FloatPicture.solid(2, 2, [1.0, 1.0, 1.0, 1.0])
+    let keyed = LayerSpec { key: .Some(.Luma(LumaKey.new(10, 0, false))), ..fc_layer(0, 0, 2, 2) }
+    let clear: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    assert (try compose_float(fc_plan(2, 2, [keyed]), clear, [one.clone()])) is .Err(.Unsupported { .. })
+    let guided = fc_plan(2, 2, [])
+    guided.center_cross.enabled = true
+    assert (try compose_float(guided, clear, [])) is .Err(.Unsupported { .. })
+    assert (try compose_float(fc_plan(2, 2, [fc_layer(0, 0, 2, 2)]), clear, [])) is .Err(.Plan(.MissingSource { .. }))
+    one.data.truncate(12)
+    assert (try compose_float(fc_plan(2, 2, [fc_layer(0, 0, 2, 2)]), clear, [one])) is .Err(.Layout { .. })
+    let small: Vec<f32> = Vec.filled(7, 0.0f32)
+    let ok = FloatPicture.solid(2, 2, [1.0, 1.0, 1.0, 1.0])
+    assert (try paint_float_layer(mut small, 2, 2, 0, fc_layer(0, 0, 2, 2), ok, 1.0)) is .Err(.Layout { .. })
+}
+
+test "float pipeline: transitions follow the reference geometry and mix light" (seed: u64, mut t: std.Tape) {
+    let a = fc_noise(mut t, 63)
+    let b = fc_noise(mut t, 63)
+    let kinds: Vec<TransitionKind> = [.Cut, .Fade, .AlphaFade, .Zoom, .Merge]
+    for d in [WipeDirection.LeftToRight, WipeDirection.RightToLeft, WipeDirection.TopToBottom, WipeDirection.BottomToTop] {
+        kinds.push(.Wipe { direction: d, soft_edge: 0 })
+        kinds.push(.Wipe { direction: d, soft_edge: 4 })
+        kinds.push(.Slide { direction: d })
+    }
+    for kind in kinds {
+        for n in 0..=7 {
+            let plan = TransitionPlan.compile(kind, n, 7)?
+            let want = execute_transition(plan, fc_video(a, 9, 7), fc_video(b, 9, 7))?
+            let got = float_transition(plan, fc_from(a, 9, 7), fc_from(b, 9, 7))?
+            for i in 0..got.data.len() { assert fc_near(got.data[i], want.data[i].to_f32() / 255.0, 2.1 / 255.0) }
+        }
+    }
+    let half = float_transition(TransitionPlan.compile(.Fade, 1, 2)?, FloatPicture.solid(1, 1, [4.0, 0.0, 0.0, 1.0]),
+        FloatPicture.solid(1, 1, [0.0, 1.0, 0.0, 0.0]))?
+    assert half.data == [2.0f32, 0.5, 0.0, 0.5].to_vec()
+    let dip = TransitionPlan.compile(.DipThroughColor { color: Rgba8.new(0, 0, 0, 255) }, 1, 2)?
+    assert (try float_transition(dip, fc_from(a, 9, 7), fc_from(b, 9, 7))) is .Err(.Unsupported { .. })
+}
+
+test "float pipeline: fade to black halves light and always ends opaque" {
+    let p = FloatPicture.solid(2, 1, [0.5, 3.0, 0.0, 0.5])
+    p.fade_to_black(0.5)
+    assert fc_px(p, 1, 0) == [0.25f32, 1.5, 0.0, 0.75]
+    p.fade_to_black(0.0)
+    assert fc_px(p, 0, 0) == [0.0f32, 0.0, 0.0, 1.0]
+    let q = FloatPicture.solid(1, 1, [0.5, 0.0, 0.0, 0.5])
+    q.over_black()
+    assert q.data == [0.5f32, 0.0, 0.0, 1.0].to_vec()
+}
+
+test "float pipeline: matte coverage is an exact fraction of its samples" {
+    let half = GarbageMatte.new([MattePoint.new(0, 0), MattePoint.new(500, 0), MattePoint.new(500, 1000), MattePoint.new(0, 1000)], false)?
+    let hard = float_matte_coverage(half, 8, 2, 0)?
+    for x in 0..8 { assert hard[x] == (if x < 4 { 1.0f32 } else { 0.0 }) }
+    let soft = float_matte_coverage(half, 8, 2, 4)?
+    let inverse = float_matte_coverage(half.with_invert(true), 8, 2, 4)?
+    for i in 0..16 {
+        let k = soft[i] * 81.0
+        assert fc_near(k, std.f32.round(k), 1.0e-4) && fc_near(soft[i] + inverse[i], 1.0, 1.0e-6)
+        let byte = polygon_coverage(half.half_pixel_points(8, 2), false, 4, 8, 2, i % 8, i / 8)
+        assert fc_near(soft[i], byte.to_f32() / 255.0, 0.51 / 255.0)
+    }
+}
+
+test "float pipeline: keys and refinement track the 8-bit reference" (seed: u64, mut t: std.Tape) {
+    let keys: [KeySpec; 4] = [
+        .Chroma(ChromaKey.new(Rgba8.new(0, 200, 30, 255), 40, 60, 200)), .Chroma(ChromaKey.new(Rgba8.new(10, 20, 220, 255), 30, 80, 90)),
+        .Luma(LumaKey.new(40, 90, false).with_high(230)), .Luma(LumaKey.new(20, 120, true))]
+    for round in 0..16 {
+        let bytes: Vec<u8> = []
+        for _ in 0..192u64 { bytes.push(t.uint_span(0, 255).to_u8()) }
+        let signal = fc_from(bytes, 8, 6).data
+        let key = keys[round % 4]
+        let matte = key_matte(bytes, key, round % 5 == 4)
+        let soft = float_key_matte(signal, key, round % 5 == 4)
+        // One code of luma or chroma rounding across the narrowest ramp above.
+        for i in 0..48 { assert fc_near(soft[i], matte[i].to_f32() / 255.0, 0.05) }
+        // Start both refinements from the same matte.
+        for i in 0..48 { soft[i] = matte[i].to_f32() / 255.0 }
+        let refinement = MatteRefinement { clip_black: 20, clip_white: 220, choke: (round % 3).to_i64() - 1, edge_softness: round % 2,
+            despill: if round % 2 == 0 { .Green(180) } else { .Blue(90) } }
+        let mask: Option<RectMask> = if round % 4 == 1 { .Some(RectMask.new(1, 1, 5, 4)) } else { .None }
+        apply_refined_matte(mut bytes, 8, 6, move matte, .Some(key), refinement, mask)
+        apply_float_matte(mut signal, 8, 6, move soft, .Some(key), refinement, mask)?
+        for i in 0..signal.len() { assert fc_near(signal[i], bytes[i].to_f32() / 255.0, 3.1 / 255.0) }
+    }
+}
+
+test "float pipeline: a key separates a tenth of a code" {
+    let key: KeySpec = .Luma(LumaKey.new(100, 10, false))
+    let v: f32 = 104.0 / 255.0
+    let w: f32 = 104.1 / 255.0
+    let matte = float_key_matte([v, v, v, 1.0, w, w, w, 1.0], key, false)
+    assert fc_near(matte[0], 0.4, 1.0e-4) && fc_near(matte[1], 0.41, 1.0e-4)
+}
+
+test "float pipeline: effects track the 8-bit reference while it is unclipped" (seed: u64, mut t: std.Tape) {
+    let effects: [VideoEffect; 13] = [
+        .Levels { black: 40, white: 215 }, .BrightnessContrast { brightness: 20, contrast: -30 }, .BrightnessContrast { brightness: 0, contrast: 40 },
+        .Saturation { amount: -60 }, .Saturation { amount: 50 }, .Sharpen { amount: 400 }, .Flip { horizontal: true, vertical: false },
+        .Flip { horizontal: false, vertical: true }, .Deinterlace { mode: 0 }, .Deinterlace { mode: 1 }, .Deinterlace { mode: 2 },
+        .Blur { radius: 1 }, .Blur { radius: 9 }]
+    let bytes: Vec<u8> = []
+    for _ in 0..140u64 { bytes.push(t.uint_span(0, 255).to_u8()) }
+    let signal = fc_from(bytes, 7, 5).data
+    for effect in effects {
+        let want = apply_video_effect(bytes, 7, 5, effect)
+        let got = apply_float_effect(signal, 7, 5, effect)?
+        for i in 0..got.len() { assert fc_near(unit(got[i]), want[i].to_f32() / 255.0, 1.6 / 255.0) }
+    }
+    // A still picture never trips the motion detector.
+    let flat = FloatPicture.solid(3, 4, [0.4, 0.5, 0.6, 1.0]).data
+    let still = apply_float_effect(flat, 3, 4, .Deinterlace { mode: 3 })?
+    for i in 0..flat.len() { assert fc_near(still[i], flat[i], 1.0e-6) }
+    // Contrast out and back again loses nothing.
+    let up = apply_float_effect(signal, 7, 5, .BrightnessContrast { brightness: 100, contrast: 0 })?
+    let back = apply_float_effect(up, 7, 5, .BrightnessContrast { brightness: -100, contrast: 0 })?
+    for i in 0..back.len() { assert fc_near(back[i], signal[i], 1.0e-6) }
+}
+
+test "float pipeline: light wrap follows the reference and spares solid interiors" (seed: u64, mut t: std.Tape) {
+    let placed = fc_noise(mut t, 64)
+    let below: Vec<u8> = []
+    for _ in 0..64 {
+        for _ in 0..3 { below.push(t.uint_span(0, 255).to_u8()) }
+        below.push(255)
+    }
+    let want = apply_light_wrap(placed, below, 8, 8, 200, 2)
+    let got = float_light_wrap(fc_from(placed, 8, 8), fc_from(below, 8, 8), 200.0 / 255.0, 2)?
+    for i in 0..got.data.len() { assert fc_near(got.data[i], want[i].to_f32() / 255.0, 3.1 / 255.0) }
+    let solid = FloatPicture.solid(4, 4, [0.2, 0.3, 0.4, 1.0])
+    assert float_light_wrap(solid, FloatPicture.solid(4, 4, [9.0, 9.0, 9.0, 1.0]), 1.0, 2)? == solid
+}

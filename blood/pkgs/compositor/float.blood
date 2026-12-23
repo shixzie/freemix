@@ -1,0 +1,384 @@
+namespace freemix.compositor
+
+// The compositor in `f32`. It takes the same plans and lands every pixel in
+// the same place as compositor.blood, but blends light: interleaved
+// premultiplied RGBA, linear, 1.0 = reference white. Values above 1 and below
+// 0 pass through, and nothing is rounded to a code between layers.
+//
+// A painter needs one line of scratch however many layers there are.
+
+@derive(Eq, Show)
+pub struct FloatPicture {
+    pub width: u64
+    pub height: u64
+    /// `width * height * 4` premultiplied linear RGBA samples.
+    pub data: Vec<f32>
+}
+
+@derive(Eq, Show)
+pub enum FloatError {
+    Plan(CompositorError)
+    /// The plan asks for something defined on 8-bit codes.
+    Unsupported { detail: str }
+    Layout { expected: u64, actual: u64 }
+}
+
+pub fn FloatPicture.solid(width: u64, height: u64, color: [f32; 4]) -> FloatPicture {
+    let data = Vec.filled(width * height * 4, 0.0f32)
+    fill_float(mut data, color)
+    FloatPicture { width, height, data: move data }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_float(mut data: [f32], color: [f32; 4]) {
+    let v = std.simd.f32x4.from_array(color)
+    let i: u64 = 0
+    while i + 4 <= data.len() {
+        v.store_slice(mut data, i)
+        i += 4
+    }
+}
+
+priv fn check_float(p: FloatPicture) -> () fails { FloatError } {
+    validate_dimensions(p.width, p.height) catch { e => fail FloatError.Plan(e) }
+    let expected = p.width * p.height * 4
+    if p.data.len() != expected { fail FloatError.Layout { expected, actual: p.data.len() } }
+}
+
+// `source` and `destination` are premultiplied; `gain` scales all of `source`.
+@budget(max_heap_allocs: 0)
+priv fn blend_float_line(mut dst: [f32], src: [f32], gain: f32, mode: BlendMode) {
+    let g = std.simd.f32x4.splat(gain)
+    let one = std.simd.f32x4.splat(1.0)
+    let i: u64 = 0
+    while i + 4 <= dst.len() {
+        let s = std.simd.f32x4.load_slice(src, i) * g
+        let d = std.simd.f32x4.load_slice(dst, i)
+        let out = match mode {
+            .Normal => s + d * (one - std.simd.f32x4.splat(s.lane(3)))
+            .Add => s + d
+            // Separable modes over straight colours, reduced to premultiplied form.
+            .Multiply => s * (one - std.simd.f32x4.splat(d.lane(3))) + d * (one - std.simd.f32x4.splat(s.lane(3))) + s * d
+            .Screen => s + d - s * d
+        }
+        out.store_slice(mut dst, i)
+        if mode == .Add && dst[i + 3] > 1.0 { dst[i + 3] = 1.0 }
+        if mode == .Multiply { dst[i + 3] = s.lane(3) + d.lane(3) * (1.0 - s.lane(3)) }
+        i += 4
+    }
+}
+
+/// Coverage of a garbage matte over a `width x height` picture, 0 to 1. The
+/// polygon scan works in 81 samples per pixel, so its byte result maps back
+/// to an exact fraction.
+pub fn float_matte_coverage(matte: GarbageMatte, width: u64, height: u64, feather: u64) -> Vec<f32> fails { FloatError } {
+    validate_dimensions(width, height) catch { e => fail FloatError.Plan(e) }
+    let marks: Vec<u8> = Vec.filled(width * height * 4, 255u8)
+    apply_garbage_matte(mut marks, width, height, matte, feather) catch { e => fail FloatError.Plan(e) }
+    let out: Vec<f32> = Vec.with_capacity<f32>(width * height)
+    for i in 0..width * height {
+        out.push(((marks[i * 4 + 3].to_u64() * MATTE_TAPS + 127) / 255).to_f32() / MATTE_TAPS.to_f32())
+    }
+    out
+}
+
+// Everything needed to read one layer's picture.
+priv struct FloatReader {
+    layer: LayerSpec
+    area: CropRect
+    stride: u64
+    fw: u64
+    fh: u64
+    /// Empty without a garbage matte.
+    cover: Vec<f32>
+}
+
+@inline
+priv fn float_texel(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4> {
+    if r.layer.mask is .Some(_) && mask_factor(x, y, r.layer.mask) == 0 { return std.simd.f32x4.splat(0.0) }
+    let v = std.simd.f32x4.load_slice(data, ((r.area.y + y) * r.stride + r.area.x + x) * 4)
+    if r.cover.is_empty() { v } else { v * std.simd.f32x4.splat(r.cover[y * r.area.width + x]) }
+}
+
+// Texel-centre position of scaled pixel `at`, held inside the picture.
+@inline
+priv fn float_position(at: u64, source: u64, scaled: u64) -> (u64, u64, f32) {
+    let v = (at.to_f64() + 0.5) * source.to_f64() / scaled.to_f64() - 0.5
+    let p = std.f64.clamp(v, 0.0, (source - 1).to_f64())
+    let low = p.to_u64()
+    (low, std.num.min(low + 1, source - 1), (p - low.to_f64()).to_f32())
+}
+
+@inline
+priv fn mix_float(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    a * std.simd.f32x4.splat(1.0 - t) + b * std.simd.f32x4.splat(t)
+}
+
+/// The layer at footprint pixel `(x, y)`, before opacity.
+@inline
+priv fn float_sample(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4> {
+    if border_hit(r.layer, x, y, r.fw, r.fh) { return std.simd.f32x4.splat(1.0) }
+    let w = r.layer.scale_width
+    let h = r.layer.scale_height
+    let (sx, sy) = inverse_quarter_turn(x, y, w, h, r.layer.rotation)
+    if r.layer.sampling == .Nearest {
+        return float_texel(r, data, std.num.min(sx * r.area.width / w, r.area.width - 1),
+            std.num.min(sy * r.area.height / h, r.area.height - 1))
+    }
+    let (x0, x1, tx) = float_position(sx, r.area.width, w)
+    let (y0, y1, ty) = float_position(sy, r.area.height, h)
+    mix_float(mix_float(float_texel(r, data, x0, y0), float_texel(r, data, x1, y0), tx),
+        mix_float(float_texel(r, data, x0, y1), float_texel(r, data, x1, y1), tx), ty)
+}
+
+@inline
+priv fn float_tap(r: FloatReader, data: [f32], x: i64, y: i64) -> simd<f32, 4> {
+    if x < 0 || y < 0 || x >= r.fw.to_i64() || y >= r.fh.to_i64() { return std.simd.f32x4.splat(0.0) }
+    float_sample(r, data, x.to_u64(), y.to_u64())
+}
+
+/// Blends one layer into `band`, the packed lines of a `width`-wide canvas
+/// from `row_start` on. `gain` is the layer's whole opacity: `opacity_bp` is
+/// not read, so a caller can pass a level finer than basis points. Disjoint
+/// bands may be painted at the same time and meet without a seam.
+///
+/// `source` is premultiplied light whatever `alpha_mode` says. Keys work on
+/// signal codes, not light: apply them first with `apply_float_matte`.
+pub fn paint_float_layer(
+    mut band: [f32], width: u64, height: u64, row_start: u64, layer: LayerSpec, source: FloatPicture, gain: f32,
+) -> () fails { FloatError } {
+    validate_dimensions(width, height) catch { e => fail FloatError.Plan(e) }
+    validate_layer(0, layer) catch { e => fail FloatError.Plan(e) }
+    check_float(source)?
+    if layer.key is .Some(_) { fail FloatError.Unsupported { detail: "a key inside a float plan" } }
+    let rows = band.len() / (width * 4)
+    if band.len() != rows * width * 4 || row_start + rows > height {
+        fail FloatError.Layout { expected: rows * width * 4, actual: band.len() }
+    }
+    if !(gain > 0.0) || !layer.enabled { return }
+    let area = layer.crop ?? CropRect.new(0, 0, source.width, source.height)
+    if !area.is_valid(source.width, source.height) { fail FloatError.Plan(CompositorError.InvalidCrop { layer: 0 }) }
+    let (fw, fh) = layer.transform().footprint()
+    let tilt = tilt_new(layer.transform(), layer.rotation_millidegrees)
+    let (left, top, right, bottom) = if tilt is .Some(t) { (t.x0, t.y0, t.x1, t.y1) } else {
+        (layer.translation_x, layer.translation_y, layer.translation_x + fw.to_i64(), layer.translation_y + fh.to_i64())
+    }
+    let x0 = std.num.max(left, 0)
+    let x1 = std.num.min(right, width.to_i64())
+    let y0 = std.num.max(top, row_start.to_i64())
+    let y1 = std.num.min(bottom, (row_start + rows).to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let cover: Vec<f32> = []
+    if layer.matte is .Some(m) { cover = float_matte_coverage(m, area.width, area.height, m.feather())? }
+    let reader = FloatReader { layer, area, stride: source.width, fw, fh, cover: move cover }
+    let data = source.data.view_of()
+    let line: Vec<f32> = Vec.filled((x1 - x0).to_u64() * 4, 0.0f32)
+    let level = std.num.min(gain, 1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let v = zero
+            if tilt is .Some(t) {
+                let dx = 2 * x + 1 - t.double_center_x
+                let dy = 2 * y + 1 - t.double_center_y
+                let u = t.cos_q30 * dx + t.sin_q30 * dy + (fw.to_i64() - 1) * TRIG_ONE
+                let w = t.cos_q30 * dy - t.sin_q30 * dx + (fh.to_i64() - 1) * TRIG_ONE
+                let col = u >> 31
+                let row = w >> 31
+                if col >= -1 && row >= -1 && col < fw.to_i64() && row < fh.to_i64() {
+                    let tx = ((u & 2_147_483_647).to_f64() / 2_147_483_648.0).to_f32()
+                    let ty = ((w & 2_147_483_647).to_f64() / 2_147_483_648.0).to_f32()
+                    v = mix_float(mix_float(float_tap(reader, data, col, row), float_tap(reader, data, col + 1, row), tx),
+                        mix_float(float_tap(reader, data, col, row + 1), float_tap(reader, data, col + 1, row + 1), tx), ty)
+                }
+            } else { v = float_sample(reader, data, (x - left).to_u64(), (y - top).to_u64()) }
+            v.store_slice(mut line, (x - x0).to_u64() * 4)
+        }
+        let at = ((y.to_u64() - row_start) * width + x0.to_u64()) * 4
+        blend_float_line(mut band[at..at + line.len()], line, level, layer.blend_mode)
+    }
+}
+
+/// Lines `[row_start, row_start + n)` of a whole plan. `background` replaces
+/// the plan's own, which is an 8-bit code. Guides are refused for the same
+/// reason; draw them on the finished signal.
+pub fn compose_float_band(
+    plan: RenderPlan, background: [f32; 4], inputs: [FloatPicture], mut band: [f32], row_start: u64,
+) -> () fails { FloatError } {
+    validate_plan(plan) catch { e => fail FloatError.Plan(e) }
+    if plan.safe_areas.len() > 0 || plan.center_cross.enabled {
+        fail FloatError.Unsupported { detail: "operator guides in a float plan" }
+    }
+    fill_float(mut band, background)
+    for layer in plan.layers {
+        if layer.source_slot >= inputs.len() {
+            fail FloatError.Plan(CompositorError.MissingSource { slot: layer.source_slot })
+        }
+        paint_float_layer(mut band, plan.width, plan.height, row_start, layer, inputs[layer.source_slot],
+            layer.opacity_bp.to_f32() / FULL_OPACITY_BP.to_f32())?
+    }
+}
+
+pub fn compose_float(plan: RenderPlan, background: [f32; 4], inputs: [FloatPicture]) -> FloatPicture fails { FloatError } {
+    validate_plan(plan) catch { e => fail FloatError.Plan(e) }
+    let out = FloatPicture.solid(plan.width, plan.height, background)
+    compose_float_band(plan, background, inputs, mut out.data, 0)?
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Whole-picture operations.
+// ---------------------------------------------------------------------------
+
+/// Puts opaque black behind a picture.
+@budget(max_heap_allocs: 0)
+pub fn FloatPicture.over_black(mut p: FloatPicture) {
+    let i: u64 = 3
+    while i < p.data.len() {
+        p.data[i] = 1.0
+        i += 4
+    }
+}
+
+/// Fade to black in light. `keep` 1 is live and 0 is opaque black.
+@budget(max_heap_allocs: 0)
+pub fn FloatPicture.fade_to_black(mut p: FloatPicture, keep: f32) {
+    let k = std.f32.clamp(keep, 0.0, 1.0)
+    let scale = std.simd.f32x4.splat(k)
+    let black = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0 - k])
+    let i: u64 = 0
+    while i + 4 <= p.data.len() {
+        (std.simd.f32x4.load_slice(p.data, i) * scale + black).store_slice(mut p.data, i)
+        i += 4
+    }
+}
+
+// How far the incoming side has covered pixel `at`, 0 to 1.
+priv fn float_wipe(at: u64, size: u64, plan: TransitionPlan, soft_edge: u64) -> f32 {
+    if soft_edge == 0 { return if at < size * plan.numerator / plan.denominator { 1.0 } else { 0.0 } }
+    let boundary = size.to_f64() * plan.numerator.to_f64() / plan.denominator.to_f64()
+    let low = std.f64.max(boundary - soft_edge.to_f64() / 2.0, 0.0)
+    let high = boundary + soft_edge.to_f64() / 2.0
+    std.f64.clamp((high - at.to_f64() - 0.5) / (high - low), 0.0, 1.0).to_f32()
+}
+
+// Which side, and which of its pixels, a moving transition shows at `(x, y)`.
+priv fn float_moved(plan: TransitionPlan, x: u64, y: u64, w: u64, h: u64) -> (bool, u64, u64) {
+    let n = plan.numerator
+    let d = plan.denominator
+    match plan.kind {
+        .Slide { direction } => {
+            let dx = w * n / d
+            let dy = h * n / d
+            match direction {
+                .LeftToRight => if x + dx < w { (false, x + dx, y) } else { (true, x + dx - w, y) }
+                .RightToLeft => if x >= dx { (false, x - dx, y) } else { (true, w - dx + x, y) }
+                .TopToBottom => if y + dy < h { (false, x, y + dy) } else { (true, x, y + dy - h) }
+                .BottomToTop => if y >= dy { (false, x, y - dy) } else { (true, x, h - dy + y) }
+            }
+        }
+        .Zoom => {
+            let zw = w * n / d
+            let zh = h * n / d
+            let left = (w - zw) / 2
+            let top = (h - zh) / 2
+            if x >= left && x < left + zw && y >= top && y < top + zh { (true, (x - left) * w / zw, (y - top) * h / zh) }
+            else { (false, x, y) }
+        }
+        .Merge => {
+            let half = w / 2
+            let left = half * n / d
+            let right = (w - half) * n / d
+            if x < left { (true, half - left + x, y) } else if x >= w - right { (true, half + x - (w - right), y) }
+            else { (false, x, y) }
+        }
+        _ => (false, x, y)
+    }
+}
+
+/// A transition in light, in place on the outgoing side for mixes. Geometry
+/// matches `execute_transition`. A dip needs its colour as light, so it is
+/// refused here: fade to and from a solid picture instead.
+pub fn float_transition(plan: TransitionPlan, move from: FloatPicture, to: FloatPicture) -> FloatPicture fails { FloatError } {
+    check_float(from)?
+    check_float(to)?
+    if from.width != to.width || from.height != to.height {
+        fail FloatError.Layout { expected: from.data.len(), actual: to.data.len() }
+    }
+    if plan.denominator == 0 || plan.numerator > plan.denominator {
+        fail FloatError.Unsupported { detail: "transition progress outside 0 to 1" }
+    }
+    if plan.kind is .DipThroughColor { .. } { fail FloatError.Unsupported { detail: "dip through an 8-bit colour" } }
+    if plan.numerator == 0 { return move from }
+    if plan.numerator == plan.denominator || plan.kind == .Cut { return to.clone() }
+    let w = from.width
+    let h = from.height
+    let out = move from
+    if plan.kind is .Slide { .. } | .Zoom | .Merge {
+        let old = move out
+        out = FloatPicture { width: w, height: h, data: Vec.filled(w * h * 4, 0.0f32) }
+        for y in 0..h {
+            for x in 0..w {
+                let (incoming, sx, sy) = float_moved(plan, x, y, w, h)
+                let at = (sy * w + sx) * 4
+                let v = if incoming { std.simd.f32x4.load_slice(to.data, at) } else { std.simd.f32x4.load_slice(old.data, at) }
+                v.store_slice(mut out.data, (y * w + x) * 4)
+            }
+        }
+        return move out
+    }
+    let share = (plan.numerator.to_f64() / plan.denominator.to_f64()).to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let t = match plan.kind {
+                .Wipe { direction, soft_edge } => match direction {
+                    .LeftToRight => float_wipe(x, w, plan, soft_edge)
+                    .RightToLeft => float_wipe(w - 1 - x, w, plan, soft_edge)
+                    .TopToBottom => float_wipe(y, h, plan, soft_edge)
+                    .BottomToTop => float_wipe(h - 1 - y, h, plan, soft_edge)
+                }
+                _ => share
+            }
+            let i = (y * w + x) * 4
+            mix_float(std.simd.f32x4.load_slice(out.data, i), std.simd.f32x4.load_slice(to.data, i), t).store_slice(mut out.data, i)
+        }
+    }
+    move out
+}
+
+/// `apply_light_wrap` in light: bleeds `background` into the edges of
+/// `placed`, reading 25 taps up to `reach` pixels away.
+pub fn float_light_wrap(placed: FloatPicture, background: FloatPicture, amount: f32, reach: u64) -> FloatPicture fails { FloatError } {
+    check_float(placed)?
+    check_float(background)?
+    if placed.width != background.width || placed.height != background.height {
+        fail FloatError.Layout { expected: placed.data.len(), actual: background.data.len() }
+    }
+    let out = placed.clone()
+    let w = std.num.min(reach, MAX_SCENE_WIDTH).to_i64()
+    let offsets: [i64; 5] = [0i64 - w, 0i64 - w / 2, 0i64, w / 2, w]
+    for y in 0..placed.height {
+        for x in 0..placed.width {
+            let i = (y * placed.width + x) * 4
+            let a = placed.data[i + 3]
+            if !(a > 0.0) { continue }
+            let alpha: f32 = 0.0
+            let light = std.simd.f32x4.splat(0.0)
+            for dy in offsets {
+                let row = wrap_tap(y, dy, placed.height) * placed.width
+                for dx in offsets {
+                    let at = (row + wrap_tap(x, dx, placed.width)) * 4
+                    alpha += placed.data[at + 3]
+                    light = light + std.simd.f32x4.load_slice(background.data, at)
+                }
+            }
+            let cover = light.lane(3)
+            if !(cover > 0.0) { continue }
+            let weight = std.f32.clamp(1.0 - alpha / 25.0, 0.0, 1.0) * std.f32.clamp(amount, 0.0, 1.0) * cover / 25.0
+            mix_float(std.simd.f32x4.load_slice(placed.data, i), light * std.simd.f32x4.splat(a / cover), weight)
+                .store_slice(mut out.data, i)
+            out.data[i + 3] = a
+        }
+    }
+    move out
+}

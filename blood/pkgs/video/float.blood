@@ -1,0 +1,325 @@
+namespace freemix.video
+
+// Stored video to and from interleaved `f32` signal rows, one row at a time.
+// Integer codes are expanded by their range (0 black, 1 white; chroma centred
+// on 0) at their own depth and never clipped on the way in. YCbCr formats give
+// Y', Cb, Cr, A and need a colour matrix; the rest give R', G', B', A. 4:2:0
+// is reconstructed to 4:4:4. Light and primaries belong to freemix.color.
+
+/// Where 4:2:0 chroma sits across a line. Vertically it is always midway.
+@derive(Copy, Eq, Show, Hash)
+pub enum ChromaSiting { Left, Center }
+
+/// Whether rows of this format are Y'CbCr. Gray is luma with neutral chroma.
+pub fn float_is_ycbcr(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 | .Gray8 }
+
+priv fn float_subsampled(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 }
+
+priv fn float_bytes(f: freemix.types.VideoFormat) -> u64 fails { VideoError } {
+    let w = f.dims.width
+    let h = f.dims.height
+    if w == 0 { fail VideoError.ZeroWidth }
+    if h == 0 { fail VideoError.ZeroHeight }
+    if w > 16_384 || h > 16_384 { fail VideoError.InvalidDimensions { width: w, height: h } }
+    if !float_subsampled(f.pixel) { return w * h * f.pixel.bytes_per_pixel() }
+    // Interlaced 4:2:0 sites chroma per field.
+    if f.scan != .Progressive { fail VideoError.UnsupportedFormat { detail: "interlaced 4:2:0 float conversion" } }
+    let samples = w * h + (w + 1) / 2 * ((h + 1) / 2) * 2
+    if f.pixel == .P010 { samples * 2 } else { samples }
+}
+
+/// Refuses a frame whose bytes do not exactly match its format.
+pub fn float_check(video: freemix.types.RawVideo) -> () fails { VideoError } {
+    let expected = float_bytes(video.format)?
+    if video.data.len() != expected { fail VideoError.BufferLengthMismatch { expected, actual: video.data.len() } }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn level_of(code: f32, bits: u32, range: freemix.types.SignalRange) -> f32 {
+    if range == .Full { return code / ((1u32 << bits) - 1).to_f32() }
+    let unit = (1u32 << (bits - 8)).to_f32()
+    (code - 16.0 * unit) / (219.0 * unit)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn chroma_of(code: f32, bits: u32, range: freemix.types.SignalRange) -> f32 {
+    let unit = (1u32 << (bits - 8)).to_f32()
+    if range == .Full { (code - 128.0 * unit) / ((1u32 << bits) - 1).to_f32() } else { (code - 128.0 * unit) / (224.0 * unit) }
+}
+
+/// Nearest code, halves up. Limited video keeps its footroom and headroom but
+/// not the codes reserved for timing; NaN writes the lowest code.
+@inline @budget(max_heap_allocs: 0)
+priv fn code_for(v: f32, bits: u32, range: freemix.types.SignalRange, chroma: bool) -> u32 {
+    let unit = (1u32 << (bits - 8)).to_f64()
+    let top = ((1u32 << bits) - 1).to_f64()
+    let full = range == .Full
+    let x = v.to_f64()
+    let code = if full { if chroma { x * top + 128.0 * unit } else { x * top } }
+        else if chroma { (224.0 * x + 128.0) * unit } else { (219.0 * x + 16.0) * unit }
+    let low = if full { 0.0 } else { unit }
+    let high = if full { top } else { 255.0 * unit - 1.0 }
+    if !(code > low) { return low.to_u32() }
+    if code >= high { return high.to_u32() }
+    std.f64.floor(code + 0.5).to_u32()
+}
+
+/// The expanded level of each 8-bit code.
+pub fn float_code_levels(range: freemix.types.SignalRange) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(256)
+    for i in 0..256 { out.push(level_of(i.to_f32(), 8, range)) }
+    out
+}
+
+/// Byte offsets of red, green, blue and alpha in a packed 8-bit RGB format.
+pub fn float_byte_order(p: freemix.types.PixelFormat) -> Option<[u64; 4]> {
+    match p {
+        .Rgba8 => .Some([0, 1, 2, 3])
+        .Bgra8 => .Some([2, 1, 0, 3])
+        .Argb8 => .Some([1, 2, 3, 0])
+        _ => .None
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn u16_at(data: [u8], sample: u64) -> u16 { data[sample * 2].to_u16() | (data[sample * 2 + 1].to_u16() << 8) }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn chroma_code(data: [u8], p: freemix.types.PixelFormat, luma: u64, cw: u64, plane_len: u64, x: u64, y: u64, plane: u64) -> f32 {
+    let at = y * cw + x
+    match p {
+        .I420 => data[luma + plane * plane_len + at].to_f32()
+        .P010 => (u16_at(data, luma + at * 2 + plane) >> 6).to_f32()
+        _ => data[luma + at * 2 + plane].to_f32()
+    }
+}
+
+// Nearest two chroma samples along one axis and the weight of the second.
+@inline @budget(max_heap_allocs: 0)
+priv fn chroma_taps(at: u64, count: u64, cosited: bool) -> (u64, u64, f32) {
+    let near = at / 2
+    if cosited {
+        if at % 2 == 0 { return (near, near, 0.0) }
+        return (near, std.num.min(near + 1, count - 1), 0.5)
+    }
+    let other = if at % 2 == 1 { std.num.min(near + 1, count - 1) } else if near > 0 { near - 1 } else { near }
+    (near, other, 0.25)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mix2(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Reads line `y` of `video` into `row` (4 floats per pixel). `range` is
+/// normally `video.format.color.range`; it is explicit because a caller may
+/// know better than the tag. Float RGB follows the 8-bit code convention when
+/// limited. Non-finite float samples are refused.
+pub fn float_signal_row(
+    video: freemix.types.RawVideo, y: u64, range: freemix.types.SignalRange, siting: ChromaSiting, mut row: [f32],
+) -> () fails { VideoError } {
+    float_check(video)?
+    let w = video.format.dims.width
+    let h = video.format.dims.height
+    if y >= h { fail VideoError.InvalidDimensions { width: w, height: h } }
+    if row.len() != w * 4 { fail VideoError.BufferLengthMismatch { expected: w * 4, actual: row.len() } }
+    let data = video.data.view_of()
+    let p = video.format.pixel
+    if float_byte_order(p) is .Some(order) {
+        for i in 0..w {
+            let at = (y * w + i) * 4
+            for k in 0..3 { row[i * 4 + k] = level_of(data[at + order[k]].to_f32(), 8, range) }
+            row[i * 4 + 3] = data[at + order[3]].to_f32() / 255.0
+        }
+        return
+    }
+    if p == .Rgba16F || p == .Rgba32F {
+        for i in 0..w * 4 {
+            let at = y * w * 4 + i
+            let v = if p == .Rgba16F { std.f16.from_bits(u16_at(data, at)).to_f32() } else {
+                std.f32.from_bits(u16_at(data, at * 2).to_u32() | (u16_at(data, at * 2 + 1).to_u32() << 16))
+            }
+            if !std.f32.is_finite(v) { fail VideoError.Decode { detail: "non-finite float sample" } }
+            row[i] = if range == .Limited && i % 4 != 3 { (v * 255.0 - 16.0) / 219.0 } else { v }
+        }
+        return
+    }
+    if p == .Gray8 {
+        for i in 0..w {
+            row[i * 4] = level_of(data[y * w + i].to_f32(), 8, range)
+            row[i * 4 + 1] = 0.0
+            row[i * 4 + 2] = 0.0
+            row[i * 4 + 3] = 1.0
+        }
+        return
+    }
+    let bits: u32 = if p == .P010 { 10 } else { 8 }
+    let luma = w * h
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let (y0, y1, ty) = chroma_taps(y, ch, false)
+    for i in 0..w {
+        let at = y * w + i
+        let code = if p == .P010 { (u16_at(data, at) >> 6).to_f32() } else { data[at].to_f32() }
+        row[i * 4] = level_of(code, bits, range)
+        let (x0, x1, tx) = chroma_taps(i, cw, siting == .Left)
+        for plane in 0..2 {
+            let top = mix2(chroma_code(data, p, luma, cw, cw * ch, x0, y0, plane), chroma_code(data, p, luma, cw, cw * ch, x1, y0, plane), tx)
+            let low = mix2(chroma_code(data, p, luma, cw, cw * ch, x0, y1, plane), chroma_code(data, p, luma, cw, cw * ch, x1, y1, plane), tx)
+            row[i * 4 + 1 + plane] = chroma_of(mix2(top, low, ty), bits, range)
+        }
+        row[i * 4 + 3] = 1.0
+    }
+}
+
+/// Quantizes signal rows, top to bottom, into any stored format. This is the
+/// only place the pipeline rounds or clips. It buffers one line of 4:2:0
+/// chroma. YCbCr formats take Y'CbCr rows and drop alpha.
+pub struct FloatWriter {
+    priv format: freemix.types.VideoFormat
+    priv siting: ChromaSiting
+    priv out: Vec<u8>
+    priv row: u64 = 0
+    priv chroma: Vec<f32> = []
+}
+
+pub fn FloatWriter.new(format: freemix.types.VideoFormat, siting: ChromaSiting) -> FloatWriter fails { VideoError } {
+    let size = float_bytes(format)?
+    if size > MAX_FRAME_BYTES { fail VideoError.BufferTooLarge { required: size, maximum: MAX_FRAME_BYTES } }
+    let chroma: Vec<f32> = if float_subsampled(format.pixel) { Vec.filled((format.dims.width + 1) / 2 * 2, 0.0f32) } else { [] }
+    FloatWriter { format, siting, out: Vec.filled(size, 0u8), chroma: move chroma }
+}
+
+priv fn put_code(mut out: Vec<u8>, p: freemix.types.PixelFormat, sample: u64, code: u32) {
+    if p != .P010 {
+        out[sample] = code.to_u8()
+        return
+    }
+    let v = code << 6
+    out[sample * 2] = (v & 255).to_u8()
+    out[sample * 2 + 1] = (v >> 8).to_u8()
+}
+
+pub fn FloatWriter.push(mut w: FloatWriter, row: [f32]) -> () fails { VideoError } {
+    let width = w.format.dims.width
+    let height = w.format.dims.height
+    let range = w.format.color.range
+    let p = w.format.pixel
+    if w.row >= height || row.len() != width * 4 { fail VideoError.BufferLengthMismatch { expected: width * 4, actual: row.len() } }
+    let y = w.row
+    w.row += 1
+    if float_byte_order(p) is .Some(order) {
+        for i in 0..width {
+            let at = (y * width + i) * 4
+            for k in 0..3 { w.out[at + order[k]] = code_for(row[i * 4 + k], 8, range, false).to_u8() }
+            w.out[at + order[3]] = code_for(row[i * 4 + 3], 8, .Full, false).to_u8()
+        }
+        return
+    }
+    if p == .Rgba16F || p == .Rgba32F {
+        for i in 0..width * 4 {
+            let v = if range == .Limited && i % 4 != 3 { (row[i] * 219.0 + 16.0) / 255.0 } else { row[i] }
+            let at = y * width * 4 + i
+            if p == .Rgba16F {
+                let bits = v.to_f16().to_bits()
+                w.out[at * 2] = (bits & 255).to_u8()
+                w.out[at * 2 + 1] = (bits >> 8).to_u8()
+            } else {
+                let bits = v.to_bits()
+                for k in 0..4 { w.out[at * 4 + k] = ((bits >> (k * 8).to_u32()) & 255).to_u8() }
+            }
+        }
+        return
+    }
+    let bits: u32 = if p == .P010 { 10 } else { 8 }
+    for i in 0..width { put_code(mut w.out, p, y * width + i, code_for(row[i * 4], bits, range, false)) }
+    if !float_subsampled(p) { return }
+    let cw = (width + 1) / 2
+    // The last line of an odd picture is its own pair.
+    let share: f32 = if y % 2 == 0 && y + 1 == height { 1.0 } else { 0.5 }
+    for cx in 0..cw {
+        let x = cx * 2
+        let right = std.num.min(x + 1, width - 1)
+        let left = if x > 0 { x - 1 } else { 0u64 }
+        for plane in 0..2 {
+            let k = plane + 1
+            let c = if w.siting == .Left { (row[left * 4 + k] + 2.0 * row[x * 4 + k] + row[right * 4 + k]) / 4.0 }
+                else { (row[x * 4 + k] + row[right * 4 + k]) / 2.0 }
+            let held = if y % 2 == 0 { 0.0 } else { w.chroma[cx * 2 + plane] }
+            w.chroma[cx * 2 + plane] = held + c * share
+        }
+    }
+    if y % 2 == 0 && y + 1 != height { return }
+    let plane_len = cw * ((height + 1) / 2)
+    for cx in 0..cw {
+        for plane in 0..2 {
+            let at = y / 2 * cw + cx
+            let sample = width * height + (if p == .I420 { plane * plane_len + at } else { at * 2 + plane })
+            put_code(mut w.out, p, sample, code_for(w.chroma[cx * 2 + plane], bits, range, true))
+        }
+    }
+}
+
+/// The finished frame; refuses a picture with missing lines.
+pub fn FloatWriter.finish(move w: FloatWriter, pts_ns: i64, duration_ns: u64) -> freemix.types.RawVideo fails { VideoError } {
+    if w.row != w.format.dims.height {
+        fail VideoError.BufferLengthMismatch { expected: w.format.dims.height, actual: w.row }
+    }
+    freemix.types.RawVideo { format: w.format, data: move w.out, pts_ns, duration_ns, keyframe: true }
+}
+
+// ---------------------------------------------------------------------------
+// 4:4:4 code planes and planar floats.
+// ---------------------------------------------------------------------------
+
+priv fn depth_bits(d: YcbcrBitDepth) -> u32 { if d == .Eight { 8 } else { 10 } }
+
+/// Reads one 4:4:4 line at its own depth. No chroma sample is moved.
+pub fn float_planes_row(planes: YcbcrPlanes, y: u64, mut row: [f32]) -> () fails { VideoError } {
+    let w = planes.width.to_u64()
+    let count = w * planes.height.to_u64()
+    if y >= planes.height.to_u64() || row.len() != w * 4 {
+        fail VideoError.BufferLengthMismatch { expected: w * 4, actual: row.len() }
+    }
+    if planes.y.len() != count || planes.cb.len() != count || planes.cr.len() != count {
+        fail VideoError.BufferLengthMismatch { expected: count, actual: planes.y.len() }
+    }
+    let bits = depth_bits(planes.depth)
+    let range = planes.metadata.range
+    for i in 0..w {
+        let at = y * w + i
+        row[i * 4] = level_of(planes.y[at].to_f32(), bits, range)
+        row[i * 4 + 1] = chroma_of(planes.cb[at].to_f32(), bits, range)
+        row[i * 4 + 2] = chroma_of(planes.cr[at].to_f32(), bits, range)
+        row[i * 4 + 3] = 1.0
+    }
+}
+
+/// Appends one Y'CbCr row to 4:4:4 planes that start empty.
+pub fn float_planes_push(mut planes: YcbcrPlanes, row: [f32]) -> () fails { VideoError } {
+    let w = planes.width.to_u64()
+    if row.len() != w * 4 || planes.y.len() + w > w * planes.height.to_u64() {
+        fail VideoError.BufferLengthMismatch { expected: w * 4, actual: row.len() }
+    }
+    let bits = depth_bits(planes.depth)
+    let range = planes.metadata.range
+    for i in 0..w {
+        planes.y.push(code_for(row[i * 4], bits, range, false).to_u16())
+        planes.cb.push(code_for(row[i * 4 + 1], bits, range, true).to_u16())
+        planes.cr.push(code_for(row[i * 4 + 2], bits, range, true).to_u16())
+    }
+}
+
+/// Splits interleaved pixels into four equal planes laid end to end.
+pub fn float_to_planar(pixels: [f32]) -> Vec<f32> {
+    let n = pixels.len() / 4
+    let out: Vec<f32> = Vec.filled(n * 4, 0.0f32)
+    for i in 0..n { for k in 0..4 { out[k * n + i] = pixels[i * 4 + k] } }
+    out
+}
+
+/// The inverse of `float_to_planar`.
+pub fn float_to_interleaved(planes: [f32]) -> Vec<f32> {
+    let n = planes.len() / 4
+    let out: Vec<f32> = Vec.filled(n * 4, 0.0f32)
+    for i in 0..n { for k in 0..4 { out[i * 4 + k] = planes[k * n + i] } }
+    out
+}

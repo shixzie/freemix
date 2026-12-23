@@ -1,0 +1,242 @@
+namespace freemix.compositor
+
+// Keys, matte refinement and layer effects on a straight `f32` signal: packed
+// RGBA with 0 black and 1 white. The parameters keep their 8-bit units and
+// meaning, so each stage lands within rounding of keying.blood, refine.blood
+// and effects.blood; only the rounding, and the clipping of highlights, is
+// gone. Mattes are 0 to 1.
+
+@inline @budget(max_heap_allocs: 0)
+priv fn unit(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn code_unit(v: u8) -> f32 { v.to_f32() / 255.0 }
+
+// Rises from 0 at zero distance to 1 at `softness` codes.
+@inline @budget(max_heap_allocs: 0)
+priv fn float_ramp(distance: f32, softness: u8) -> f32 {
+    if !(distance > 0.0) { return 0.0 }
+    if softness == 0 { return 1.0 }
+    unit(distance / softness.to_f32())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn float_chroma(r: f32, g: f32, b: f32) -> (f32, f32) {
+    ((-29.0 * r - 99.0 * g + 128.0 * b) * 255.0 / 256.0, (128.0 * r - 116.0 * g - 12.0 * b) * 255.0 / 256.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn float_key_factor(r: f32, g: f32, b: f32, key: KeySpec) -> f32 {
+    match key {
+        .Chroma(k) => {
+            let (cb, cr) = float_chroma(r, g, b)
+            let (kb, kr) = float_chroma(code_unit(k.color.r), code_unit(k.color.g), code_unit(k.color.b))
+            float_ramp(std.f32.max((cb - kb).abs(), (cr - kr).abs()) - k.tolerance.to_f32(), k.softness)
+        }
+        .Luma(k) => {
+            let luma = (54.0 * r + 183.0 * g + 19.0 * b) * 255.0 / 256.0
+            let out = float_ramp(luma - k.threshold.to_f32(), k.softness)
+            if k.high < 255 { out = std.f32.min(out, float_ramp(k.high.to_f32() - luma, k.softness)) }
+            if k.invert { 1.0 - out } else { out }
+        }
+    }
+}
+
+/// Raw key matte of a straight signal, or of its alpha channel.
+pub fn float_key_matte(signal: [f32], key: KeySpec, from_alpha: bool) -> Vec<f32> {
+    let n = signal.len() / 4
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let a = signal[i * 4 + 3]
+        out.push(if from_alpha { float_key_factor(a, a, a, key) } else {
+            float_key_factor(signal[i * 4], signal[i * 4 + 1], signal[i * 4 + 2], key)
+        })
+    }
+    out
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn mix1(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+// Smallest or largest sample within `radius` along one axis.
+priv fn float_choke(src: [f32], lines: u64, count: u64, line_step: u64, step: u64, radius: u64, erode: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+    for line in 0..lines {
+        for i in 0..count {
+            let best = src[line * line_step + i * step]
+            for j in i.saturating_sub(radius)..std.num.min(i + radius + 1, count) {
+                let v = src[line * line_step + j * step]
+                best = if erode { std.f32.min(best, v) } else { std.f32.max(best, v) }
+            }
+            out[line * line_step + i * step] = best
+        }
+    }
+    out
+}
+
+// Box mean along one axis. `clamp_edges` repeats the edge sample; otherwise
+// the window shrinks there. Running `f64` sums cost the same at any radius.
+priv fn float_box(src: [f32], lines: u64, count: u64, line_step: u64, step: u64, radius: u64, clamp_edges: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+    let sums: Vec<f64> = Vec.filled(count + 1, 0.0f64)
+    let last = count - 1
+    for line in 0..lines {
+        let base = line * line_step
+        for i in 0..count { sums[i + 1] = sums[i] + src[base + i * step].to_f64() }
+        for i in 0..count {
+            let low = i.saturating_sub(radius)
+            let high = std.num.min(i + radius, last)
+            let sum = sums[high + 1] - sums[low]
+            let taps = high + 1 - low
+            if clamp_edges {
+                sum += src[base].to_f64() * radius.saturating_sub(i).to_f64()
+                sum += src[base + last * step].to_f64() * (i + radius - high).to_f64()
+                taps = 2 * radius + 1
+            }
+            out[base + i * step] = (sum / taps.to_f64()).to_f32()
+        }
+    }
+    out
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn float_despill(v: f32, a: f32, b: f32, strength: u8) -> f32 {
+    let limit = (a + b) / 2.0
+    if v > limit { v - (v - limit) * code_unit(strength) } else { v }
+}
+
+/// `apply_refined_matte` on a straight signal: clips, chokes and softens
+/// `matte`, suppresses spill, then multiplies matte and mask into alpha.
+pub fn apply_float_matte(
+    mut signal: [f32], width: u64, height: u64, move matte: Vec<f32>, key: Option<KeySpec>,
+    refinement: MatteRefinement, mask: Option<RectMask>,
+) -> () fails { FloatError } {
+    validate_dimensions(width, height) catch { e => fail FloatError.Plan(e) }
+    if signal.len() != width * height * 4 || matte.len() != width * height {
+        fail FloatError.Layout { expected: width * height * 4, actual: signal.len() }
+    }
+    let alpha = move matte
+    let black = code_unit(refinement.clip_black)
+    let white = code_unit(refinement.clip_white)
+    for i in 0..alpha.len() {
+        let v = alpha[i]
+        alpha[i] = if v <= black { 0.0 } else if v >= white { 1.0 } else { (v - black) / (white - black) }
+    }
+    if refinement.choke != 0 {
+        let erode = refinement.choke > 0
+        let radius = (if erode { refinement.choke } else { 0i64 - refinement.choke }).to_u64()
+        let across = float_choke(alpha, height, width, width, 1, radius, erode)
+        alpha = float_choke(across, width, height, 1, width, radius, erode)
+    }
+    if refinement.edge_softness > 0 {
+        let across = float_box(alpha, height, width, width, 1, refinement.edge_softness, false)
+        alpha = float_box(across, width, height, 1, width, refinement.edge_softness, false)
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4
+            let a = unit(alpha[y * width + x])
+            let r = signal[i]
+            let g = signal[i + 1]
+            let b = signal[i + 2]
+            if key is .Some(.Chroma(k)) && k.spill > 0 {
+                let t = code_unit(k.spill) * (1.0 - a)
+                if k.color.g >= k.color.r && k.color.g >= k.color.b { g = mix1(g, std.f32.max(r, b), t) }
+                else if k.color.b >= k.color.r { b = mix1(b, std.f32.max(r, g), t) }
+                else { r = mix1(r, std.f32.max(g, b), t) }
+            }
+            match refinement.despill {
+                .Off => {}
+                .Green(s) => { g = float_despill(g, r, b, s) }
+                .Blue(s) => { b = float_despill(b, r, g, s) }
+            }
+            signal[i] = r
+            signal[i + 1] = g
+            signal[i + 2] = b
+            signal[i + 3] = signal[i + 3] * a * code_unit(mask_factor(x, y, mask))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn effect_channel(v: f32, luma: f32, effect: VideoEffect) -> f32 {
+    match effect {
+        .Levels { black, white } => (v - code_unit(black)) * 255.0 / (white.to_f32() - black.to_f32())
+        // The 8-bit pivot is code 128.
+        .BrightnessContrast { brightness, contrast } =>
+            (v - 128.0 / 255.0) * (100 + contrast).to_f32() / 100.0 + (128 + brightness).to_f32() / 255.0
+        .Saturation { amount } => luma + (v - luma) * (100 + amount).to_f32() / 100.0
+        _ => v
+    }
+}
+
+/// `apply_video_effect` on a straight signal. Results are not clipped, so a
+/// later effect can bring back what an earlier one pushed out of range.
+pub fn apply_float_effect(signal: [f32], width: u64, height: u64, effect: VideoEffect) -> Vec<f32> fails { FloatError } {
+    validate_dimensions(width, height) catch { e => fail FloatError.Plan(e) }
+    if signal.len() != width * height * 4 { fail FloatError.Layout { expected: width * height * 4, actual: signal.len() } }
+    if effect is .Levels { black, white } && black >= white { fail FloatError.Unsupported { detail: "empty levels range" } }
+    let out = signal.to_vec()
+    if effect is .Blur { radius } {
+        if radius == 0 { return out }
+        // Four channels are four sets of lines one sample apart.
+        for channel in 0..4 {
+            let plane: Vec<f32> = Vec.with_capacity<f32>(width * height)
+            for i in 0..width * height { plane.push(signal[i * 4 + channel]) }
+            let across = float_box(plane, height, width, width, 1, radius, true)
+            let down = float_box(across, width, height, 1, width, radius, true)
+            for i in 0..width * height { out[i * 4 + channel] = down[i] }
+        }
+        return out
+    }
+    let last = height - 1
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4
+            match effect {
+                .Flip { horizontal, vertical } => {
+                    let from = ((if vertical { last - y } else { y }) * width + (if horizontal { width - 1 - x } else { x })) * 4
+                    for k in 0..4 { out[i + k] = signal[from + k] }
+                }
+                .Sharpen { amount } => {
+                    let up = (y.saturating_sub(1) * width + x) * 4
+                    let down = (std.num.min(y + 1, last) * width + x) * 4
+                    let left = (y * width + x.saturating_sub(1)) * 4
+                    let right = (y * width + std.num.min(x + 1, width - 1)) * 4
+                    for k in 0..3 {
+                        let v = signal[i + k]
+                        let around = (signal[up + k] + signal[down + k] + signal[left + k] + signal[right + k]) / 4.0
+                        out[i + k] = v + amount.to_f32() / 2000.0 * (v - around)
+                    }
+                }
+                .Deinterlace { mode } => {
+                    let even = y - y % 2
+                    let odd = std.num.min(even + 1, last)
+                    let own = if mode == 1 { even } else if mode == 2 { odd } else { y }
+                    let other = if mode == 1 || mode == 2 { own } else if y == even { odd } else { even }
+                    let first = (own * width + x) * 4
+                    let second = (other * width + x) * 4
+                    if mode == 3 {
+                        let up = ((if y >= 2 { y - 2 } else { 0u64 }) * width + x) * 4
+                        let down = (std.num.min(y + 2, last) * width + x) * 4
+                        let moving = false
+                        for k in 0..4 {
+                            let field = (signal[up + k] + signal[down + k]) / 2.0
+                            if (signal[i + k] - field).abs() * 255.0 >= DEINTERLACE_MOTION_THRESHOLD.to_f32() { moving = true }
+                        }
+                        if moving {
+                            first = up
+                            second = down
+                        }
+                    }
+                    for k in 0..4 { out[i + k] = (signal[first + k] + signal[second + k]) / 2.0 }
+                }
+                _ => {
+                    let luma = (77.0 * signal[i] + 150.0 * signal[i + 1] + 29.0 * signal[i + 2]) / 256.0
+                    for k in 0..3 { out[i + k] = effect_channel(signal[i + k], luma, effect) }
+                }
+            }
+        }
+    }
+    out
+}

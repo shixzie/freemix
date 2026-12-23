@@ -1,0 +1,265 @@
+namespace freemix.live_video
+
+priv const FULL_709: freemix.types.ColorMetadata = freemix.types.ColorMetadata {
+    primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full
+}
+
+priv fn fl_frame(
+    input: u64, p: freemix.types.PixelFormat, w: u64, h: u64, color: freemix.types.ColorMetadata, move data: Vec<u8>,
+) -> freemix.render.SourceFrame {
+    let format = freemix.sim.sim_video_format(w, h, freemix.types.FPS_30)
+    format.pixel = p
+    format.color = color
+    freemix.render.SourceFrame.new(input, freemix.types.RawVideo { data: move data, format, pts_ns: 5, duration_ns: 1 })
+}
+
+// Input 2 is a device filling scene 1; it is also the Preview.
+priv fn fl_rig(layer: freemix.model.Layer) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([layer.clone()].to_vec())
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    (show, project)
+}
+
+priv fn fl_px(f: freemix.types.RawVideo, x: u64, y: u64) -> [u8; 4] {
+    let i = (y * f.format.dims.width + x) * 4
+    [f.data[i], f.data[i + 1], f.data[i + 2], f.data[i + 3]]
+}
+
+priv fn fl_draw(
+    show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame], bus: Bus, options: FloatOptions,
+) -> freemix.types.RawVideo fails { VideoError } {
+    render_float(mut Cache.new(), show, project, sources, bus, W, H, options)?
+}
+
+priv fn fl_code(light: f64) -> i64 {
+    // BT.709 OETF, written out independently of the pipeline.
+    let v = if light < 0.018 { 4.5 * light } else { 1.099 * std.f64.pow(light, 0.45) - 0.099 }
+    (v * 255.0 + 0.5).to_i64()
+}
+
+priv fn fl_near(a: freemix.types.RawVideo, b: freemix.types.RawVideo, tolerance: i64) -> bool {
+    if a.data.len() != b.data.len() { return false }
+    for i in 0..a.data.len() { if (a.data[i].to_i64() - b.data[i].to_i64()).abs() > tolerance { return false } }
+    true
+}
+
+priv fn fl_scene1() -> Bus { .Scene(freemix.types.SceneId { value: 1 }) }
+
+test "float pipeline: opaque show pictures pass unchanged through scenes, buses and hidden overlays" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    let data: Vec<u8> = []
+    for i in 0..W * H {
+        // Every code appears in every channel, then a scramble.
+        for k in 0..3 { data.push(if i < 256 { ((i * (2 * k + 1)) % 256).to_u8() } else { ((i * 2_654_435_761 + k * 40_503) >> 9 & 255).to_u8() }) }
+        data.push(255)
+    }
+    for color in [freemix.types.BT709_LIMITED, FULL_709] {
+        let sources = [fl_frame(2, .Rgba8, W, H, color, data.clone())]
+        for bus in [Bus.Preview, fl_scene1()] {
+            let f = fl_draw(show, project, sources, bus, FloatOptions {})?
+            assert f.data == data
+            assert f.format.color == FULL_709 && f.format.pixel == .Rgba8 && f.pts_ns == 0
+        }
+    }
+    // Asked to believe the label, limited RGBA8 expands instead.
+    let trusted = fl_draw(show, project, [fl_frame(2, .Rgba8, 1, 1, freemix.types.BT709_LIMITED, [16u8, 235, 126, 255])],
+        .Preview, FloatOptions { trust_rgba8_range: true })?
+    assert fl_px(trusted, 3, 3) == [0u8, 255, 128, 255]
+}
+
+test "float pipeline: the same bars in any stored format make one picture" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    // 75% red in BT.709 limited range: Y 51, Cb 109, Cr 212 (SMPTE bars).
+    let yuv = freemix.types.BT709_LIMITED
+    let i420: Vec<u8> = [51u8, 51, 51, 51, 109, 212]
+    let nv12: Vec<u8> = [51u8, 51, 51, 51, 109, 212]
+    // The 10-bit bar codes are 205, 435 and 848, stored in the high bits.
+    let p010: Vec<u8> = []
+    for code in [205u32, 205, 205, 205, 435, 848] {
+        p010.push(((code << 6) & 255).to_u8())
+        p010.push((code >> 2).to_u8())
+    }
+    let frames = [fl_frame(2, .I420, 2, 2, yuv, move i420), fl_frame(2, .Nv12, 2, 2, yuv, move nv12), fl_frame(2, .P010, 2, 2, yuv, move p010),
+        fl_frame(2, .Bgra8, 1, 1, FULL_709, [0u8, 0, 191, 255]), fl_frame(2, .Argb8, 1, 1, yuv, [255u8, 180, 16, 16])]
+    for frame in frames {
+        let px = fl_px(fl_draw(show, project, [frame.clone()], fl_scene1(), FloatOptions {})?, 40, 20)
+        assert px[0] >= 190 && px[0] <= 192 && px[1] <= 1 && px[2] <= 1 && px[3] == 255
+    }
+}
+
+test "float pipeline: a half fade is half the light, and three soft layers match the hand sum" {
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.inputs[1].source = .Color { r: 255, g: 128, b: 0, a: 255 }
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    let half = fl_px(fl_draw(show, project, [], .Program, FloatOptions {})?, 9, 9)
+    let mid = std.f64.pow((128.0 / 255.0 + 0.099) / 1.099, 1.0 / 0.45)
+    assert half[0].to_i64() == fl_code(0.5) && (half[1].to_i64() - fl_code(mid / 2.0)).abs() <= 1 && half[2] == 0
+    show.switcher.mixes[0].transition = .None
+    let layer = box(0, 0, 64, 32)
+    layer.opacity = 51
+    let (stack, stage) = rig([layer.clone(), layer.clone(), layer.clone()].to_vec())
+    stack.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    // 1 - 0.8^3 of white over nothing, then over black.
+    let px = fl_px(fl_draw(stack, stage, [], fl_scene1(), FloatOptions {})?, 5, 5)
+    assert (px[0].to_i64() - fl_code(0.488)).abs() <= 1 && px[0] == px[1] && px[3] == 255
+}
+
+test "float pipeline: nested scenes round once, so a faint layer survives being dimmed and lifted" {
+    let faint = box(0, 0, 64, 32)
+    faint.opacity = 1
+    let layers: Vec<freemix.model.Layer> = []
+    for _ in 0..8 { layers.push(faint.clone()) }
+    let (show, project) = rig(layers)
+    // One code of a dark grey is far below one 8-bit step, eight of them are not.
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    let light = render_light(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+    let want = 1.0 - std.f64.pow(254.0 / 255.0, 8.0)
+    assert (light.data[0].to_f64() - want).abs() < 1.0e-6
+    let outer = freemix.model.Layer { source: .Scene { id: freemix.types.SceneId { value: 1 } }, geometry: faint.geometry, opacity: 128 }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 2 }, layers: [outer].to_vec() })
+    let nested = render_light(mut Cache.new(), show, project, [], .Scene(freemix.types.SceneId { value: 2 }), W, H, FloatOptions {})?
+    assert (nested.data[0].to_f64() - want * 128.0 / 255.0).abs() < 1.0e-6
+}
+
+test "float pipeline: wide, HDR and linear sources arrive in the right place" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    let meta = FULL_709
+    meta.primaries = .DisplayP3
+    // P3 red is outside BT.709: linear (1.2249, -0.0420, -0.0196).
+    let sources = [fl_frame(2, .Rgba8, 1, 1, meta, [255u8, 0, 0, 255])]
+    let options = FloatOptions { pixel: .Rgba32F, color: freemix.types.ColorMetadata {
+        primaries: .Rec709, transfer: .Linear, matrix: .Bt709, range: .Full } }
+    let f = fl_draw(show, project, sources, .Preview, options)?
+    let want: [f32; 4] = [1.2249, -0.0420, -0.0196, 1.0]
+    for i in 0..4 { assert (std.f32.from_bits(std.bytes.load_u32_le(f.data, i * 4)) - want[i]).abs() < 2.0e-4 }
+    // Written as P3 again it is the code it came from.
+    assert fl_px(fl_draw(show, project, sources, .Preview, FloatOptions { color: meta })?, 0, 0) == [255u8, 0, 0, 255]
+    // PQ code 520 of 1023 is 100 cd/m2: reference white, so SDR 255.
+    let pq = freemix.types.ColorMetadata { primaries: .Rec2020, transfer: .Pq, matrix: .Bt2020Ncl, range: .Full }
+    let p010: Vec<u8> = []
+    for code in [520u32, 520, 520, 520, 512, 512] {
+        p010.push(((code << 6) & 255).to_u8())
+        p010.push((code >> 2).to_u8())
+    }
+    let light = render_light(mut Cache.new(), show, project, [fl_frame(2, .P010, 2, 2, pq, p010.clone())], .Preview, W, H, FloatOptions {})?
+    for i in 0..3 { assert (light.data[i] - 1.0).abs() < 0.01 }
+    // And out as PQ P010 it is the same frame.
+    let back = render_float(mut Cache.new(), show, project, [fl_frame(2, .P010, 2, 2, pq, p010.clone())], .Preview, 2, 2, FloatOptions { pixel: .P010, color: pq })?
+    assert back.data == p010
+}
+
+test "float pipeline: grade, key, matte and effects agree with the 8-bit renderer on opaque pictures" {
+    let layer = box(0, 0, 64, 32)
+    let (show, project) = fl_rig(layer)
+    let data: Vec<u8> = []
+    for i in 0..W * H {
+        let x = i % W
+        data.push((x * 3 + 20).to_u8())
+        data.push(if x < 32 { 220 } else { 60 })
+        data.push((i / W * 6 + 10).to_u8())
+        data.push(255)
+    }
+    let sources = [fl_frame(2, .Rgba8, W, H, freemix.types.BT709_LIMITED, move data)]
+    show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "saturation", parameters: [-40i32] }]
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: freemix.switcher.input(2),
+        source: .Inline { values: freemix.model.GradeValues { contrast_milli: 900, exposure_millistops: -200 } } }]
+    let old = render(mut Cache.new(), show, project, sources, fl_scene1(), W, H)?
+    assert fl_near(fl_draw(show, project, sources, fl_scene1(), FloatOptions {})?, old, 2)
+    show.grading.inputs = []
+    show.scenes[0].layers[0].effects = []
+    // A hard key and a hard matte are either there or not in both.
+    // The key keeps the bright left half and the matte the right one.
+    show.scenes[0].layers[0].key = .Some(.Luma(freemix.model.LumaLayerKey { low: 150, softness: 0 }))
+    old = render(mut Cache.new(), show, project, sources, fl_scene1(), W, H)?
+    assert fl_px(old, 10, 9)[1] == 220 && fl_px(old, 40, 9)[1] == 0
+    assert fl_near(fl_draw(show, project, sources, fl_scene1(), FloatOptions {})?, old, 1)
+    show.scenes[0].layers[0].key = .None
+    show.scenes[0].layers[0].matte = .Some(left_half(true, 0))
+    old = render(mut Cache.new(), show, project, sources, fl_scene1(), W, H)?
+    assert fl_px(old, 10, 9)[1] == 0 && fl_px(old, 40, 9)[1] == 60
+    assert fl_near(fl_draw(show, project, sources, fl_scene1(), FloatOptions {})?, old, 1)
+}
+
+test "float pipeline: unsupported moves are refused by name and bad frames are refused" {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    let bad = fl_frame(2, .Nv12, 2, 2, freemix.types.BT709_LIMITED, [0u8, 0, 0, 0, 0])
+    assert (try fl_draw(show, project, [bad], .Preview, FloatOptions {})) is .Err(.InvalidFrame(2))
+    let twice = [fl_frame(2, .Gray8, 1, 1, FULL_709, [9u8]), fl_frame(2, .Gray8, 1, 1, FULL_709, [9u8])]
+    assert (try fl_draw(show, project, twice, .Preview, FloatOptions {})) is .Err(.DuplicateFrame(2))
+    assert (try fl_draw(show, project, [], .Preview, FloatOptions {})) is .Err(.ProviderRequired(2))
+    let run = freemix.switcher.TransitionRun.for_mix(.Cube, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(3)), 30)
+    run.elapsed_frames = 7
+    show.switcher.mixes[0].transition = .Some(run)
+    assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Cube))
+    // Memory is refused before it is taken.
+    let packed = float_run(FloatOptions {})
+    packed.held = 8
+    let c = begin(mut Cache.new(), show, project, 3840, 2160)?
+    assert (try float_room(packed, c)) is .Err(.GraphLimit)
+    packed.held = 4
+    float_room(packed, c)?
+}
+
+test "float pipeline: overlays, borders and fade to black work in light" {
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.inputs[2].source = .Color { r: 255, g: 255, b: 255, a: 128 }
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    show.switcher.overlays[0].position = .TopLeft
+    show.switcher.overlays[0].opacity = 128
+    let f = fl_draw(show, project, [], .Program, FloatOptions {})?
+    let cover = 128.0 / 255.0 * 128.0 / 255.0
+    assert (fl_px(f, 4, 4)[0].to_i64() - fl_code(cover)).abs() <= 1 && fl_px(f, 60, 30)[0] == 0
+    show.switcher.mixes[0].fade_to_black.position = 65535 / 5
+    let faded = fl_draw(show, project, [], .Program, FloatOptions {})?
+    assert (fl_px(faded, 4, 4)[0].to_i64() - fl_code(cover * 0.8)).abs() <= 1 && fl_px(faded, 4, 4)[3] == 255
+    show.switcher.mixes[0].fade_to_black.position = 65535
+    assert fl_px(fl_draw(show, project, [], .Program, FloatOptions {})?, 4, 4) == [0u8, 0, 0, 255]
+}
+
+test "float pipeline: a routed output matches its bus and a MultiView is refused" {
+    let (show, project) = out_rig([(.Preview, .Clean), (grid([.Program, .Preview]), .Clean)])
+    let options = FloatOptions {}
+    let single = render_output_float(mut Cache.new(), show, project, [], oid(1), W, H, options)?
+    assert single == fl_draw(show, project, [], .Preview, options)?
+    assert render_output_float(mut Cache.new(), show, project, [], oid(5), W, H, options)? == fl_draw(show, project, [], fl_scene1(), options)?
+    assert (try render_output_float(mut Cache.new(), show, project, [], oid(2), W, H, options)).is_err()
+    assert (try render_output_float(mut Cache.new(), show, project, [], oid(9), W, H, options)) is .Err(.MissingOutput(9))
+    let light = render_light(mut Cache.new(), show, project, [], .Preview, W, H, options)?
+    assert encode_float(show, light, options)? == single
+}
+
+test "float pipeline: aliases, crops and masks pick the pixels the 8-bit renderer picks" {
+    let (show, project) = camera_show()
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 2, width: 4, height: 2 }), effects: [], opacity: 255,
+        mask: .Some(freemix.model.RectMask { x: 1, y: 0, width: 2, height: 2 }) })
+    // The camera is larger than the canvas, so the crop reads its own pixels.
+    let frames = [camera(20, 7, 16, 8)]
+    for id in [20u64, 21, 22] {
+        let old = render(mut Cache.new(), show, project, frames, .Input(vid(id)), 8, 4)?
+        let new = render_float(mut Cache.new(), show, project, frames, .Input(vid(id)), 8, 4, FloatOptions {})?
+        assert new.data == old.data
+    }
+}
+
+test "float pipeline: a fill key reads its other input and light wrap mixes light" {
+    let layer = box(0, 0, 64, 32)
+    let (show, project) = rig([layer.clone()].to_vec())
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    show.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 102 }
+    show.scenes[0].layers[0].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.switcher.input(3), channel: .Alpha }))
+    let filled = render_light(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+    // Alpha 102 of 255 is 0.4 exactly, with no code in between.
+    assert (filled.data[0] - 0.4).abs() < 1.0e-6
+    show.scenes[0].background = freemix.model.Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }
+    show.scenes[0].layers[0].geometry = box(16, 8, 32, 16).geometry
+    show.scenes[0].layers[0].key = .Some(.Luma(freemix.model.LumaLayerKey { low: 0, high: 255, softness: 0,
+        refinement: freemix.model.KeyRefinement { light_wrap: 255, light_wrap_width: 2 } }))
+    let wrapped = render_light(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+    // Two of five tap columns fall outside the edge: 0.4 toward black.
+    assert (wrapped.data[(16 * W + 16) * 4] - 0.6).abs() < 1.0e-6 && (wrapped.data[(16 * W + 32) * 4] - 1.0).abs() < 1.0e-6
+}

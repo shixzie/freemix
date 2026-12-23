@@ -1,0 +1,178 @@
+namespace freemix.video
+
+priv fn fv_format(p: freemix.types.PixelFormat, w: u64, h: u64, range: freemix.types.SignalRange) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FPS_25, pixel: p, scan: .Progressive,
+        color: freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range },
+    }
+}
+
+priv fn fv_raw(f: freemix.types.VideoFormat, move data: Vec<u8>) -> freemix.types.RawVideo {
+    freemix.types.RawVideo { data: move data, format: f, pts_ns: 0, duration_ns: 1 }
+}
+
+priv fn fv_row(v: freemix.types.RawVideo, y: u64, siting: ChromaSiting) -> Vec<f32> fails { VideoError } {
+    let row: Vec<f32> = Vec.filled(v.format.dims.width * 4, 0.0f32)
+    float_signal_row(v, y, v.format.color.range, siting, mut row)?
+    row
+}
+
+priv fn fv_close(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-6 }
+
+test "float pipeline: packed orders, limited range and headroom expand from their codes" {
+    let argb = fv_raw(fv_format(.Argb8, 2, 1, .Limited), [128u8, 16, 235, 254, 255, 1, 126, 16])
+    let row = fv_row(argb, 0, .Left)?
+    assert row[0] == 0.0 && row[1] == 1.0 && row[2] > 1.08 && fv_close(row[3], 128.0 / 255.0)
+    // Footroom stays below zero.
+    assert row[4] < -0.06 && fv_close(row[5], 110.0 / 219.0) && row[6] == 0.0 && row[7] == 1.0
+    let bgra = fv_raw(fv_format(.Bgra8, 1, 1, .Full), [255u8, 51, 0, 255])
+    row = fv_row(bgra, 0, .Left)?
+    assert row[0] == 0.0 && fv_close(row[1], 0.2) && row[2] == 1.0
+}
+
+test "float pipeline: every 8-bit code of every range writes back unchanged" {
+    for range in [freemix.types.SignalRange.Full, freemix.types.SignalRange.Limited] {
+        let levels = float_code_levels(range)
+        for i in 0..256 {
+            let expected = if range == .Full { i } else { std.num.min(std.num.max(i, 1u64), 254) }
+            assert code_for(levels[i], 8, range, false).to_u64() == expected
+            assert code_for(chroma_of(i.to_f32(), 8, range), 8, range, true).to_u64() == expected
+        }
+        // Ten bits too, away from the reserved ends.
+        for i in 4..1020 {
+            assert code_for(level_of(i.to_f32(), 10, range), 10, range, false).to_u64() == i
+            assert code_for(chroma_of(i.to_f32(), 10, range), 10, range, true).to_u64() == i
+        }
+    }
+    assert code_for(std.f32.NAN, 8, .Full, false) == 0 && code_for(9.0, 8, .Full, false) == 255
+    assert code_for(-9.0, 10, .Limited, true) == 4 && code_for(9.0, 10, .Limited, true) == 1019
+}
+
+test "float pipeline: packed formats round trip through rows" (seed: u64, mut t: std.Tape) {
+    for p in [freemix.types.PixelFormat.Rgba8, freemix.types.PixelFormat.Bgra8, freemix.types.PixelFormat.Argb8, freemix.types.PixelFormat.Gray8] {
+        let f = fv_format(p, 5, 3, .Full)
+        let data: Vec<u8> = []
+        for _ in 0..15 * p.bytes_per_pixel() { data.push(t.uint_span(0, 255).to_u8()) }
+        let v = fv_raw(f, move data)
+        let w = FloatWriter.new(f, .Left)?
+        for y in 0..3 { w.push(fv_row(v, y, .Left)?)? }
+        assert (move w).finish(0, 1)? == v
+    }
+}
+
+test "float pipeline: float formats keep highlights, negatives and exact bits" {
+    let source: [f32; 8] = [4.5, -0.25, 0.5, 1.0, 0.0, 100.0, 1.0, 0.125]
+    for p in [freemix.types.PixelFormat.Rgba16F, freemix.types.PixelFormat.Rgba32F] {
+        let w = FloatWriter.new(fv_format(p, 2, 1, .Full), .Left)?
+        w.push(source)?
+        let v = (move w).finish(7, 9)?
+        assert v.pts_ns == 7 && v.duration_ns == 9
+        // Half float 1.0 is 0x3c00 and single float 1.0 is 0x3f800000.
+        if p == .Rgba16F { assert v.data[6] == 0 && v.data[7] == 0x3c } else { assert v.data[14] == 0x80 && v.data[15] == 0x3f }
+        let row = fv_row(v, 0, .Left)?
+        for i in 0..8 { assert row[i] == source[i] }
+        v.data[v.data.len() - 1] = 0x7f
+        v.data[v.data.len() - 2] = 0xff
+        assert (try fv_row(v, 0, .Left)).is_err()
+    }
+}
+
+test "float pipeline: 4:2:0 chroma is rebuilt at its siting" {
+    // A 4x2 picture, chroma columns at Cb 128 and 192, Cr neutral.
+    let luma = [100u8, 100, 100, 100, 100, 100, 100, 100].to_vec()
+    let i420 = luma.clone()
+    for v in [128u8, 192, 128, 128] { i420.push(v) }
+    let nv12 = luma.clone()
+    for v in [128u8, 128, 192, 128] { nv12.push(v) }
+    let step: f32 = 64.0 / 224.0
+    for case in [(freemix.types.PixelFormat.I420, i420.clone()), (freemix.types.PixelFormat.Nv12, nv12.clone())] {
+        let v = fv_raw(fv_format(case.0, 4, 2, .Limited), case.1.clone())
+        for y in 0..2 {
+            let left = fv_row(v, y, .Left)?
+            let center = fv_row(v, y, .Center)?
+            let a: [f32; 4] = [0.0, 0.5, 1.0, 1.0]
+            let b: [f32; 4] = [0.0, 0.25, 0.75, 1.0]
+            for x in 0..4 {
+                assert fv_close(left[x * 4 + 1], a[x] * step) && fv_close(center[x * 4 + 1], b[x] * step)
+                assert left[x * 4 + 2] == 0.0 && fv_close(left[x * 4], 84.0 / 219.0)
+            }
+        }
+    }
+    // Two chroma lines: luma lines 1 and 2 sit a quarter of the way in.
+    let tall: Vec<u8> = Vec.filled(4, 16u8)
+    for v in [128u8, 240, 128, 128] { tall.push(v) }
+    let v = fv_raw(fv_format(.I420, 1, 4, .Limited), move tall)
+    let want: [f32; 4] = [0.0, 0.125, 0.375, 0.5]
+    for y in 0..4 { assert fv_close(fv_row(v, y, .Left)?[1], want[y]) }
+}
+
+test "float pipeline: flat colour survives 4:2:0 output at every size, siting and depth" (seed: u64, mut t: std.Tape) {
+    for p in [freemix.types.PixelFormat.Nv12, freemix.types.PixelFormat.I420, freemix.types.PixelFormat.P010] {
+        for siting in [ChromaSiting.Left, ChromaSiting.Center] {
+            for size in [(1u64, 1u64), (2, 2), (3, 5), (6, 3)] {
+                let f = fv_format(p, size.0, size.1, .Limited)
+                let top: u64 = if p == .P010 { 900 } else { 230 }
+                let y = t.uint_span(70, top).to_f32()
+                let cb = t.uint_span(70, top).to_f32()
+                let cr = t.uint_span(70, top).to_f32()
+                let bits: u32 = if p == .P010 { 10 } else { 8 }
+                let row: Vec<f32> = []
+                for _ in 0..size.0 {
+                    for v in [level_of(y, bits, .Limited), chroma_of(cb, bits, .Limited), chroma_of(cr, bits, .Limited), 1.0f32] { row.push(v) }
+                }
+                let w = FloatWriter.new(f, siting)?
+                for _ in 0..size.1 { w.push(row)? }
+                let v = (move w).finish(0, 1)?
+                float_check(v)?
+                for line in 0..size.1 {
+                    let back = fv_row(v, line, siting)?
+                    for i in 0..row.len() { assert (back[i] - row[i]).abs() < 1.0e-5 }
+                }
+            }
+        }
+    }
+}
+
+test "float pipeline: P010 codes sit in the high bits" {
+    let w = FloatWriter.new(fv_format(.P010, 1, 1, .Limited), .Left)?
+    w.push([1.0f32, 0.0, 0.5, 1.0])?
+    let v = (move w).finish(0, 1)?
+    // 940, 512 and 960, shifted left by six.
+    assert v.data == [0u8, 0xeb, 0, 0x80, 0, 0xf0].to_vec()
+}
+
+test "float pipeline: 4:4:4 bars keep every code and never blend neighbouring chroma" {
+    for depth in [YcbcrBitDepth.Eight, YcbcrBitDepth.Ten] {
+        let spec = TestSignalSpec { pattern: .Bars75, colorimetry: .Bt709 }
+        let source = render_test_signal_ycbcr444(spec, 8, 2, depth)?
+        let copy = YcbcrPlanes { width: 8, height: 2, depth, metadata: source.metadata, y: [], cb: [], cr: [] }
+        let row: Vec<f32> = Vec.filled(32, 0.0f32)
+        for y in 0..2 {
+            float_planes_row(source, y, mut row)?
+            // 75% yellow (SMPTE RP 219) has Y' = 0.75 * 0.9278 and Cb = -0.375.
+            assert (row[4] - 0.69585).abs() < 0.003 && (row[5] + 0.375).abs() < 0.003
+            float_planes_push(mut copy, row)?
+        }
+        assert copy == source
+        assert (try float_planes_push(mut copy, row)).is_err()
+    }
+}
+
+test "float pipeline: planar and interleaved are the same picture" {
+    let px: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let planes = float_to_planar(px)
+    assert planes == [1.0f32, 5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0].to_vec()
+    assert float_to_interleaved(planes) == px.to_vec()
+}
+
+test "float pipeline: malformed, partial and interlaced 4:2:0 frames are refused" {
+    let short = fv_raw(fv_format(.Rgba8, 2, 2, .Full), [0u8; 15].to_vec())
+    assert (try fv_row(short, 0, .Left)) is .Err(.BufferLengthMismatch { .. })
+    let field = fv_format(.Nv12, 2, 2, .Limited)
+    field.scan = .InterlacedTff
+    assert (try float_check(fv_raw(field, [0u8; 6].to_vec()))) is .Err(.UnsupportedFormat { .. })
+    let w = FloatWriter.new(fv_format(.Rgba8, 1, 2, .Full), .Left)?
+    w.push([0.0f32, 0.0, 0.0, 1.0])?
+    assert (try (move w).finish(0, 1)).is_err()
+    assert (try FloatWriter.new(fv_format(.Rgba8, 0, 2, .Full), .Left)).is_err()
+}
