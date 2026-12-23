@@ -5,6 +5,9 @@ namespace freemix.studio_admin
 // a time. It never repeats a command whose outcome is unknown.
 
 priv const ANSWER_MS: u64 = 5_000
+// A granted clip can be several GiB. Keep answering heartbeats while the
+// worker copies it. Losing contact still trips the ordinary silence timer.
+priv const IMPORT_ANSWER_MS: u64 = 1_800_000
 priv const SILENCE_MS: u64 = 16_000
 priv const RESYNC_GAP_MS: u64 = 1_000
 
@@ -39,7 +42,14 @@ pub enum OutputAction {
 priv enum Phase { Idle, Greeting, Live }
 
 @derive(Eq)
-priv struct Sent { id: str, label: str, at: u64, bar: bool = false, quiet: bool = false }
+priv struct Sent {
+    id: str
+    label: str
+    at: u64
+    bar: bool = false
+    quiet: bool = false
+    copying: bool = false
+}
 
 pub struct OutputSession {
     model: freemix.ui.StudioModel
@@ -328,8 +338,11 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         }
         break
     }
-    if s.sent is .Some(sent) && now_ms >= sent.at + ANSWER_MS {
-        return offline(mut s, "the daemon did not answer in time", now_ms)
+    if s.sent is .Some(sent) {
+        let limit = if sent.copying { IMPORT_ANSWER_MS } else { ANSWER_MS }
+        if now_ms.saturating_sub(sent.at) >= limit {
+            return offline(mut s, "the daemon did not answer in time", now_ms)
+        }
     }
     if s.screens.asked is .Some(req) && now_ms >= req.at + ANSWER_MS {
         screen_error(mut s.screens, "Display inventory timed out")
@@ -650,6 +663,11 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
             return false
         }
     }
+    let copying = action is .Inputs { operation, .. } && operation.requests_import()
+    if copying && s.role != "admin" {
+        say(mut s, .Warn, "Host files require a local Admin session and a launch grant.")
+        return false
+    }
     let guarded = false
     let msg: freemix.ui.StudioMsg = match action {
         .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
@@ -705,8 +723,9 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         }
     }
     s.model = step.model.clone()
-    s.sent = .Some(Sent { id, label: label.clone(), at: now_ms })
-    say(mut s, .Quiet, "${label}: sending")
+    s.sent = .Some(Sent { id, label: label.clone(), at: now_ms, copying })
+    say(mut s, .Quiet, if copying { "Importing media. Stay connected until the daemon confirms the edit." }
+        else { "${label}: sending" })
     if !deliver(mut s, line) {
         offline(mut s, "the control connection was lost", now_ms)
         return false

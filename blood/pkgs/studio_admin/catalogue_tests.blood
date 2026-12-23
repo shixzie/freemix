@@ -1,5 +1,29 @@
 namespace freemix.studio_admin
 
+test "host import: Studio requires Admin and keeps the session alive past the normal command timeout" {
+    let op = freemix.protocol.InputCommand.Import { items: [
+        freemix.protocol.WireImportItem { input: freemix.protocol.WireInputId { value: 7 }, uri: "/private/a.mov" },
+    ] }
+    for role in [freemix.protocol.Role.Graphics, .Admin] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = start(role)?
+            let sent = s.act(.Inputs { operation: op.clone(), revision: 5 }, 3)
+            assert !s.view().note.contains("private")
+            if role == .Graphics {
+                assert !sent && freemix.client.ClientTransport.outbound_len() == 0
+                continue
+            }
+            assert sent && s.view().busy
+            let cmd = last_command()?
+            assert cmd.payload == .Inputs { operation: op.clone() } && cmd.expected_revision == .Some(5)
+            s.step(target()?, 10_000)
+            assert s.view().busy && s.view().online
+            s.step(target()?, 20_000)
+            assert !s.view().online && !s.view().busy && !s.view().note.contains("private")
+        }
+    }
+}
+
 test "Studio catalogue: wait for commit and apply undo with its authoritative history without a reconnect" {
     provide { freemix.client.ClientTransport.Memory } {
         let s = start(.Graphics)?
