@@ -45,7 +45,7 @@ Package {
             "initWithTitle:action:keyEquivalent:", "setKeyEquivalentModifierMask:", "addItem:", "separatorItem",
             "setSubmenu:", "setMainMenu:", "dictionary", "bitmapImageRepForCachingDisplayInRect:",
             "cacheDisplayInRect:toBitmapImageRep:", "representationUsingType:properties:", "writeToFile:atomically:",
-            "NSImage", "NSImageView", "NSData", "NSEvent", "blackColor", "dataWithBytes:length:", "initWithData:",
+            "NSImage", "NSImageView", "NSData", "NSEvent", "pressedMouseButtons", "blackColor", "dataWithBytes:length:", "initWithData:",
             "setImage:", "setImageScaling:", "type", "locationInWindow", "window", "windowNumber",
             "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
         ]

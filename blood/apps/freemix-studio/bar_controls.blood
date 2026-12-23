@@ -1,0 +1,172 @@
+namespace freemix_studio_main
+
+// The window's side of a T-bar gesture. AppKit's own slider tracking runs a
+// nested event loop until the button is released, so the window follows the
+// pointer itself and this state turns it into requests for the worker.
+priv const MIX_LESS: i64 = 84
+priv const MIX_MORE: i64 = 85
+priv const MIX_LESS_FAR: i64 = 86
+priv const MIX_MORE_FAR: i64 = 87
+priv const MIX_ZERO: i64 = 88
+priv const MIX_FULL: i64 = 89
+
+priv const BAR_LEFT: f64 = 148.0
+priv const BAR_TOP: f64 = 195.0
+priv const BAR_WIDTH: f64 = 230.0
+priv const BAR_HEIGHT: f64 = 22.0
+// The knob's centre stops half a knob before each end.
+priv const BAR_TRAVEL: f64 = 210.0
+
+@derive(Copy, Eq)
+priv struct BarHand {
+    grab: u64 = 0
+    hold: Option<freemix.studio_admin.BarHold> = .None
+    // The position shown until the daemon has caught up.
+    local: i64 = 0
+    dragging: bool = false
+    ending: bool = false
+    from_x: f64 = 0.0
+    from: i64 = 0
+    // Not yet handed to the worker: the newest position, then how it ends.
+    moved: Option<u16> = .None
+    finish: Option<freemix.studio_admin.BarIntent> = .None
+}
+
+priv fn live_bar(view: freemix.studio_admin.OutputView, number: u8) -> Option<freemix.studio_admin.BarHold> {
+    let .Some(state) = mix_state_at(view, number) else { return .None }
+    freemix.studio_admin.bar_hold(state)
+}
+
+/// Whether the T-bar, Commit and Cancel can be used. It ignores a command in
+/// flight: the worker orders them, and a flicker would drop keyboard focus.
+priv fn bar_ready(hand: BarHand, view: freemix.studio_admin.OutputView, number: u8) -> bool {
+    view.online && view.can_take_mix && !hand.ending && live_bar(view, number).is_some()
+}
+
+priv fn open_bar(mut hand: BarHand, view: freemix.studio_admin.OutputView, number: u8) -> bool {
+    if !bar_ready(hand, view, number) { return false }
+    let .Some(hold) = live_bar(view, number) else { return false }
+    if hand.hold is .Some(old) {
+        if !old.same_bar(hold) { return false }
+        if hand.moved.is_some() || hand.finish.is_some() {
+            // The worker has not heard the end of the last gesture: continue it.
+            hand.finish = .None
+            return true
+        }
+        hold.position = hand.local.to_u16()
+    }
+    hand.grab += 1
+    hand.hold = .Some(hold)
+    hand.local = hold.position.to_i64()
+    true
+}
+
+priv fn move_bar(mut hand: BarHand, position: i64) {
+    let next = std.num.max(0i64, std.num.min(position, 10_000i64))
+    if next == hand.local { return }
+    hand.local = next
+    hand.moved = .Some(next.to_u16())
+}
+
+/// A press takes hold without moving the picture, wherever it lands.
+priv fn begin_drag(mut hand: BarHand, view: freemix.studio_admin.OutputView, number: u8, x: f64) -> bool {
+    if hand.dragging || !open_bar(mut hand, view, number) { return false }
+    hand.dragging = true
+    hand.from_x = x
+    hand.from = hand.local
+    true
+}
+
+priv fn drag_bar(mut hand: BarHand, x: f64) {
+    if !hand.dragging { return }
+    // Bounded first, so a far pointer cannot overflow the conversion.
+    let share = std.num.max(-1.0, std.num.min((x - hand.from_x) / BAR_TRAVEL, 1.0))
+    move_bar(mut hand, hand.from + (share * 10_000.0).round().to_i64())
+}
+
+/// Ends a gesture and leaves the T-bar held where it is.
+priv fn let_go(mut hand: BarHand) {
+    hand.dragging = false
+    if hand.hold.is_some() && hand.finish.is_none() && !hand.ending { hand.finish = .Some(.Release) }
+}
+
+/// A key or VoiceOver step. The pointer has priority while it holds the T-bar.
+priv fn place_bar(mut hand: BarHand, view: freemix.studio_admin.OutputView, number: u8, position: i64) {
+    if hand.dragging || !open_bar(mut hand, view, number) { return }
+    move_bar(mut hand, position)
+    let_go(mut hand)
+}
+
+priv fn bar_position(hand: BarHand, view: freemix.studio_admin.OutputView, number: u8) -> i64 {
+    if hand.hold is .Some(hold) && hold.number == number { return hand.local }
+    if live_bar(view, number) is .Some(live) { live.position.to_i64() } else { 0 }
+}
+
+priv fn end_bar(mut hand: BarHand, view: freemix.studio_admin.OutputView, number: u8, commit: bool) {
+    if !bar_ready(hand, view, number) || (!hand.dragging && !open_bar(mut hand, view, number)) { return }
+    hand.dragging = false
+    hand.ending = true
+    if !commit { hand.moved = .None }
+    hand.finish = .Some(if commit { .Commit } else { .Cancel })
+}
+
+priv fn bar_command(mut hand: BarHand, view: freemix.studio_admin.OutputView, number: u8, tag: i64) {
+    let now = bar_position(hand, view, number)
+    match tag {
+        MIX_LESS => place_bar(mut hand, view, number, now - 100),
+        MIX_MORE => place_bar(mut hand, view, number, now + 100),
+        MIX_LESS_FAR => place_bar(mut hand, view, number, now - 1_000),
+        MIX_MORE_FAR => place_bar(mut hand, view, number, now + 1_000),
+        MIX_ZERO => place_bar(mut hand, view, number, 0),
+        MIX_FULL => place_bar(mut hand, view, number, 10_000),
+        MIX_COMMIT => end_bar(mut hand, view, number, true),
+        MIX_CANCEL => end_bar(mut hand, view, number, false),
+        _ => (),
+    }
+}
+
+/// Drops the local position once the view includes it or the worker gave up.
+priv fn sync_bar(mut hand: BarHand, view: freemix.studio_admin.OutputView) {
+    let .Some(hold) = hand.hold else { return }
+    let over = view.bar.lost >= hand.grab ||
+        (!hand.dragging && hand.moved.is_none() && hand.finish.is_none() && view.bar.grab >= hand.grab && !view.bar.active)
+    if over {
+        hand = BarHand { grab: hand.grab }
+        return
+    }
+    if hand.dragging && view.online {
+        let same = live_bar(view, hold.number) is .Some(live) && live.same_bar(hold)
+        if !same || !view.can_take_mix {
+            hand.moved = .None
+            let_go(mut hand)
+        }
+    }
+}
+
+/// The next request for the worker. It stays until `bar_sent`.
+priv fn bar_request(hand: BarHand) -> Option<freemix.studio_admin.BarRequest> {
+    let .Some(hold) = hand.hold else { return .None }
+    let intent: freemix.studio_admin.BarIntent = if hand.moved is .Some(position) { .Move(position) }
+        else if hand.finish is .Some(end) { end } else { return .None }
+    .Some(freemix.studio_admin.BarRequest { grab: hand.grab, hold, intent })
+}
+
+priv fn bar_sent(mut hand: BarHand) {
+    if hand.moved.is_some() { hand.moved = .None } else { hand.finish = .None }
+}
+
+priv fn on_bar(x: f64, y: f64) -> bool {
+    let top = OUT_H - BAR_TOP
+    x >= BAR_LEFT && x <= BAR_LEFT + BAR_WIDTH && y >= top - BAR_HEIGHT && y <= top
+}
+
+priv fn bar_tag(tag: i64) -> bool { (tag >= MIX_START && tag <= MIX_CANCEL) || (tag >= MIX_LESS && tag <= MIX_FULL) }
+
+// Command-Option with arrows is free in text fields, unlike either alone.
+priv fn bar_menu() -> Vec<MenuRow> {
+    [menu_row("Start T-Bar", MIX_START, "t", 0x180000),
+        menu_row("Move Back 1%", MIX_LESS, "\u{F702}", 0x180000), menu_row("Move Forward 1%", MIX_MORE, "\u{F703}", 0x180000),
+        menu_row("Move Back 10%", MIX_LESS_FAR, "\u{F702}", 0x1A0000), menu_row("Move Forward 10%", MIX_MORE_FAR, "\u{F703}", 0x1A0000),
+        menu_row("Move to 0%", MIX_ZERO, "\u{F701}", 0x180000), menu_row("Move to 100%", MIX_FULL, "\u{F700}", 0x180000),
+        menu_row("Commit T-Bar", MIX_COMMIT, "\r", 0x180000), menu_row("Cancel T-Bar", MIX_CANCEL, ".", 0x180000)].to_vec()
+}

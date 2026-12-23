@@ -223,6 +223,7 @@ priv fn set_page(mut b: Board, page: OutputPage) needs { OutputKit } {
     b.stingers.edit.armed_until = 0
     b.sheet.confirm = 0
     b.roster.confirm = 0
+    if page != .Mixes { let_go(mut b.mixes.hand) }
     OutputKit.choose(b.pages, match page { .Controls => 0, .Routing => 1, .Mixes => 2, .Stingers => 3, .Playlist => 4, .Inputs => 5 })
     OutputKit.hide(b.controls, page != .Controls)
     OutputKit.hide(b.panel.root, page != .Routing)
@@ -248,7 +249,7 @@ priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: O
 priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
     let command = 0x100000u64
-    for name in ["FreeMix Studio", "Edit", "Inputs", "Outputs"] {
+    for name in ["FreeMix Studio", "Edit", "Inputs", "T-Bar", "Outputs"] {
         let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
         let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
         OutputKit.submenu(holder, menu)
@@ -269,6 +270,9 @@ priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
             }
             "Inputs" => {
                 for row in input_menu() { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+            }
+            "T-Bar" => {
+                for row in bar_menu() { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
             }
             _ => {
                 let names = page_titles()
@@ -499,6 +503,11 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
             else if input_button(mut b.roster, view, tag, now) is .Some(action) { out.actions.push(move action) }
             continue
         }
+        if bar_tag(tag) && b.page != .Mixes {
+            // Never move a T-bar the operator cannot see.
+            set_page(mut b, .Mixes)
+            continue
+        }
         if b.page == .Inputs { continue }
         if b.page == .Playlist {
             if playlist_button(mut b.sheet, view, tag, now) is .Some(action) { out.actions.push(move action) }
@@ -596,7 +605,7 @@ priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
     !OutputKit.enabled(b.enable) && !OutputKit.enabled(b.pin) && !OutputKit.enabled(b.recorders[0].button)
 }
 
-priv enum BoardJob { Act(freemix.studio_admin.OutputAction), Routing(bool) }
+priv enum BoardJob { Act(freemix.studio_admin.OutputAction), Bar(freemix.studio_admin.BarRequest), Routing(bool) }
 
 // Intentionally not Show: this frame can contain an editor's screen names.
 @derive(Eq)
@@ -622,19 +631,25 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
             let now = std.sys.Clock.now() / 1_000_000
             s.step(target, now)
             let acted = false
-            match jobs.try_recv() {
-                .Ok(.Act(action)) => {
-                    let _ = s.act(action, now)
-                    acted = true
+            for _ in 0..8 {
+                match jobs.try_recv() {
+                    // Positions only replace each other. Take all that wait.
+                    .Ok(.Bar(request)) => s.drag(request),
+                    .Ok(.Act(action)) => {
+                        let _ = s.act(action, now)
+                        acted = true
+                        break
+                    }
+                    .Ok(.Routing(visible)) => {
+                        routing = visible
+                        inventory = .None
+                        next_request = 0
+                        acted = true
+                        break
+                    }
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
                 }
-                .Ok(.Routing(visible)) => {
-                    routing = visible
-                    inventory = .None
-                    next_request = 0
-                    acted = true
-                }
-                .Err(.Closed) => return,
-                .Err(.Empty) => (),
             }
             tick += 1
             if acted || tick % 5 == 0 {
@@ -679,18 +694,36 @@ priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Chan
     let routing = false
     let mode = words("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
+    let released = 0u64
     loop {
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
         let wait = 0.05
+        let quiet = false
         for _ in 0..32 {
             let until = OutputKit.until(OutputKit.date_class(), wait)
-            let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
+            let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else {
+                quiet = wait > 0.0
+                break
+            }
             wait = 0.0
+            if !offscreen && b.page == .Mixes && bar_event(mut b.mixes, b.win, app, frame.view, event) { continue }
             OutputKit.send(app, event)
         }
+        // The system can swallow a release, for example during an app switch.
+        // Wait for two quiet passes so a queued release is not overtaken.
+        if b.mixes.hand.dragging && quiet && (OutputKit.pressed(OutputKit.event_class()) & 1) == 0 {
+            released += 1
+            if released >= 2 { let_go(mut b.mixes.hand) }
+        } else { released = 0 }
         let now = std.sys.Clock.now()
         let input = take_input(mut b, frame.view, now)
+        // The pointer never waits for the worker. What does not fit is
+        // replaced by the next position or offered again.
+        while bar_request(b.mixes.hand) is .Some(request) {
+            if jobs.try_send(.Bar(request)) is .Err(_) { break }
+            bar_sent(mut b.mixes.hand)
+        }
         let missed = false
         for action in input.actions {
             if jobs.try_send(.Act(action.clone())) is .Err(_) { missed = true }
@@ -704,6 +737,7 @@ priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Chan
             frame.view.tone = .Warn
         }
         let view = frame.view
+        sync_bar(mut b.mixes.hand, view)
         paint_board(mut b, view, now, frame.inventory, frame.problem)
         OutputKit.update(app)
         if offscreen {

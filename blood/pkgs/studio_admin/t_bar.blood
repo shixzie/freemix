@@ -1,0 +1,207 @@
+namespace freemix.studio_admin
+
+// Live T-bar control. A pointer produces positions much faster than the daemon
+// can confirm them, so the desk keeps one command in flight and only the newest
+// position behind it. Reaching an end never commits: only `Commit` does.
+
+/// The held T-bar as the operator saw it. Its position is the one they
+/// started from.
+@derive(Copy, Eq, Show)
+pub struct BarHold {
+    pub number: u8
+    pub kind: freemix.protocol.ManualTransitionKind
+    pub program: Option<freemix.protocol.WireSecondaryMixSource>
+    pub preview: Option<freemix.protocol.WireSecondaryMixSource>
+    pub destination: Option<freemix.protocol.WireSecondaryMixSource>
+    pub position: u16
+}
+
+/// None unless this mix has a manual transition in progress.
+pub fn bar_hold(state: freemix.protocol.WireSecondaryMixState) -> Option<BarHold> {
+    let .Some(kind) = state.kind else { return .None }
+    if !state.manual || state.denominator != 10_000 || state.numerator > 10_000 { return .None }
+    .Some(BarHold { number: state.number.number, kind, program: state.program, preview: state.preview,
+        destination: state.destination, position: state.numerator.to_u16() })
+}
+
+/// The same transition, wherever it is now.
+pub fn BarHold.same_bar(a: BarHold, b: BarHold) -> bool {
+    let moved = b
+    moved.position = a.position
+    a == moved
+}
+
+/// `Release` keeps the T-bar held at its last position.
+@derive(Copy, Eq, Show)
+pub enum BarIntent { Move(u16), Release, Commit, Cancel }
+
+/// Every gesture has a higher `grab`, so late requests of an old one are known.
+@derive(Copy, Eq, Show)
+pub struct BarRequest { pub grab: u64, pub hold: BarHold, pub intent: BarIntent }
+
+/// What the surface needs to show a gesture. Gestures up to `lost` are over.
+@derive(Copy, Eq, Show)
+pub struct BarView {
+    pub grab: u64 = 0
+    pub active: bool = false
+    pub lost: u64 = 0
+    /// Since this revision, only this session's T-bar positions changed the show.
+    pub unchanged_since: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub enum BarStep { Wait, Send(freemix.protocol.BankCommand), Lost(str) }
+
+priv const BAR_TRIES: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct BarDesk {
+    pub grab: u64 = 0
+    pub lost: u64 = 0
+    pub hold: Option<BarHold> = .None
+    // The daemon's position once nothing is in flight.
+    expected: u16 = 0
+    target: Option<u16> = .None
+    finish: Option<BarIntent> = .None
+    sent: Option<BarIntent> = .None
+    tries: u64 = 0
+}
+
+/// Ends the gesture. Its unsent position is dropped, not sent later.
+pub fn BarDesk.lose(mut d: BarDesk) {
+    if d.hold.is_some() { d.lost = std.num.max(d.lost, d.grab) }
+    d.hold = .None
+    d.target = .None
+    d.finish = .None
+    d.sent = .None
+    d.tries = 0
+}
+
+priv fn ends_bar(intent: Option<BarIntent>) -> bool { intent == .Some(.Commit) || intent == .Some(.Cancel) }
+
+pub fn BarDesk.request(mut d: BarDesk, req: BarRequest) {
+    if req.grab <= d.lost || req.grab < d.grab { return }
+    if req.grab > d.grab {
+        if d.hold is .Some(held) {
+            if !held.same_bar(req.hold) || ends_bar(d.finish) || ends_bar(d.sent) {
+                d.lost = req.grab
+                return
+            }
+            // A new press before the last one settled continues it.
+            d.finish = .None
+        } else {
+            d.hold = .Some(req.hold)
+            d.expected = req.hold.position
+            d.tries = 0
+        }
+        d.grab = req.grab
+    }
+    if d.hold.is_none() || ends_bar(d.sent) { return }
+    match req.intent {
+        .Move(position) => if !ends_bar(d.finish) && position <= 10_000 { d.target = .Some(position) },
+        .Release => if d.finish.is_none() { d.finish = .Some(.Release) },
+        .Commit => if d.finish != .Some(.Cancel) { d.finish = .Some(.Commit) },
+        .Cancel => {
+            d.target = .None
+            d.finish = .Some(.Cancel)
+        }
+    }
+}
+
+/// Decides against the newest show state. Call it only while no command awaits
+/// an answer. `may_move` limits positions to one per show frame.
+pub fn BarDesk.next(mut d: BarDesk, states: [freemix.protocol.WireSecondaryMixState], may_move: bool) -> BarStep {
+    let .Some(held) = d.hold else { return .Wait }
+    if d.sent.is_some() { return .Wait }
+    if d.target == .Some(d.expected) { d.target = .None }
+    if d.target.is_none() && d.finish == .Some(.Release) {
+        d.hold = .None
+        d.finish = .None
+        return .Wait
+    }
+    let now: Option<BarHold> = .None
+    for state in states { if state.number.number == held.number { now = bar_hold(state) } }
+    let why = if now is .Some(live) && live.same_bar(held) {
+        if live.position == d.expected { "" } else { "T-bar released: another operator moved it." }
+    } else { "T-bar released: the transition ended or its sources changed." }
+    if !why.is_empty() {
+        d.lose()
+        return .Lost(why)
+    }
+    let number = freemix.protocol.WireMixNumber { number: held.number }
+    if d.target is .Some(position) {
+        if !may_move { return .Wait }
+        d.target = .None
+        d.sent = .Some(.Move(position))
+        return .Send(.SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: position } })
+    }
+    if !ends_bar(d.finish) { return .Wait }
+    d.sent = d.finish
+    d.finish = .None
+    if d.sent == .Some(.Commit) { .Send(.SecondaryMixCommitTBar { number }) } else { .Send(.SecondaryMixCancelTBar { number }) }
+}
+
+pub fn BarDesk.accepted(mut d: BarDesk) {
+    if d.sent is .Some(.Move(position)) { d.expected = position } else { d.hold = .None }
+    d.sent = .None
+    d.tries = 0
+}
+
+/// The daemon did not run the command because the show moved on or commands
+/// came too fast. Keeps the newest intent; `next` checks the T-bar again.
+pub fn BarDesk.retry(mut d: BarDesk) -> bool {
+    d.tries += 1
+    if d.tries > BAR_TRIES { return false }
+    if d.sent is .Some(.Move(position)) {
+        if d.target.is_none() && d.finish != .Some(.Cancel) { d.target = .Some(position) }
+    } else { d.finish = d.sent }
+    d.sent = .None
+    true
+}
+
+/// One position per show frame, within the daemon's command rate.
+priv fn bar_interval(rate: freemix.types.FrameRate) -> u64 {
+    if rate.num == 0 { return 50 }
+    std.num.min(std.num.max(1000 * rate.den / rate.num, 20), 50)
+}
+
+/// Hands one gesture step to the session, which sends it when it can.
+pub fn OutputSession.drag(mut s: OutputSession, req: BarRequest) {
+    if s.phase == .Idle || !s.model.has_view {
+        s.bar.lose()
+        s.bar.lost = std.num.max(s.bar.lost, req.grab)
+        return
+    }
+    s.bar.request(req)
+}
+
+priv fn drive_bar(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.bar.hold.is_none() { return }
+    if s.phase == .Live && s.sent.is_none() && s.model.revision < s.accepted && now_ms >= s.bar_at + RESYNC_GAP_MS {
+        // The revisions behind a conflict never arrived.
+        s.resync = true
+    }
+    if !s.settled() { return }
+    match s.bar.next(s.model.secondary_mix_states, now_ms >= s.bar_at + bar_interval(s.model.show_rate)) {
+        .Wait => (),
+        .Lost(why) => say(mut s, .Warn, why),
+        .Send(operation) => {
+            let quiet = operation is .SecondaryMixSetTBarPosition { .. }
+            let note = s.note.clone()
+            let tone = s.tone
+            s.bar_at = now_ms
+            if s.act(.Bank { operation, revision: s.model.revision }, now_ms) {
+                if s.sent.take() is .Some(sent) {
+                    sent.bar = true
+                    sent.quiet = quiet
+                    s.sent = .Some(move sent)
+                }
+                if quiet {
+                    // A note for each position would hide others and flood VoiceOver.
+                    say(mut s, tone, note)
+                    s.own_next = s.model.revision + 1
+                }
+            } else { s.bar.lose() }
+        }
+    }
+}

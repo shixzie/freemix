@@ -1,0 +1,265 @@
+namespace freemix.studio_admin
+
+priv fn tb_state(position: u32) -> freemix.protocol.WireSecondaryMixState {
+    let from = freemix.protocol.WireSecondaryMixSource.Mix(freemix.protocol.WireMixNumber { number: 1 })
+    let to = freemix.protocol.WireSecondaryMixSource.Mix(freemix.protocol.WireMixNumber { number: 3 })
+    freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number: 4 }, program: .Some(from), preview: .Some(to),
+        destination: .Some(to), numerator: position, denominator: 10_000, kind: .Some(.Fade), manual: true }
+}
+
+priv fn tb_ask(grab: u64, position: u32, intent: BarIntent) -> BarRequest {
+    let hold = bar_hold(tb_state(position)) ?? BarHold { number: 0, kind: .Fade, program: .None, preview: .None, destination: .None, position: 0 }
+    BarRequest { grab, hold, intent }
+}
+
+priv fn tb_move(position: u16) -> BarStep {
+    .Send(.SecondaryMixSetTBarPosition { number: freemix.protocol.WireMixNumber { number: 4 },
+        position: freemix.protocol.ManualTransitionPosition { basis_points: position } })
+}
+
+test "continuous bar: one position is in flight, the newest waits, and an end is never a commit" {
+    let d = BarDesk {}
+    d.request(tb_ask(1, 0, .Move(100)))
+    assert d.next([tb_state(0)], false) == .Wait
+    assert d.next([tb_state(0)], true) == tb_move(100)
+    for position in [200u16, 4000, 9000, 10_000] {
+        d.request(tb_ask(1, 0, .Move(position)))
+        assert d.next([tb_state(0)], true) == .Wait
+    }
+    d.accepted()
+    assert d.next([tb_state(100)], true) == tb_move(10_000)
+    d.accepted()
+    assert d.next([tb_state(10_000)], true) == .Wait && d.hold.is_some()
+    d.request(tb_ask(1, 0, .Release))
+    assert d.next([tb_state(10_000)], true) == .Wait && d.hold.is_none() && d.lost == 0
+}
+
+test "continuous bar: the last position goes before a commit, and cancel drops it" {
+    let number = freemix.protocol.WireMixNumber { number: 4 }
+    let d = BarDesk {}
+    d.request(tb_ask(1, 0, .Move(700)))
+    d.request(tb_ask(1, 0, .Commit))
+    d.request(tb_ask(1, 0, .Move(800)))
+    assert d.next([tb_state(0)], true) == tb_move(700)
+    d.accepted()
+    assert d.next([tb_state(700)], true) == .Send(.SecondaryMixCommitTBar { number })
+    // A press during the commit cannot act on what follows it.
+    d.request(tb_ask(2, 700, .Move(900)))
+    assert d.lost == 2
+    d.accepted()
+    assert d.hold.is_none() && d.next([tb_state(0)], true) == .Wait
+    let c = BarDesk {}
+    c.request(tb_ask(1, 0, .Move(700)))
+    c.request(tb_ask(1, 0, .Commit))
+    c.request(tb_ask(1, 0, .Cancel))
+    c.request(tb_ask(1, 0, .Commit))
+    assert c.next([tb_state(0)], true) == .Send(.SecondaryMixCancelTBar { number })
+}
+
+test "continuous bar: a changed source, mix, transition or foreign move releases the gesture for good" {
+    let gone = tb_state(300)
+    gone.manual = false
+    let source = tb_state(300)
+    source.program = source.preview
+    let kind = tb_state(300)
+    kind.kind = .Some(.Slide)
+    let other = tb_state(300)
+    other.number.number = 5
+    for state in [gone, source, kind, other, tb_state(301)] {
+        for intent in [BarIntent.Move(500), .Commit, .Cancel] {
+            let d = BarDesk {}
+            d.request(tb_ask(6, 300, intent))
+            assert d.next([state.clone()], true) is .Lost(_)
+            assert d.lost == 6 && d.hold.is_none()
+            d.request(tb_ask(6, 300, .Commit))
+            d.request(tb_ask(5, 300, .Move(1)))
+            assert d.next([tb_state(300)], true) == .Wait
+            d.request(tb_ask(7, 301, .Move(9)))
+            assert d.next([tb_state(301)], true) == tb_move(9)
+        }
+    }
+}
+
+test "continuous bar: conflicts keep only the newest intent and give up after a bounded number" {
+    let d = BarDesk {}
+    d.request(tb_ask(1, 0, .Move(10)))
+    assert d.next([tb_state(0)], true) == tb_move(10)
+    d.request(tb_ask(1, 0, .Move(20)))
+    assert d.retry() && d.next([tb_state(0)], true) == tb_move(20)
+    assert d.retry() && d.next([tb_state(0)], true) == tb_move(20)
+    d.request(tb_ask(1, 0, .Cancel))
+    assert d.retry() && d.next([tb_state(0)], true) is .Send(.SecondaryMixCancelTBar { .. })
+    let tries = 0u64
+    while d.retry() {
+        assert d.next([tb_state(0)], true) is .Send(_)
+        tries += 1
+    }
+    assert tries < BAR_TRIES
+}
+
+// A daemon that answers late, sometimes with a conflict.
+test "continuous bar: random gestures converge on the last position and commit only when asked" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4 {
+        let d = BarDesk {}
+        let live = tb_state(0)
+        let flying: Option<u16> = .None
+        let last = 0u16
+        for _ in 0..24 {
+            if t.uint_span(0, 2) > 0 {
+                last = t.uint_span(0, 10_000).to_u16()
+                d.request(tb_ask(1, 0, .Move(last)))
+            }
+            if flying is .Some(position) {
+                assert d.next([live.clone()], true) == .Wait
+                if t.uint_span(0, 9) == 0 { assert d.retry() } else if t.uint_span(0, 1) == 0 { continue } else {
+                    live.numerator = position.to_u32()
+                    d.accepted()
+                }
+                flying = .None
+            } else {
+                match d.next([live.clone()], true) {
+                    .Send(.SecondaryMixSetTBarPosition { position, .. }) => flying = .Some(position.basis_points),
+                    .Wait => (),
+                    _ => { assert false },
+                }
+            }
+        }
+        if flying is .Some(position) {
+            live.numerator = position.to_u32()
+            d.accepted()
+        }
+        if d.next([live.clone()], true) is .Send(.SecondaryMixSetTBarPosition { position, .. }) {
+            live.numerator = position.basis_points.to_u32()
+            d.accepted()
+        }
+        assert live.numerator == last.to_u32()
+    }
+}
+
+priv fn tb_start(position: u32) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = start(.Operator)?
+    let .Snapshot(data) = picture(5, freemix.protocol.LiveLanEntry {}) else { fail AdminError { message: "no snapshot" } }
+    let state = tb_state(position)
+    let one = freemix.protocol.WireSecondaryMixSource.Mix(freemix.protocol.WireMixNumber { number: 1 })
+    let three = freemix.protocol.WireMixNumber { number: 3 }
+    data.secondary_mixes = [
+        freemix.protocol.WireSecondaryMixConfig { number: three, name: "Clean", mode: .OutputOnly, program: one, preview: .None },
+        freemix.protocol.WireSecondaryMixConfig { number: state.number, name: "Feed", mode: .PreviewProgram, program: one, preview: .Some(.Mix(three)) },
+    ]
+    data.secondary_mix_states = tb_states(position)
+    data.mix_numbers = [1, 3, 4]
+    inject(.Snapshot(data))?
+    s.step(target()?, 3)
+    s
+}
+
+priv fn tb_states(position: u32) -> Vec<freemix.protocol.WireSecondaryMixState> {
+    let one = freemix.protocol.WireSecondaryMixSource.Mix(freemix.protocol.WireMixNumber { number: 1 })
+    [freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number: 3 }, program: .Some(one), preview: .None },
+        tb_state(position)].to_vec()
+}
+
+test "continuous bar: the session paces guarded positions quietly and lets another command pass between them" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = tb_start(0)?
+        assert s.view().online && s.view().secondary_mix_states.len() == 2
+        s.drag(tb_ask(1, 0, .Move(1000)))
+        s.step(target()?, 100)
+        let first = last_command()?
+        assert first.expected_revision == .Some(5) && first.payload is .Bank { operation: .SecondaryMixSetTBarPosition { .. } }
+        assert !s.view().busy && s.view().bar.active && s.view().note.is_empty()
+        s.drag(tb_ask(1, 0, .Move(2000)))
+        s.drag(tb_ask(1, 0, .Move(3000)))
+        s.step(target()?, 200)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        let number = freemix.protocol.WireMixNumber { number: 4 }
+        let fade = freemix.protocol.BankCommand.SecondaryMixFadeToBlack { number, active: true, duration_frames: 12 }
+        assert s.act(.Bank { operation: fade.clone(), revision: 5 }, 201) && s.view().busy
+        assert !s.act(.Bank { operation: fade.clone(), revision: 5 }, 201)
+        answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 202)
+        // Accepted, but the state has not arrived yet.
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        inject(batch(6, .SecondaryMixLive { states: tb_states(1000) }))?
+        s.step(target()?, 203)
+        let second = last_command()?
+        assert second.payload == .Bank { operation: fade } && second.expected_revision == .Some(6)
+        answer(.Accepted { id: second.id, revision: 7, scheduled_frame: .None })?
+        let black = tb_states(1000)
+        black[1].fade_to_black.target_active = true
+        inject(batch(7, .SecondaryMixLive { states: black }))?
+        s.step(target()?, 204)
+        let third = last_command()?
+        let .Bank { operation: .SecondaryMixSetTBarPosition { position, .. } } = third.payload else { assert false; return }
+        assert position.basis_points == 3000 && third.expected_revision == .Some(7)
+        assert s.view().bar.unchanged_since == .Some(7)
+    }
+}
+
+test "continuous bar: a position waits for its frame and a release keeps the held value" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = tb_start(0)?
+        s.drag(tb_ask(1, 0, .Move(1000)))
+        s.step(target()?, 100)
+        let first = last_command()?
+        answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        inject(batch(6, .SecondaryMixLive { states: tb_states(1000) }))?
+        s.drag(tb_ask(1, 0, .Move(10_000)))
+        s.drag(tb_ask(1, 0, .Release))
+        s.step(target()?, 110)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        s.step(target()?, 140)
+        let last = last_command()?
+        answer(.Accepted { id: last.id, revision: 7, scheduled_frame: .None })?
+        inject(batch(7, .SecondaryMixLive { states: tb_states(10_000) }))?
+        s.step(target()?, 200)
+        s.step(target()?, 300)
+        assert freemix.client.ClientTransport.outbound_len() == 0 && !s.view().bar.active && s.view().bar.lost == 0
+        assert s.view().secondary_mix_states[1].manual && s.view().bar.unchanged_since == .Some(5)
+    }
+}
+
+test "continuous bar: an unrelated edit retries on the new revision, a rival move does not" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = tb_start(0)?
+        s.drag(tb_ask(1, 0, .Move(1000)))
+        s.step(target()?, 100)
+        let first = last_command()?
+        inject(batch(6, .RecordingChanged { recorder: freemix.protocol.WireRecorderSlot { value: 1 }, desired_active: true }))?
+        answer(.Rejected { id: first.id.clone(), code: "revision_conflict", message: "stale", fields: [], current_revision: 6,
+            retryable: true, reason: .Some(.RevisionConflict) })?
+        s.step(target()?, 200)
+        let again = last_command()?
+        assert again.expected_revision == .Some(6) && again.id != first.id && s.view().online
+        assert s.view().bar.unchanged_since == .Some(6)
+        inject(batch(7, .SecondaryMixLive { states: tb_states(4444) }))?
+        answer(.Rejected { id: again.id, code: "revision_conflict", message: "stale", fields: [], current_revision: 7,
+            retryable: true, reason: .Some(.RevisionConflict) })?
+        s.drag(tb_ask(1, 0, .Commit))
+        s.step(target()?, 300)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        assert s.view().bar.lost == 1 && s.view().note.contains("another operator")
+    }
+}
+
+test "continuous bar: a lost connection or a viewer ends the gesture without a later send" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = tb_start(0)?
+        s.drag(tb_ask(1, 0, .Move(1000)))
+        s.step(target()?, 100)
+        let _ = last_command()?
+        s.drag(tb_ask(1, 0, .Move(2000)))
+        s.step(target()?, 5_200)
+        assert s.own_next == 0 && !s.view().online && s.view().bar.lost == 1 && !s.view().bar.active && s.view().note.contains("UNCONFIRMED")
+        s.drag(tb_ask(2, 0, .Move(1)))
+        assert s.view().bar.lost == 2
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = tb_start(0)?
+        s.model = freemix.ui.update(s.model, .RoleGranted { role: .Viewer }).model
+        s.drag(tb_ask(1, 0, .Commit))
+        s.step(target()?, 100)
+        assert freemix.client.ClientTransport.outbound_len() == 0 && s.view().bar.lost == 1 && s.view().tone == .Warn
+    }
+}

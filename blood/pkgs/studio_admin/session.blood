@@ -39,7 +39,7 @@ pub enum OutputAction {
 priv enum Phase { Idle, Greeting, Live }
 
 @derive(Eq)
-priv struct Sent { id: str, label: str, at: u64 }
+priv struct Sent { id: str, label: str, at: u64, bar: bool = false, quiet: bool = false }
 
 pub struct OutputSession {
     model: freemix.ui.StudioModel
@@ -67,6 +67,14 @@ pub struct OutputSession {
     // The last revision that changed, or may have changed, an input. Takes
     // and mixer moves do not make an input editor's draft stale.
     catalogue_revision: u64 = 0
+    bar: BarDesk = BarDesk {}
+    bar_at: u64 = 0
+    // The revision a T-bar position in flight will get, and the first one
+    // since which nothing but such positions changed the show.
+    own_next: u64 = 0
+    own_from: u64 = 0
+    // One action pressed while a T-bar position was in flight.
+    queued: Option<OutputAction> = .None
     wall: WallFeed = WallFeed {}
     screens: ScreenFeed = ScreenFeed {}
 }
@@ -144,7 +152,9 @@ pub struct OutputView {
     pub edit_refusal: Option<str> = .None
     pub undo_refusal: Option<str> = .None
     pub redo_refusal: Option<str> = .None
+    /// A command awaits its answer. Continuous T-bar positions do not count.
     pub busy: bool = false
+    pub bar: BarView = BarView {}
     pub note: str = ""
     pub tone: OutputTone = .Quiet
 }
@@ -225,7 +235,9 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
         redo_refusal: if history.redo.expected_edit is .Some(_) { .None } else { .Some(history.redo.reason.clone()) },
-        busy: s.sent is .Some(_), note: s.note.clone(), tone: s.tone,
+        busy: s.queued.is_some() || (s.sent is .Some(sent) && !sent.quiet),
+        bar: BarView { grab: s.bar.grab, active: s.bar.hold.is_some(), lost: s.bar.lost, unchanged_since: .Some(s.own_from) },
+        note: s.note.clone(), tone: s.tone,
     }
 }
 
@@ -246,7 +258,14 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
         let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
         say(mut s, .Bad, text)
     }
+    if s.queued.take() is .Some(action) {
+        let text = "${label_of(action)}: not sent, ${reason}"
+        say(mut s, .Bad, text)
+    }
     s.sent = .None
+    s.bar.lose()
+    s.own_next = 0
+    s.own_from = s.model.revision
     reset_screens(mut s.screens)
     reset_wall(mut s.wall, "")
     s.phase = .Idle
@@ -324,6 +343,10 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         greet(mut s, target, now_ms)
         return
     }
+    if s.queued.is_some() && s.settled() {
+        if s.queued.take() is .Some(action) { let _ = s.act(action, now_ms) }
+    }
+    drive_bar(mut s, now_ms)
     ask_picture(mut s, now_ms)
 }
 
@@ -443,6 +466,7 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
     // A snapshot at the known revision adds nothing. After a gap, a source may
     // have been replaced without any visible difference.
     if !same || m.revision != old.revision || catalogue_differs(old, m) { s.catalogue_revision = m.revision }
+    if !same || m.revision != old.revision { s.own_from = m.revision }
     s.model = move m
     s.phase = .Live
     s.resync = false
@@ -528,11 +552,12 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     next.tracker = move tracker
     next.revision = revision
     if catalogue { s.catalogue_revision = revision }
+    if revision != s.own_next { s.own_from = revision }
     s.model = move next
 }
 
 priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
-    let .Some(sent) = s.sent else { return }
+    let .Some(sent) = s.sent.clone() else { return }
     if freemix.client.command_result_id(result) != sent.id { return }
     let local = sent.id[s.nonce.len() + 1..].clone()
     let label = sent.label.clone()
@@ -541,12 +566,24 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
         .Accepted { revision, scheduled_frame, .. } => {
             s.accepted = revision
             s.model = freemix.ui.update(s.model, .CommandResult(.Accepted { id: local, revision, scheduled_frame })).model
-            say(mut s, .Good, "${label}: accepted at revision ${revision}")
+            if sent.bar { s.bar.accepted() }
+            if !sent.quiet { say(mut s, .Good, "${label}: accepted at revision ${revision}") }
         }
         .Rejected { code, message, fields, current_revision, retryable, reason, .. } => {
             s.model = freemix.ui.update(s.model, .CommandResult(.Rejected {
                 id: local, code: code.clone(), message: message.clone(), fields: fields.clone(), current_revision, retryable, reason,
             })).model
+            if sent.quiet {
+                s.own_next = 0
+                s.own_from = s.model.revision
+            }
+            if sent.bar {
+                if (code == "revision_conflict" || code == "resource_exhausted") && s.bar.retry() {
+                    s.accepted = std.num.max(s.accepted, current_revision)
+                    return
+                }
+                s.bar.lose()
+            }
             // The reducer showed the requested state. Restore the daemon's.
             s.resync = true
             let why = if code == "revision_conflict" { "the show changed; check it and try again" } else { message.clone() }
@@ -581,6 +618,11 @@ priv fn label_of(action: OutputAction) -> str {
 pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
     let label = label_of(action)
     if s.sent is .Some(sent) {
+        if sent.quiet && s.queued.is_none() {
+            // Runs before the next T-bar position.
+            s.queued = .Some(action.clone())
+            return true
+        }
         let text = "${label}: not sent, still waiting for ${sent.label}"
         say(mut s, .Warn, text)
         return false
@@ -601,7 +643,9 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         _ => .None,
     }
     if base_revision is .Some(revision) {
-        if revision != s.model.revision || s.resync || s.phase != .Live {
+        // Our own T-bar positions do not change what a mix command relies on.
+        let known = revision == s.model.revision || (action is .Bank { .. } && revision >= s.own_from && revision < s.model.revision)
+        if !known || s.resync || s.phase != .Live {
             say(mut s, .Warn, "${label}: the show changed. Reload the settings and try again.")
             return false
         }

@@ -1,0 +1,110 @@
+namespace freemix_studio_main
+
+priv fn t_bar_view(position: u32) -> freemix.studio_admin.OutputView {
+    let view = mix_check_view()
+    view.secondary_mix_states[0].manual = true
+    view.secondary_mix_states[0].kind = .Some(.Fade)
+    view.secondary_mix_states[0].destination = view.secondary_mix_states[0].preview
+    view.secondary_mix_states[0].numerator = position
+    view.secondary_mix_states[0].denominator = 10_000
+    view
+}
+
+priv fn t_next(mut hand: BarHand) -> Option<freemix.studio_admin.BarIntent> {
+    let .Some(req) = bar_request(hand) else { return .None }
+    bar_sent(mut hand)
+    .Some(req.intent)
+}
+
+test "continuous bar: a press holds without a jump, then each pointer position replaces the last" {
+    let view = t_bar_view(3000)
+    let hand = BarHand {}
+    assert on_bar(150.0, OUT_H - 200.0) && !on_bar(150.0, OUT_H - 230.0) && !on_bar(400.0, OUT_H - 200.0)
+    assert begin_drag(mut hand, view, 5, 370.0) && bar_request(hand).is_none() && bar_position(hand, view, 5) == 3000
+    for x in [371.0f64, 380.0, 391.0] { drag_bar(mut hand, x) }
+    assert hand.local == 4000 && t_next(mut hand) == .Some(.Move(4000)) && t_next(mut hand).is_none()
+    // Past the end and back: the knob stays aligned and nothing commits.
+    drag_bar(mut hand, 1_000_000.0)
+    assert t_next(mut hand) == .Some(.Move(10_000))
+    drag_bar(mut hand, 349.0)
+    let_go(mut hand)
+    assert t_next(mut hand) == .Some(.Move(2000)) && t_next(mut hand) == .Some(.Release) && t_next(mut hand).is_none()
+    drag_bar(mut hand, 300.0)
+    assert t_next(mut hand).is_none() && bar_position(hand, view, 5) == 2000
+}
+
+test "continuous bar: the shown position yields only to a view that includes the gesture" {
+    let view = t_bar_view(3000)
+    let hand = BarHand {}
+    place_bar(mut hand, view, 5, 3100)
+    sync_bar(mut hand, view)
+    assert bar_position(hand, view, 5) == 3100 && t_next(mut hand) == .Some(.Move(3100)) && t_next(mut hand) == .Some(.Release)
+    sync_bar(mut hand, view)
+    assert bar_position(hand, view, 5) == 3100
+    // Another step before it settles starts from the shown position.
+    bar_command(mut hand, view, 5, MIX_MORE)
+    assert hand.grab == 2 && hand.hold is .Some(hold) && hold.position == 3100 && hand.local == 3200
+    // Repeats the worker has not taken yet stay one gesture.
+    bar_command(mut hand, view, 5, MIX_MORE_FAR)
+    assert hand.grab == 2 && t_next(mut hand) == .Some(.Move(4200)) && t_next(mut hand) == .Some(.Release)
+    view.bar = freemix.studio_admin.BarView { grab: 2, active: true }
+    sync_bar(mut hand, view)
+    assert hand.hold.is_some()
+    view.bar.active = false
+    view.secondary_mix_states[0].numerator = 4200
+    sync_bar(mut hand, view)
+    assert hand.hold.is_none() && bar_position(hand, view, 5) == 4200
+    bar_command(mut hand, view, 5, MIX_ZERO)
+    view.bar.lost = 3
+    sync_bar(mut hand, view)
+    assert hand.hold.is_none() && bar_request(hand).is_none() && hand.grab == 3
+}
+
+test "continuous bar: commit follows the last position, cancel replaces it, and both end the gesture" {
+    let view = t_bar_view(3000)
+    let hand = BarHand {}
+    assert begin_drag(mut hand, view, 5, 200.0)
+    drag_bar(mut hand, 221.0)
+    bar_command(mut hand, view, 5, MIX_COMMIT)
+    drag_bar(mut hand, 300.0)
+    bar_command(mut hand, view, 5, MIX_CANCEL)
+    bar_command(mut hand, view, 5, MIX_LESS)
+    let_go(mut hand)
+    assert t_next(mut hand) == .Some(.Move(4000)) && t_next(mut hand) == .Some(.Commit) && t_next(mut hand).is_none()
+    assert !bar_ready(hand, view, 5)
+    let other = BarHand {}
+    bar_command(mut other, view, 5, MIX_FULL)
+    bar_command(mut other, view, 5, MIX_CANCEL)
+    assert t_next(mut other) == .Some(.Cancel) && t_next(mut other).is_none()
+}
+
+test "continuous bar: changed sources, roles and idle mixes stop a gesture before it starts or while it runs" {
+    let view = t_bar_view(3000)
+    let hand = BarHand {}
+    assert !begin_drag(mut hand, view, 16, 200.0) && !begin_drag(mut hand, view, 7, 200.0) && !begin_drag(mut hand, mix_check_view(), 5, 200.0)
+    let viewer = view.clone()
+    viewer.can_take_mix = false
+    assert !begin_drag(mut hand, viewer, 5, 200.0) && !bar_ready(hand, viewer, 5)
+    // A command in flight does not take the control away.
+    let busy = view.clone()
+    busy.busy = true
+    assert bar_ready(hand, busy, 5) && begin_drag(mut hand, busy, 5, 200.0)
+    drag_bar(mut hand, 230.0)
+    let changed = view.clone()
+    changed.secondary_mix_states[0].program = changed.secondary_mix_states[0].preview
+    sync_bar(mut hand, changed)
+    assert !hand.dragging && t_next(mut hand) == .Some(.Release) && t_next(mut hand).is_none()
+    // The old gesture is not reused for the new sources.
+    place_bar(mut hand, changed, 5, 9)
+    assert t_next(mut hand).is_none()
+}
+
+test "continuous bar: menu keys are unique and none belongs to text editing or another menu" {
+    let rows = bar_menu()
+    for row in input_menu() { rows.push(row.clone()) }
+    for i in 0..rows.len() {
+        for j in 0..i { assert rows[i].key.is_empty() || rows[i].key != rows[j].key || rows[i].flags != rows[j].flags }
+    }
+    for row in bar_menu() { assert bar_tag(row.tag) && (row.flags & 0x180000) == 0x180000 }
+    assert !bar_tag(MIX_ON) && !bar_tag(MIX_OFF) && !bar_tag(MIX_CUT) && !bar_tag(SAVE_STINGER)
+}

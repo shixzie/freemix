@@ -44,9 +44,12 @@ priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) ->
     paint_board(mut b, manual, 5)
     if !OutputKit.enabled(b.mixes.bar) || OutputKit.integer(b.mixes.bar) != 3111 || OutputKit.enabled(b.mixes.buttons[1]) { return false }
     OutputKit.set_integer(b.mixes.bar, 7201)
-    let .Some(.Bank { operation: .SecondaryMixSetTBarPosition { position, .. }, .. }) =
-        mix_button(mut b.mixes, manual, MIX_POSITION, 6) else { return false }
-    if position.basis_points != 7201 { return false }
+    if mix_button(mut b.mixes, manual, MIX_POSITION, 6).is_some() { return false }
+    let .Some(request) = bar_request(b.mixes.hand) else { return false }
+    if request.intent != .Move(7201) || request.hold.number != 5 || request.hold.position != 3111 { return false }
+    paint_board(mut b, manual, 6)
+    if OutputKit.integer(b.mixes.bar) != 7201 { return false }
+    b.mixes.hand = BarHand {}
     OutputKit.choose(b.mixes.bank, 14)
     paint_board(mut b, view, 7)
     if OutputKit.enabled(b.mixes.bar) || OutputKit.enabled(b.mixes.buttons[0]) || OutputKit.enabled(b.mixes.buttons[1]) { return false }

@@ -257,6 +257,8 @@ pub extern service OutputKit {
     priv fn point(event: Ref) -> Spot;
     @objc("window")
     priv fn owner(event: Ref) -> Option<Ref>;
+    @objc("pressedMouseButtons")
+    priv fn pressed(cls: Ref) -> u64;
     @objc("windowNumber")
     priv fn number(win: Ref) -> i64;
     // Builds a local event value for the offscreen check. Nothing is posted.
