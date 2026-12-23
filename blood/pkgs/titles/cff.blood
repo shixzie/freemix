@@ -1,0 +1,723 @@
+namespace freemix.titles
+
+/// A CFF INDEX that lies wholly inside its table. Entry `i` spans the `i`th to
+/// the `i + 1`th offset, counted from `base`.
+@derive(Copy)
+struct CffIndex {
+    count: u64
+    size: u64
+    offsets: u64
+    base: u64
+    end: u64
+}
+
+/// The private data shared by some of a face's glyphs.
+@derive(Copy)
+struct CffPrivate {
+    subrs: CffIndex
+    /// Maps charstring units to the font units of `head`.
+    matrix: GlyphMatrix
+}
+
+/// Version 1 CFF outlines, name-keyed or CID-keyed.
+struct CffFont {
+    charstrings: CffIndex
+    globals: CffIndex
+    /// One entry, or one for each font dictionary of a CID-keyed face.
+    privates: Vec<CffPrivate>
+    /// The FDSelect table, or 0 when every glyph uses the first entry.
+    select: u64
+    end: u64
+}
+
+const MAX_CFF_OPERANDS: u64 = 48
+const MAX_CFF_DICTS: u64 = 256
+const MAX_SUBR_DEPTH: u64 = 10
+/// Bytes and operators one glyph may execute, counting repeated subroutines.
+const MAX_CHARSTRING_STEPS: u64 = 100_000
+const MAX_CFF_SEGMENTS: u64 = 16_384
+const MAX_CFF_EDGES: u64 = 262_144
+/// Largest coordinate a charstring may reach, in its own units.
+const MAX_CFF_COORDINATE: f64 = 100_000.0
+
+const UNIT_MATRIX: GlyphMatrix = GlyphMatrix { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: 0.0, dy: 0.0 }
+
+fn bad_cff(what: str) -> TitleAssetError { TitleAssetError.FontMalformed { reason: "bad CFF ${what}" } }
+
+fn be_sized(data: [u8], at: u64, size: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..size { value = value * 256 + be8(data, at + i) }
+    value
+}
+
+fn CffIndex.empty() -> CffIndex { CffIndex { count: 0, size: 1, offsets: 0, base: 0, end: 0 } }
+
+/// Reads the INDEX at `at`, which must finish by `limit`.
+fn cff_index(data: [u8], at: u64, limit: u64, what: str) -> CffIndex fails { TitleAssetError } {
+    if at + 2 > limit { fail bad_cff(what) }
+    let count = be16(data, at)
+    if count == 0 { return CffIndex { end: at + 2, ..CffIndex.empty() } }
+    let size = be8(data, at + 2)
+    if size < 1 || size > 4 || at + 3 + (count + 1) * size > limit { fail bad_cff(what) }
+    let base = at + 2 + (count + 1) * size
+    let last = be_sized(data, at + 3 + count * size, size)
+    if be_sized(data, at + 3, size) != 1 || last < 1 || base + last > limit { fail bad_cff(what) }
+    CffIndex { count, size, offsets: at + 3, base, end: base + last }
+}
+
+/// Bounds of entry `i`, or `None` when it is absent or its offsets are damaged.
+fn CffIndex.entry(index: CffIndex, data: [u8], i: u64) -> Option<(u64, u64)> {
+    if i >= index.count { return .None }
+    let from = index.base + be_sized(data, index.offsets + i * index.size, index.size)
+    let to = index.base + be_sized(data, index.offsets + (i + 1) * index.size, index.size)
+    if from <= index.base || to < from || to > index.end { return .None }
+    .Some((from, to))
+}
+
+/// One DICT entry; two-byte operators are `1200` plus their second byte.
+struct CffEntry {
+    operator: u64
+    operands: Vec<f64>
+}
+
+fn power_of_ten(exponent: i64) -> f64 {
+    let value: f64 = 1.0
+    for _ in 0..(if exponent < 0 { 0 - exponent } else { exponent }).to_u64() { value *= 10.0 }
+    if exponent < 0 { 1.0 / value } else { value }
+}
+
+/// A packed decimal starting at `at`, and the offset after it.
+fn cff_real(data: [u8], at: u64, end: u64) -> Option<(f64, u64)> {
+    let digits: f64 = 0.0
+    let negative = false
+    let places: i64 = 0
+    let exponent: i64 = 0
+    // 0 integer part, 1 fraction, 2 exponent, 3 negative exponent.
+    let part: u64 = 0
+    let i = at * 2
+    while i < end * 2 {
+        let byte = be8(data, i / 2)
+        let nibble = if i % 2 == 0 { byte / 16 } else { byte % 16 }
+        i += 1
+        if nibble <= 9 {
+            if part >= 2 {
+                exponent = std.num.min(exponent * 10 + nibble.to_i64(), 99)
+            } else if digits < 1_000_000_000_000_000.0 {
+                digits = digits * 10.0 + nibble.to_f64()
+                if part == 1 { places += 1 }
+            } else if part == 0 {
+                places = std.num.max(places - 1, -99)
+            }
+        } else if nibble == 10 && part == 0 {
+            part = 1
+        } else if (nibble == 11 || nibble == 12) && part < 2 {
+            part = if nibble == 11 { 2 } else { 3 }
+        } else if nibble == 14 && i == at * 2 + 1 {
+            negative = true
+        } else if nibble == 15 {
+            let value = digits * power_of_ten((if part == 3 { 0 - exponent } else { exponent }) - places)
+            return .Some((if negative { 0.0 - value } else { value }, (i + 1) / 2))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+fn cff_dict(data: [u8], from: u64, end: u64, what: str) -> Vec<CffEntry> fails { TitleAssetError } {
+    let out: Vec<CffEntry> = []
+    let operands: Vec<f64> = []
+    let at = from
+    while at < end {
+        let b = be8(data, at)
+        at += 1
+        if b <= 21 {
+            let operator = b
+            if b == 12 {
+                operator = 1_200 + be8(data, at)
+                at += 1
+            }
+            out.push(CffEntry { operator, operands: operands.clone() })
+            operands.clear()
+            continue
+        }
+        let value: f64 = 0.0
+        if b == 28 {
+            value = be16s(data, at).to_f64()
+            at += 2
+        } else if b == 29 {
+            let raw = be32(data, at).to_i64()
+            value = (if raw >= 2_147_483_648 { raw - 4_294_967_296 } else { raw }).to_f64()
+            at += 4
+        } else if b == 30 {
+            let .Some(real) = cff_real(data, at, end) else { fail bad_cff(what) }
+            value = real.0
+            at = real.1
+        } else if b >= 32 && b <= 246 {
+            value = b.to_f64() - 139.0
+        } else if b >= 247 && b <= 254 {
+            value = short_number(b, be8(data, at))
+            at += 1
+        } else {
+            fail bad_cff(what)
+        }
+        if operands.len() >= MAX_CFF_OPERANDS { fail bad_cff(what) }
+        operands.push(value)
+    }
+    if at > end || !operands.is_empty() { fail bad_cff(what) }
+    out
+}
+
+/// The two-byte number form shared by DICTs and charstrings, `b` 247..=254.
+fn short_number(b: u64, next: u64) -> f64 {
+    if b < 251 { ((b - 247) * 256 + next + 108).to_f64() } else { 0.0 - ((b - 251) * 256 + next + 108).to_f64() }
+}
+
+/// Operands of the last entry with `operator`, when there are `count` of them.
+fn dict_values(dict: [CffEntry], operator: u64, count: u64, what: str) -> Option<Vec<f64>> fails { TitleAssetError } {
+    let found: Option<Vec<f64>> = .None
+    for entry in dict {
+        if entry.operator != operator { continue }
+        if entry.operands.len() != count { fail bad_cff(what) }
+        found = .Some(entry.operands.clone())
+    }
+    found
+}
+
+/// A DICT operand as an offset or size within the table.
+fn table_offset(value: f64, length: u64, what: str) -> u64 fails { TitleAssetError } {
+    if !(value >= 0.0 && value <= length.to_f64()) { fail bad_cff(what) }
+    value.to_u64()
+}
+
+fn GlyphMatrix.after(outer: GlyphMatrix, inner: GlyphMatrix) -> GlyphMatrix {
+    let origin = outer.apply(inner.dx, inner.dy, true)
+    GlyphMatrix {
+        xx: outer.xx * inner.xx + outer.xy * inner.yx,
+        xy: outer.xx * inner.xy + outer.xy * inner.yy,
+        yx: outer.yx * inner.xx + outer.yy * inner.yx,
+        yy: outer.yx * inner.xy + outer.yy * inner.yy,
+        dx: origin.x,
+        dy: origin.y,
+    }
+}
+
+fn font_matrix(dict: [CffEntry]) -> Option<GlyphMatrix> fails { TitleAssetError } {
+    let .Some(v) = dict_values(dict, 1_207, 6, "FontMatrix")? else { return .None }
+    .Some(GlyphMatrix { xx: v[0], yx: v[1], xy: v[2], yy: v[3], dx: v[4], dy: v[5] })
+}
+
+/// Turns a FontMatrix, which maps to the em, into one that maps to font units.
+fn unit_matrix(matrix: Option<GlyphMatrix>, units: f64) -> GlyphMatrix fails { TitleAssetError } {
+    // Without a matrix, renderers agree that charstrings use the units of `head`.
+    let .Some(m) = matrix else { return UNIT_MATRIX }
+    let scaled = GlyphMatrix {
+        xx: m.xx * units, xy: m.xy * units, yx: m.yx * units, yy: m.yy * units, dx: m.dx * units, dy: m.dy * units,
+    }
+    let linear = [scaled.xx, scaled.xy, scaled.yx, scaled.yy]
+    for value in linear {
+        if !(std.f64.abs(value) <= 64.0) { fail bad_cff("FontMatrix") }
+    }
+    if !(std.f64.abs(scaled.dx) <= 32_768.0 && std.f64.abs(scaled.dy) <= 32_768.0) { fail bad_cff("FontMatrix") }
+    if std.f64.abs(scaled.xx * scaled.yy - scaled.xy * scaled.yx) < 0.000_001 { fail bad_cff("FontMatrix") }
+    // Matrices are written with few digits, so 1/2048 is rarely exact.
+    let drift = std.f64.abs(scaled.xx - 1.0) + std.f64.abs(scaled.yy - 1.0) + std.f64.abs(scaled.xy)
+        + std.f64.abs(scaled.yx) + std.f64.abs(scaled.dx) + std.f64.abs(scaled.dy)
+    if drift < 0.001 { UNIT_MATRIX } else { scaled }
+}
+
+/// Local subroutines named by a Top or Font DICT's Private entry.
+fn private_subrs(data: [u8], dict: [CffEntry], start: u64, length: u64) -> CffIndex fails { TitleAssetError } {
+    let .Some(private) = dict_values(dict, 18, 2, "Private DICT")? else { return CffIndex.empty() }
+    let size = table_offset(private[0], length, "Private DICT")?
+    let offset = table_offset(private[1], length, "Private DICT")?
+    if offset + size > length { fail bad_cff("Private DICT") }
+    let entries = cff_dict(data, start + offset, start + offset + size, "Private DICT")?
+    let .Some(subrs) = dict_values(entries, 19, 1, "Private DICT")? else { return CffIndex.empty() }
+    let relative = table_offset(subrs[0], length - offset, "local subroutines")?
+    cff_index(data, start + offset + relative, start + length, "local subroutines")?
+}
+
+/// Parses the `CFF ` table at `start`. `units` is the em size from `head`.
+fn CffFont.parse(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -> CffFont fails { TitleAssetError } {
+    let end = start + length
+    if units < 16 || units > 16_384 { fail TitleAssetError.FontMalformed { reason: "bad units per em" } }
+    if be8(data, start) != 1 { fail TitleAssetError.FontUnsupported { reason: "CFF version" } }
+    let header = be8(data, start + 2)
+    if header < 4 { fail bad_cff("header") }
+    let names = cff_index(data, start + header, end, "Name INDEX")?
+    let tops = cff_index(data, names.end, end, "Top DICT INDEX")?
+    let strings = cff_index(data, tops.end, end, "String INDEX")?
+    let globals = cff_index(data, strings.end, end, "global subroutines")?
+    if tops.count != 1 { fail bad_cff("Top DICT INDEX") }
+    let .Some(span) = tops.entry(data, 0) else { fail bad_cff("Top DICT INDEX") }
+    let top = cff_dict(data, span.0, span.1, "Top DICT")?
+    if dict_values(top, 1_206, 1, "Top DICT")? is .Some(kind) {
+        if kind[0] != 2.0 { fail TitleAssetError.FontUnsupported { reason: "Type 1 charstrings" } }
+    }
+    let .Some(charstrings_at) = dict_values(top, 17, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
+    let charstrings = cff_index(data, start + table_offset(charstrings_at[0], length, "CharStrings")?, end, "CharStrings")?
+    if charstrings.count < glyphs { fail bad_cff("CharStrings") }
+    let outer = font_matrix(top)?
+    let em = units.to_f64()
+    if dict_values(top, 1_230, 3, "Top DICT")? is .None {
+        let subrs = private_subrs(data, top, start, length)?
+        return CffFont {
+            charstrings, globals, privates: [CffPrivate { subrs, matrix: unit_matrix(outer, em)? }].to_vec(), select: 0, end,
+        }
+    }
+    let .Some(array_at) = dict_values(top, 1_236, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
+    let .Some(select_at) = dict_values(top, 1_237, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
+    let array = cff_index(data, start + table_offset(array_at[0], length, "FDArray")?, end, "FDArray")?
+    if array.count == 0 || array.count > MAX_CFF_DICTS { fail bad_cff("FDArray") }
+    let select = start + table_offset(select_at[0], length, "FDSelect")?
+    let format = be8(data, select)
+    let select_size = if format == 0 { 1 + glyphs } else if format == 3 { 5 + be16(data, select + 1) * 3 } else {
+        fail TitleAssetError.FontUnsupported { reason: "FDSelect format" }
+    }
+    if select + select_size > end { fail bad_cff("FDSelect") }
+    let privates: Vec<CffPrivate> = []
+    for i in 0..array.count {
+        let .Some(entry) = array.entry(data, i) else { fail bad_cff("FDArray") }
+        let dict = cff_dict(data, entry.0, entry.1, "Font DICT")?
+        let inner = font_matrix(dict)?
+        let matrix = match outer {
+            .Some(o) => match inner {
+                .Some(m) => Option<GlyphMatrix>.Some(o.after(m))
+                .None => Option<GlyphMatrix>.Some(o)
+            }
+            .None => inner
+        }
+        privates.push(CffPrivate { subrs: private_subrs(data, dict, start, length)?, matrix: unit_matrix(matrix, em)? })
+    }
+    CffFont { charstrings, globals, privates, select, end }
+}
+
+/// The private data `glyph` uses.
+fn CffFont.private_of(cff: CffFont, data: [u8], glyph: u64) -> Option<CffPrivate> {
+    let which: u64 = 0
+    if cff.select != 0 {
+        if be8(data, cff.select) == 0 {
+            which = be8(data, cff.select + 1 + glyph)
+        } else {
+            let count = be16(data, cff.select + 1)
+            let lo: u64 = 0
+            let hi = count
+            // The last range that starts at or before the glyph.
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if be16(data, cff.select + 3 + mid * 3) <= glyph { lo = mid + 1 } else { hi = mid }
+            }
+            if lo == 0 || glyph >= be16(data, cff.select + 3 + count * 3) { return .None }
+            which = be8(data, cff.select + 5 + (lo - 1) * 3)
+        }
+    }
+    if which < cff.privates.len() { .Some(cff.privates[which]) } else { .None }
+}
+
+/// Adds a cubic as line segments.
+fn add_cubic(mut edges: Vec<GlyphEdge>, a: GlyphPoint, b: GlyphPoint, c: GlyphPoint, d: GlyphPoint) {
+    let first = std.f64.max(std.f64.abs(a.x - 2.0 * b.x + c.x), std.f64.abs(a.y - 2.0 * b.y + c.y))
+    let second = std.f64.max(std.f64.abs(b.x - 2.0 * c.x + d.x), std.f64.abs(b.y - 2.0 * c.y + d.y))
+    // Keeps the flattening error near a tenth of a pixel until the cap.
+    let wanted = std.f64.sqrt(std.f64.max(first, second) * 10.0)
+    let steps: u64 = if wanted < 1.0 { 1 } else if wanted > 63.0 { 64 } else { wanted.to_u64() + 1 }
+    let x = a.x
+    let y = a.y
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        let ka = u * u * u
+        let kb = 3.0 * u * u * t
+        let kc = 3.0 * u * t * t
+        let kd = t * t * t
+        let nx = if i == steps { d.x } else { ka * a.x + kb * b.x + kc * c.x + kd * d.x }
+        let ny = if i == steps { d.y } else { ka * a.y + kb * b.y + kc * c.y + kd * d.y }
+        edges.push(GlyphEdge { x0: x, y0: y, x1: nx, y1: ny })
+        x = nx
+        y = ny
+    }
+}
+
+/// State of one running Type 2 charstring.
+struct Type2 {
+    matrix: GlyphMatrix
+    edges: Vec<GlyphEdge>
+    stack: Vec<f64>
+    storage: Vec<f64>
+    x: f64
+    y: f64
+    /// Where the open contour began and where it has got to, transformed.
+    start: GlyphPoint
+    pen: GlyphPoint
+    open: bool
+    segments: u64
+    stems: u64
+    /// The optional leading width has been dealt with.
+    width_read: bool
+}
+
+fn Type2.close(mut p: Type2) {
+    if p.open && (p.pen.x != p.start.x || p.pen.y != p.start.y) {
+        p.edges.push(GlyphEdge { x0: p.pen.x, y0: p.pen.y, x1: p.start.x, y1: p.start.y })
+    }
+    p.open = false
+}
+
+/// Moves the current point and transforms it; `None` when it leaves the range.
+fn Type2.step(mut p: Type2, dx: f64, dy: f64) -> Option<GlyphPoint> {
+    p.x += dx
+    p.y += dy
+    if !(std.f64.abs(p.x) <= MAX_CFF_COORDINATE && std.f64.abs(p.y) <= MAX_CFF_COORDINATE) { return .None }
+    .Some(p.matrix.apply(p.x, p.y, true))
+}
+
+fn Type2.move_to(mut p: Type2, dx: f64, dy: f64) -> bool {
+    p.close()
+    let .Some(point) = p.step(dx, dy) else { return false }
+    p.start = point
+    p.pen = point
+    p.open = true
+    true
+}
+
+/// Counts a segment; false when there is no contour or too much has been drawn.
+fn Type2.may_draw(mut p: Type2) -> bool {
+    p.segments += 1
+    p.open && p.segments <= MAX_CFF_SEGMENTS && p.edges.len() < MAX_CFF_EDGES
+}
+
+fn Type2.line(mut p: Type2, dx: f64, dy: f64) -> bool {
+    if !p.may_draw() { return false }
+    let .Some(to) = p.step(dx, dy) else { return false }
+    p.edges.push(GlyphEdge { x0: p.pen.x, y0: p.pen.y, x1: to.x, y1: to.y })
+    p.pen = to
+    true
+}
+
+fn Type2.curve(mut p: Type2, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64) -> bool {
+    if !p.may_draw() { return false }
+    let .Some(b) = p.step(dx1, dy1) else { return false }
+    let .Some(c) = p.step(dx2, dy2) else { return false }
+    let .Some(d) = p.step(dx3, dy3) else { return false }
+    add_cubic(mut p.edges, p.pen, b, c, d)
+    p.pen = d
+    true
+}
+
+/// Whether the stack holds `count` operands, allowing for a leading width that
+/// only the first stack-clearing operator may carry.
+fn Type2.take_width(mut p: Type2, count: u64) -> bool {
+    if !p.width_read && p.stack.len() == count + 1 { p.stack.drop_front(1) }
+    p.width_read = true
+    p.stack.len() == count
+}
+
+fn Type2.take_stems(mut p: Type2) {
+    if !p.width_read && p.stack.len() % 2 == 1 { p.stack.drop_front(1) }
+    p.width_read = true
+    p.stems += p.stack.len() / 2
+    p.stack.clear()
+}
+
+/// Runs a path operator over the whole stack; false when it is malformed.
+fn Type2.draw(mut p: Type2, operator: u64) -> bool {
+    let s = p.stack.clone()
+    p.stack.clear()
+    let n = s.len()
+    let i: u64 = 0
+    match operator {
+        5 => {
+            if n == 0 || n % 2 != 0 { return false }
+            while i < n {
+                if !p.line(s[i], s[i + 1]) { return false }
+                i += 2
+            }
+        }
+        6 | 7 => {
+            if n == 0 { return false }
+            while i < n {
+                let across = (operator == 6) == (i % 2 == 0)
+                if !p.line(if across { s[i] } else { 0.0 }, if across { 0.0 } else { s[i] }) { return false }
+                i += 1
+            }
+        }
+        8 | 24 | 25 => {
+            let tail: u64 = if operator == 24 { 2 } else { 0 }
+            if operator == 25 {
+                if n < 8 || (n - 6) % 2 != 0 { return false }
+                while i + 6 < n {
+                    if !p.line(s[i], s[i + 1]) { return false }
+                    i += 2
+                }
+            }
+            if n < 6 + tail || (n - i - tail) % 6 != 0 { return false }
+            while i + tail < n {
+                if !p.curve(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) { return false }
+                i += 6
+            }
+            if tail != 0 { return p.line(s[i], s[i + 1]) }
+        }
+        26 | 27 => {
+            if n < 4 || n % 4 > 1 { return false }
+            let extra: f64 = if n % 4 == 1 { s[0] } else { 0.0 }
+            i = n % 4
+            while i < n {
+                let ok = if operator == 27 {
+                    p.curve(s[i], extra, s[i + 1], s[i + 2], s[i + 3], 0.0)
+                } else {
+                    p.curve(extra, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3])
+                }
+                if !ok { return false }
+                extra = 0.0
+                i += 4
+            }
+        }
+        30 | 31 => {
+            if n < 4 || n % 4 > 1 { return false }
+            let across = operator == 31
+            while i + 4 <= n {
+                let extra: f64 = if n - i == 5 { s[i + 4] } else { 0.0 }
+                let ok = if across {
+                    p.curve(s[i], 0.0, s[i + 1], s[i + 2], extra, s[i + 3])
+                } else {
+                    p.curve(0.0, s[i], s[i + 1], s[i + 2], s[i + 3], extra)
+                }
+                if !ok { return false }
+                across = !across
+                i += 4
+            }
+        }
+        1_234 => {
+            if n != 7 { return false }
+            return p.curve(s[0], 0.0, s[1], s[2], s[3], 0.0) && p.curve(s[4], 0.0, s[5], 0.0 - s[2], s[6], 0.0)
+        }
+        1_235 => {
+            if n != 13 { return false }
+            return p.curve(s[0], s[1], s[2], s[3], s[4], s[5]) && p.curve(s[6], s[7], s[8], s[9], s[10], s[11])
+        }
+        1_236 => {
+            if n != 9 { return false }
+            return p.curve(s[0], s[1], s[2], s[3], s[4], 0.0)
+                && p.curve(s[5], 0.0, s[6], s[7], s[8], 0.0 - (s[1] + s[3] + s[7]))
+        }
+        1_237 => {
+            if n != 11 { return false }
+            let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+            let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+            let flat = std.f64.abs(dx) > std.f64.abs(dy)
+            return p.curve(s[0], s[1], s[2], s[3], s[4], s[5])
+                && p.curve(s[6], s[7], s[8], s[9], if flat { s[10] } else { 0.0 - dx }, if flat { 0.0 - dy } else { s[10] })
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Type2.pop(mut p: Type2) -> Option<f64> {
+    if p.stack.is_empty() { return .None }
+    let value = p.stack[p.stack.len() - 1]
+    p.stack.truncate(p.stack.len() - 1)
+    .Some(value)
+}
+
+/// Pops a whole number small enough to index with.
+fn Type2.pop_index(mut p: Type2) -> Option<i64> {
+    let .Some(value) = p.pop() else { return .None }
+    if std.f64.abs(value) <= 65_536.0 { .Some(value.to_i64()) } else { .None }
+}
+
+/// Runs an arithmetic, storage, or conditional operator.
+fn Type2.compute(mut p: Type2, operator: u64) -> bool {
+    match operator {
+        1_205 | 1_209 | 1_214 | 1_226 => {
+            let .Some(a) = p.pop() else { return false }
+            if operator == 1_226 && !(a >= 0.0) { return false }
+            p.stack.push(
+                if operator == 1_205 { if a == 0.0 { 1.0 } else { 0.0 } }
+                else if operator == 1_209 { std.f64.abs(a) }
+                else if operator == 1_214 { 0.0 - a }
+                else { std.f64.sqrt(a) },
+            )
+        }
+        1_203 | 1_204 | 1_210 | 1_211 | 1_212 | 1_215 | 1_224 => {
+            let .Some(b) = p.pop() else { return false }
+            let .Some(a) = p.pop() else { return false }
+            if operator == 1_212 && b == 0.0 { return false }
+            let truth = if operator == 1_203 { a != 0.0 && b != 0.0 }
+                else if operator == 1_204 { a != 0.0 || b != 0.0 }
+                else { a == b }
+            p.stack.push(
+                if operator == 1_210 { a + b }
+                else if operator == 1_211 { a - b }
+                else if operator == 1_212 { a / b }
+                else if operator == 1_224 { a * b }
+                else if truth { 1.0 } else { 0.0 },
+            )
+        }
+        1_218 => return p.pop().is_some()
+        1_220 => {
+            let .Some(at) = p.pop_index() else { return false }
+            let .Some(value) = p.pop() else { return false }
+            if at < 0 || at >= 32 { return false }
+            p.storage[at.to_u64()] = value
+        }
+        1_221 => {
+            let .Some(at) = p.pop_index() else { return false }
+            if at < 0 || at >= 32 { return false }
+            p.stack.push(p.storage[at.to_u64()])
+        }
+        1_222 => {
+            let n = p.stack.len()
+            if n < 4 { return false }
+            let kept = if p.stack[n - 2] <= p.stack[n - 1] { p.stack[n - 4] } else { p.stack[n - 3] }
+            p.stack.truncate(n - 4)
+            p.stack.push(kept)
+        }
+        // Frames must be repeatable, so "random" is a constant in (0, 1].
+        1_223 => p.stack.push(0.5)
+        1_227 | 1_229 => {
+            let back: i64 = 0
+            if operator == 1_229 {
+                let .Some(index) = p.pop_index() else { return false }
+                back = std.num.max(index, 0)
+            }
+            let n = p.stack.len()
+            if back.to_u64() >= n { return false }
+            p.stack.push(p.stack[n - 1 - back.to_u64()])
+        }
+        1_228 => {
+            let n = p.stack.len()
+            if n < 2 { return false }
+            let held = p.stack[n - 1]
+            p.stack[n - 1] = p.stack[n - 2]
+            p.stack[n - 2] = held
+        }
+        1_230 => {
+            let .Some(shift) = p.pop_index() else { return false }
+            let .Some(count) = p.pop_index() else { return false }
+            let n = p.stack.len().to_i64()
+            if count < 0 || count > n { return false }
+            if count > 0 {
+                let turn = (shift % count + count) % count
+                let from = (n - count).to_u64()
+                let old = p.stack.view_of()[from..n.to_u64()].to_vec()
+                for i in 0..count.to_u64() { p.stack[from + (i + turn.to_u64()) % count.to_u64()] = old[i] }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Entry of a subroutine whose number is biased by the size of its INDEX.
+fn subroutine(data: [u8], index: CffIndex, number: i64) -> Option<(u64, u64)> {
+    let bias: i64 = if index.count < 1_240 { 107 } else if index.count < 33_900 { 1_131 } else { 32_768 }
+    if number + bias < 0 { return .None }
+    index.entry(data, (number + bias).to_u64())
+}
+
+/// Edges of `glyph` transformed by `m`, or `None` when its charstring is
+/// malformed, unsupported, or over a limit. Nothing partial is returned.
+fn CffFont.outline(cff: CffFont, data: [u8], glyph: u64, m: GlyphMatrix) -> Option<Vec<GlyphEdge>> {
+    let .Some(private) = cff.private_of(data, glyph) else { return .None }
+    let .Some(span) = cff.charstrings.entry(data, glyph) else { return .None }
+    let zero = GlyphPoint { x: 0.0, y: 0.0, on: true }
+    let p = Type2 {
+        matrix: m.after(private.matrix), edges: [], stack: [], storage: Vec.filled(32, 0.0), x: 0.0, y: 0.0,
+        start: zero, pen: zero, open: false, segments: 0, stems: 0, width_read: false,
+    }
+    let at = span.0
+    let end = span.1
+    let callers: Vec<(u64, u64)> = []
+    let steps: u64 = 0
+    while at < end {
+        steps += 1
+        if steps > MAX_CHARSTRING_STEPS { return .None }
+        let b = be8(data, at)
+        at += 1
+        if b == 28 || b >= 32 {
+            let size: u64 = if b == 28 { 2 } else if b < 247 { 0 } else if b < 255 { 1 } else { 4 }
+            if at + size > end || p.stack.len() >= MAX_CFF_OPERANDS { return .None }
+            p.stack.push(
+                if b == 28 { be16s(data, at).to_f64() }
+                else if b < 247 { b.to_f64() - 139.0 }
+                else if b < 255 { short_number(b, be8(data, at)) }
+                else { be16s(data, at).to_f64() + be16(data, at + 2).to_f64() / 65_536.0 },
+            )
+            at += size
+            continue
+        }
+        match b {
+            1 | 3 | 18 | 23 => p.take_stems()
+            19 | 20 => {
+                p.take_stems()
+                at += (p.stems + 7) / 8
+                if at > end { return .None }
+            }
+            4 | 22 => {
+                if !p.take_width(1) { return .None }
+                let by = p.stack[0]
+                if !p.move_to(if b == 22 { by } else { 0.0 }, if b == 22 { 0.0 } else { by }) { return .None }
+                p.stack.clear()
+            }
+            21 => {
+                if !p.take_width(2) || !p.move_to(p.stack[0], p.stack[1]) { return .None }
+                p.stack.clear()
+            }
+            10 | 29 => {
+                let .Some(number) = p.pop_index() else { return .None }
+                let index = if b == 10 { private.subrs } else { cff.globals }
+                let .Some(body) = subroutine(data, index, number) else { return .None }
+                if callers.len() >= MAX_SUBR_DEPTH { return .None }
+                callers.push((at, end))
+                at = body.0
+                end = body.1
+            }
+            11 => {
+                if callers.is_empty() { return .None }
+                let back = callers[callers.len() - 1]
+                callers.truncate(callers.len() - 1)
+                at = back.0
+                end = back.1
+            }
+            14 => {
+                // Four operands would build an accent from Standard Encoding.
+                if !p.take_width(0) { return .None }
+                p.close()
+                return .Some(p.edges.clone())
+            }
+            12 => {
+                if at >= end { return .None }
+                let operator = 1_200 + be8(data, at)
+                at += 1
+                if operator == 1_200 {
+                    // The obsolete dotsection hint.
+                    p.stack.clear()
+                } else if operator >= 1_234 {
+                    if !p.draw(operator) { return .None }
+                } else {
+                    if !p.compute(operator) || p.stack.len() > MAX_CFF_OPERANDS { return .None }
+                }
+            }
+            _ => if !p.draw(b) { return .None }
+        }
+    }
+    // Every charstring ends with endchar, and every subroutine with return.
+    .None
+}
+
+/// Left and right ink edges in font units.
+fn CffFont.ink_span(cff: CffFont, data: [u8], glyph: u64) -> Option<(i64, i64)> {
+    let .Some(edges) = cff.outline(data, glyph, UNIT_MATRIX) else { return .None }
+    if edges.is_empty() { return .None }
+    let left = edges[0].x0
+    let right = left
+    for edge in edges {
+        left = std.f64.min(left, std.f64.min(edge.x0, edge.x1))
+        right = std.f64.max(right, std.f64.max(edge.x0, edge.x1))
+    }
+    let from = round_i64(left)
+    let to = round_i64(right)
+    if to > from { .Some((from, to)) } else { .None }
+}

@@ -219,6 +219,16 @@ struct Shaper {
     out: Vec<ShapedGlyph>
     /// Index of the glyph that marks attach to and kerning looks back at.
     base: Option<u64>
+    /// Ink edges already measured, by face and glyph.
+    spans: Map<u64, Option<(i64, i64)>>
+}
+
+fn Shaper.ink_span(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64) -> Option<(i64, i64)> {
+    let key = face * 65_536 + glyph
+    if s.spans.lookup(key) is .Some(known) { return known }
+    let span = assets.fonts[face].face.ink_span(glyph)
+    s.spans.insert(key, span)
+    span
 }
 
 fn advance_of(assets: TitleAssets, face: u64, glyph: u64) -> u64 {
@@ -284,11 +294,11 @@ fn Shaper.push_mark(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, c
         base.advance.to_i64() * span / (assets.fonts[base.face].face.ascent - assets.fonts[base.face].face.descent)
     }
     let dx = advance
-    if assets.fonts[face].face.ink_span(glyph) is .Some(ink) {
+    if s.ink_span(assets, face, glyph) is .Some(ink) {
         if base.level % 2 == 1 || ink.0 >= 0 {
             let middle = advance
             if base.face == face {
-                if assets.fonts[face].face.ink_span(base.glyph) is .Some(under) { middle = under.0 + under.1 }
+                if s.ink_span(assets, face, base.glyph) is .Some(under) { middle = under.0 + under.1 }
             }
             dx = (middle - ink.0 - ink.1) / 2
         }
@@ -381,7 +391,7 @@ fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str)
 
 /// Turns text and its ellipsis into glyphs once, for layout at any size.
 fn shape_text(assets: TitleAssets, faces: [u64], text: str, ellipsis: str) -> ShapedText {
-    let s = Shaper { out: [], base: .None }
+    let s = Shaper { out: [], base: .None, spans: Map.new() }
     let truncated = s.push_text(assets, faces, text)
     let text_len = s.out.len()
     let _ = s.push_text(assets, faces, ellipsis)

@@ -1,0 +1,540 @@
+namespace freemix.titles
+
+// OpenType faces assembled in memory, with the metrics of `layout_tests`: at
+// 20 px one pixel is 50 units and the baseline is 16 px below the line top.
+
+/// Marks a value in a charstring listing as an operator.
+const OP: i64 = 1_000_000
+const RMOVE: i64 = OP + 21
+const HMOVE: i64 = OP + 22
+const RLINE: i64 = OP + 5
+const HLINE: i64 = OP + 6
+const VLINE: i64 = OP + 7
+const CALL: i64 = OP + 10
+const CALL_GLOBAL: i64 = OP + 29
+const RETURN: i64 = OP + 11
+const END: i64 = OP + 14
+const TAG_CFF: u64 = 0x43464620
+
+/// Assembles a charstring or DICT from numbers and operators.
+priv fn code(items: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in items {
+        if item >= OP + 1_200 {
+            out.push(12u8)
+            out.push((item - OP - 1_200).to_u8())
+        } else if item >= OP {
+            out.push((item - OP).to_u8())
+        } else {
+            out.push(28u8)
+            put16(mut out, wrapped16(item))
+        }
+    }
+    out
+}
+
+priv fn list(items: [i64]) -> Vec<i64> { items.to_vec() }
+
+priv fn join(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts {
+        for byte in part { out.push(byte) }
+    }
+    out
+}
+
+priv fn index_of(items: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put16(mut out, items.len())
+    if items.len() == 0 { return out }
+    out.push(2u8)
+    let at: u64 = 1
+    put16(mut out, at)
+    for item in items {
+        at += item.len()
+        put16(mut out, at)
+    }
+    for item in items {
+        for byte in item { out.push(byte) }
+    }
+    out
+}
+
+/// A name-keyed CFF table. `top` is extra Top DICT data.
+priv fn cff_of(glyphs: [Vec<u8>], locals: [Vec<u8>], globals: [Vec<u8>], top: Vec<u8>) -> Vec<u8> {
+    let global_index = index_of(globals)
+    let charstrings = index_of(glyphs)
+    // Header, Name INDEX, Top DICT INDEX (4 + 3 bytes of framing), String INDEX.
+    let front = 4 + 8 + 7 + top.len() + 11 + 2 + global_index.len()
+    let private = code([4, OP + 19])
+    let dict = join([top.clone(), code([front.to_i64(), OP + 17, 4, (front + charstrings.len()).to_i64(), OP + 18])])
+    join([
+        [1u8, 0, 4, 2].to_vec(), index_of([[65u8].to_vec()]), index_of([dict]), index_of([]), global_index,
+        charstrings, private, index_of(locals),
+    ])
+}
+
+/// An `OTTO` file around a CFF table, one advance per glyph.
+priv fn otto(cff: Vec<u8>, tag: u64, advances: [u64], cmap: Vec<u8>, extra: [(u64, Vec<u8>)]) -> Vec<u8> {
+    let head = zeros(54)
+    head[18] = 3u8
+    head[19] = 232u8
+    let hhea = zeros(36)
+    hhea[4] = 3u8
+    hhea[5] = 32u8
+    hhea[6] = 255u8
+    hhea[7] = 56u8
+    hhea[35] = advances.len().to_u8()
+    let maxp = zeros(6)
+    maxp[5] = advances.len().to_u8()
+    let hmtx: Vec<u8> = []
+    for advance in advances {
+        put16(mut hmtx, advance)
+        put16(mut hmtx, 0)
+    }
+    let tables: Vec<(u64, Vec<u8>)> = []
+    tables.push((0x68656164, head))
+    tables.push((0x68686561, hhea))
+    tables.push((0x6D617870, maxp))
+    tables.push((0x686D7478, hmtx))
+    tables.push((0x636D6170, cmap.clone()))
+    for table in extra { tables.push((table.0, table.1.clone())) }
+    tables.push((tag, cff.clone()))
+    let out: Vec<u8> = []
+    put32(mut out, 0x4F54544F)
+    put16(mut out, tables.len())
+    for _ in 0..3 { put16(mut out, 0) }
+    let offset = 12 + tables.len() * 16
+    for table in tables {
+        put32(mut out, table.0)
+        put32(mut out, 0)
+        put32(mut out, offset)
+        put32(mut out, table.1.len())
+        offset += table.1.len()
+    }
+    for table in tables {
+        for byte in table.1 { out.push(byte) }
+    }
+    out
+}
+
+/// A 500-unit square on the baseline.
+priv fn square_code() -> Vec<u8> { code([0, HMOVE, 500, 500, -500, HLINE, END]) }
+
+/// A face whose glyph 0 is empty and whose glyph 1, `A`, is `glyph`.
+priv fn one_glyph(glyph: Vec<u8>) -> Vec<u8> {
+    otto(cff_of([code([END]), glyph.clone()], [], [], []), TAG_CFF, [400, 600], map_of([65]), [])
+}
+
+/// Edges of glyph 1 in font units, or `None` when it is refused.
+priv fn trace(bytes: Vec<u8>) -> Option<Vec<GlyphEdge>> fails { TitleAssetError } {
+    let font = TitleFont.parse(bytes.clone())?
+    if font.cff is .Some(cff) { cff.outline(font.data, 1, UNIT_MATRIX) } else { .None }
+}
+
+priv fn trace_code(items: [i64]) -> Option<Vec<GlyphEdge>> fails { TitleAssetError } { trace(one_glyph(code(items)))? }
+
+/// Twice the signed area inside the edges.
+priv fn area_of(edges: [GlyphEdge]) -> f64 {
+    let sum: f64 = 0.0
+    for e in edges { sum += e.x0 * e.y1 - e.x1 * e.y0 }
+    sum
+}
+
+/// Ends of the edges, rounded: the corners of a glyph made of lines.
+priv fn corners(edges: Option<Vec<GlyphEdge>>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if edges is .Some(found) {
+        for e in found { out.push((round_i64(e.x1), round_i64(e.y1))) }
+    }
+    out
+}
+
+priv fn refusal(bytes: Vec<u8>) -> str {
+    try { let _ = TitleFont.parse(bytes.clone())?; "" } catch {
+        TitleAssetError.FontMalformed { reason } => "malformed ${reason}",
+        TitleAssetError.FontUnsupported { reason } => "unsupported ${reason}",
+        _ => "other",
+    }
+}
+
+test "cff outline: an OpenType square draws like its TrueType twin" {
+    let assets = face_assets(one_glyph(square_code()))?
+    let frame = draw(assets, "A")?
+    assert frame.diagnostics.is_empty()
+    assert count_pixels_equal(frame.video, COLOR_WHITE) == 100
+    let twin = face_assets(block_font([block(600, 0, 500, 500)], map_of([65]), []))?
+    assert frame.video.data == draw(twin, "A")?.video.data
+    // Advances come from hmtx, and a font without the letter reports it.
+    assert width_of(assets, "AA") == 24
+    let lost = draw(assets, "AB")?
+    assert lost.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 66 }].to_vec()
+    assert count_pixels_equal(lost.video, COLOR_WHITE) == 100
+}
+
+test "cff outline: line operators, widths, and hints trace the same square" {
+    let square = [(500i64, 0i64), (500, 500), (0, 500), (0, 0)].to_vec()
+    assert corners(trace(one_glyph(square_code()))?) == square
+    let same: Vec<Vec<i64>> = []
+    same.push(list([0, 0, RMOVE, 500, 0, 0, 500, -500, 0, RLINE, END]))
+    // A leading width, on a move, a stem, and a mask.
+    same.push(list([77, 0, 0, RMOVE, 500, 500, -500, HLINE, END]))
+    same.push(list([77, 0, 20, OP + 1, 0, HMOVE, 500, 500, -500, HLINE, END]))
+    same.push(list([77, 0, 20, OP + 18, 0, 20, 30, 20, OP + 19, OP, 0, HMOVE, 500, 500, -500, HLINE, END]))
+    // Two hstems and seven implied vstems need a two-byte mask.
+    same.push(list([
+        0, 9, 9, 9, OP + 18, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, OP + 20, OP + 14, OP + 14,
+        0, HMOVE, 500, 500, -500, HLINE, END,
+    ]))
+    for items in same { assert corners(trace_code(items)?) == square }
+    assert corners(trace_code([0, HMOVE, 500, 500, -500, VLINE, END])?) == [(0i64, 500i64), (500, 500), (500, 0), (0, 0)].to_vec()
+    // A second contour wound the other way leaves a hole.
+    let ring = face_assets(one_glyph(code([
+        0, HMOVE, 500, 500, -500, HLINE, 100, -400, RMOVE, 300, 300, -300, VLINE, END,
+    ])))?
+    let frame = draw(ring, "A")?
+    assert count_pixels_equal(frame.video, COLOR_WHITE) == 100 - 36
+    assert rgba_at(frame.video, 5, 11) == COLOR_BLACK && rgba_at(frame.video, 1, 11) == COLOR_WHITE
+    let empty = trace_code([500, END])?
+    assert empty is .Some(edges) && edges.is_empty()
+}
+
+test "cff outline: every curve operator follows its cubic" {
+    // Each listing is one quarter bow from (0, 0) to (300, 300), closed by a line.
+    let bow = trace_code([0, HMOVE, 100, 0, 100, 100, 100, 200, OP + 8, END])?
+    let .Some(expected) = bow else { assert false; return }
+    assert expected.len() > 8
+    let same: Vec<Vec<i64>> = []
+    same.push(list([0, HMOVE, 100, 100, 100, 200, 100, OP + 31, END]))
+    same.push(list([0, HMOVE, 100, 0, 100, 100, 100, 200, -300, -300, OP + 24, END]))
+    for items in same {
+        let .Some(edges) = trace_code(items)? else { assert false; return }
+        assert std.f64.abs(area_of(edges) - area_of(expected)) < 0.01
+    }
+    // Four quarter arcs with a 0.5523 handle make a circle of radius 200.
+    let circles: Vec<Vec<i64>> = []
+    circles.push(list([400, 200, RMOVE, 110, -90, 90, -110, -110, -90, -90, -110, -110, 90, -90, 110, 110, 90, 90, 110, OP + 30, END]))
+    circles.push(list([
+        200, 0, RMOVE, 110, 0, 90, 90, 0, 110, OP + 8, 110, -90, 90, -110, OP + 30, -110, -90, -90, -110, OP + 31,
+        -110, 90, -90, 110, OP + 30, END,
+    ]))
+    let circle = 3.141_592_653_6 * 200.0 * 200.0 * 2.0
+    for items in circles {
+        let .Some(edges) = trace_code(items)? else { assert false; return }
+        assert std.f64.abs(std.f64.abs(area_of(edges)) / circle - 1.0) < 0.01
+    }
+    // hhcurveto and vvcurveto with their optional first operand.
+    let ends: Vec<(Vec<i64>, i64, i64)> = []
+    ends.push((list([0, HMOVE, 10, 100, 100, 50, 100, OP + 27, END]), 300, 60))
+    ends.push((list([0, HMOVE, 10, 100, 100, 50, 100, OP + 26, END]), 110, 250))
+    ends.push((list([0, HMOVE, 40, 0, 100, 0, 100, 100, 100, 200, OP + 25, END]), 340, 300))
+    // The four flex forms; all but `flex` return to the starting height.
+    ends.push((list([0, HMOVE, 100, 100, 20, 100, 100, 100, 100, OP + 1_234, END]), 600, 0))
+    ends.push((list([0, HMOVE, 100, 0, 100, 20, 100, 0, 100, 0, 100, -10, 100, 0, 50, OP + 1_235, END]), 600, 10))
+    ends.push((list([0, HMOVE, 100, 5, 100, 20, 100, 100, 100, 7, 100, OP + 1_236, END]), 600, 0))
+    ends.push((list([0, HMOVE, 100, 5, 100, 20, 100, 0, 100, 0, 100, 7, 100, OP + 1_237, END]), 600, 0))
+    for item in ends {
+        let .Some(edges) = trace_code(item.0)? else { assert false; return }
+        let farthest = false
+        for e in edges {
+            if round_i64(e.x1) == item.1 && round_i64(e.y1) == item.2 { farthest = true }
+        }
+        assert farthest
+    }
+}
+
+test "cff outline: local, global, and nested subroutines use their bias" {
+    let square = [(500i64, 0i64), (500, 500), (0, 500), (0, 0)].to_vec()
+    // Local 0 draws the sides by calling global 1; numbers are biased by 107.
+    let locals = [code([0, HMOVE, -106, CALL_GLOBAL, RETURN])]
+    let globals = [code([RETURN]), code([500, 500, -500, HLINE, RETURN])]
+    let bytes = otto(cff_of([code([END]), code([-107, CALL, END])], locals, globals, []), TAG_CFF, [400, 600], map_of([65]), [])
+    assert corners(trace(bytes)?) == square
+    // endchar may end the glyph inside a subroutine.
+    let ending = cff_of([code([END]), code([-107, CALL])], [square_code()], [], [])
+    assert corners(trace(otto(ending, TAG_CFF, [400, 600], map_of([65]), []))?) == square
+    // From 1,240 entries on, the bias is 1,131.
+    let many: Vec<Vec<u8>> = Vec.filled(1_240, code([RETURN]))
+    many[1_239] = square_code()
+    let large = cff_of([code([END]), code([108, CALL_GLOBAL])], [], many, [])
+    assert corners(trace(otto(large, TAG_CFF, [400, 600], map_of([65]), []))?) == square
+}
+
+test "cff outline: arithmetic, storage, and fractional operands" {
+    let square = [(500i64, 0i64), (500, 500), (0, 500), (0, 0)].to_vec()
+    let sums: Vec<Vec<i64>> = []
+    sums.push(list([200, 300, OP + 1_210]))
+    sums.push(list([700, 200, OP + 1_211]))
+    sums.push(list([1_000, 2, OP + 1_212]))
+    sums.push(list([50, 10, OP + 1_224]))
+    sums.push(list([-500, OP + 1_209]))
+    sums.push(list([-500, OP + 1_214]))
+    sums.push(list([500, 9, OP + 1_218]))
+    sums.push(list([500, 3, OP + 1_220, 3, OP + 1_221]))
+    sums.push(list([500, 9, 1, 2, OP + 1_222]))
+    sums.push(list([9, 500, 2, 1, OP + 1_222]))
+    sums.push(list([500, 0, OP + 1_205, OP + 1_224]))
+    sums.push(list([500, 4, 4, OP + 1_215, OP + 1_224]))
+    sums.push(list([500, 1, 0, OP + 1_204, 1, OP + 1_203, OP + 1_224]))
+    sums.push(list([500, 16, OP + 1_226, OP + 1_224, 4, OP + 1_212]))
+    sums.push(list([1_000, OP + 1_223, OP + 1_224]))
+    sums.push(list([500, 9, OP + 1_228, OP + 1_228, OP + 1_218]))
+    sums.push(list([500, 9, 1, OP + 1_229, OP + 1_228, OP + 1_218, OP + 1_228, OP + 1_218]))
+    sums.push(list([9, 500, 8, 3, -1, OP + 1_230, OP + 1_218, OP + 1_218]))
+    for sum in sums {
+        let items = list([0, HMOVE])
+        for item in sum { items.push(item) }
+        for item in list([500, -500, HLINE, END]) { items.push(item) }
+        assert corners(trace_code(items)?) == square
+    }
+    // 16.16 and one- and two-byte numbers: 100.5, 100, 1000, -1000.
+    let mixed = join([
+        code([0, HMOVE]), [255u8, 0, 100, 128, 0].to_vec(), [239u8].to_vec(), [250u8, 124].to_vec(),
+        [254u8, 124].to_vec(), code([RLINE, END]),
+    ])
+    let .Some(edges) = trace(one_glyph(mixed))? else { assert false; return }
+    assert edges[0].x1 == 100.5 && edges[0].y1 == 100.0 && edges[1].x1 == 1_100.5 && edges[1].y1 == -900.0
+}
+
+test "cff outline: a FontMatrix rescales outlines to the em" {
+    // 0.0005 as a packed decimal: half-size units, so the square covers 250.
+    let matrix = join([[30u8, 0xA0, 0x00, 0x5F, 139, 139, 30, 0xA0, 0x00, 0x5F, 139, 139].to_vec(), code([OP + 1_207])])
+    let bytes = otto(cff_of([code([END]), square_code()], [], [], matrix), TAG_CFF, [400, 600], map_of([65]), [])
+    let frame = draw(face_assets(bytes)?, "A")?
+    assert count_pixels_equal(frame.video, COLOR_WHITE) == 25
+    assert cff_real([0x1C, 0x3F], 0, 2) == .Some((0.001, 2u64))
+    assert cff_real([0xE2, 0xA5, 0xB2, 0xFF], 0, 4) == .Some((-250.0, 4u64))
+    assert cff_real([0x12, 0x34], 0, 2) is .None && cff_real([0x1D, 0xFF], 0, 2) is .None
+    let flat = code([0, 0, 0, 0, 0, 0, OP + 1_207])
+    let bad = otto(cff_of([code([END]), square_code()], [], [], flat), TAG_CFF, [400, 600], map_of([65]), [])
+    assert refusal(bad) == "malformed bad CFF FontMatrix"
+}
+
+/// A CID-keyed table of three glyphs and two font dictionaries. Glyphs 1 and 2
+/// both call local subroutine 0, which differs between the dictionaries.
+priv fn cid_cff(select: Vec<u8>) -> Vec<u8> {
+    let charstrings = index_of([code([END]), code([-107, CALL, END]), code([-107, CALL, END])])
+    let narrow = join([code([4, OP + 19]), index_of([code([0, HMOVE, 100, 500, -100, HLINE, RETURN])])])
+    let wide = join([code([4, OP + 19]), index_of([code([0, HMOVE, 500, 500, -500, HLINE, RETURN])])])
+    let top_len: u64 = 11 + 4 + 5 + 5
+    let front = 4 + 8 + 7 + top_len + 2 + 2
+    let select_at = front + charstrings.len()
+    let narrow_at = select_at + select.len()
+    let wide_at = narrow_at + narrow.len()
+    let array_at = wide_at + wide.len()
+    let dict = code([
+        0, 0, 0, OP + 1_230, front.to_i64(), OP + 17, array_at.to_i64(), OP + 1_236, select_at.to_i64(), OP + 1_237,
+    ])
+    let array = index_of([code([4, narrow_at.to_i64(), OP + 18]), code([4, wide_at.to_i64(), OP + 18])])
+    join([
+        [1u8, 0, 4, 2].to_vec(), index_of([[65u8].to_vec()]), index_of([dict]), index_of([]), index_of([]),
+        charstrings, select.clone(), narrow, wide, array,
+    ])
+}
+
+test "cff outline: CID-keyed glyphs use the subroutines of their dictionary" {
+    // Format 0 lists every glyph; format 3 lists ranges and a sentinel.
+    for select in [[0u8, 0, 0, 1].to_vec(), [3u8, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3].to_vec()] {
+        let assets = face_assets(otto(cid_cff(select), TAG_CFF, [400, 600, 600], map_of([65, 66]), []))?
+        let frame = draw(assets, "AB")?
+        assert frame.diagnostics.is_empty()
+        assert count_pixels_equal(frame.video, COLOR_WHITE) == 20 + 100
+        assert rgba_at(frame.video, 1, 10) == COLOR_WHITE && rgba_at(frame.video, 2, 10) == COLOR_BLACK
+    }
+    let stray = face_assets(otto(cid_cff([0u8, 0, 0, 9].to_vec()), TAG_CFF, [400, 600, 600], map_of([65, 66]), []))?
+    assert draw(stray, "AB")?.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 66 }].to_vec()
+    let odd = otto(cid_cff([7u8, 0, 0, 1].to_vec()), TAG_CFF, [400, 600, 600], map_of([65, 66]), [])
+    assert refusal(odd) == "unsupported FDSelect format"
+}
+
+test "cff outline: kerning, fallback, and centred marks work across formats" {
+    let glyphs = [code([END]), square_code(), square_code()]
+    let kerned = otto(
+        cff_of(glyphs, [], [], []), TAG_CFF, [400, 600, 600], map_of([65, 86]), [(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_list())]))],
+    )
+    let assets = face_assets(kerned)?
+    assert width_of(assets, "AV") == 20 && width_of(assets, "VA") == 24
+    // Another face, here TrueType, supplies what the OpenType one lacks.
+    assets.add_font("Other", .Bold, block_font([block(800, 0, 700, 250)], map_of([0x416]), []))?
+    let mixed = draw(assets, "AЖ")?
+    assert mixed.diagnostics.is_empty()
+    assert rgba_at(mixed.video, 12, 15) == COLOR_WHITE && rgba_at(mixed.video, 12, 16) == COLOR_BLACK
+    // Ink edges come from running the charstring: the mark covers 200..300.
+    let accent = code([0, 600, RMOVE, 100, 100, -100, HLINE, END])
+    let marked = otto(cff_of([code([END]), square_code(), accent], [], [], []), TAG_CFF, [400, 600, 0], map_of([101, 0x301]), [])
+    let frame = draw(face_assets(marked)?, "é")?
+    assert frame.diagnostics.is_empty()
+    assert rgba_at(frame.video, 3, 3) == COLOR_BLACK && rgba_at(frame.video, 4, 3) == COLOR_WHITE
+    assert rgba_at(frame.video, 5, 3) == COLOR_WHITE && rgba_at(frame.video, 6, 3) == COLOR_BLACK
+}
+
+test "cff outline: glyphs are clipped to the text box and the canvas" {
+    // 3000 units wide and tall, starting left of and below the origin.
+    let huge = face_assets(one_glyph(code([-1_000, -1_000, RMOVE, 3_000, 3_000, -3_000, HLINE, END])))?
+    let style = TextStyle.new("Test", 20, COLOR_WHITE)
+    let boxed = render_scene_with(text_scene("A", style, Bounds.new(10, 4, 20, 12))?, huge, RenderOptions.hold(0))?
+    assert boxed.diagnostics.is_empty()
+    assert count_pixels_equal(boxed.video, COLOR_WHITE) == 20 * 12
+    assert rgba_at(boxed.video, 9, 8) == COLOR_BLACK && rgba_at(boxed.video, 30, 8) == COLOR_BLACK
+    let edge = render_scene_with(text_scene("A", style, Bounds.new(-8, -4, 100, 60))?, huge, RenderOptions.hold(0))?
+    assert rgba_at(edge.video, 0, 0) == COLOR_WHITE
+    // Past the size limit nothing is drawn, and the glyph is reported.
+    let vast = face_assets(one_glyph(code([
+        0, HMOVE, 30_000, 30_000, 30_000, 30_000, 30_000, OP + 1_210, OP + 1_210, OP + 1_210, 500, RLINE, END,
+    ])))?
+    let refused = render_scene_with(text_scene("A", TextStyle.new("Test", 100, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?, vast, RenderOptions.hold(0))?
+    assert refused.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 65 }].to_vec()
+    assert count_pixels_equal(refused.video, COLOR_BLACK) == 64 * 32
+}
+
+test "cff outline: malformed charstrings are reported, never half drawn" {
+    let bad: Vec<Vec<i64>> = []
+    bad.push(list([0, HMOVE, 500, 500, -500, HLINE]))
+    bad.push(list([500, 500, RLINE, END]))
+    bad.push(list([0, HMOVE, 500, RLINE, END]))
+    bad.push(list([RMOVE, END]))
+    bad.push(list([1, 2, 3, 4, RMOVE, END]))
+    bad.push(list([0, HMOVE, 1, 2, 3, 4, 5, OP + 8, END]))
+    bad.push(list([0, HMOVE, 1, 2, 3, OP + 31, END]))
+    bad.push(list([0, HMOVE, 1, 2, OP + 1_235, END]))
+    bad.push(list([0, 0, 65, 66, END]))
+    bad.push(list([RETURN]))
+    bad.push(list([5, CALL, END]))
+    bad.push(list([CALL_GLOBAL, END]))
+    bad.push(list([1, 0, OP + 1_212, HMOVE, END]))
+    bad.push(list([-1, OP + 1_226, HMOVE, END]))
+    bad.push(list([1, 99, OP + 1_220, END]))
+    bad.push(list([1, 2, 9, 1, OP + 1_230, END]))
+    bad.push(list([1, 5, OP + 1_229, END]))
+    bad.push(list([OP + 1_210, END]))
+    bad.push(list([OP + 9, END]))
+    bad.push(list([OP + 1_299, END]))
+    bad.push(list([0, 20, OP + 1, OP + 19]))
+    // Repeated squaring overflows to infinity before it reaches the path.
+    let square = [30_000i64].to_vec()
+    for _ in 0..12 {
+        square.push(OP + 1_227)
+        square.push(OP + 1_224)
+    }
+    square.push(HMOVE)
+    square.push(END)
+    bad.push(square)
+    bad.push(Vec.filled(49, 1i64))
+    for items in bad {
+        assert trace_code(items)? is .None
+        let frame = draw(face_assets(one_glyph(code(items)))?, "A")?
+        assert frame.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 65 }].to_vec()
+        assert count_pixels_equal(frame.video, COLOR_BLACK) == 64 * 32
+    }
+    // A number cut off by the end of its charstring does not read past it.
+    assert trace(one_glyph([28u8, 1].to_vec()))? is .None
+    assert trace(one_glyph([255u8, 1, 2].to_vec()))? is .None
+}
+
+test "cff outline: hostile recursion and repetition stop at their limits" {
+    let looped = otto(cff_of([code([END]), code([-107, CALL, END])], [code([-107, CALL, RETURN])], [], []), TAG_CFF, [400, 600], map_of([65]), [])
+    assert trace(looped)? is .None
+    // Nine levels that each call the next forty times would run for ever.
+    let locals: Vec<Vec<u8>> = []
+    for level in 0..9u64 {
+        let body: Vec<i64> = []
+        for _ in 0..40 {
+            if level == 8 {
+                body.push(1)
+                body.push(HLINE)
+            } else {
+                body.push(level.to_i64() - 106)
+                body.push(CALL)
+            }
+        }
+        body.push(RETURN)
+        locals.push(code(body))
+    }
+    let bomb = otto(cff_of([code([END]), code([0, HMOVE, -107, CALL, END])], locals, [], []), TAG_CFF, [400, 600], map_of([65]), [])
+    assert trace(bomb)? is .None
+    let frame = draw(face_assets(bomb)?, "AAAA")?
+    assert frame.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 65 }].to_vec()
+}
+
+test "cff outline: unsupported and damaged tables are refused by name" {
+    let glyphs = [code([END]), square_code()]
+    let good = cff_of(glyphs, [], [], [])
+    let wrap = one_glyph(square_code())
+    assert refusal(wrap) == ""
+    assert refusal(otto(good, 0x43464632, [400, 600], map_of([65]), [])) == "unsupported CFF2 outlines"
+    assert refusal(otto(good, 0x58585858, [400, 600], map_of([65]), [])) == "malformed missing CFF table"
+    let second = good.clone()
+    second[0] = 2u8
+    assert refusal(otto(second, TAG_CFF, [400, 600], map_of([65]), [])) == "unsupported CFF version"
+    let old = cff_of(glyphs, [], [], code([1, OP + 1_206]))
+    assert refusal(otto(old, TAG_CFF, [400, 600], map_of([65]), [])) == "unsupported Type 1 charstrings"
+    // More glyphs in maxp than charstrings.
+    assert refusal(otto(good, TAG_CFF, [400, 600, 600], map_of([65]), [])) == "malformed bad CFF CharStrings"
+    // Unknown to a name-keyed face, a stray FDArray entry is ignored.
+    let far = cff_of(glyphs, [], [], code([30_000, OP + 1_236]))
+    assert refusal(otto(far, TAG_CFF, [400, 600], map_of([65]), [])) == ""
+    // Any truncation of the table is refused or leaves only undrawable glyphs.
+    for length in 0..good.len() {
+        let cut = otto(good.view_of()[0..length].to_vec(), TAG_CFF, [400, 600], map_of([65]), [])
+        if refusal(cut) == "" { let _ = draw(face_assets(cut)?, "A")? }
+    }
+}
+
+test "cff outline: random damage to tables and charstrings never traps" {
+    let plain = otto(
+        cff_of([code([END]), code([-107, CALL, 9, 9, RMOVE, 100, 100, 100, 200, 100, OP + 31, END])],
+            [code([0, HMOVE, -107, CALL_GLOBAL, RETURN])], [code([500, 500, -500, HLINE, RETURN])], []),
+        TAG_CFF, [400, 600], map_of([65]), [],
+    )
+    let keyed = otto(cid_cff([3u8, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3].to_vec()), TAG_CFF, [400, 600, 600], map_of([65, 66]), [])
+    let state: u64 = 7
+    let parsed: u64 = 0
+    for round in 0..800 {
+        let bytes = if round % 2 == 0 { plain.clone() } else { keyed.clone() }
+        // The CFF table is the last one, so it ends the file.
+        let from = 12 + 6 * 16 + 54 + 36 + 6
+        for _ in 0..1 + round % 4 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let at = from + state / 256 % (bytes.len() - from)
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = (state / 1_024 % 256).to_u8()
+        }
+        if !refusal(bytes).is_empty() { continue }
+        parsed += 1
+        let _ = draw(face_assets(bytes)?, "AB")?
+    }
+    assert parsed > 100
+}
+
+test "cff outline: random polygons keep their area and stay inside their bounds" {
+    let state: u64 = 11
+    for _ in 0..100 {
+        let items = list([0, HMOVE])
+        let x: i64 = 0
+        let y: i64 = 0
+        let low: i64 = 0
+        let high: i64 = 0
+        let area: i64 = 0
+        for _ in 0..12 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let nx = (state / 65_536 % 900).to_i64()
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let ny = (state / 65_536 % 700).to_i64()
+            for item in [nx - x, ny - y, RLINE] { items.push(item) }
+            area += x * ny - nx * y
+            low = std.num.min(low, nx)
+            high = std.num.max(high, nx)
+            x = nx
+            y = ny
+        }
+        items.push(END)
+        let bytes = one_glyph(code(items))
+        let .Some(edges) = trace(bytes)? else { assert false; return }
+        assert std.f64.abs(area_of(edges) - area.to_f64()) < 0.001
+        let font = TitleFont.parse(bytes)?
+        assert font.ink_span(1) == .Some((low, high))
+        let .Some(mask) = font.rasterize(1, TextMetrics.new(20)) else { assert false; return }
+        assert mask.left >= 0 && mask.left + mask.width.to_i64() <= 18
+        assert mask.top >= 2 && mask.top + mask.height.to_i64() <= 16
+    }
+}

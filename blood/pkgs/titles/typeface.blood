@@ -1,10 +1,11 @@
 namespace freemix.titles
 
-/// A TrueType face parsed from caller-supplied bytes: face 0 of a collection,
-/// `glyf` outlines, `cmap` formats 4, 6, and 12, and pair kerning and mark
+/// A TrueType or OpenType face parsed from caller-supplied bytes: face 0 of a
+/// collection, `glyf` or version 1 `CFF ` outlines, `cmap` formats 4, 6, and 12, and pair kerning and mark
 /// anchors from GPOS, or `kern` pairs. It never opens a file or looks
 /// up a system font. Every read is bounds-checked and out-of-range reads give
-/// zero, so damaged outlines draw wrongly but never trap.
+/// zero. Damaged `glyf` outlines draw wrongly but never trap; a damaged CFF
+/// glyph is not drawn at all.
 pub struct TitleFont {
     data: Vec<u8>
     ascent: i64
@@ -25,6 +26,8 @@ pub struct TitleFont {
     pair_subtables: Vec<LayoutSubtable>
     mark_base_subtables: Vec<LayoutSubtable>
     mark_mark_subtables: Vec<LayoutSubtable>
+    /// Outlines of an OpenType face, which has no `glyf` or `loca`.
+    cff: Option<CffFont>
 }
 
 const MAX_GLYPH_POINTS: u64 = 65_536
@@ -79,18 +82,16 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     if bytes.len() > MAX_TITLE_FONT_BYTES { fail TitleAssetError.FontTooLarge { bytes: bytes.len() } }
     let face: u64 = if be32(bytes, 0) == 0x74746366 { be32(bytes, 12) } else { 0 }
     let version = be32(bytes, face)
-    if version == 0x4F54544F {
-        fail TitleAssetError.FontUnsupported { reason: "CFF outlines" }
-    }
-    if version != 0x00010000 && version != 0x74727565 {
-        fail TitleAssetError.FontMalformed { reason: "not a TrueType font" }
+    let postscript = version == 0x4F54544F
+    if !postscript && version != 0x00010000 && version != 0x74727565 {
+        fail TitleAssetError.FontMalformed { reason: "not a TrueType or OpenType font" }
     }
     let (head, _) = require_table(bytes, face, 0x68656164, "head", 54)?
     let (hhea, _) = require_table(bytes, face, 0x68686561, "hhea", 36)?
     let (maxp, _) = require_table(bytes, face, 0x6D617870, "maxp", 6)?
     let (hmtx, hmtx_len) = require_table(bytes, face, 0x686D7478, "hmtx", 4)?
-    let (loca, loca_len) = require_table(bytes, face, 0x6C6F6361, "loca", 4)?
-    let (glyf, glyf_len) = require_table(bytes, face, 0x676C7966, "glyf", 0)?
+    let (loca, loca_len) = if postscript { (0u64, 0u64) } else { require_table(bytes, face, 0x6C6F6361, "loca", 4)? }
+    let (glyf, glyf_len) = if postscript { (0u64, 0u64) } else { require_table(bytes, face, 0x676C7966, "glyf", 0)? }
     let (cmap, _) = require_table(bytes, face, 0x636D6170, "cmap", 4)?
     let ascent = be16s(bytes, hhea + 4)
     let descent = be16s(bytes, hhea + 6)
@@ -101,11 +102,21 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     let metric_count = be16(bytes, hhea + 34)
     let long_loca = be16(bytes, head + 50) != 0
     let entry: u64 = if long_loca { 4 } else { 2 }
-    if glyph_count == 0 || loca_len < (glyph_count + 1) * entry {
+    if glyph_count == 0 { fail TitleAssetError.FontMalformed { reason: "no glyphs" } }
+    if !postscript && loca_len < (glyph_count + 1) * entry {
         fail TitleAssetError.FontMalformed { reason: "short loca table" }
     }
     if metric_count == 0 || hmtx_len < metric_count * 4 {
         fail TitleAssetError.FontMalformed { reason: "short hmtx table" }
+    }
+    let cff: Option<CffFont> = .None
+    if postscript {
+        // `CFF2` holds variable outlines in a different format.
+        if font_table(bytes, face, 0x43464620) is .None && font_table(bytes, face, 0x43464632) is .Some(_) {
+            fail TitleAssetError.FontUnsupported { reason: "CFF2 outlines" }
+        }
+        let (table, length) = require_table(bytes, face, 0x43464620, "CFF", 4)?
+        cff = .Some(CffFont.parse(bytes, table, length, be16(bytes, head + 18), glyph_count)?)
     }
     // Prefer a full-repertoire Unicode map, then a BMP one, then a symbol map.
     let chosen: u64 = 0
@@ -148,6 +159,7 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         pair_subtables: gpos_subtables(bytes, face, 0x6B65726E, 2),
         mark_base_subtables: gpos_subtables(bytes, face, 0x6D61726B, 4),
         mark_mark_subtables: gpos_subtables(bytes, face, 0x6D6B6D6B, 6),
+        cff: move cff,
         data: move bytes,
     }
 }
@@ -308,8 +320,9 @@ fn TitleFont.outline_at(font: TitleFont, glyph: u64) -> Option<u64> {
     .Some(font.glyf + from)
 }
 
-/// Left and right ink edges from the glyph header, in font units.
+/// Left and right ink edges in font units, from the header of a `glyf` outline.
 fn TitleFont.ink_span(font: TitleFont, glyph: u64) -> Option<(i64, i64)> {
+    if font.cff is .Some(cff) { return cff.ink_span(font.data, glyph) }
     let .Some(at) = font.outline_at(glyph) else { return .None }
     let left = be16s(font.data, at + 2)
     let right = be16s(font.data, at + 6)
@@ -497,19 +510,25 @@ fn accumulate_edge(mut area: Vec<f64>, stride: u64, height: u64, edge: GlyphEdge
     }
 }
 
-/// Antialiased coverage of `glyph`, or `None` when it is too large to draw.
+/// Antialiased coverage of `glyph`, or `None` when it cannot be drawn.
 fn TitleFont.rasterize(font: TitleFont, glyph: u64, metrics: TextMetrics) -> Option<GlyphMask> {
     let scale = font.scale(metrics.font_size_px)
     let baseline = round_i64(font.ascent.to_f64() * scale)
     let outline = GlyphOutline { edges: [], points: 0, components: 0 }
-    font.collect(glyph, GlyphMatrix {
+    let to_pixels = GlyphMatrix {
         xx: scale * metrics.char_width_factor_permille.to_f64() / 1000.0,
         xy: 0.0,
         yx: 0.0,
         yy: 0.0 - scale,
         dx: 0.0,
         dy: 0.0,
-    }, 0, mut outline)
+    }
+    if font.cff is .Some(cff) {
+        let .Some(edges) = cff.outline(font.data, glyph, to_pixels) else { return .None }
+        outline.edges = edges
+    } else {
+        font.collect(glyph, to_pixels, 0, mut outline)
+    }
     if outline.edges.len() == 0 { return .Some(GlyphMask.empty()) }
     let x0 = outline.edges[0].x0
     let y0 = outline.edges[0].y0
