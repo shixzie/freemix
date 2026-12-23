@@ -1,0 +1,169 @@
+namespace freemix_studio_main
+
+// Slideshow and image sequence choices for the input form, without AppKit. The settings are built
+// directly, so nothing is quoted or escaped here. No message repeats a file or folder name.
+
+@derive(Copy, Eq, Show)
+priv enum SlideMotion { Still, ZoomIn, ZoomOut, Alternate, Pan }
+
+/// The option controls as they stand. Text is checked only when a source is composed.
+@derive(Eq, Show)
+priv struct ImageOptions {
+    rate: str = "25"
+    gaps: freemix.protocol.WireSequenceGaps = freemix.protocol.WireSequenceGaps.HoldPrevious
+    end: freemix.protocol.WireSequenceEnd = freemix.protocol.WireSequenceEnd.Loop
+    fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    hold: str = "150"
+    transition: freemix.protocol.WireSlideTransition = freemix.protocol.WireSlideTransition.Fade
+    over: str = "30"
+    shuffle: bool = false
+    seed: str = ""
+    repeat: bool = true
+    motion: SlideMotion = SlideMotion.Still
+}
+
+priv fn is_image_kind(kind: str) -> bool { kind == "sequence" || is_slides_kind(kind) }
+priv fn is_slides_kind(kind: str) -> bool { kind == "slideshow" || kind == "slides" }
+
+priv fn image_help(kind: str) -> str {
+    match kind {
+        "sequence" => "Enter one numbered image in a folder, such as sting/f_0001.png. / Una imagen numerada dentro de una carpeta.",
+        "slideshow" => "Enter a folder in the show, such as photos/day1. / Una carpeta del proyecto.",
+        _ => "Enter 1 to 64 images: a.png | photos/b.jpg. Put a space on both sides of |. / De 1 a 64 imágenes separadas por \" | \".",
+    }
+}
+
+/// N, N/D, or one of the usual broadcast rates.
+priv fn image_rate(text: str) -> Option<freemix.types.FrameRate> {
+    let rate = match text {
+        "23.976" | "23.98" => freemix.types.FPS_2398, "29.97" => freemix.types.FPS_2997, "59.94" => freemix.types.FPS_5994,
+        _ => {
+            let parts = text.split("/")
+            if parts.len() > 2 { return .None }
+            freemix.types.FrameRate { num: std.num.parse_u64(parts[0]) ?? 0, den: if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 1 } }
+        },
+    }
+    if rate.den == 0 || rate.den > 100_000 || rate.num < rate.den || rate.num > rate.den * 1000 { return .None }
+    .Some(rate)
+}
+
+priv fn image_frames(text: str, low: u32, high: u32) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? std.u64.MAX
+    if n < low.to_u64() || n > high.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn slide_moves(motion: SlideMotion) -> Vec<freemix.protocol.WireSlideMove> {
+    let whole = freemix.protocol.WireSlideFocus {}
+    let near = freemix.protocol.WireSlideFocus { x: 1000, y: 1000, size: 8000 }
+    let closer = freemix.protocol.WireSlideMove { from: whole, to: near }
+    let wider = freemix.protocol.WireSlideMove { from: near, to: whole }
+    match motion {
+        .Still => [],
+        .ZoomIn => [closer],
+        .ZoomOut => [wider],
+        .Alternate => [closer, wider],
+        .Pan => [freemix.protocol.WireSlideMove { from: freemix.protocol.WireSlideFocus { x: 0, y: 1000, size: 8000 }
+            to: freemix.protocol.WireSlideFocus { x: 2000, y: 1000, size: 8000 } }],
+    }
+}
+
+/// Images separated by " | " or by line. A lone | belongs to a name.
+priv fn slide_uris(value: str) -> Vec<str> {
+    let uris: Vec<str> = []
+    for line in value.replace("\r", "\n").split("\n") {
+        for part in line.split(" | ") { if !part.trim().is_empty() { uris.push(asset_text(part.trim())) } }
+    }
+    uris
+}
+
+priv fn composed_images(kind: str, value: str, o: ImageOptions) -> Result<freemix.protocol.WireInputSource, str> {
+    // The window reads text beyond its buffer as a bare line break.
+    if value == "\n" { return .Err("This text is too long. Use a folder instead. / Texto demasiado largo; use una carpeta.") }
+    if value.is_empty() { return .Err(image_help(kind)) }
+    if kind == "sequence" {
+        let .Some(rate) = image_rate(o.rate) else {
+            return .Err("Enter 1 to 1000 frames a second, such as 25, 29.97 or 30000/1001. / De 1 a 1000 fotogramas por segundo.")
+        }
+        let config = freemix.protocol.WireImageSequence { uri: asset_text(value), rate, gaps: o.gaps, end: o.end, fit: o.fit }
+        return if config.is_valid() { .Ok(.Sequence { config }) } else { .Err(image_help(kind)) }
+    }
+    let .Some(slide_frames) = image_frames(o.hold, 1, freemix.protocol.MAX_SLIDESHOW_FRAMES) else {
+        return .Err("Show each image for 1 to 1000000 frames. / Cada imagen dura de 1 a 1000000 fotogramas.")
+    }
+    // A cut has no length, and its field is off.
+    let transition_frames = 0u32
+    if o.transition != .Cut {
+        let .Some(frames) = image_frames(o.over, 0, freemix.protocol.MAX_SLIDESHOW_TRANSITION_FRAMES) else {
+            return .Err("A transition takes 0 to 3600 frames. / La transición dura de 0 a 3600 fotogramas.")
+        }
+        transition_frames = frames
+    }
+    let seed: Option<u64> = .None
+    if o.shuffle && !o.seed.is_empty() {
+        seed = .Some(std.num.parse_u64(o.seed) catch { _ => return .Err("The shuffle seed is a whole number, or empty. / La semilla es un número entero, o vacía.") })
+    }
+    let images: freemix.protocol.WireSlideshowImages = if kind == "slideshow" {
+        .Folder { uri: asset_text(if value.ends_with("/") { value[0..value.len() - 1].clone() } else { value.clone() }) }
+    } else {
+        let uris = slide_uris(value)
+        let bytes = 0u64
+        for uri in uris { bytes += uri.len() }
+        if uris.len() > freemix.protocol.MAX_SLIDESHOW_IMAGES || bytes > freemix.protocol.MAX_SLIDESHOW_URI_BYTES {
+            return .Err("List at most 64 images and 4096 bytes of names, or use a folder. / Máximo 64 imágenes y 4096 bytes; o use una carpeta.")
+        }
+        .List { uris }
+    }
+    let config = freemix.protocol.WireSlideshow { images, slide_frames, transition: o.transition, transition_frames
+        order: if o.shuffle { .Shuffle { seed } } else { .Listed }, repeat: o.repeat, fit: o.fit, moves: slide_moves(o.motion) }
+    if config.is_valid() { .Ok(.Slideshow { config }) } else { .Err(image_help(kind)) }
+}
+
+priv fn form_source(form: InputForm) -> Result<freemix.protocol.WireInputSource, str> {
+    if is_image_kind(form.kind) { composed_images(form.kind, form.source, form.images) } else { composed_source(form.kind, form.source) }
+}
+
+/// What would be sent, by kind and count only. It never names a file, device or address.
+priv fn source_summary(source: freemix.protocol.WireInputSource) -> str {
+    match source {
+        .Sequence { config } => {
+            let rate = if config.rate.den == 1 { "${config.rate.num}" } else { "${config.rate.num}/${config.rate.den}" }
+            "image sequence, ${rate} frames a second / secuencia, ${rate} fotogramas por segundo"
+        },
+        .Slideshow { config } => {
+            let (en, es) = match config.images {
+                .Folder { .. } => ("slideshow of a folder", "presentación de una carpeta"),
+                .List { uris } => ("slideshow, images: ${uris.len()}", "presentación, imágenes: ${uris.len()}"),
+            }
+            "${en}, ${config.slide_frames} frames each / ${es}, ${config.slide_frames} fotogramas cada una"
+        },
+        .Generator { .. } => "color or bars / color o barras",
+        .Media { .. } => "movie or audio file / archivo de video o audio",
+        .Image { .. } => "still image / imagen fija",
+        .Device { .. } => "capture device / dispositivo de captura",
+        .SystemAudio { .. } => "system audio / audio del sistema",
+        .Network { .. } => "network stream / flujo de red",
+        .Replay => "Replay deck / repetición",
+    }
+}
+
+/// The second press must ask for exactly what the first one did.
+priv fn press_confirms(until: u64, armed: Option<freemix.protocol.InputCommand>, operation: freemix.protocol.InputCommand, now: u64) -> bool {
+    now < until && armed is .Some(first) && first == operation
+}
+
+priv fn confirm_hint(armed: Option<freemix.protocol.InputCommand>) -> str {
+    if armed is .Some(.Replace { input, source }) {
+        return "Press Confirm: input ${input.value} loses its present source and settings. New: ${source_summary(source)}. Undo Show Edit restores it. / Confirme para reemplazar."
+    }
+    "Press Confirm to remove this input from the show. Undo Show Edit restores it."
+}
+
+/// Guidance once an image source is typed, or None when the ordinary hints apply.
+priv fn image_hint(view: freemix.studio_admin.OutputView, form: InputForm) -> Option<str> {
+    if !is_image_kind(form.kind) || form.source.is_empty() { return .None }
+    let source = match form_source(form) { .Ok(source) => source, .Err(why) => return .Some(why) }
+    // Say why only when neither button can use the source.
+    if plan_input(view, form, IN_REPLACE).is_err() && plan_input(view, form, IN_ADD).is_err() { return .None }
+    .Some("Ready: ${source_summary(source)}")
+}

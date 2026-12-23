@@ -35,6 +35,7 @@ priv struct InputPage {
     new_name: Ref
     new_id: Ref
     files: Ref
+    images: ImagePanel
     // In tag order from IN_FIRST to IN_IMPORT.
     buttons: Vec<Ref>
     feedback: TextLine
@@ -51,6 +52,8 @@ priv struct InputPage {
     auto_id: str = ""
     sent: Option<InputSent> = .None
     confirm: u64 = 0
+    // What the next press would confirm.
+    confirm_for: Option<freemix.protocol.InputCommand> = .None
     // Why the last request did nothing. It expires, or the next press clears it.
     local: str = ""
     local_until: u64 = 0
@@ -97,8 +100,9 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     heading(root, 420.0, "Add, duplicate or replace a source")
     let kind = picker<str>(root, "Source type", "Type of the new source. / Tipo de fuente.", 16.0, 441.0, 176.0)
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
-        ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck")].to_vec())
-    let source = input_field(root, "Source value", "File, device key, stream address, color or tone. / Archivo, dispositivo, dirección, color o tono.",
+        ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck"),
+        ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images")].to_vec())
+    let source = input_field(root, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(root, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
     caption_at(root, 236.0, 476.0, 22.0, "ID")
@@ -109,12 +113,13 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let files = input_field(root, "Files to import", "One show file per line. Add a name after \" | \". Option-Return starts a line. / Un archivo por línea.",
         20.0, 506.0, 523.0, 54.0)
     made.push((IN_IMPORT, push_button(root, picks, "Import files", IN_IMPORT, spot(543.0, 518.0, 121.0, 28.0))))
+    let images = build_image_panel(root)
     let feedback = text_line(root, 20.0, 567.0, 640.0)
     let hint = text_line(root, 20.0, 590.0, 640.0)
     let hints = ["Select the previous input shown.", "Select the next input shown.", "Save the name.", "Save the category.", "Save the color.",
         "Hold or resume this input.", "Release this input's source, or open it again.", "Move this input up the list.", "Move this input down the list.",
         "Press twice to remove this input.", "Discard edits and load the saved settings. The new source text stays.", "Save this category name.",
-        "Remove an unused category.", "Add a new input with this source.", "Copy the selected input.", "Give the selected input this source.",
+        "Remove an unused category.", "Add a new input with this source.", "Copy the selected input.", "Press twice to give the selected input this source.",
         "Import every listed file in one edit."]
     let buttons: Vec<Ref> = []
     for tag in IN_FIRST.to_u64()..=IN_IMPORT.to_u64() {
@@ -125,7 +130,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
     InputPage { root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
-        new_name, new_id, files, buttons, feedback, hint }
+        new_name, new_id, files, images, buttons, feedback, hint }
 }
 
 // Text too long for the buffer becomes a line break, which no setting accepts.
@@ -167,7 +172,9 @@ priv fn put_details(p: InputPage, draft: InputDraft) needs { OutputKit } {
 }
 
 priv fn read_source(p: InputPage) -> str needs { OutputKit } {
-    let text = exact_text(p.source)
+    // Room for the longest list of slides.
+    let buffer: [u8; 8192] = [0; 8192]
+    let text = copied_text(p.source, mut buffer)
     if text == "\n" { text } else { text.trim().clone() }
 }
 
@@ -175,7 +182,7 @@ priv fn read_input_form(p: InputPage) -> InputForm needs { OutputKit } {
     let files = files_text(p.files)
     InputForm {
         chosen: p.loaded, filter: selected(p.filter) ?? .All, draft: read_details(p), conflict: p.conflict,
-        kind: selected(p.kind) ?? "bars", source: read_source(p), source_stale: p.source_stale,
+        kind: selected(p.kind) ?? "bars", source: read_source(p), images: read_images(p.images), source_stale: p.source_stale,
         new_name: exact_text(p.new_name), new_id: exact_text(p.new_id).trim().clone(), files,
         group: p.group_loaded, group_name: exact_text(p.group_name), group_conflict: p.group_conflict,
     }
@@ -408,17 +415,27 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
     let row = catalogue_row(view, p.loaded)
     let dirty = form.draft != p.base
     if now >= p.confirm || !current || !edit { p.confirm = 0 }
+    // An edit after the first press withdraws it.
+    if p.confirm > 0 && p.confirm_for is .Some(.Replace { .. }) {
+        let .Some(first) = p.confirm_for else { return }
+        if plan_input(view, form, IN_REPLACE) != .Ok(first.clone()) { p.confirm = 0 }
+    }
+    let replacing = p.confirm > 0 && p.confirm_for is .Some(.Replace { .. })
     if row is .Some(input) {
         let kind = if input.movie { "   ·   Movie" } else { "" }
         tool_line(mut p.detail, "Input ${p.loaded}${kind}   ·   ${input_state_text(view, input)}")
         OutputKit.title(p.buttons[(IN_PAUSE - IN_FIRST).to_u64()], words(if input.lifecycle.paused { "Resume" } else { "Pause" }))
         OutputKit.title(p.buttons[(IN_CLOSE - IN_FIRST).to_u64()], words(if input.lifecycle.closed { "Reopen" } else { "Close" }))
     } else { tool_line(mut p.detail, if view.catalogue.is_empty() { "This show has no inputs" } else { "No input selected" }) }
-    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(if p.confirm > 0 { "Confirm" } else { "Remove" }))
+    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }))
+    OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(if replacing { "Confirm" } else { "Replace" }))
     OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(if form.group == 0 { "Add category" } else { "Rename" }))
     let locked = view.locked_inputs.contains(p.loaded)
     for item in [p.name, p.category.view, p.color.view] { OutputKit.enable(item, edit && !locked && row.is_some()) }
     for item in [p.group.view, p.group_name, p.kind.view, p.new_name, p.new_id, p.files] { OutputKit.enable(item, edit) }
+    paint_images(p.images, form, edit)
+    OutputKit.hide(p.files, is_image_kind(form.kind))
+    OutputKit.hide(p.buttons[(IN_IMPORT - IN_FIRST).to_u64()], is_image_kind(form.kind))
     OutputKit.enable(p.source, edit && form.kind != "replay")
     for item in [p.filter.view, p.selection.view] { OutputKit.enable(item, view.online) }
     for tag in IN_RENAME.to_u64()..=IN_IMPORT.to_u64() {
@@ -448,7 +465,7 @@ priv fn neighbor_inputs(view: freemix.studio_admin.OutputView, filter: InputFilt
 priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: InputForm, dirty: bool) -> str {
     if !view.online { return "Waiting for the daemon." }
     if view.edit_refusal is .Some(reason) { return "Read-only: ${reason}" }
-    if p.confirm > 0 { return "Press Confirm to remove this input from the show. Undo Show Edit restores it." }
+    if p.confirm > 0 { return confirm_hint(p.confirm_for) }
     if p.conflict { return "Another operator changed or removed this input. Reload to see its saved settings." }
     if !p.local.is_empty() { return p.local.clone() }
     if dirty {
@@ -457,8 +474,9 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
     }
     if form.group_conflict { return "This category changed. Reload before editing it." }
     if form.group_name != p.group_base && plan_input(view, form, IN_GROUP_SAVE) is .Err(why) { return why }
-    if !form.files.is_empty() && plan_input(view, form, IN_IMPORT) is .Err(why) { return why }
+    if !form.files.is_empty() && !is_image_kind(form.kind) && plan_input(view, form, IN_IMPORT) is .Err(why) { return why }
     if form.source_stale && plan_input(view, form, IN_REPLACE) is .Err(why) { return why }
+    if image_hint(view, form) is .Some(text) { return text }
     if (!form.source.is_empty() || !form.new_name.is_empty()) && plan_input(view, form, IN_ADD) is .Err(why) { return why }
     source_help(form.kind)
 }
@@ -466,7 +484,8 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
 priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
     -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
     p.local = ""
-    let confirmed = tag == IN_REMOVE && now < p.confirm
+    let until = p.confirm
+    let armed = p.confirm_for.take()
     p.confirm = 0
     // Selection is applied by the next sync, which protects unsaved changes.
     if tag >= IN_ROW {
@@ -495,7 +514,8 @@ priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, ta
             .None
         }
         .Ok(operation) => {
-            if tag == IN_REMOVE && !confirmed {
+            if (tag == IN_REMOVE || tag == IN_REPLACE) && !press_confirms(until, armed, operation, now) {
+                p.confirm_for = .Some(operation.clone())
                 p.confirm = now.saturating_add(CONFIRM_NS)
                 return .None
             }

@@ -39,6 +39,7 @@ priv struct InputForm {
     conflict: bool = false
     kind: str = "bars"
     source: str = ""
+    images: ImageOptions = ImageOptions {}
     source_stale: bool = false
     new_name: str = ""
     new_id: str = ""
@@ -169,6 +170,7 @@ priv fn source_help(kind: str) -> str {
         "media" | "image" => "Enter the name of a file in the show, such as clip.mov.",
         "device" | "system-audio" => "Enter the device key reported by this computer.",
         "network" => "Enter a stream address without a user name, password, ? or #.",
+        "sequence" | "slideshow" | "slides" => image_help(kind),
         _ => "A Replay deck needs no value.",
     }
 }
@@ -306,9 +308,11 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
         IN_ADD => {
             let input = new_input_id(view, form.new_id)?
             if !unused_name(view, form.new_name, 0) { return .Err(NAME_HELP.clone()) }
-            let source = composed_source(form.kind, form.source)?
+            let source = form_source(form)?
             return .Ok(.Create { input, name: form.new_name.clone(), source })
         }
+        IN_IMPORT if is_image_kind(form.kind) =>
+            return .Err("Image options cover the import list. Choose another source type to import. / Elija otro tipo de fuente para importar."),
         IN_IMPORT => return .Ok(.Import { items: import_plan(view, form.files)? }),
         IN_GROUP_SAVE | IN_GROUP_REMOVE => return .Ok(.Categories { categories: planned_groups(view, form, tag == IN_GROUP_REMOVE)? }),
         _ => (),
@@ -368,7 +372,7 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if on_air { return .Err("Take this input off Program before replacing its source.") }
             if form.source_stale { return .Err("The inputs changed while you entered this source. Reload, check the input, then replace it.") }
             if form.kind == "replay" { return .Err("Add a Replay deck as a new input.") }
-            let source = composed_source(form.kind, form.source)?
+            let source = form_source(form)?
             .Ok(.Replace { input, source })
         }
         _ => .Err("Choose an input command."),

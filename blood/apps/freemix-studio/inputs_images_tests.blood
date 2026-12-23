@@ -1,0 +1,130 @@
+namespace freemix_studio_main
+
+// Pure form logic only: no window, session or file.
+
+priv fn t_images(kind: str, source: str) -> InputForm {
+    let form = t_form(4, input_check_view())
+    form.kind = kind.clone()
+    form.source = source.clone()
+    form.new_name = "Pictures"
+    form
+}
+
+test "image form: names, folders and options become one typed source" {
+    let view = input_check_view()
+    let seq = t_images("sequence", "sting/f_0001.png")
+    let plain = freemix.protocol.WireImageSequence { uri: "asset://sting/f_0001.png" }
+    assert plan_input(view, seq, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Pictures", source: .Sequence { config: plain.clone() } })
+    seq.images = ImageOptions { rate: "29.97", gaps: .Skip, end: .Once, fit: .Fill }
+    assert plan_input(view, seq, IN_REPLACE) == .Ok(.Replace { input: input_wire(4), source: .Sequence { config: freemix.protocol.WireImageSequence {
+        uri: "asset://sting/f_0001.png", rate: freemix.types.FPS_2997, gaps: .Skip, end: .Once, fit: .Fill } } })
+    for value in ["Summer  pics", "Summer  pics/", "asset://Summer  pics"] {
+        assert form_source(t_images("slideshow", value)) ==
+            .Ok(.Slideshow { config: freemix.protocol.WireSlideshow { images: .Folder { uri: "asset://Summer  pics" } } })
+    }
+    // Commas, quotes and a lone bar need no escaping.
+    let list = t_images("slides", "a, \"b\".png | x|y.jpg\nasset://夏/c=d:e.svg")
+    assert form_source(list).is_err()
+    list.source = "a, \"b\".png | x|y.jpg\nasset://夏/c=d.svg | "
+    list.images = ImageOptions { hold: "90", transition: .Cut, over: "junk", shuffle: true, seed: "7", repeat: false, fit: .Stretch, motion: .Alternate }
+    let .Ok(.Slideshow { config }) = form_source(list) else { assert false; return }
+    assert config.images == .List { uris: ["asset://a, \"b\".png", "asset://x|y.jpg", "asset://夏/c=d.svg"] }
+    assert config.slide_frames == 90 && config.transition == .Cut && config.transition_frames == 0 && !config.repeat
+    assert config.order == .Shuffle { seed: .Some(7) } && config.fit == .Stretch && config.moves.len() == 2
+    // A seed left behind has no effect once the order is fixed.
+    list.images.shuffle = false
+    list.images.seed = "junk"
+    assert form_source(list) is .Ok(.Slideshow { config: fixed }) && fixed.order == .Listed
+    for motion in [SlideMotion.Still, .ZoomIn, .ZoomOut, .Alternate, .Pan] {
+        list.images.motion = motion
+        assert form_source(list).is_ok()
+    }
+    assert form_source(t_images("image", "sting/f_0001.png")) == .Ok(.Image { uri: "asset://sting/f_0001.png" })
+}
+
+test "image form: bounds are explained in two languages without naming a file" {
+    let view = input_check_view()
+    let many: Vec<str> = []
+    for i in 0..65u64 { many.push("secret${i}.png") }
+    let long: Vec<str> = []
+    for i in 0..64u64 { long.push("secret/${"n".repeat(70)}${i}.png") }
+    let cases = [("sequence", "", "f_0001"), ("sequence", "/Users/secret/f_1.png", "f_0001"), ("sequence", "secret_1.png", "f_0001"),
+        ("sequence", "secret/logo.png", "f_0001"), ("slideshow", "../secret", "folder"), ("slideshow", "file:///secret", "folder"),
+        ("slideshow", "~/secret", "folder"), ("slides", "secret.mov", "64"), ("slides", "a.png | /secret/b.png", "64"), ("slides", " | ", "64"),
+        ("slides", std.text.join(many, " | "), "at most 64"), ("slides", std.text.join(long, " | "), "4096"), ("slides", "\n", "too long")]
+    for c in cases {
+        let form = t_images(c.0, c.1)
+        for tag in [IN_ADD, IN_REPLACE] {
+            let why = t_why(view, form, tag)
+            assert why.contains(c.2) && why.contains(" / ") && !why.contains("secret")
+        }
+    }
+    let bad: Vec<(str, ImageOptions, str)> = [("sequence", ImageOptions { rate: "0" }, "frames a second"), ("sequence", ImageOptions { rate: "1001" }, "frames a second"),
+        ("sequence", ImageOptions { rate: "25/0" }, "frames a second"), ("sequence", ImageOptions { rate: "1/2/3" }, "frames a second"),
+        ("slides", ImageOptions { hold: "0" }, "1000000"), ("slides", ImageOptions { hold: "1000001" }, "1000000"), ("slides", ImageOptions { hold: "" }, "1000000"),
+        ("slides", ImageOptions { over: "3601" }, "3600"), ("slides", ImageOptions { shuffle: true, seed: "x" }, "seed")]
+    for c in bad {
+        let form = t_images(c.0, "private/f_1.png")
+        form.images = c.1.clone()
+        let why = t_why(view, form, IN_ADD)
+        assert why.contains(c.2) && why.contains(" / ") && !why.contains("private")
+        assert image_hint(view, form) == .Some(why)
+    }
+}
+
+test "image form: replacing needs a second press for the same input, source and options" {
+    let view = input_check_view()
+    let form = t_images("slides", "private/a.png | private/b.png")
+    let .Ok(first) = plan_input(view, form, IN_REPLACE) else { assert false; return }
+    let armed: Option<freemix.protocol.InputCommand> = .Some(first.clone())
+    assert press_confirms(100, armed, first, 99) && !press_confirms(100, armed, first, 100) && !press_confirms(0, armed, first, 0)
+    assert !press_confirms(100, .None, first, 1) && !press_confirms(100, armed, .Remove { inputs: [input_wire(4)] }, 1)
+    let hint = confirm_hint(armed)
+    assert hint.contains("input 4") && hint.contains("images: 2") && !hint.contains("private") && !hint.contains(".png")
+    assert confirm_hint(.Some(.Remove { inputs: [input_wire(4)] })).contains("remove")
+    for change in 0..3u64 {
+        let next = t_images("slides", form.source)
+        if change == 0 { next.images.hold = "151" }
+        if change == 1 { next.source = "private/a.png" }
+        if change == 2 { next.chosen = 2 }
+        let .Ok(second) = plan_input(view, next, IN_REPLACE) else { assert false; return }
+        assert !press_confirms(100, armed, second, 1)
+    }
+    form.source_stale = true
+    assert t_why(view, form, IN_REPLACE).contains("Reload")
+    form.source_stale = false
+    form.chosen = 1
+    assert t_why(view, form, IN_REPLACE).contains("Program")
+    form.chosen = 4
+    view.locked_inputs = [4]
+    assert t_why(view, form, IN_REPLACE).contains("locked")
+}
+
+test "image form: hints and summaries stay redacted, and the covered import list cannot run" {
+    let view = input_check_view()
+    let form = t_images("slides", "private/a.png")
+    assert image_hint(view, form) is .Some(text) && text.starts_with("Ready") && !text.contains("private")
+    assert image_hint(view, t_images("slides", "")).is_none() && image_hint(view, t_images("media", "a.mov")).is_none()
+    // With no usable button, the ordinary hint says what is missing.
+    form.new_name = ""
+    form.chosen = 1
+    assert image_hint(view, form).is_none()
+    form.files = "private.mov"
+    assert t_why(view, form, IN_IMPORT).contains("source type")
+    form.kind = "media"
+    assert plan_input(view, form, IN_IMPORT).is_ok()
+    for source in [freemix.protocol.WireInputSource.Media { uri: "asset://private.mov" }, .Image { uri: "asset://private.png" },
+        .Device { stable_key: "private" }, .SystemAudio { device: "private" }, .Network { endpoint: "rtsp://private" },
+        .Sequence { config: freemix.protocol.WireImageSequence { uri: "asset://private/1.png" } },
+        .Slideshow { config: freemix.protocol.WireSlideshow { images: .Folder { uri: "asset://private" } } }] {
+        assert !source_summary(source).contains("private") && source_summary(source).contains(" / ")
+    }
+}
+
+test "image form: the console takes quoted names and backslash escapes in the same sources" {
+    let .Some(.Routing(.Inputs(.Replace { source, .. }))) =
+        parse_output_line("input replace 4 \"slides:asset://Day 1/a.png,asset://Day \\\"2\\\"/b.png:hold=90:shuffle\"") else { assert false; return }
+    let .Slideshow { config } = source else { assert false; return }
+    assert config.images == .List { uris: ["asset://Day 1/a.png", "asset://Day \"2\"/b.png"] } && config.slide_frames == 90
+    assert parse_output_line("input replace 4 slideshow:asset://private pics") is .Some(.Usage(why)) && !why.contains("private")
+}
