@@ -1,0 +1,276 @@
+namespace freemix_studio_main
+
+// The worker's session and the page's port over the scripted in-memory
+// transport. `td_*` are the daemon's records from the replay session's tests:
+// its handshake is at revision 5.
+
+priv struct VssRig { s: VsSession, port: VirtualSetPort, now: u64 = 10_000 }
+
+// One pass of both sides, with the frames and jobs handed over directly.
+priv fn vsst_pass(mut r: VssRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    virtual_set_session_step(mut r.s, td_target()?, r.now)
+    if r.s.changed {
+        virtual_set_port_take(mut r.port, virtual_set_session_frame(r.s))
+        r.s.changed = false
+        r.s.answers = []
+    }
+    vs_sync(mut r.port.state, r.port.data)
+    if vs_next(mut r.port.state) is .Some(request) { virtual_set_session_job(mut r.s, virtual_set_port_job(r.port, request), r.now) }
+}
+
+priv fn vsst_reply(part: freemix.protocol.VirtualDeskPart, source: VsSource) -> freemix.protocol.VirtualDeskReply {
+    match part {
+        .Sets => {
+            let row = freemix.protocol.VirtualDeskSet { scene: 7, name: "Studio", enabled: source.body.enabled, camera: source.camera, layers: 2,
+                presets: source.body.presets.len().to_u32(), live: .Some(freemix.protocol.VirtualDeskLive { pose: source.body.presets[0].pose, motion: .Resting }) }
+            .Sets { offset: 0, total: 1, sets: [row].to_vec() }
+        }
+        .Cameras { scene } => .Cameras { scene, offset: 0, total: source.cameras.len().to_u32(), camera: source.camera, cameras: source.cameras.clone() },
+        .Layers { scene } => .Layers { scene, offset: 0, total: source.layers.len().to_u32(), layers: source.layers.clone() },
+        .Presets { scene } => .Presets { scene, offset: 0, total: source.body.presets.len().to_u32(), presets: source.body.presets.clone() },
+    }
+}
+
+// Answers every read with `source`. The commands among what was sent are returned.
+priv fn vsst_serve(mut r: VssRig, source: VsSource) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let commands: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..10 {
+        vsst_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .Command(command) => commands.push(command.clone()),
+                .VirtualDeskRequest(ask) => td_inject(.VirtualDesk(freemix.protocol.VirtualDeskMessage { request_id: ask.request_id.clone(),
+                    server: td_server(), revision: source.revision, reply: vsst_reply(ask.query.part, source) }))?,
+                .SceneLayoutRequest(ask) => {
+                    let row = freemix.protocol.SceneSummary { scene: freemix.protocol.WireSceneId { value: 7 }, name: "Studio", layers: 3, inputs: [] }
+                    td_inject(.SceneLayout(freemix.protocol.SceneLayoutMessage { request_id: ask.request_id.clone(), server: td_server(), revision: source.revision,
+                        reply: .Index { offset: 0, total: 1, scenes: [row].to_vec() } }))?
+                }
+                _ => {},
+            }
+        }
+    }
+    commands
+}
+
+priv fn vsst_new() -> VssRig {
+    let r = VssRig { s: new_virtual_set_session("run1"), port: new_virtual_set_port(1) }
+    r.s.scrub = false
+    virtual_set_session_job(mut r.s, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn vsst_open(role: freemix.protocol.Role) -> VssRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = vsst_new()
+    vsst_pass(mut r)?
+    td_hello(role)?
+    let sent = vsst_serve(mut r, vst_source(0, 5))?
+    if !sent.is_empty() { fail freemix.studio_admin.AdminError { message: "a command was sent while opening" } }
+    r
+}
+
+priv fn vsst_changed(revision: u64, scene: u64 = 7) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .VirtualSetChanged { change: freemix.protocol.VirtualDeskChange { scene }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+// Presses `tag` and returns the one command that leaves, unanswered.
+priv fn vsst_press(mut r: VssRig, tag: i64) -> freemix.protocol.CommandMessage needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    vs_press(mut r.port.state, tag, r.now)
+    vsst_pass(mut r)?
+    vsst_pass(mut r)?
+    let found: Vec<freemix.protocol.CommandMessage> = []
+    for message in td_sent()? { if message is .Command(command) { found.push(command.clone()) } }
+    if found.len() != 1 { fail freemix.studio_admin.AdminError { message: "${found.len()} commands were sent: ${r.port.state.note}" } }
+    found[0].clone()
+}
+
+test "virtual studio: the session reads one consistent set and saves it once at its revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_virtual_set_session("run0")
+        virtual_set_session_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = vsst_open(.Admin)?
+        assert vs_ready(r.port.state) && r.port.state.mine.layers.len() == 2 && r.port.state.mine.presets.len() == 2 && r.port.data.live.is_some()
+        vs_choose_layer(mut r.port.state, 2)
+        assert vs_type(mut r.port.state, .Parallax, "50")
+        let command = vsst_press(mut r, VS_SAVE)?
+        assert command.expected_revision == .Some(5) && command.idempotency_key == command.id && command.id.starts_with("run1-vset-")
+        assert command.payload is .VirtualSet { operation } && operation.scene == 7 && operation.operation is .Edit { change } && change.layers.len() == 1
+        let next = vst_source(0, 6)
+        next.body.layers[1].parallax = 500
+        vst_list(mut next)
+        td_inject(vsst_changed(6))?
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        assert vsst_serve(mut r, next)?.is_empty()
+        assert !vs_unsaved(r.port.state) && r.port.state.mine.layers[1].parallax == 500 && !virtual_set_unsaved(r.port)
+    }
+}
+
+test "virtual studio: parts from both sides of a change are never joined" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        let stamp = r.s.stamp
+        let next = vst_source(0, 7)
+        next.body.presets[1].name = "Tight"
+        vst_list(mut next)
+        td_inject(vsst_changed(6))?
+        // The server has already moved on, which this session has yet to hear.
+        assert vsst_serve(mut r, next)?.is_empty()
+        assert r.s.stamp == stamp && r.port.state.source is .Some(old) && old.revision == 5
+        td_inject(vsst_changed(7))?
+        assert vsst_serve(mut r, next)?.is_empty()
+        assert r.port.state.source is .Some(now) && now.revision == 7 && now.stamp == stamp + 1
+    }
+}
+
+test "virtual studio: a lost answer is not sent again and the draft stays" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Graphics)?
+        vs_choose_layer(mut r.port.state, 2)
+        assert vs_type(mut r.port.state, .Parallax, "50")
+        let _ = vsst_press(mut r, VS_SAVE)?
+        let epoch = r.port.epoch
+        r.now += VSS_SEND_MS
+        vsst_pass(mut r)?
+        assert r.port.epoch == epoch + 1 && !r.port.data.online && vs_dirty(r.port.state) && !vs_saving(r.port.state)
+        r.now += 1_000
+        vsst_pass(mut r)?
+        td_hello(.Graphics)?
+        assert vsst_serve(mut r, vst_source(0, 5))?.is_empty()
+        assert vs_dirty(r.port.state) && vs_refusal(r.port.state, VS_SAVE).is_empty()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Operator)?
+        let command = vsst_press(mut r, VS_CUT)?
+        kst_reject(command.id, "internal", "commit outcome unknown")?
+        vsst_pass(mut r)?
+        assert !r.port.data.online && r.port.state.flight.is_none() && r.port.state.note.contains("unknown")
+    }
+}
+
+test "virtual studio: an operator recalls saved presets and never reads the design" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_new()
+        vsst_pass(mut r)?
+        td_hello(.Operator)?
+        for _ in 0..8 {
+            vsst_pass(mut r)?
+            for message in td_sent()? {
+                assert !(message is .SceneLayoutRequest(_))
+                if message is .VirtualDeskRequest(ask) {
+                    assert ask.query.part.allowed(.Operator, false)
+                    td_inject(.VirtualDesk(freemix.protocol.VirtualDeskMessage { request_id: ask.request_id.clone(), server: td_server(), revision: 5,
+                        reply: vsst_reply(ask.query.part, vst_source(0, 5)) }))?
+                }
+            }
+        }
+        assert r.port.data.choices.len() == 1 && vs_presets_listed(r.port.state).len() == 2 && r.port.state.mine.presets.is_empty()
+        vs_choose_preset(mut r.port.state, 2)
+        let command = vsst_press(mut r, VS_MOVE)?
+        assert command.payload is .VirtualSet { operation } && operation.operation == (.Recall { preset: 2, cut: false }) && command.expected_revision == .Some(5)
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        td_inject(vsst_changed(6))?
+        let next = vst_source(0, 6)
+        next.camera = 2
+        // The camera is free again before the set has been read anew.
+        vsst_pass(mut r)?
+        assert r.port.state.flight.is_none()
+        assert vsst_serve(mut r, next)?.is_empty() && r.port.state.source is .Some(source) && source.camera == 2
+    }
+}
+
+test "virtual studio: a command planned on another set is refused before it leaves" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        vs_choose_preset(mut r.port.state, 2)
+        vs_press(mut r.port.state, VS_MOVE, 1)
+        // The change arrives between the press and the sending.
+        td_inject(vsst_changed(6))?
+        let next = vst_source(0, 6)
+        next.body.presets[1] = vst_preset(2, "Ceiling", 4_000)
+        vst_list(mut next)
+        assert vsst_serve(mut r, next)?.is_empty()
+        assert r.port.state.flight.is_none() && r.port.state.note.contains("changed first")
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        let order = VsOrder { token: 1, scene: 7, stamp: r.s.stamp - 1, operation: .Recall { preset: 2, cut: false } }
+        virtual_set_session_job(mut r.s, .Send { epoch: r.s.epoch, order: order.clone() }, r.now)
+        virtual_set_session_step(mut r.s, td_target()?, r.now + 50)
+        assert r.s.sent.is_none() && r.s.held.is_none() && r.s.answers.len() == 1 && r.s.answers[0] is .Refused { .. }
+        // One made before the connection broke is dropped.
+        virtual_set_session_job(mut r.s, .Send { epoch: r.s.epoch - 1, order }, r.now)
+        assert r.s.held.is_none()
+    }
+}
+
+test "virtual studio: a refusal is explained and the next press is a new command" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        let command = vsst_press(mut r, VS_CUT)?
+        td_answer(.Rejected { id: command.id.clone(), code: "conflict", message: "input 5's padlock is engaged",
+            fields: [freemix.protocol.FieldIssue.new("input", "input_locked", "locked")], current_revision: 5, retryable: false, reason: .None })?
+        vsst_pass(mut r)?
+        assert r.port.state.flight.is_none() && r.port.state.note.contains("padlocked") && r.port.data.online
+        let again = vsst_press(mut r, VS_CUT)?
+        assert again.id != command.id && again.idempotency_key != command.idempotency_key
+    }
+}
+
+test "virtual studio: other changes move the revision without a new reading, and a gap reads all again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        let stamp = r.s.stamp
+        td_inject(td_program(6, 1))?
+        td_inject(vsst_changed(7, 9))?
+        vsst_pass(mut r)?
+        assert r.s.stamp == stamp && r.s.source is .Some(source) && source.revision == 7 && r.s.parts.is_empty()
+        td_inject(td_program(9, 1))?
+        vsst_pass(mut r)?
+        assert r.s.resync
+        r.now += KS_RESYNC_MS
+        let epoch = r.port.epoch
+        vsst_pass(mut r)?
+        assert r.s.phase == .Greeting && r.port.epoch == epoch && r.port.data.online
+    }
+}
+
+test "virtual studio: a role without sets asks for nothing, and the credential stays on this Mac" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_new()
+        vsst_pass(mut r)?
+        td_hello(.Audio)?
+        assert vsst_serve(mut r, vst_source(0, 5))?.is_empty()
+        assert r.port.data.online && r.port.data.refusal == VSS_ROLE && r.port.data.source.is_none() && r.s.looking.is_none()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let far = new_virtual_set_session("run2")
+        virtual_set_session_job(mut far, .Show { visible: true }, 1)
+        virtual_set_session_step(mut far, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1)
+        assert far.stopped && !freemix.client.ClientTransport.is_connected() && !far.problem.contains("local-secret")
+    }
+}
+
+test "virtual studio: a busy worker loses no draft, and closing asks once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = vsst_open(.Admin)?
+        vs_choose_layer(mut r.port.state, 2)
+        assert vs_type(mut r.port.state, .Parallax, "50")
+        vs_press(mut r.port.state, VS_SAVE, 1)
+        let .Some(request) = vs_next(mut r.port.state) else { assert false; return }
+        let job = virtual_set_port_job(r.port, request)
+        virtual_set_port_unsent(mut r.port, job)
+        assert !vs_saving(r.port.state) && vs_dirty(r.port.state) && r.port.state.note.contains("busy")
+        assert virtual_set_keep_open(mut r.port, 10) && !virtual_set_keep_open(mut r.port, 20) && virtual_set_keep_open(mut r.port, 20 + CONFIRM_NS)
+        // Out of sight and idle, the session ends. The draft stays.
+        virtual_set_session_job(mut r.s, .Show { visible: false }, r.now)
+        td_inject(td_program(6, 1))?
+        r.now += KS_HIDDEN_MS
+        vsst_pass(mut r)?
+        assert r.s.phase == .Idle && !r.port.data.online && vs_dirty(r.port.state)
+    }
+}

@@ -1,0 +1,461 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Virtual Set page. Main thread only. The host builds it
+// in an empty page that fills the window, calls `virtual_set_turn` once per
+// pass and gives it the tags from VS_FIRST to VS_LAST.
+//
+// Every fixed text is written "English / Español" and shown in one language.
+
+// A field, what it was last given, and the text in it when last looked at.
+priv struct VsCell { field: VsField, view: Ref, name: str, help: str, shown: str = "", typed: str = "" }
+
+// A fixed text beside a field.
+priv struct VsCaption { line: TextLine, text: str }
+
+priv struct VsButton { tag: i64, view: Ref, title: str, help: str, shown: str = "" }
+
+priv struct VsLine { button: Ref, name: TextLine, text: TextLine, spoken: str = "" }
+
+priv struct VirtualSetPane {
+    lang: freemix.ui.GuideLanguage = .En
+    summary: TextLine
+    scenes: Picker<u64>
+    roles: Picker<u64>
+    easings: Picker<u64>
+    buttons: Vec<VsButton>
+    cells: Vec<VsCell>
+    captions: Vec<VsCaption>
+    layers_range: TextLine
+    layers: Vec<VsLine>
+    presets_range: TextLine
+    presets: Vec<VsLine>
+    chosen: TextLine
+    stage: Ref
+    camera: TextLine
+    note: TextLine
+    hint: TextLine
+    // What the menus were last painted with. Only a difference from this is
+    // the operator's doing.
+    scene_shown: u64 = 0
+    role_shown: u64 = 0
+    easing_shown: u64 = 0
+    fill: u64 = 0
+    drawn: Option<VsStage> = .None
+    spoken_in: Option<freemix.ui.GuideLanguage> = .None
+    painted: bool = false
+}
+
+priv const VS_SCENES_HELP: str = "Scene whose set you edit. A dot marks scenes with a set. / Escena cuyo set editas. Un punto marca las que tienen set."
+priv const VS_ROLES_HELP: str = "What the layer is in the set. The camera leaves a layer without a role alone. / Papel de la capa en el set. La cámara no mueve una capa sin papel."
+priv const VS_EASINGS_HELP: str = "How the camera speeds up and slows down. / Cómo acelera y frena la cámara."
+priv const VS_STAGE_HELP: str = "Outlines, not the picture on air. Red is the camera, blue the chosen preset, orange the corners of the chosen layer. / Contornos, no la imagen al aire. Rojo es la cámara, azul el encuadre elegido, naranja las esquinas de la capa elegida."
+
+/// One half of "English / Español". Text without both is shown as it is.
+priv fn vs_say(text: str, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(both) = freemix.ui.guide_split(text) else { return text.clone() }
+    both.pick(lang)
+}
+
+priv fn vs_button(root: Ref, picks: Ref, mut out: Vec<VsButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(VsButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)), title: title.clone(), help: help.clone() })
+}
+
+priv fn vs_cell(root: Ref, mut out: Vec<VsCell>, field: VsField, name: str, help: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(VsCell { field, view: input_field(root, name, help, x, top, w), name: name.clone(), help: help.clone() })
+}
+
+priv fn vs_caption(root: Ref, mut out: Vec<VsCaption>, text: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let line = text_line(root, x, top, w)
+    // The field beside it carries the name.
+    OutputKit.spoken(line.view, false)
+    out.push(VsCaption { line: move line, text: text.clone() })
+}
+
+priv fn vs_lines(root: Ref, picks: Ref, first: i64, count: u64, top: f64) -> Vec<VsLine> needs { OutputKit } {
+    let out: Vec<VsLine> = []
+    for i in 0..count {
+        let y = top + i.to_f64() * 21.0
+        out.push(VsLine { button: push_button(root, picks, "", first + i.to_i64(), spot(15.0, y - 2.0, 52.0, 22.0)),
+            name: text_line(root, 70.0, y, 130.0), text: text_line(root, 204.0, y, 144.0) })
+    }
+    out
+}
+
+/// Builds the page inside `root`, which must fill the content view.
+priv fn build_virtual_set_pane(root: Ref, picks: Ref) -> VirtualSetPane needs { OutputKit } {
+    let b: Vec<VsButton> = []
+    let c: Vec<VsCell> = []
+    let t: Vec<VsCaption> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let scenes = picker<u64>(root, "Scene", "", 16.0, 88.0, 194.0)
+    vs_button(root, picks, mut b, "Save / Guardar", "Send every changed row at once. / Enviar a la vez todas las filas cambiadas.", VS_SAVE, 210.0, 87.0, 80.0)
+    vs_button(root, picks, mut b, "Reload / Recargar", "Press twice. Drops your changes. / Pulsa dos veces. Descarta tus cambios.", VS_RELOAD, 286.0, 87.0, 90.0)
+    vs_button(root, picks, mut b, "Keep mine / Lo mío", "Keep your rows over another operator's. / Conservar tus filas frente a las de otro.", VS_KEEP, 372.0, 87.0, 98.0)
+    // These two share a place: a scene has a set or it has none.
+    vs_button(root, picks, mut b, "Make set / Crear set", "Start a virtual set for this scene. Save sends it. / Empezar un set virtual en esta escena. Guarda para enviarlo.", VS_MAKE, 466.0, 87.0, 112.0)
+    vs_button(root, picks, mut b, "Remove set / Quitar set", "Press twice. The scene and its layers stay. / Pulsa dos veces. La escena y sus capas se quedan.", VS_DROP, 466.0, 87.0, 112.0)
+    vs_button(root, picks, mut b, "Set: off / Set: no", "While off, the scene draws as an ordinary scene. / Sin él, la escena se ve como una escena normal.", VS_ENABLE, 574.0, 87.0, 90.0)
+
+    let layers_range = text_line(root, 20.0, 120.0, 246.0, true)
+    vs_button(root, picks, mut b, "‹", "Previous layers. / Capas anteriores.", VS_LAYERS_BACK, 272.0, 115.0, 40.0)
+    vs_button(root, picks, mut b, "›", "Next layers. / Capas siguientes.", VS_LAYERS_NEXT, 308.0, 115.0, 40.0)
+    let layers = vs_lines(root, picks, VS_LAYER_ROW, VS_LAYER_ROWS, 146.0)
+    let stage = kf_picture_view(root, "", 356.0, 120.0, VS_STAGE_W, VS_STAGE_H)
+
+    let chosen = text_line(root, 20.0, 301.0, 190.0, true)
+    let roles = picker<u64>(root, "Role", "", 212.0, 297.0, 150.0)
+    vs_caption(root, mut t, "Parallax % / Paralaje %", 376.0, 301.0, 82.0)
+    vs_cell(root, mut c, .Parallax, "Parallax, percent / Paralaje, por ciento", "100 moves fully with the camera, 0 stays in place. / 100 se mueve con la cámara, 0 no se mueve.", 460.0, 299.0, 62.0)
+    vs_caption(root, mut t, "Corners % / Esquinas %", 20.0, 331.0, 78.0)
+    vs_cell(root, mut c, .Corners, "Corners, percent / Esquinas, por ciento",
+        "Across and down for each corner, clockwise from the top left. Empty uses the layer's own place. / Horizontal y vertical de cada esquina, desde arriba a la izquierda en sentido horario. Vacío usa el lugar de la capa.",
+        100.0, 329.0, 560.0)
+    vs_button(root, picks, mut b, "Shadow: off / Sombra: no", "Whether the layer casts a shadow. / Si la capa proyecta sombra.", VS_SHADOW, 15.0, 356.0, 122.0)
+    vs_cell(root, mut c, .Shadow, "Shadow: right, down, blur, opacity / Sombra: derecha, abajo, desenfoque, opacidad",
+        "Percent of the set, blur in pixels, for example 1 1.5 12 50. / Por ciento del set y desenfoque en píxeles, por ejemplo 1 1,5 12 50.", 138.0, 359.0, 170.0)
+    vs_button(root, picks, mut b, "Reflection: off / Reflejo: no", "Whether the floor mirrors the layer. / Si el suelo refleja la capa.", VS_MIRROR, 326.0, 356.0, 136.0)
+    vs_cell(root, mut c, .Mirror, "Reflection: floor, opacity, fade / Reflejo: suelo, opacidad, fundido",
+        "Percent, for example 100 30 50. / Por ciento, por ejemplo 100 30 50.", 464.0, 359.0, 196.0)
+
+    let presets_range = text_line(root, 20.0, 394.0, 246.0, true)
+    vs_button(root, picks, mut b, "‹", "Previous presets. / Encuadres anteriores.", VS_PRESETS_BACK, 272.0, 389.0, 40.0)
+    vs_button(root, picks, mut b, "›", "Next presets. / Encuadres siguientes.", VS_PRESETS_NEXT, 308.0, 389.0, 40.0)
+    let presets = vs_lines(root, picks, VS_PRESET_ROW, VS_PRESET_ROWS, 420.0)
+    vs_caption(root, mut t, "Name / Nombre", 356.0, 394.0, 56.0)
+    vs_cell(root, mut c, .Name, "Preset name / Nombre del encuadre", "Unique in this set. / Único en este set.", 414.0, 392.0, 246.0)
+    vs_caption(root, mut t, "Centre % / Centro %", 356.0, 422.0, 62.0)
+    vs_cell(root, mut c, .X, "Centre across, percent / Centro horizontal, por ciento", "0 is the left edge of the set. / 0 es el borde izquierdo del set.", 420.0, 420.0, 56.0)
+    vs_cell(root, mut c, .Y, "Centre down, percent / Centro vertical, por ciento", "0 is the top edge of the set. / 0 es el borde superior del set.", 482.0, 420.0, 56.0)
+    vs_caption(root, mut t, "Zoom / Zoom", 548.0, 422.0, 40.0)
+    vs_cell(root, mut c, .Zoom, "Zoom / Zoom", "1 shows the whole set, 8 is closest. / 1 muestra todo el set, 8 es lo más cerca.", 590.0, 420.0, 70.0)
+    vs_caption(root, mut t, "Frames / Cuadros", 356.0, 450.0, 56.0)
+    vs_cell(root, mut c, .Frames, "Length of the move, frames / Duración del movimiento, fotogramas", "0 cuts. / 0 corta.", 414.0, 448.0, 62.0)
+    let easings = picker<u64>(root, "Easing", "", 482.0, 446.0, 182.0)
+    vs_caption(root, mut t, "Curve % / Curva %", 356.0, 478.0, 56.0)
+    vs_cell(root, mut c, .Points, "Curve: time and way, percent / Curva: tiempo y recorrido, por ciento",
+        "Pairs from 0 0 to 100 100. Choose Custom first. / Pares de 0 0 a 100 100. Elige antes Propia.", 414.0, 476.0, 246.0)
+    vs_button(root, picks, mut b, "Add / Añadir", "Add a preset framed like the chosen one. / Añadir un encuadre como el elegido.", VS_ADD, 352.0, 502.0, 92.0)
+    vs_button(root, picks, mut b, "Remove / Quitar", "Remove the chosen preset. / Quitar el encuadre elegido.", VS_DELETE, 440.0, 502.0, 96.0)
+    vs_button(root, picks, mut b, "From camera / De cámara", "Give the preset the framing the camera has now. / Dar al encuadre la vista actual de la cámara.", VS_CAPTURE, 532.0, 502.0, 132.0)
+
+    vs_button(root, picks, mut b, "Move camera / Mover cámara", "Live. Travel to the chosen preset. / En vivo. Ir al encuadre elegido.", VS_MOVE, 15.0, 534.0, 134.0)
+    vs_button(root, picks, mut b, "Cut / Corte", "Live. Be at the chosen preset at once. / En vivo. Saltar al encuadre elegido.", VS_CUT, 145.0, 534.0, 84.0)
+    vs_button(root, picks, mut b, "Hold / Detener", "Live. Stop the camera where it is. / En vivo. Detener la cámara donde está.", VS_HOLD, 225.0, 534.0, 96.0)
+    let camera = text_line(root, 330.0, 540.0, 330.0)
+    let note = text_line(root, 20.0, 570.0, 640.0, true)
+    let hint = text_line(root, 20.0, 592.0, 640.0)
+    VirtualSetPane { summary, scenes, roles, easings, buttons: move b, cells: move c, captions: move t, layers_range, layers: move layers,
+        presets_range, presets: move presets, chosen, stage, camera, note, hint }
+}
+
+// ---- Reading the controls --------------------------------------------------
+
+/// Takes what was typed and chosen since the last paint, so that the draft,
+/// the outlines and the question about unsaved changes are never behind.
+priv fn virtual_set_collect(mut p: VirtualSetPane, mut s: VsState) needs { OutputKit } {
+    if !p.painted { return }
+    // Fields first: they belong to the row that was painted.
+    for i in 0..p.cells.len() {
+        let text = exact_text(p.cells[i].view)
+        if text == p.cells[i].typed { continue }
+        let field = p.cells[i].field
+        // The text stays as it was typed, also "1.50" for 1.5.
+        if vs_type(mut s, field, text) { p.cells[i].shown = vs_field_text(s, field) }
+        p.cells[i].typed = move text
+    }
+    if selected(p.roles) is .Some(role) && role != p.role_shown {
+        p.role_shown = role
+        vs_set_role(mut s, vs_role_of(role))
+    }
+    if selected(p.easings) is .Some(kind) && kind != p.easing_shown {
+        p.easing_shown = kind
+        vs_set_easing(mut s, kind)
+    }
+    if selected(p.scenes) is .Some(scene) && scene != p.scene_shown {
+        p.scene_shown = scene
+        let _ = vs_open(mut s, scene)
+    }
+}
+
+priv fn vs_role_of(number: u64) -> Option<freemix.protocol.VirtualDeskRole> {
+    match number { 1 => .Some(.Background), 2 => .Some(.Talent), 3 => .Some(.Foreground), _ => .None }
+}
+
+priv fn vs_role_number(role: Option<freemix.protocol.VirtualDeskRole>) -> u64 {
+    match role { .Some(.Background) => 1, .Some(.Talent) => 2, .Some(.Foreground) => 3, .None => 0 }
+}
+
+priv fn vs_role_title(number: u64) -> str {
+    match number { 1 => "Background / Fondo", 2 => "Talent / Talento", 3 => "Foreground / Primer plano", _ => "No role / Sin papel" }
+}
+
+/// Handles the tag of a pressed control or menu item from VS_FIRST to VS_LAST.
+/// `now` is in nanoseconds.
+priv fn virtual_set_button(mut p: VirtualSetPane, mut s: VsState, tag: i64, now: u64) needs { OutputKit } {
+    virtual_set_collect(mut p, mut s)
+    vs_press(mut s, tag, now)
+}
+
+// ---- Words ----------------------------------------------------------------
+
+priv fn virtual_set_header(s: VsState, lang: freemix.ui.GuideLanguage) -> str {
+    let role = "${if s.role.allows_edit() { vs_say("edit / editar", lang) } else { "" }}${if s.role == .Admin { " + " } else { "" }}${if s.role.allows_transition() { vs_say("live camera / cámara en vivo", lang) } else { "" }}"
+    let state = if !s.online { "Offline / Sin conexión" } else if s.foreign { "Another show is open / Hay otro proyecto abierto" }
+        else if vs_saving(s) { "Saving… / Guardando…" } else if s.conflict { "Changed by somebody else too / Cambiado también por otra persona" }
+        else if vs_unsaved(s) { "Unsaved changes / Cambios sin guardar" } else if s.source.is_none() { "Reading… / Leyendo…" }
+        else if vs_presets_listed(s).is_empty() { "No virtual set / Sin set virtual" } else { "Up to date / Al día" }
+    "${vs_say("Virtual set / Set virtual", lang)} · ${vs_say(state, lang)}${if role.is_empty() || !s.online { "" } else { " · ${role}" }}"
+}
+
+/// Where the camera is, for the line beside the live buttons.
+priv fn virtual_set_camera_text(s: VsState, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(source) = s.source else { return "" }
+    if source.camera == 0 { return "" }
+    let .Some(live) = s.live else { return vs_say("The camera's position is not known. / No se conoce la posición de la cámara.", lang) }
+    let name = "${source.camera}"
+    for row in source.cameras { if row.preset == source.camera { name = row.name.clone() } }
+    let word = match live.motion { .Moving => "Moving to / Hacia", .Resting => "At / En", .Held => "Held on the way to / Detenida hacia" }
+    "${vs_say(word, lang)} ${name} · ${designer_decimal(live.pose.zoom.to_i64(), 3)}×"
+}
+
+/// What the page needs from the operator, or why it does not work.
+priv fn virtual_set_hint(s: VsState, data: VsData, lang: freemix.ui.GuideLanguage) -> str {
+    if !data.online {
+        let why = if data.problem.is_empty() { "Connecting. / Conectando." } else { data.problem.clone() }
+        return vs_say(why, lang)
+    }
+    if !data.refusal.is_empty() { return vs_say(data.refusal, lang) }
+    if s.foreign || s.conflict || !s.bad.is_empty() { return vs_say(vs_save_refusal(s), lang) }
+    if data.choices.is_empty() {
+        return vs_say(if s.role.allows_edit() { "This show has no scenes. / Este proyecto no tiene escenas." } else { "This show has no virtual sets. / Este proyecto no tiene sets virtuales." }, lang)
+    }
+    if s.source is .Some(source) && source.missing { return vs_say(vs_edit_refusal(s), lang) }
+    if vs_dirty(s) {
+        let why = vs_save_refusal(s)
+        return vs_say(if why.is_empty() { "Save sends your changes. The camera moves at once and is not part of them. / Guarda para enviar tus cambios. La cámara se mueve al momento y no forma parte de ellos." } else { why }, lang)
+    }
+    if !s.role.allows_edit() { return vs_say("Your role moves the camera. The set itself is edited by graphics or admin. / Tu rol mueve la cámara. El set lo editan gráficos o administración.", lang) }
+    if !s.role.allows_transition() { return vs_say("Your role edits the set. The camera is moved by an operator or admin. / Tu rol edita el set. La cámara la mueve un operador o administrador.", lang) }
+    ""
+}
+
+priv fn vs_layer_text(s: VsState, id: u64, keyed: bool, lang: freemix.ui.GuideLanguage) -> str {
+    let row = vs_layer_of(s.mine, id)
+    let role: Option<freemix.protocol.VirtualDeskRole> = if row is .Some(placed) { Option.Some(placed.role) } else { Option.None }
+    let out = vs_say(vs_role_title(vs_role_number(role)), lang)
+    if keyed { out = "${out} · ${vs_say("keyed / con llave", lang)}" }
+    if row is .Some(placed) && placed.corners.is_some() { out = "${out} · ${vs_say("pinned / fijada", lang)}" }
+    out
+}
+
+priv fn vs_range(what: str, page: u64, size: u64, count: u64, lang: freemix.ui.GuideLanguage) -> str {
+    if count == 0 { return "${vs_say(what, lang)} · 0" }
+    "${vs_say(what, lang)} · ${page * size + 1}–${std.num.min((page + 1) * size, count)} ${vs_say("of / de", lang)} ${count}"
+}
+
+// ---- Painting --------------------------------------------------------------
+
+/// The language of the page. It shows with the next pass.
+priv fn virtual_set_language(mut p: VirtualSetPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+// Names and explanations that change only with the language.
+priv fn paint_virtual_set_words(mut p: VirtualSetPane) needs { OutputKit } {
+    if p.spoken_in == .Some(p.lang) { return }
+    p.spoken_in = .Some(p.lang)
+    let lang = p.lang
+    for i in 0..p.captions.len() {
+        let text = vs_say(p.captions[i].text, lang)
+        put(mut p.captions[i].line, text)
+    }
+    for cell in p.cells {
+        OutputKit.speak(cell.view, words(vs_say(cell.name, lang)))
+        OutputKit.tip(cell.view, words(vs_say(cell.help, lang)))
+    }
+    for i in 0..p.buttons.len() {
+        OutputKit.tip(p.buttons[i].view, words(vs_say(p.buttons[i].help, lang)))
+        // Written with the title.
+        p.buttons[i].shown = ""
+    }
+    OutputKit.speak(p.scenes.view, words(vs_say("Scene / Escena", lang)))
+    OutputKit.tip(p.scenes.view, words(vs_say(VS_SCENES_HELP, lang)))
+    OutputKit.speak(p.roles.view, words(vs_say("Role of the layer / Papel de la capa", lang)))
+    OutputKit.tip(p.roles.view, words(vs_say(VS_ROLES_HELP, lang)))
+    OutputKit.speak(p.easings.view, words(vs_say("Easing of the move / Aceleración del movimiento", lang)))
+    OutputKit.tip(p.easings.view, words(vs_say(VS_EASINGS_HELP, lang)))
+    OutputKit.speak(p.stage, words(vs_say(VS_STAGE_HELP, lang)))
+    OutputKit.tip(p.stage, words(vs_say(VS_STAGE_HELP, lang)))
+}
+
+/// The title a button has now.
+priv fn vs_button_title(s: VsState, tag: i64, title: str) -> str {
+    let row = vs_layer_of(s.mine, s.layer)
+    match tag {
+        VS_ENABLE => if s.mine.exists && s.mine.enabled { "Set: on / Set: sí" } else { title.clone() },
+        VS_SHADOW => if row is .Some(placed) && placed.shadow.is_some() { "Shadow: on / Sombra: sí" } else { title.clone() },
+        VS_MIRROR => if row is .Some(placed) && placed.reflection.is_some() { "Reflection: on / Reflejo: sí" } else { title.clone() },
+        VS_RELOAD | VS_DROP => if s.confirm == tag { "Sure? / ¿Seguro?" } else { title.clone() },
+        _ => title.clone(),
+    }
+}
+
+priv fn paint_virtual_set_buttons(mut p: VirtualSetPane, s: VsState) needs { OutputKit } {
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let title = vs_say(vs_button_title(s, tag, p.buttons[i].title), p.lang)
+        let view = p.buttons[i].view
+        if p.buttons[i].shown != title {
+            OutputKit.title(view, words(title))
+            let help = vs_say(p.buttons[i].help, p.lang)
+            // A sign alone says nothing when read aloud.
+            let sign = tag >= VS_LAYERS_BACK && tag <= VS_PRESETS_NEXT
+            OutputKit.speak(view, words(if sign { help.clone() } else { "${title}. ${help}" }))
+            p.buttons[i].shown = move title
+        }
+        if tag == VS_MAKE { OutputKit.hide(view, s.base.exists || s.mine.exists) }
+        if tag == VS_DROP { OutputKit.hide(view, !s.base.exists && !s.mine.exists) }
+        OutputKit.enable(view, vs_refusal(s, tag).is_empty())
+    }
+}
+
+priv fn paint_vs_line(mut line: VsLine, title: str, spoken: str, name: str, text: str) needs { OutputKit } {
+    OutputKit.hide(line.button, title.is_empty())
+    if !title.is_empty() && line.spoken != "${title} ${spoken}" {
+        line.spoken = "${title} ${spoken}"
+        OutputKit.title(line.button, words(title))
+        OutputKit.speak(line.button, words(spoken))
+    }
+    tool_line(mut line.name, name)
+    tool_line(mut line.text, text)
+}
+
+priv fn paint_virtual_set_rows(mut p: VirtualSetPane, s: VsState) needs { OutputKit } {
+    let lang = p.lang
+    let layers: Vec<freemix.protocol.VirtualDeskSceneLayer> = if s.source is .Some(source) { source.layers.clone() } else { [] }
+    let chosen = ""
+    for row in layers { if row.layer == s.layer { chosen = row.name.clone() } }
+    tool_line(mut p.chosen, if chosen.is_empty() && s.role.allows_edit() { vs_say("No layer chosen / Ninguna capa elegida", lang) } else { chosen })
+    put(mut p.layers_range, if s.role.allows_edit() { vs_range("Layers / Capas", s.layers_page, VS_LAYER_ROWS, layers.len(), lang) } else { "" })
+    let choose = vs_say("Choose / Elegir", lang)
+    for i in 0..p.layers.len() {
+        let at = s.layers_page * VS_LAYER_ROWS + i
+        if at >= layers.len() {
+            paint_vs_line(mut p.layers[i], "", "", "", "")
+            continue
+        }
+        let text = vs_layer_text(s, layers[at].layer, layers[at].keyed, lang)
+        paint_vs_line(mut p.layers[i], "${if layers[at].layer == s.layer { "▸ " } else { "" }}${at + 1}", "${choose} ${layers[at].name}, ${text}", layers[at].name, text)
+    }
+    let presets = vs_presets_listed(s)
+    let camera: u32 = if s.source is .Some(source) { source.camera } else { 0 }
+    put(mut p.presets_range, vs_range("Camera presets / Encuadres", s.presets_page, VS_PRESET_ROWS, presets.len(), lang))
+    for i in 0..p.presets.len() {
+        let at = s.presets_page * VS_PRESET_ROWS + i
+        if at >= presets.len() {
+            paint_vs_line(mut p.presets[i], "", "", "", "")
+            continue
+        }
+        let text = if presets[at].move_frames == 0 { vs_say("cuts / corta", lang) } else { "${presets[at].move_frames} ${vs_say("frames / cuadros", lang)}" }
+        if presets[at].preset == camera { text = "● ${vs_say("camera / cámara", lang)} · ${text}" }
+        paint_vs_line(mut p.presets[i], "${if presets[at].preset == s.preset { "▸ " } else { "" }}${at + 1}", "${choose} ${presets[at].name}, ${text}", presets[at].name, text)
+    }
+}
+
+priv fn paint_virtual_set_menus(mut p: VirtualSetPane, s: VsState, data: VsData) needs { OutputKit } {
+    let lang = p.lang
+    let scenes: Vec<(u64, str)> = []
+    let listed = false
+    for row in data.choices {
+        if row.scene == s.scene { listed = true }
+        scenes.push((row.scene, "${if row.has_set { "● " } else { "" }}${row.name}  (${row.scene})"))
+    }
+    // The open one stays listed while its row is missing.
+    if !listed { scenes.push((s.scene, if s.scene == 0 { vs_say("Scene / Escena", lang) } else { "${vs_say("Scene / Escena", lang)} ${s.scene}" })) }
+    fill_picker(mut p.scenes, scenes)
+    pick_value(p.scenes, s.scene)
+    p.scene_shown = s.scene
+    OutputKit.enable(p.scenes.view, data.online && !data.choices.is_empty())
+
+    let roles: Vec<(u64, str)> = []
+    for number in 0..4u64 { roles.push((number, vs_say(vs_role_title(number), lang))) }
+    fill_picker(mut p.roles, roles)
+    let row = vs_layer_of(s.mine, s.layer)
+    let role: Option<freemix.protocol.VirtualDeskRole> = if row is .Some(placed) { Option.Some(placed.role) } else { Option.None }
+    p.role_shown = vs_role_number(role)
+    pick_value(p.roles, p.role_shown)
+    let edit = vs_edit_refusal(s).is_empty() && s.mine.exists
+    OutputKit.enable(p.roles.view, edit && s.layer != 0)
+
+    fill_picker(mut p.easings, [(0u64, vs_say("Linear / Lineal", lang)), (1u64, vs_say("Smooth / Suave", lang)), (2u64, vs_say("Custom / Propia", lang))].to_vec())
+    p.easing_shown = vs_easing_kind(s) ?? 1
+    pick_value(p.easings, p.easing_shown)
+    OutputKit.enable(p.easings.view, edit && vs_preset_at(s.mine, s.preset).is_some())
+}
+
+priv fn paint_virtual_set_fields(mut p: VirtualSetPane, s: VsState) needs { OutputKit } {
+    let force = p.fill != s.fill
+    p.fill = s.fill
+    for i in 0..p.cells.len() {
+        let field = p.cells[i].field
+        OutputKit.enable(p.cells[i].view, vs_field_open(s, field))
+        // Text that means nothing yet is the operator's to finish.
+        if (s.bad.any { row => row.0 == field }) { continue }
+        let text = vs_field_text(s, field)
+        if !force && text == p.cells[i].shown { continue }
+        put_field(p.cells[i].view, text)
+        p.cells[i].typed = text.clone()
+        p.cells[i].shown = move text
+    }
+}
+
+/// Paints the page. `now` is in nanoseconds.
+priv fn paint_virtual_set(mut p: VirtualSetPane, mut s: VsState, data: VsData, now: u64) needs { OutputKit } {
+    if s.confirm != 0 && now >= s.confirm_until {
+        // The question is over, and so is the sentence that asked it.
+        s.confirm = 0
+        s.note = ""
+    }
+    paint_virtual_set_words(mut p)
+    tool_line(mut p.summary, virtual_set_header(s, p.lang))
+    paint_virtual_set_menus(mut p, s, data)
+    paint_virtual_set_rows(mut p, s)
+    paint_virtual_set_fields(mut p, s)
+    paint_virtual_set_buttons(mut p, s)
+    tool_line(mut p.camera, virtual_set_camera_text(s, p.lang))
+    tool_line(mut p.note, vs_say(s.note, p.lang))
+    tool_line(mut p.hint, virtual_set_hint(s, data, p.lang))
+    let stage = vs_stage(s)
+    let same = p.drawn is .Some(old) && old == stage
+    if !same {
+        kf_show(p.stage, virtual_set_picture(stage))
+        p.drawn = .Some(move stage)
+    }
+    p.painted = true
+}
+
+// ---- For the window --------------------------------------------------------
+
+/// Whether a snapshot of the page has what it will show.
+priv fn virtual_set_reported(port: VirtualSetPort) -> bool {
+    port.state.source.is_some() || !port.data.problem.is_empty() || !port.data.refusal.is_empty()
+}
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says why, and a second try within a few seconds is let through.
+priv fn virtual_set_keep_open(mut port: VirtualSetPort, now: u64) -> bool {
+    if !virtual_set_unsaved(port) || now < port.leave_until { return false }
+    port.leave_until = now.saturating_add(CONFIRM_NS)
+    port.state.note = "Unsaved set. Save it, or close again to lose it. / Set sin guardar. Guárdalo, o cierra otra vez para perderlo."
+    true
+}
+
+/// The menu of the page, without key equivalents: the window owns those.
+priv fn virtual_set_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let rows: [(str, i64); 14] = [("Save Set / Guardar set", VS_SAVE), ("Reload Set… / Recargar set…", VS_RELOAD), ("Keep My Changes / Conservar mis cambios", VS_KEEP),
+        ("Make Set / Crear set", VS_MAKE), ("Remove Set… / Quitar set…", VS_DROP), ("Set On or Off / Activar o desactivar set", VS_ENABLE),
+        ("Shadow On or Off / Activar o desactivar sombra", VS_SHADOW), ("Reflection On or Off / Activar o desactivar reflejo", VS_MIRROR),
+        ("Add Preset / Añadir encuadre", VS_ADD), ("Remove Preset / Quitar encuadre", VS_DELETE), ("Preset from Camera / Encuadre de la cámara", VS_CAPTURE),
+        ("Move Camera / Mover cámara", VS_MOVE), ("Cut Camera / Cortar cámara", VS_CUT), ("Hold Camera / Detener cámara", VS_HOLD)]
+    let out: Vec<MenuRow> = []
+    for row in rows { out.push(menu_row(vs_say(row.0, lang), row.1)) }
+    out
+}

@@ -1,0 +1,281 @@
+namespace freemix_studio_main
+
+// The Plugins page and its session over the scripted in-memory transport.
+// There is no daemon and no plugin. `td_*` are the daemon's records from the
+// replay session's tests: its handshake is at revision 5.
+
+priv struct PltRig { link: PluginLink, page: PluginMount, now: u64 = 1_000 }
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn plt_pass(mut r: PltRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    plugin_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        plugin_mount_take(mut r.page, plugin_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    plugin_desk_sync(mut r.page.state, r.page.data, r.now)
+    let focus = PluginLinkFocus { input: r.page.state.input, slot: r.page.state.slot }
+    if focus != r.page.focus {
+        r.page.focus = focus
+        plugin_link_job(mut r.link, .Focus { input: focus.input, slot: focus.slot }, r.now)
+    }
+}
+
+priv fn plt_reply(id: str, revision: u64, reply: freemix.protocol.PluginDeskReply) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.PluginDesk(freemix.protocol.PluginDeskMessage { request_id: id.clone(), server: td_server(), revision, reply: reply.clone() }))?
+}
+
+// Answers every read as of `revision`. Everything else that was sent is returned.
+priv fn plt_serve(mut r: PltRig, revision: u64, fingerprint: u32) -> Vec<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.ClientMessage> = []
+    for _ in 0..8 {
+        plt_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .PluginDeskRequest(ask) => match ask.query {
+                    .Chains { .. } => plt_reply(ask.request_id, revision, .Chains { offset: 0, total: 1, chains: [pdt_chain(fingerprint)].to_vec() })?,
+                    .Parameters { input, slot } => plt_reply(ask.request_id, revision, .Parameters { input, slot, generation: 3, fingerprint,
+                        parameters: [freemix.protocol.PluginDeskParameter { name: "gain_millidb", value_bits: std.f32.to_bits(-3_000.0) }].to_vec() })?,
+                },
+                .Command(command) => out.push(.Command(command.clone())),
+                .PluginRestartRequest(ask) => out.push(.PluginRestartRequest(ask.clone())),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn plt_new() -> PltRig needs { freemix.client.ClientTransport } {
+    let r = PltRig { link: new_plugin_link("run1"), page: PluginMount {} }
+    r.link.scrub = false
+    plugin_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn plt_open(role: freemix.protocol.Role) -> PltRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = plt_new()
+    plt_pass(mut r)?
+    td_hello(role)?
+    let _ = plt_serve(mut r, 5, 70)?
+    r
+}
+
+priv fn plt_press(mut r: PltRig, tag: i64) needs { freemix.client.ClientTransport } {
+    if pdt_press(mut r.page.state, r.page.data, tag) is .Some(operation) {
+        plugin_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() }, r.now)
+    }
+}
+
+// The one command among what was sent.
+priv fn plt_command(sent: Vec<freemix.protocol.ClientMessage>) -> freemix.protocol.CommandMessage fails { freemix.studio_admin.AdminError } {
+    if sent.len() == 1 && sent[0] is .Command(command) { return command.clone() }
+    fail freemix.studio_admin.AdminError { message: "${sent.len()} messages were sent" }
+}
+
+priv fn plt_reject(id: str, code: str, issue: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("plugins", issue, "local-secret detail")) }
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: "local-secret detail", fields, current_revision: 6, retryable: false, reason: .None })?
+}
+
+priv fn plt_changed(revision: u64) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .PluginDeskChanged { change: freemix.protocol.PluginDeskChange { input: input_wire(5) }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+test "plugin studio: the session connects for the open page, reads the chains and the chosen values" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_plugin_link("run0")
+        plugin_link_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = plt_open(.Audio)?
+        assert r.page.data.online && r.page.data.current && r.page.state.input == 5
+        assert plugin_desk_names(r.page.state) == ["gain_millidb"].to_vec()
+        // Hidden pages ask for nothing and are closed after a while.
+        plugin_link_job(mut r.link, .Show { visible: false }, r.now)
+        plt_pass(mut r)?
+        let _ = td_sent()?
+        r.now += 10_000
+        plt_pass(mut r)?
+        assert td_sent()?.is_empty() && r.link.phase == .Live
+        r.link.heard_at = r.now + PLUGIN_LINK_HIDDEN_MS
+        r.now += PLUGIN_LINK_HIDDEN_MS
+        plt_pass(mut r)?
+        assert r.link.phase == .Idle && !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "plugin studio: a live session keeps no sent line, so the credential is gone" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let link = new_plugin_link("run1")
+        plugin_link_job(mut link, .Show { visible: true }, 1)
+        plugin_link_step(mut link, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "plugin studio: an accepted edit is sent once with all guards and then read back" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Audio)?
+        plt_press(mut r, PD_SWITCH)
+        let command = plt_command(plt_serve(mut r, 5, 70)?)?
+        assert command.idempotency_key == "run1-plugin-1" && command.id == command.idempotency_key && command.expected_revision == .Some(5)
+        let .Plugins { operation } = command.payload else { assert false; return }
+        assert operation.input.value == 5 && operation.generation == 3 && operation.fingerprint == 70 && operation.operation == .Bypass { bypassed: true }
+        td_inject(plt_changed(6))?
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        assert plt_serve(mut r, 6, 71)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && !r.page.state.warn
+        assert r.page.data.current && r.page.state.picture is .Some(picture) && picture.revision == 6 && picture.chains[0].fingerprint == 71
+    }
+}
+
+test "plugin studio: other work in the show only moves the revision that the next edit names" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Operator)?
+        td_inject(td_program(6, 5))?
+        plt_pass(mut r)?
+        assert r.page.data.current && r.page.state.picture is .Some(picture) && picture.revision == 6 && picture.touched == 5
+        plt_press(mut r, PD_SWITCH)
+        assert plt_command(plt_serve(mut r, 6, 70)?)?.expected_revision == .Some(6)
+    }
+}
+
+test "plugin studio: a press on a chain that has just changed is not sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Operator)?
+        let .Some(operation) = pdt_press(mut r.page.state, r.page.data, PD_SWITCH) else { assert false; return }
+        td_inject(plt_changed(6))?
+        plugin_link_step(mut r.link, td_target()?, r.now + 1)
+        plugin_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation }, r.now + 1)
+        assert plt_serve(mut r, 6, 71)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    }
+}
+
+test "plugin studio: after a broken connection nothing is sent again until the operator repeats it with the same key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Operator)?
+        plt_press(mut r, PD_SWITCH)
+        let first = plt_command(plt_serve(mut r, 5, 70)?)?
+        plugin_link_lost(mut r.link, r.now)
+        plt_pass(mut r)?
+        assert !r.page.data.online && r.page.data.epoch == 2 && r.page.state.doubt.is_some()
+        r.now += 2_000
+        plt_pass(mut r)?
+        td_hello(.Operator)?
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        assert r.page.data.online && plugin_desk_verdict(r.page.state, r.page.data) == .Untouched
+        // The show moves on, but a repeat is the same command to the byte.
+        td_inject(td_program(6, 5))?
+        assert plt_serve(mut r, 6, 70)?.is_empty()
+        plt_press(mut r, PD_REPEAT)
+        let second = plt_command(plt_serve(mut r, 6, 70)?)?
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id
+        assert second.payload == first.payload && second.expected_revision == first.expected_revision
+        // The answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        plt_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        plt_reject(second.id, "revision_conflict", "")?
+        assert plt_serve(mut r, 6, 70)?.is_empty() && r.page.state.flight.is_none() && r.page.state.doubt.is_none()
+    }
+}
+
+test "plugin studio: silence and unclear refusals leave the outcome unknown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Admin)?
+        plt_press(mut r, PD_SWITCH)
+        let _ = plt_command(plt_serve(mut r, 5, 70)?)?
+        r.now += PLUGIN_LINK_COMMAND_MS
+        plt_pass(mut r)?
+        assert r.page.data.online && r.page.state.flight.is_none() && r.page.state.doubt.is_some()
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+    }
+    let fields = [freemix.protocol.FieldIssue.new("plugins", "project_locked", "x")].to_vec()
+    for (code, clear) in [("internal", false), ("session_invalid", false), ("unavailable", false), ("invalid_argument", true)] {
+        let answer = freemix.protocol.CommandResult.Rejected { id: "a", code: code.clone(), message: "x", fields: [], current_revision: 5, retryable: false, reason: .None }
+        assert (plugin_link_outcome(answer, false) == .Unknown) != clear
+    }
+    let locked = freemix.protocol.CommandResult.Rejected { id: "a", code: "invalid_argument", message: "x", fields, current_revision: 5, retryable: false, reason: .None }
+    assert plugin_link_outcome(locked, false) == .Refused { issue: "project_locked" }
+}
+
+test "plugin studio: a restart goes out once and is never repeated" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Operator)?
+        plt_press(mut r, PD_SLOT_ROW + 1)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_RESTART)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_RESTART)
+        let sent = plt_serve(mut r, 5, 70)?
+        assert sent.len() == 1 && sent[0] is .PluginRestartRequest(ask) && ask.slot == 1 && ask.fingerprint == 70 && ask.generation == 3
+        plugin_link_lost(mut r.link, r.now)
+        r.now += 2_000
+        plt_pass(mut r)?
+        td_hello(.Operator)?
+        assert plt_serve(mut r, 5, 70)?.is_empty() && r.page.state.doubt.is_some()
+        plt_press(mut r, PD_REPEAT)
+        assert plt_serve(mut r, 5, 70)?.is_empty()
+        plt_press(mut r, PD_DISMISS)
+        assert plt_serve(mut r, 5, 70)?.is_empty() && r.page.state.doubt.is_none()
+    }
+}
+
+test "plugin studio: a role without audio is told so, and nothing is asked" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_new()
+        plt_pass(mut r)?
+        let _ = td_sent()?
+        td_hello(.Viewer)?
+        plt_pass(mut r)?
+        r.now += 60_000
+        plt_pass(mut r)?
+        assert td_sent()?.is_empty() && !freemix.client.ClientTransport.is_connected()
+        assert r.page.data.role == .Some(.Viewer) && r.page.state.picture.is_none()
+        assert plugin_desk_hint(r.page.state, r.page.data).en.contains("role")
+    }
+}
+
+test "plugin studio: refusals never show the server's own words" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_open(.Audio)?
+        plt_press(mut r, PD_SWITCH)
+        let command = plt_command(plt_serve(mut r, 5, 70)?)?
+        plt_reject(command.id, "invalid_argument", "input_locked")?
+        plt_pass(mut r)?
+        let hint = plugin_desk_hint(r.page.state, r.page.data)
+        assert hint == plugin_desk_reason("input_locked") && !hint.en.contains("local-secret") && !hint.es.contains("local-secret")
+    }
+}
+
+test "plugin studio: pages of two revisions are never joined" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = plt_new()
+        plt_pass(mut r)?
+        td_hello(.Admin)?
+        plt_pass(mut r)?
+        let offsets: Vec<u32> = []
+        for step in 0..3u64 {
+            plt_pass(mut r)?
+            for message in td_sent()? {
+                let .PluginDeskRequest(ask) = message else { continue }
+                let .Chains { offset } = ask.query else { continue }
+                offsets.push(offset)
+                let row = pdt_chain(70)
+                row.input = input_wire(5 + offset.to_u64())
+                plt_reply(ask.request_id, 5 + step, .Chains { offset, total: 2, chains: [row].to_vec() })?
+            }
+        }
+        plt_pass(mut r)?
+        assert offsets.len() >= 3 && offsets[0] == 0 && offsets[1] == 1 && offsets[2] == 0
+        assert r.page.state.picture.is_none()
+    }
+}

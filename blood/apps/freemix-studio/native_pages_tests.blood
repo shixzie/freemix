@@ -1,7 +1,7 @@
 namespace freemix_studio_main
 
 priv fn npt_state() -> NativeState fails { freemix.desktop.CanvasError } {
-    NativeState { designer: new_designer_state(1_000)?, keys: new_keyframes_port(1) }
+    NativeState { designer: new_designer_state(1_000)?, keys: new_keyframes_port(1), virtual: new_virtual_set_port(1) }
 }
 
 priv fn npt_scenes(data: DesignerData) -> NativeFeed {

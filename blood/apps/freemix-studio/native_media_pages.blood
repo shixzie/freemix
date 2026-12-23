@@ -1,10 +1,10 @@
 namespace freemix_studio_main
 
-// The Keyframes, Guests and Replay Angles pages in the Outputs window, without
-// AppKit. Each has a connection of its own beside the window's session, so
+// The Keyframes, Guests, Replay Angles, Virtual Set and Plugins pages in the
+// Outputs window, without AppKit. Each has a connection of its own beside the window's session, so
 // each has its own worker and two channels.
 
-/// The channels of the four workers, all owned by `run_outputs_window`.
+/// The channels of the six workers, all owned by `run_outputs_window`.
 priv struct MediaWires {
     key_jobs: std.sync.Channel<KeyframesJob>
     key_frames: std.sync.Channel<KeyframesFrame>
@@ -14,6 +14,10 @@ priv struct MediaWires {
     quad_events: std.sync.Channel<QuadEvent>
     voice_jobs: std.sync.Channel<ProducerJob>
     voice_frames: std.sync.Channel<ProducerFrame>
+    virtual_jobs: std.sync.Channel<VsJob>
+    virtual_frames: std.sync.Channel<VsFrame>
+    plugin_jobs: std.sync.Channel<PluginLinkJob>
+    plugin_frames: std.sync.Channel<PluginLinkFrame>
 }
 
 priv fn new_media_wires() -> MediaWires {
@@ -22,6 +26,8 @@ priv fn new_media_wires() -> MediaWires {
         guest_jobs: std.sync.Channel.new<GuestLinkJob>(4), guest_frames: std.sync.Channel.new<GuestLinkFrame>(2),
         quad_orders: std.sync.Channel.new<QuadOrder>(4), quad_events: std.sync.Channel.new<QuadEvent>(4),
         voice_jobs: std.sync.Channel.new<ProducerJob>(PRODUCER_JOB_ROOM), voice_frames: std.sync.Channel.new<ProducerFrame>(PRODUCER_FRAME_ROOM),
+        virtual_jobs: std.sync.Channel.new<VsJob>(VIRTUAL_SET_JOB_ROOM), virtual_frames: std.sync.Channel.new<VsFrame>(VIRTUAL_SET_FRAME_ROOM),
+        plugin_jobs: std.sync.Channel.new<PluginLinkJob>(PLUGIN_JOB_ROOM), plugin_frames: std.sync.Channel.new<PluginLinkFrame>(PLUGIN_FRAME_ROOM),
     }
 }
 
@@ -37,11 +43,22 @@ priv fn media_hang_up(w: MediaWires) {
     w.key_jobs.close()
     w.guest_jobs.close()
     w.quad_orders.close()
+    w.virtual_jobs.close()
+    w.plugin_jobs.close()
 }
 
-/// Call after the workers have ended and `guest_mount_end` took what was left.
+/// Call after the workers have ended: drops the frames of the Virtual Set and
+/// Plugins pages that nobody took, and what the plugins said.
+priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
+    while w.virtual_frames.try_recv() is .Ok(_) {}
+    plugin_mount_end(mut n.plugins, w.plugin_frames)
+}
+
+/// Call after the workers have ended, and `guest_mount_end` and
+/// `media_desks_end` took what was left.
 priv fn media_release(move w: MediaWires) {
-    let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames } = move w
+    let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
+        virtual_jobs, virtual_frames, plugin_jobs, plugin_frames } = move w
     std.sync.Channel.release(move key_jobs)
     std.sync.Channel.release(move key_frames)
     std.sync.Channel.release(move guest_jobs)
@@ -50,6 +67,10 @@ priv fn media_release(move w: MediaWires) {
     std.sync.Channel.release(move quad_events)
     std.sync.Channel.release(move voice_jobs)
     std.sync.Channel.release(move voice_frames)
+    std.sync.Channel.release(move virtual_jobs)
+    std.sync.Channel.release(move virtual_frames)
+    std.sync.Channel.release(move plugin_jobs)
+    std.sync.Channel.release(move plugin_frames)
 }
 
 // ---- Replay Angles -------------------------------------------------------
@@ -104,9 +125,28 @@ priv fn media_voice_press(mut n: NativeState, tag: i64, person: u64, gain: str, 
 
 priv fn media_names(view: freemix.studio_admin.OutputView) -> Vec<(u64, str)> { view.catalogue.map { row => (row.input.value, row.name.clone()) } }
 
-/// Whether closing must wait for a second try, because it would lose keys.
-/// The page then says so. The second try counts for a few seconds.
-priv fn media_keep_open(mut n: NativeState, now: u64) -> bool {
+/// The page whose unsaved work closing would lose, if it was not asked about yet.
+/// Show it: it says so. The next try counts for a few seconds, and then asks
+/// about the next page, so nothing is lost that was not on screen.
+priv fn media_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
+    let asked: WindowPage = if media_keep_keys(mut n, now) { .Keyframes } else if virtual_set_keep_open(mut n.virtual, now) { .VirtualSet }
+        else if media_keep_plugins(mut n, now) { .Plugins } else { return .None }
+    // Whoever agreed for one page still agrees when the others are done.
+    let until = now.saturating_add(CONFIRM_NS)
+    if now < n.leave_until { n.leave_until = until }
+    if now < n.virtual.leave_until { n.virtual.leave_until = until }
+    if now < n.plugins_until { n.plugins_until = until }
+    .Some(asked)
+}
+
+priv fn media_keep_plugins(mut n: NativeState, now: u64) -> bool {
+    if !plugin_desk_unsaved(n.plugins.state) || now < n.plugins_until { return false }
+    n.plugins_until = now.saturating_add(CONFIRM_NS)
+    plugin_desk_say(mut n.plugins.state, "Unsaved value. Save it, or close again to lose it.", "Valor sin guardar. Guárdalo, o cierra otra vez para perderlo.")
+    true
+}
+
+priv fn media_keep_keys(mut n: NativeState, now: u64) -> bool {
     if !keyframes_unsaved(n.keys) || now < n.leave_until { return false }
     n.leave_until = now.saturating_add(CONFIRM_NS)
     n.keys.state.edit.note = "Unsaved keys. Save them, or close again to lose them. / Claves sin guardar. Guárdalas, o cierra otra vez para perderlas."
@@ -119,6 +159,15 @@ priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
     match page {
         .Keyframes => keyframes_ready(n.keys.state) || !n.keys.data.problem.is_empty() || !n.keys.data.refusal.is_empty(),
         .Quad => n.quad.picture.is_some() || n.quad.status.is_some() || !n.quad.why.is_empty(),
+        .VirtualSet => virtual_set_reported(n.virtual),
+        .Plugins => media_plugins_reported(n.plugins),
         _ => true,
     }
+}
+
+priv fn media_plugins_reported(m: PluginMount) -> bool {
+    if !m.data.problem.en.is_empty() { return true }
+    // A role that may not see them is told so at once.
+    if m.data.role.is_some() && !plugin_desk_audio(m.data.role) { return true }
+    m.data.current && m.state.picture.is_some() && (plugin_desk_slot(m.state).is_none() || plugin_desk_saved(m.state).is_some())
 }

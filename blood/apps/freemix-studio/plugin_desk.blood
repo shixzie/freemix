@@ -1,0 +1,744 @@
+namespace freemix_studio_main
+
+// The Plugins page without AppKit (AU-006): the audio plugins of each input,
+// what the operator chose and typed, and the next command. One command is out
+// at a time, and each names the input's generation, the chain's fingerprint
+// and the revision of the picture it was made on.
+//
+// A command whose outcome is unknown is a doubt. Nothing else is sent until
+// the operator settles it, and only the operator sends it again: an edit goes
+// out with its first key, so the server applies it at most once. A restart has
+// no key and is never offered again.
+
+priv const PD_FIRST: i64 = 1601
+priv const PD_REFRESH: i64 = 1601
+/// The chosen plugin on or off, for the menu and the button.
+priv const PD_SWITCH: i64 = 1602
+priv const PD_EARLIER: i64 = 1603
+priv const PD_LATER: i64 = 1604
+priv const PD_RESTART: i64 = 1605
+/// Forget the saved state.
+priv const PD_PLAIN: i64 = 1606
+priv const PD_VALUES_BACK: i64 = 1607
+priv const PD_VALUES_NEXT: i64 = 1608
+priv const PD_SLIDER: i64 = 1609
+priv const PD_LESS: i64 = 1610
+priv const PD_MORE: i64 = 1611
+priv const PD_SAVE: i64 = 1612
+priv const PD_RELOAD: i64 = 1613
+priv const PD_KEEP: i64 = 1614
+priv const PD_DEFAULT: i64 = 1615
+/// Edit a parameter that has no saved value, by name.
+priv const PD_NAME: i64 = 1616
+priv const PD_REPEAT: i64 = 1617
+priv const PD_DISMISS: i64 = 1618
+priv const PD_SLOT_ROW: i64 = 1621
+priv const PD_SLOT_ON: i64 = 1631
+priv const PD_SLOTS: u64 = 8
+priv const PD_VALUE_ROW: i64 = 1641
+priv const PD_VALUE_ROWS: u64 = 6
+priv const PD_LAST: i64 = 1699
+
+priv const PLUGIN_DESK_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const PLUGIN_DESK_WAIT_MS: u64 = 12_000
+
+/// A setting of a built-in processor, in thousandths of a decibel. The daemon
+/// sends no ranges, so these repeat `freemix.plugin_api`; the daemon checks.
+priv struct PluginDeskKnob { plugin: str, name: str, low: i64, high: i64, title: freemix.ui.GuideText }
+
+priv fn plugin_desk_knobs() -> Vec<PluginDeskKnob> {
+    [PluginDeskKnob { plugin: "freemix.reference.trim", name: "gain_millidb", low: -96_000, high: 24_000, title: freemix.ui.guide_text("Gain", "Ganancia") },
+        PluginDeskKnob { plugin: "freemix.reference.softclip", name: "threshold_millidb", low: -60_000, high: 0, title: freemix.ui.guide_text("Threshold", "Umbral") }].to_vec()
+}
+
+/// The chains of all inputs, read whole at one revision.
+@derive(Eq)
+priv struct PluginDeskPicture {
+    server: freemix.protocol.ServerIdentity
+    /// The newest revision that changed nothing in it.
+    revision: u64
+    /// The last revision that may have changed something in it.
+    touched: u64
+    chains: Vec<freemix.protocol.PluginDeskChain>
+}
+
+/// The saved parameters of one slot.
+@derive(Eq)
+priv struct PluginDeskValues {
+    input: u64
+    slot: u32
+    generation: u64
+    fingerprint: u32
+    rows: Vec<freemix.protocol.PluginDeskParameter>
+}
+
+/// What the page knows of its session.
+priv struct PluginDeskData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no picture.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    picture: Option<PluginDeskPicture> = .None
+    values: Option<PluginDeskValues> = .None
+}
+
+@derive(Eq)
+priv enum PluginDeskAct {
+    Edit { command: freemix.protocol.PluginDeskCommand, revision: u64 }
+    Restart { input: u64, generation: u64, fingerprint: u32, slot: u32 }
+}
+
+/// Send it once, now. `again` is the operator's own repeat of an edit whose
+/// outcome is unknown: the token is that of the first time, and so is the key.
+@derive(Eq)
+priv struct PluginDeskOperation { token: u64, act: PluginDeskAct, again: bool = false }
+
+@derive(Eq, Show)
+priv enum PluginDeskOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show or the chain changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct PluginDeskFlight { operation: PluginDeskOperation, server: freemix.protocol.ServerIdentity, text: str, at_ms: u64 }
+
+priv struct PluginDeskDoubt { operation: PluginDeskOperation, server: freemix.protocol.ServerIdentity }
+
+/// What the chain says about a doubt.
+@derive(Copy, Eq, Show)
+priv enum PluginDeskVerdict { Reading, Untouched, Looks, Changed, Gone, Restarted }
+
+// The last accepted edit of this page, until its result is on screen.
+@derive(Copy)
+priv struct PluginDeskOwn { revision: u64, input: u64, from: u32, to: u32 }
+
+/// A typed value that is not saved. It belongs to one parameter of one chain.
+priv struct PluginDeskDraft { input: u64, generation: u64, fingerprint: u32, slot: u32, name: str, text: str, conflict: bool = false }
+
+@derive(Copy, Eq)
+priv struct PluginDeskSpot { input: u64, generation: u64, fingerprint: u32, slot: u32 }
+
+/// What was on screen when a control was pressed.
+priv struct PluginDeskSeen { spot: Option<PluginDeskSpot> = .None, name: str = "", names: Vec<str> = [] }
+
+priv struct PluginDeskState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<PluginDeskFlight> = .None
+    doubt: Option<PluginDeskDoubt> = .None
+    own: Option<PluginDeskOwn> = .None
+    picture: Option<PluginDeskPicture> = .None
+    values: Option<PluginDeskValues> = .None
+
+    input: u64 = 0
+    slot: u32 = 0
+    // The chosen parameter, or "".
+    name: str = ""
+    values_page: u64 = 0
+    draft: Option<PluginDeskDraft> = .None
+    // The name typed for a parameter without a saved value.
+    adding: str = ""
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: Option<PluginDeskSpot> = .None
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn plugin_desk_say(mut s: PluginDeskState, en: str, es: str, warn: bool = true) {
+    s.note = freemix.ui.guide_text(en, es)
+    s.warn = warn
+}
+
+priv fn plugin_desk_calm(mut s: PluginDeskState) {
+    s.again = 0
+    s.again_for = .None
+    s.again_until = 0
+}
+
+priv fn plugin_desk_audio(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_audio() } else { false } }
+
+priv fn plugin_desk_operator(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_transition() } else { false } }
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn plugin_desk_chain_of(s: PluginDeskState, input: u64) -> Option<freemix.protocol.PluginDeskChain> {
+    let .Some(picture) = s.picture else { return .None }
+    for chain in picture.chains { if chain.input.value == input { return .Some(chain.clone()) } }
+    .None
+}
+
+priv fn plugin_desk_chain(s: PluginDeskState) -> Option<freemix.protocol.PluginDeskChain> { plugin_desk_chain_of(s, s.input) }
+
+priv fn plugin_desk_slot(s: PluginDeskState) -> Option<freemix.protocol.PluginDeskSlot> {
+    let .Some(chain) = plugin_desk_chain(s) else { return .None }
+    chain.slots.get_cloned(s.slot.to_u64())
+}
+
+priv fn plugin_desk_spot(s: PluginDeskState) -> Option<PluginDeskSpot> {
+    let .Some(chain) = plugin_desk_chain(s) else { return .None }
+    .Some(PluginDeskSpot { input: s.input, generation: chain.generation, fingerprint: chain.fingerprint, slot: s.slot })
+}
+
+/// The saved parameters of the chosen slot, if they are those of this chain.
+priv fn plugin_desk_saved(s: PluginDeskState) -> Option<Vec<freemix.protocol.PluginDeskParameter>> {
+    let .Some(spot) = plugin_desk_spot(s) else { return .None }
+    let .Some(held) = s.values else { return .None }
+    let fits = held.input == spot.input && held.slot == spot.slot && held.generation == spot.generation && held.fingerprint == spot.fingerprint
+    if fits { .Some(held.rows.clone()) } else { .None }
+}
+
+priv fn plugin_desk_bits(s: PluginDeskState, name: str) -> Option<u32> {
+    let .Some(rows) = plugin_desk_saved(s) else { return .None }
+    for row in rows { if row.name == name { return .Some(row.value_bits) } }
+    .None
+}
+
+priv fn plugin_desk_knob(s: PluginDeskState, name: str) -> Option<PluginDeskKnob> {
+    let .Some(slot) = plugin_desk_slot(s) else { return .None }
+    for knob in plugin_desk_knobs() { if knob.plugin == slot.label && knob.name == name { return .Some(knob.clone()) } }
+    .None
+}
+
+/// Every parameter to list: those of a built-in processor, saved or not, then
+/// what else is saved.
+priv fn plugin_desk_names(s: PluginDeskState) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(rows) = plugin_desk_saved(s) else { return out }
+    let .Some(slot) = plugin_desk_slot(s) else { return out }
+    for knob in plugin_desk_knobs() { if knob.plugin == slot.label { out.push(knob.name.clone()) } }
+    for row in rows { if !out.contains(row.name) { out.push(row.name.clone()) } }
+    out
+}
+
+priv fn plugin_desk_names_shown(s: PluginDeskState) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = plugin_desk_names(s)
+    for i in 0..all.len() { if i / PD_VALUE_ROWS == s.values_page { out.push(all[i].clone()) } }
+    out
+}
+
+priv fn plugin_desk_seen(s: PluginDeskState) -> PluginDeskSeen {
+    PluginDeskSeen { spot: plugin_desk_spot(s), name: s.name.clone(), names: plugin_desk_names_shown(s) }
+}
+
+priv fn plugin_desk_choose_input(mut s: PluginDeskState, input: u64) {
+    if input == s.input || plugin_desk_chain_of(s, input).is_none() { return }
+    s.input = input
+    plugin_desk_choose_slot(mut s, 0)
+}
+
+priv fn plugin_desk_choose_slot(mut s: PluginDeskState, slot: u32) {
+    s.slot = slot
+    s.name = ""
+    s.values_page = 0
+    s.adding = ""
+    plugin_desk_calm(mut s)
+}
+
+// ---- Values --------------------------------------------------------------
+
+/// A saved value as the field shows it, or "" for none and for no number.
+priv fn plugin_desk_number(s: PluginDeskState, name: str, bits: Option<u32>) -> str {
+    let .Some(raw) = bits else { return "" }
+    let value = std.f32.from_bits(raw)
+    if !std.f32.is_finite(value) { return "" }
+    if plugin_desk_knob(s, name).is_some() && value > -1_000_000.0 && value < 1_000_000.0 && std.f32.fract(value) == 0.0 {
+        return designer_decimal(value.to_i64(), 3)
+    }
+    "${value}"
+}
+
+/// The bits to save for what was typed.
+priv fn plugin_desk_parse(s: PluginDeskState, name: str, text: str) -> Result<u32, freemix.ui.GuideText> {
+    if plugin_desk_knob(s, name) is .Some(knob) {
+        let limits = freemix.ui.guide_text("Enter ${knob.low / 1_000} to ${knob.high / 1_000} dB.", "Escribe de ${knob.low / 1_000} a ${knob.high / 1_000} dB.")
+        let .Some(value) = designer_parse(text, 3) else { return .Err(limits) }
+        if value < knob.low || value > knob.high { return .Err(limits) }
+        return .Ok(std.f32.to_bits(value.to_f32()))
+    }
+    let bad = freemix.ui.guide_text("Enter a number with a decimal point.", "Escribe un número con punto decimal.")
+    let value = std.num.parse_f32(text.trim()) catch { _ => return .Err(bad) }
+    if !std.f32.is_finite(value) { return .Err(bad) }
+    .Ok(std.f32.to_bits(value))
+}
+
+/// The draft of the chosen parameter, if there is one.
+priv fn plugin_desk_drafted(s: PluginDeskState) -> Option<PluginDeskDraft> {
+    let .Some(draft) = s.draft else { return .None }
+    if draft.input == s.input && draft.slot == s.slot && draft.name == s.name { .Some(draft.clone()) } else { .None }
+}
+
+/// The slider goes from 0 to this, whatever the range of the parameter.
+priv const PLUGIN_DESK_STEPS: i64 = 1_200
+
+/// Where the slider stands for a value, and what a place of it means.
+priv fn plugin_desk_place(knob: PluginDeskKnob, level: i64) -> i64 { ((level - knob.low) * PLUGIN_DESK_STEPS + (knob.high - knob.low) / 2) / (knob.high - knob.low) }
+
+priv fn plugin_desk_placed(knob: PluginDeskKnob, place: i64) -> i64 {
+    knob.low + std.num.max(0, std.num.min(PLUGIN_DESK_STEPS, place)) * (knob.high - knob.low) / PLUGIN_DESK_STEPS
+}
+
+/// What the value field holds.
+priv fn plugin_desk_text(s: PluginDeskState) -> str {
+    if plugin_desk_drafted(s) is .Some(draft) { return draft.text.clone() }
+    plugin_desk_number(s, s.name, plugin_desk_bits(s, s.name))
+}
+
+/// Takes what was typed for the chosen parameter.
+priv fn plugin_desk_typed(mut s: PluginDeskState, text: str) {
+    let .Some(spot) = plugin_desk_spot(s) else { return }
+    if s.name.is_empty() || text == plugin_desk_text(s) { return }
+    if text == "\n" { return plugin_desk_say(mut s, "This value is too long.", "El valor es demasiado largo.") }
+    if plugin_desk_drafted(s) is .Some(draft) {
+        if !draft.conflict && text == plugin_desk_number(s, s.name, plugin_desk_bits(s, s.name)) {
+            // Typed back to what is saved.
+            s.draft = .None
+            return
+        }
+        // It stays a draft of the chain it was begun on.
+        s.draft = .Some(PluginDeskDraft { text: text.clone(), ..draft })
+        return
+    }
+    if s.draft.is_some() {
+        return plugin_desk_say(mut s, "Another value is not saved yet. Save or discard it first.", "Hay otro valor sin guardar. Guárdalo o descártalo antes.")
+    }
+    s.draft = .Some(PluginDeskDraft { input: spot.input, generation: spot.generation, fingerprint: spot.fingerprint, slot: spot.slot,
+        name: s.name.clone(), text: text.clone() })
+}
+
+/// The value the slider and the step buttons start from.
+priv fn plugin_desk_level(s: PluginDeskState, knob: PluginDeskKnob) -> i64 {
+    let text = plugin_desk_text(s)
+    // Without a saved value a built-in processor uses 0, or its saved state.
+    let value = designer_parse(text, 3) ?? 0
+    std.num.max(knob.low, std.num.min(knob.high, value))
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn plugin_desk_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// Everything the server said, and all that was made of it.
+priv fn plugin_desk_blank(mut s: PluginDeskState) {
+    s.picture = .None
+    s.values = .None
+    s.own = .None
+    s.draft = .None
+    s.input = 0
+    plugin_desk_choose_slot(mut s, 0)
+}
+
+priv fn plugin_desk_unsure(mut s: PluginDeskState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(PluginDeskDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+    plugin_desk_say(mut s, "", "")
+}
+
+// Where a slot is after a move from `own.from` to `own.to`.
+priv fn plugin_desk_moved(own: PluginDeskOwn, at: u32) -> u32 {
+    if at == own.from { return own.to }
+    if own.from < at && at <= own.to { return at - 1 }
+    if own.to <= at && at < own.from { return at + 1 }
+    at
+}
+
+// Follows the chosen chain from the old picture to `next`.
+priv fn plugin_desk_follow(mut s: PluginDeskState, next: PluginDeskPicture) {
+    let before = plugin_desk_spot(s)
+    let old_home = if s.picture is .Some(old) { plugin_desk_home(old.server, next.server) } else { true }
+    if !old_home {
+        // Numbers of another show mean nothing in this one.
+        let lost = s.draft.is_some()
+        plugin_desk_blank(mut s)
+        before = .None
+        if lost { plugin_desk_say(mut s, "This is another show now, so the unsaved value was dropped.", "Es otro proyecto, así que se descartó el valor sin guardar.") }
+    }
+    // Only this page's edit lies between the two pictures.
+    let ours: Option<PluginDeskOwn> = .None
+    let held = s.own
+    if held is .Some(own) && next.revision >= own.revision {
+        if next.touched == own.revision { ours = .Some(own) }
+        s.own = .None
+    }
+    s.picture = .Some(next.clone())
+    if plugin_desk_chain(s).is_none() {
+        let first: u64 = if next.chains.is_empty() { 0 } else { next.chains[0].input.value }
+        if s.input != 0 { plugin_desk_say(mut s, "The chosen input has no audio plugins any more.", "La entrada elegida ya no tiene plugins de audio.") }
+        s.input = first
+        plugin_desk_choose_slot(mut s, 0)
+    }
+    if before is .Some(old) && plugin_desk_spot(s) is .Some(new) && old.input == new.input
+        && (old.fingerprint != new.fingerprint || old.generation != new.generation) {
+        plugin_desk_calm(mut s)
+        if ours is .Some(own) && own.input == old.input {
+            s.slot = plugin_desk_moved(own, s.slot)
+        } else {
+            plugin_desk_say(mut s, "The plugins of this input changed. Look again.", "Los plugins de esta entrada cambiaron. Revísalos.")
+        }
+    }
+    if plugin_desk_slot(s).is_none() { plugin_desk_choose_slot(mut s, 0) }
+    let .Some(draft) = s.draft.clone() else { return }
+    let .Some(chain) = plugin_desk_chain_of(s, draft.input) else {
+        s.draft = .None
+        return plugin_desk_say(mut s, "The unsaved value was dropped: its input has no plugins any more.", "Se descartó el valor sin guardar: su entrada ya no tiene plugins.")
+    }
+    if chain.generation == draft.generation && chain.fingerprint == draft.fingerprint { return }
+    if ours is .Some(own) && own.input == draft.input && chain.generation == draft.generation && !draft.conflict {
+        s.draft = .Some(PluginDeskDraft { slot: plugin_desk_moved(own, draft.slot), fingerprint: chain.fingerprint, ..draft })
+        return
+    }
+    // The place may hold another plugin now, so only a person can tell.
+    draft.conflict = true
+    if draft.slot.to_u64() >= chain.slots.len() { draft.slot = 0 }
+    s.draft = .Some(draft)
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn plugin_desk_sync(mut s: PluginDeskState, data: PluginDeskData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        plugin_desk_unsure(mut s)
+        plugin_desk_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        plugin_desk_calm(mut s)
+        if !plugin_desk_audio(data.role) {
+            // Whoever may not read the plugins keeps nothing of them here.
+            plugin_desk_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            plugin_desk_say(mut s, "", "")
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && now_ms >= s.again_until { plugin_desk_calm(mut s) }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= PLUGIN_DESK_WAIT_MS { plugin_desk_unsure(mut s) }
+    // While offline the last picture stays on screen, but nothing acts on it.
+    if data.picture is .Some(next) && plugin_desk_audio(s.role) {
+        let same = s.picture is .Some(old) && old == next
+        if !same { plugin_desk_follow(mut s, next) }
+        s.values = data.values.clone()
+    }
+    s.values_page = std.num.min(s.values_page, title_desk_last_page(plugin_desk_names(s).len(), PD_VALUE_ROWS))
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn plugin_desk_verdict(s: PluginDeskState, data: PluginDeskData) -> PluginDeskVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    let .Some(picture) = s.picture else { return .Reading }
+    if !plugin_desk_home(picture.server, doubt.server) { return .Gone }
+    let .Edit { command, .. } = doubt.operation.act else { return .Restarted }
+    let .Some(chain) = plugin_desk_chain_of(s, command.input.value) else { return .Gone }
+    if chain.generation != command.generation { return .Gone }
+    if chain.fingerprint == command.fingerprint { return .Untouched }
+    if command.operation is .Bypass { bypassed } && chain.slots.get_cloned(command.slot.to_u64()) is .Some(slot) && slot.bypassed == bypassed { return .Looks }
+    .Changed
+}
+
+/// Why the edit in doubt cannot be repeated, or "".
+priv fn plugin_desk_unrepeatable(s: PluginDeskState, data: PluginDeskData) -> freemix.ui.GuideText {
+    let none = freemix.ui.guide_text("", "")
+    let .Some(doubt) = s.doubt else { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
+    if doubt.operation.act is .Restart { .. } {
+        return freemix.ui.guide_text("A restart cannot be repeated safely. Look at the number of starts, then dismiss.", "Un reinicio no se puede repetir con seguridad. Mira el número de arranques y descártalo.")
+    }
+    match plugin_desk_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the plugins first.", "Antes se leen los plugins."),
+        .Gone => freemix.ui.guide_text("The show or the input was replaced. Dismiss this change.", "El proyecto o la entrada se reemplazó. Descarta este cambio."),
+        _ => none,
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn plugin_desk_blocked(s: PluginDeskState, data: PluginDeskData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !plugin_desk_audio(data.role) { return freemix.ui.guide_text("Audio plugins need the audio, operator or admin role.", "Los plugins requieren el rol de audio, operador o administrador.") }
+    if !data.online {
+        return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+    }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite o descarta antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.picture.is_none() || !data.current { return freemix.ui.guide_text("Reading the plugins.", "Leyendo los plugins.") }
+    if plugin_desk_slot(s).is_none() { return freemix.ui.guide_text("No input has audio plugins.", "Ninguna entrada tiene plugins de audio.") }
+    freemix.ui.guide_text("", "")
+}
+
+/// Whether the place runs a process that an operator can start again.
+priv fn plugin_desk_restartable(slot: freemix.protocol.PluginDeskSlot) -> bool {
+    if slot.live is .Some(live) { !(live.phase is .BuiltIn | .NotGranted) } else { false }
+}
+
+/// The command behind a control, or why it is off.
+priv fn plugin_desk_plan(s: PluginDeskState, data: PluginDeskData, tag: i64) -> Result<PluginDeskAct, freemix.ui.GuideText> {
+    let why = plugin_desk_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(picture) = s.picture else { return .Err(why) }
+    let .Some(chain) = plugin_desk_chain(s) else { return .Err(why) }
+    let at = s.slot
+    if tag >= PD_SLOT_ON && tag < PD_SLOT_ON + PD_SLOTS.to_i64() { at = (tag - PD_SLOT_ON).to_u32() }
+    let .Some(slot) = chain.slots.get_cloned(at.to_u64()) else { return .Err(freemix.ui.guide_text("There is no such plugin.", "No existe ese plugin.")) }
+    let operation: freemix.protocol.PluginDeskOperation = match tag {
+        PD_EARLIER => {
+            if at == 0 { return .Err(freemix.ui.guide_text("This plugin is the first one already.", "Este plugin ya es el primero.")) }
+            .Move { to: at - 1 }
+        }
+        PD_LATER => {
+            if at.to_u64() + 1 >= chain.slots.len() { return .Err(freemix.ui.guide_text("This plugin is the last one already.", "Este plugin ya es el último.")) }
+            .Move { to: at + 1 }
+        }
+        PD_RESTART => {
+            if !plugin_desk_operator(s.role) { return .Err(freemix.ui.guide_text("Only an operator or administrator can restart a plugin.", "Solo un operador o administrador puede reiniciar un plugin.")) }
+            if !plugin_desk_restartable(slot) { return .Err(freemix.ui.guide_text("This plugin has no process of its own here.", "Este plugin no tiene aquí un proceso propio.")) }
+            return .Ok(.Restart { input: s.input, generation: chain.generation, fingerprint: chain.fingerprint, slot: at })
+        }
+        PD_PLAIN => {
+            if !slot.has_state { return .Err(freemix.ui.guide_text("This plugin has no saved state.", "Este plugin no tiene estado guardado.")) }
+            .SetState { state: freemix.protocol.PluginStateCode { code: "" } }
+        }
+        PD_SAVE => {
+            let .Some(draft) = plugin_desk_drafted(s) else { return .Err(freemix.ui.guide_text("There is no unsaved value here.", "Aquí no hay ningún valor sin guardar.")) }
+            if draft.conflict { return .Err(freemix.ui.guide_text("The plugins changed since you typed. Keep yours or reload.", "Los plugins cambiaron desde que escribiste. Conserva el tuyo o recarga.")) }
+            // Neither field may be ahead of the chain on screen.
+            if draft.generation != chain.generation || draft.fingerprint != chain.fingerprint || plugin_desk_saved(s).is_none() {
+                return .Err(freemix.ui.guide_text("Reading the plugins.", "Leyendo los plugins."))
+            }
+            match plugin_desk_parse(s, draft.name, draft.text) {
+                .Ok(value_bits) => .SetParameter { name: draft.name.clone(), value_bits },
+                .Err(bad) => return .Err(bad),
+            }
+        }
+        PD_DEFAULT => {
+            if s.name.is_empty() { return .Err(freemix.ui.guide_text("Choose a parameter first.", "Elige antes un parámetro.")) }
+            if plugin_desk_bits(s, s.name).is_none() { return .Err(freemix.ui.guide_text("This parameter has no saved value.", "Este parámetro no tiene valor guardado.")) }
+            .ClearParameter { name: s.name.clone() }
+        }
+        _ => {
+            if tag != PD_SWITCH && (tag < PD_SLOT_ON || tag >= PD_SLOT_ON + PD_SLOTS.to_i64()) { return .Err(why) }
+            if slot.bypassed && slot.live is .Some(live) && live.phase is .NotGranted {
+                return .Err(freemix.ui.guide_text("No program was approved for this plugin on the server.", "En el servidor no se aprobó ningún programa para este plugin."))
+            }
+            .Bypass { bypassed: !slot.bypassed }
+        }
+    }
+    let command = freemix.protocol.PluginDeskCommand {
+        input: input_wire(s.input), generation: chain.generation, fingerprint: chain.fingerprint, slot: at, operation,
+    }
+    if (try command.validate()).is_err() { return .Err(freemix.ui.guide_text("The server does not take this value.", "El servidor no admite este valor.")) }
+    .Ok(.Edit { command, revision: picture.revision })
+}
+
+// Interrupts the sound, or loses what cannot be seen here.
+priv fn plugin_desk_twice(tag: i64) -> bool { tag == PD_RESTART || tag == PD_PLAIN }
+
+priv fn plugin_desk_launch(mut s: PluginDeskState, operation: PluginDeskOperation, server: freemix.protocol.ServerIdentity) -> Option<PluginDeskOperation> {
+    let text = if plugin_desk_drafted(s) is .Some(draft) { draft.text.clone() } else { "" }
+    s.flight = .Some(PluginDeskFlight { operation: operation.clone(), server: server.clone(), text, at_ms: s.now_ms })
+    .Some(operation.clone())
+}
+
+// Turns a row press into a choice of what was painted there.
+priv fn plugin_desk_row(mut s: PluginDeskState, tag: i64, seen: PluginDeskSeen) -> bool {
+    if tag >= PD_SLOT_ROW && tag < PD_SLOT_ROW + PD_SLOTS.to_i64() {
+        let at = (tag - PD_SLOT_ROW).to_u32()
+        if plugin_desk_chain(s) is .Some(chain) && at.to_u64() < chain.slots.len() && at != s.slot {
+            plugin_desk_choose_slot(mut s, at)
+            plugin_desk_say(mut s, "", "")
+        }
+        return true
+    }
+    if tag >= PD_VALUE_ROW && tag < PD_VALUE_ROW + PD_VALUE_ROWS.to_i64() {
+        let name = seen.names.get_cloned((tag - PD_VALUE_ROW).to_u64()) ?? ""
+        if !name.is_empty() && plugin_desk_names(s).contains(name) {
+            s.name = name
+            plugin_desk_say(mut s, "", "")
+        }
+        return true
+    }
+    false
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn plugin_desk_local(mut s: PluginDeskState, data: PluginDeskData, tag: i64, place: i64) -> bool {
+    match tag {
+        PD_VALUES_BACK => s.values_page = s.values_page.saturating_sub(1),
+        PD_VALUES_NEXT => s.values_page = std.num.min(s.values_page + 1, title_desk_last_page(plugin_desk_names(s).len(), PD_VALUE_ROWS)),
+        PD_SLIDER | PD_LESS | PD_MORE => {
+            let .Some(knob) = plugin_desk_knob(s, s.name) else { return true }
+            if !plugin_desk_editable(s, data) { return true }
+            let next = if tag == PD_SLIDER { plugin_desk_placed(knob, place) } else if tag == PD_LESS { plugin_desk_level(s, knob) - 500 } else { plugin_desk_level(s, knob) + 500 }
+            plugin_desk_typed(mut s, designer_decimal(std.num.max(knob.low, std.num.min(knob.high, next)), 3))
+        }
+        // Also drops a draft of another place, which would block typing here.
+        PD_RELOAD => {
+            s.draft = .None
+            plugin_desk_say(mut s, "", "")
+        }
+        PD_KEEP => {
+            if plugin_desk_drafted(s) is .Some(draft) && draft.conflict && data.current && plugin_desk_spot(s) is .Some(spot) {
+                s.draft = .Some(PluginDeskDraft { generation: spot.generation, fingerprint: spot.fingerprint, conflict: false, ..draft })
+                plugin_desk_say(mut s, "Your value now applies to the plugin on screen. Save sends it.", "Tu valor se aplicará al plugin en pantalla. Guardar lo envía.", false)
+            }
+        }
+        PD_NAME => {
+            let name = s.adding.trim().clone()
+            if name.is_empty() || name.len() > freemix.protocol.MAX_PLUGIN_DESK_NAME_BYTES {
+                plugin_desk_say(mut s, "Enter the parameter's exact name, up to 64 bytes.", "Escribe el nombre exacto del parámetro, hasta 64 bytes.")
+            } else if plugin_desk_saved(s).is_some() {
+                s.name = name
+                s.adding = ""
+                plugin_desk_say(mut s, "The server cannot check names. Look at the plugin's state after saving.", "El servidor no comprueba los nombres. Mira el estado del plugin después de guardar.", false)
+            }
+        }
+        PD_DISMISS => {
+            if s.doubt.is_some() && data.online && data.current {
+                s.doubt = .None
+                plugin_desk_say(mut s, "", "")
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Presses a control of the picture the operator saw. If the chain is now
+/// another one, nothing is sent. `place` is where the slider stands. Perform the
+/// result at once. Refresh is the host's to do.
+priv fn plugin_desk_press(mut s: PluginDeskState, data: PluginDeskData, tag: i64, place: i64, seen: PluginDeskSeen) -> Option<PluginDeskOperation> {
+    let (again, again_for) = (s.again, s.again_for)
+    plugin_desk_calm(mut s)
+    if tag == PD_REFRESH { return .None }
+    if tag == PD_REPEAT {
+        let why = plugin_desk_unrepeatable(s, data)
+        if !why.en.is_empty() || s.flight.is_some() || !plugin_desk_audio(s.role) { return .None }
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        plugin_desk_say(mut s, "", "")
+        return plugin_desk_launch(mut s, PluginDeskOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if tag != PD_DISMISS && tag != PD_RELOAD && seen.spot != plugin_desk_spot(s) {
+        plugin_desk_say(mut s, "The plugins changed. Look again before pressing.", "Los plugins cambiaron. Revisa antes de pulsar.")
+        return .None
+    }
+    if plugin_desk_row(mut s, tag, seen) || plugin_desk_local(mut s, data, tag, place) { return .None }
+    if (tag == PD_SAVE || tag == PD_DEFAULT) && seen.name != s.name { return .None }
+    let act = match plugin_desk_plan(s, data, tag) {
+        .Ok(act) => act,
+        .Err(why) => {
+            if !why.en.is_empty() { plugin_desk_say(mut s, why.en, why.es) }
+            return .None
+        }
+    }
+    if plugin_desk_twice(tag) && (again != tag || again_for != seen.spot) {
+        s.again = tag
+        s.again_for = seen.spot
+        s.again_until = s.now_ms.saturating_add(PLUGIN_DESK_AGAIN_MS)
+        return .None
+    }
+    let .Some(picture) = s.picture.clone() else { return .None }
+    plugin_desk_say(mut s, "", "")
+    s.tokens += 1
+    let token = s.tokens
+    plugin_desk_launch(mut s, PluginDeskOperation { token, act }, picture.server)
+}
+
+/// Whether a control does something now.
+priv fn plugin_desk_enabled(s: PluginDeskState, data: PluginDeskData, tag: i64) -> bool {
+    match tag {
+        PD_REFRESH => plugin_desk_audio(s.role) || !data.online,
+        PD_VALUES_BACK => s.values_page > 0,
+        PD_VALUES_NEXT => s.values_page < title_desk_last_page(plugin_desk_names(s).len(), PD_VALUE_ROWS),
+        PD_SLIDER | PD_LESS | PD_MORE => plugin_desk_editable(s, data) && plugin_desk_knob(s, s.name).is_some(),
+        PD_RELOAD => s.draft.is_some() && s.flight.is_none(),
+        PD_KEEP => data.current && plugin_desk_drafted(s) is .Some(draft) && draft.conflict,
+        PD_NAME => plugin_desk_blocked(s, data).en.is_empty() && plugin_desk_saved(s).is_some(),
+        PD_REPEAT => s.flight.is_none() && plugin_desk_unrepeatable(s, data).en.is_empty(),
+        PD_DISMISS => s.doubt.is_some() && data.online && data.current,
+        _ => plugin_desk_plan(s, data, tag).is_ok(),
+    }
+}
+
+/// Whether the value field takes typing.
+priv fn plugin_desk_editable(s: PluginDeskState, data: PluginDeskData) -> bool {
+    if s.name.is_empty() || !plugin_desk_blocked(s, data).en.is_empty() || plugin_desk_saved(s).is_none() { return false }
+    if s.draft.is_none() { return true }
+    plugin_desk_drafted(s) is .Some(draft) && !draft.conflict
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// Reports what became of an operation. False: late or unknown.
+priv fn plugin_desk_answer(mut s: PluginDeskState, token: u64, outcome: PluginDeskOutcome) -> bool {
+    let .Some(held) = s.flight else { return false }
+    if held.operation.token != token { return false }
+    if outcome == .Unknown {
+        plugin_desk_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted { revision } => {
+            let done = freemix.ui.guide_text("Done.", "Hecho.")
+            match flight.operation.act {
+                .Restart { .. } => done = freemix.ui.guide_text("The server is starting the plugin again.", "El servidor está reiniciando el plugin."),
+                .Edit { command, .. } => {
+                    let to = if command.operation is .Move { to } { to } else { command.slot }
+                    s.own = .Some(PluginDeskOwn { revision, input: command.input.value, from: command.slot, to })
+                    // What was typed since then is another value.
+                    if command.operation is .SetParameter { name, .. } && s.draft is .Some(draft) && draft.name == name
+                        && draft.input == command.input.value && draft.slot == command.slot && (draft.text == flight.text || again) { s.draft = .None }
+                }
+            }
+            plugin_desk_say(mut s, done.en, done.es, false)
+        }
+        .Stale => if again {
+            plugin_desk_say(mut s, "The server did not make this change: the show has moved on. Look before you make it again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.")
+        } else {
+            plugin_desk_say(mut s, "The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo.")
+        },
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") {
+                s.doubt = .Some(PluginDeskDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+            }
+            let why = plugin_desk_reason(issue)
+            plugin_desk_say(mut s, why.en, why.es)
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(PluginDeskDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
+            plugin_desk_say(mut s, "Not sent. Try again.", "No se envió. Inténtalo otra vez.")
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+/// Whether closing the window would lose a typed value.
+priv fn plugin_desk_unsaved(s: PluginDeskState) -> bool { s.draft.is_some() }

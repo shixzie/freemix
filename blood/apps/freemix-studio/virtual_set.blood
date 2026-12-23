@@ -1,0 +1,795 @@
+namespace freemix_studio_main
+
+// The Virtual Set page without AppKit and without a socket. A page edits one
+// scene's set as a draft and sends only the rows that differ from what the
+// server holds. Moving the camera is live and never touches the draft.
+//
+// Sentences for people are written "English. / Español."; the pane shows one
+// half. They never hold a name from the show, which could hold a slash too.
+
+priv const VS_FIRST: i64 = 1501
+priv const VS_SAVE: i64 = 1501
+priv const VS_RELOAD: i64 = 1502
+priv const VS_KEEP: i64 = 1503
+/// Makes a set for a scene without one, as a draft.
+priv const VS_MAKE: i64 = 1504
+priv const VS_DROP: i64 = 1505
+priv const VS_ENABLE: i64 = 1506
+priv const VS_SHADOW: i64 = 1507
+priv const VS_MIRROR: i64 = 1508
+priv const VS_LAYERS_BACK: i64 = 1509
+priv const VS_LAYERS_NEXT: i64 = 1510
+priv const VS_PRESETS_BACK: i64 = 1511
+priv const VS_PRESETS_NEXT: i64 = 1512
+priv const VS_ADD: i64 = 1513
+priv const VS_DELETE: i64 = 1514
+/// Gives the chosen preset the framing that the camera has now.
+priv const VS_CAPTURE: i64 = 1515
+priv const VS_MOVE: i64 = 1516
+priv const VS_CUT: i64 = 1517
+priv const VS_HOLD: i64 = 1518
+priv const VS_LAYER_ROW: i64 = 1531
+priv const VS_PRESET_ROW: i64 = 1541
+priv const VS_LAST: i64 = 1599
+
+priv const VS_LAYER_ROWS: u64 = 6
+priv const VS_PRESET_ROWS: u64 = 5
+
+/// Limits of one set. The server checks them again.
+priv const VS_TALENT: u64 = 8
+priv const VS_EFFECTS: u64 = 8
+
+/// What a set is made of, without what only the running show knows.
+@derive(Eq, Show)
+priv struct VsBody {
+    exists: bool = false
+    enabled: bool = true
+    layers: Vec<freemix.protocol.VirtualDeskLayer> = []
+    presets: Vec<freemix.protocol.VirtualDeskPreset> = []
+}
+
+/// One consistent reading of a scene. Its contents are the same for as long as
+/// `stamp` is; `revision` and `camera` may go on without it.
+@derive(Eq, Show)
+priv struct VsSource {
+    scene: u64
+    stamp: u64 = 0
+    revision: u64 = 0
+    /// There is no such scene any more.
+    missing: bool = false
+    /// Read by a role that may edit. Otherwise only `cameras` is known.
+    full: bool = false
+    body: VsBody = VsBody {}
+    /// The preset last recalled, or 0 without a set.
+    camera: u32 = 0
+    cameras: Vec<freemix.protocol.VirtualDeskCamera> = []
+    layers: Vec<freemix.protocol.VirtualDeskSceneLayer> = []
+}
+
+@derive(Eq, Show)
+priv struct VsChoice { scene: u64, name: str, has_set: bool }
+
+/// Everything the page is told by its session.
+@derive(Eq, Show)
+priv struct VsData {
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    role: freemix.protocol.Role = .Viewer
+    choices: Vec<VsChoice> = []
+    source: Option<VsSource> = .None
+    /// The camera of `live_scene` when the server was last asked.
+    live: Option<freemix.protocol.VirtualDeskLive> = .None
+    live_scene: u64 = 0
+    /// Why there is no connection.
+    problem: str = ""
+    /// Why nothing can be read.
+    refusal: str = ""
+}
+
+/// One command, planned on the contents that `stamp` names.
+@derive(Eq, Show)
+priv struct VsOrder {
+    token: u64
+    scene: u64
+    stamp: u64
+    operation: freemix.protocol.VirtualDeskOperation
+}
+
+@derive(Eq, Show)
+priv enum VsAnswer {
+    Done { token: u64, revision: u64 }
+    /// Certainly not carried out.
+    Refused { token: u64, why: str }
+}
+
+@derive(Eq, Show)
+priv enum VsRequest {
+    Open { scene: u64 }
+    Send(VsOrder)
+}
+
+@derive(Copy, Eq, Show)
+priv enum VsField { Parallax, Corners, Shadow, Mirror, Name, X, Y, Zoom, Frames, Points }
+
+priv const VS_FIELDS: [VsField; 10] = [.Parallax, .Corners, .Shadow, .Mirror, .Name, .X, .Y, .Zoom, .Frames, .Points]
+
+@derive(Copy, Eq, Show)
+priv struct VsFlight {
+    token: u64
+    /// An edit, whose result must be read back before the draft is let go.
+    edit: bool
+    /// It removes the whole set.
+    removes: bool = false
+    /// The revision the server accepted it at.
+    done: Option<u64> = .None
+}
+
+priv struct VsState {
+    next_token: u64
+    online: bool = false
+    role: freemix.protocol.Role = .Viewer
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    /// The server now has another show open than the draft was made for.
+    foreign: bool = false
+    scene: u64 = 0
+    asked: bool = false
+    source: Option<VsSource> = .None
+    // What the server held when the draft was last compared with it.
+    base: VsBody = VsBody {}
+    mine: VsBody = VsBody {}
+    /// Somebody else changed what the draft changes too.
+    conflict: bool = false
+    layer: u64 = 0
+    preset: u32 = 0
+    layers_page: u64 = 0
+    presets_page: u64 = 0
+    live: Option<freemix.protocol.VirtualDeskLive> = .None
+    // Fields whose text means nothing yet, and what they need.
+    bad: Vec<(VsField, str)> = []
+    // Counts the times every field must be written again.
+    fill: u64 = 0
+    pending: Option<VsOrder> = .None
+    flight: Option<VsFlight> = .None
+    confirm: i64 = 0
+    confirm_until: u64 = 0
+    note: str = ""
+}
+
+/// `token` must be a fresh number, so that an old answer fits no new command.
+priv fn new_virtual_set_state(token: u64) -> VsState { VsState { next_token: token } }
+
+// ---- Bodies ---------------------------------------------------------------
+
+/// What the server makes of `Create` before it applies the change.
+priv fn vs_fresh(exists: bool) -> VsBody {
+    let wide = freemix.protocol.VirtualDeskPreset {
+        preset: 1, name: "Wide", pose: freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: 1_000 }, move_frames: 30, easing: .Smooth,
+    }
+    VsBody { exists, presets: [wide].to_vec() }
+}
+
+priv fn vs_layer_at(body: VsBody, id: u64) -> Option<u64> {
+    for i in 0..body.layers.len() { if body.layers[i].layer == id { return .Some(i) } }
+    .None
+}
+
+priv fn vs_preset_at(body: VsBody, id: u32) -> Option<u64> {
+    for i in 0..body.presets.len() { if body.presets[i].preset == id { return .Some(i) } }
+    .None
+}
+
+priv fn vs_layer_of(body: VsBody, id: u64) -> Option<freemix.protocol.VirtualDeskLayer> {
+    let .Some(i) = vs_layer_at(body, id) else { return .None }
+    .Some(body.layers[i])
+}
+
+priv fn vs_preset_of(body: VsBody, id: u32) -> Option<freemix.protocol.VirtualDeskPreset> {
+    let .Some(i) = vs_preset_at(body, id) else { return .None }
+    .Some(body.presets[i].clone())
+}
+
+/// The rows that turn `base` into `mine`, in no more than one change.
+priv fn vs_change(base: VsBody, mine: VsBody) -> freemix.protocol.VirtualDeskChangeSet {
+    let out = freemix.protocol.VirtualDeskChangeSet {}
+    if base.enabled != mine.enabled { out.enabled = .Some(mine.enabled) }
+    for row in mine.layers { if vs_layer_of(base, row.layer) != .Some(row) { out.layers.push(row) } }
+    for row in base.layers { if vs_layer_at(mine, row.layer).is_none() { out.remove_layers.push(row.layer) } }
+    for row in mine.presets { if vs_preset_of(base, row.preset) != .Some(row.clone()) { out.presets.push(row.clone()) } }
+    for row in base.presets { if vs_preset_at(mine, row.preset).is_none() { out.remove_presets.push(row.preset) } }
+    out
+}
+
+/// Puts the draft's own changes onto what the server holds now. Rows that only
+/// one side changed are taken from that side. True: a row was changed by both,
+/// and the draft's was kept.
+priv fn vs_merge(base: VsBody, mine: VsBody, theirs: VsBody) -> (VsBody, bool) {
+    if base.exists == mine.exists && vs_change(base, mine).is_empty() { return (theirs.clone(), false) }
+    // The set is gone. The whole draft stays, not only the rows it changed.
+    if base.exists && !theirs.exists {
+        let kept = mine.clone()
+        // It can only be made anew, and a new set always has a preset 1.
+        if vs_preset_at(kept, 1).is_none() && !kept.presets.is_empty() { kept.presets[0].preset = 1 }
+        return (kept, true)
+    }
+    let clash = false
+    let out = VsBody { exists: if mine.exists == base.exists { theirs.exists } else { mine.exists } }
+    out.enabled = if mine.enabled == base.enabled { theirs.enabled } else { mine.enabled }
+    let layers: Vec<u64> = []
+    for row in theirs.layers { layers.push(row.layer) }
+    for row in mine.layers { if !layers.contains(row.layer) { layers.push(row.layer) } }
+    for id in layers {
+        let (kept, both) = vs_side<freemix.protocol.VirtualDeskLayer>(vs_layer_of(base, id), vs_layer_of(mine, id), vs_layer_of(theirs, id))
+        if both { clash = true }
+        if kept is .Some(row) { out.layers.push(row) }
+    }
+    let presets: Vec<u32> = []
+    for row in theirs.presets { presets.push(row.preset) }
+    for row in mine.presets { if !presets.contains(row.preset) { presets.push(row.preset) } }
+    for id in presets {
+        let (kept, both) = vs_side<freemix.protocol.VirtualDeskPreset>(vs_preset_of(base, id), vs_preset_of(mine, id), vs_preset_of(theirs, id))
+        if both { clash = true }
+        if kept is .Some(row) { out.presets.push(row.clone()) }
+    }
+    (out, clash)
+}
+
+priv fn vs_side<T: Clone + Eq>(base: Option<T>, mine: Option<T>, theirs: Option<T>) -> (Option<T>, bool) {
+    if mine == base { return (theirs.clone(), false) }
+    if theirs == base || theirs == mine { return (mine.clone(), false) }
+    (mine.clone(), true)
+}
+
+/// Whether the four corners make a shape a picture can fill: convex, and not a
+/// sliver. This is the rule of the show, which refuses anything else.
+priv fn vs_convex(c: freemix.protocol.VirtualDeskCorners) -> bool {
+    let points: [freemix.protocol.VirtualDeskCorner; 4] = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+    let left: u64 = 0
+    let right: u64 = 0
+    for i in 0..4u64 {
+        let a = points[i]
+        let b = points[(i + 1) % 4]
+        let d = points[(i + 2) % 4]
+        let turn = (b.x.to_i64() - a.x.to_i64()) * (d.y.to_i64() - b.y.to_i64()) - (b.y.to_i64() - a.y.to_i64()) * (d.x.to_i64() - b.x.to_i64())
+        if turn >= 100_000 { right += 1 }
+        if turn <= -100_000 { left += 1 }
+    }
+    left == 4 || right == 4
+}
+
+/// Why the server would refuse this set, or "". `camera` is the preset the
+/// camera is at, or 0.
+priv fn vs_body_refusal(body: VsBody, camera: u32) -> str {
+    if body.layers.len() > freemix.protocol.MAX_VIRTUAL_DESK_LAYERS { return "A set holds at most 31 layers. / Un set admite 31 capas como máximo." }
+    if body.presets.len() > freemix.protocol.MAX_VIRTUAL_DESK_PRESETS { return "A set holds at most 64 presets. / Un set admite 64 encuadres como máximo." }
+    let talent: u64 = 0
+    let shadows: u64 = 0
+    let mirrors: u64 = 0
+    for row in body.layers {
+        if row.role == .Talent { talent += 1 }
+        if row.shadow.is_some() { shadows += 1 }
+        if row.reflection.is_some() { mirrors += 1 }
+        if row.corners is .Some(corners) && !vs_convex(corners) {
+            return "The corners of a layer cross or make a sliver. / Las esquinas de una capa se cruzan o casi se tocan."
+        }
+    }
+    if talent > VS_TALENT { return "A set holds at most 8 talent layers. / Un set admite 8 capas de talento como máximo." }
+    if shadows > VS_EFFECTS { return "A set holds at most 8 shadows. / Un set admite 8 sombras como máximo." }
+    if mirrors > VS_EFFECTS { return "A set holds at most 8 reflections. / Un set admite 8 reflejos como máximo." }
+    for i in 0..body.presets.len() {
+        for j in 0..i { if body.presets[i].name == body.presets[j].name { return "Two presets have the same name. / Dos encuadres tienen el mismo nombre." } }
+    }
+    if camera != 0 && vs_preset_at(body, camera).is_none() {
+        return "The camera is at a preset you removed. Recall another first. / La cámara está en un encuadre que quitaste. Usa otro antes."
+    }
+    ""
+}
+
+// ---- What the page may do -------------------------------------------------
+
+/// Whether the contents of the open scene are known to whoever may edit them.
+priv fn vs_ready(s: VsState) -> bool {
+    let .Some(source) = s.source else { return false }
+    source.full && !source.missing && !s.foreign && source.scene == s.scene
+}
+
+priv fn vs_dirty(s: VsState) -> bool { s.base.exists != s.mine.exists || !vs_change(s.base, s.mine).is_empty() }
+
+priv fn vs_saving(s: VsState) -> bool { s.flight is .Some(flight) && flight.edit }
+
+/// Whether leaving would lose something, text that means nothing yet included.
+priv fn vs_unsaved(s: VsState) -> bool { vs_dirty(s) || !s.bad.is_empty() || vs_saving(s) }
+
+/// Why the draft cannot be changed now, or "".
+priv fn vs_edit_refusal(s: VsState) -> str {
+    if s.foreign { return "Another show is open. Reload drops this draft. / Hay otro proyecto abierto. Recargar descarta este borrador." }
+    if !s.role.allows_edit() { return "Editing a set needs the graphics or admin role. / Editar un set requiere el rol de gráficos o administrador." }
+    if s.source is .Some(source) && source.missing { return "This scene is gone. Choose another one. / Esta escena ya no existe. Elige otra." }
+    if !vs_ready(s) { return "The set has not been read yet. / El set aún no se ha leído." }
+    if vs_saving(s) { return "The set is being saved. / El set se está guardando." }
+    ""
+}
+
+/// Why no camera of this scene can be moved now, or "".
+priv fn vs_live_refusal(s: VsState) -> str {
+    if !s.online { return "There is no connection. / No hay conexión." }
+    if s.foreign { return "Another show is open. Reload first. / Hay otro proyecto abierto. Recarga antes." }
+    if !s.role.allows_transition() { return "Moving the camera needs the operator or admin role. / Mover la cámara requiere el rol de operador o administrador." }
+    let .Some(source) = s.source else { return "The set has not been read yet. / El set aún no se ha leído." }
+    if source.scene != s.scene || source.camera == 0 { return "This scene has no saved set. / Esta escena no tiene un set guardado." }
+    if s.flight.is_some() { return "The last command is still out. / La última orden sigue pendiente." }
+    ""
+}
+
+/// Why the chosen preset cannot be recalled now, or "". What would be recalled
+/// is the saved preset, so it must be the one on the page.
+priv fn vs_recall_refusal(s: VsState) -> str {
+    let why = vs_live_refusal(s)
+    if !why.is_empty() { return why }
+    let .Some(source) = s.source else { return "" }
+    if s.preset == 0 { return "Choose a preset. / Elige un encuadre." }
+    if !(source.cameras.any { row => row.preset == s.preset }) || (source.full && vs_preset_of(s.base, s.preset) != vs_preset_of(s.mine, s.preset)) {
+        return "Save this preset before recalling it. / Guarda este encuadre antes de usarlo."
+    }
+    ""
+}
+
+priv fn vs_save_refusal(s: VsState) -> str {
+    let why = vs_edit_refusal(s)
+    if !why.is_empty() { return why }
+    if !s.online { return "There is no connection. Your draft is kept. / No hay conexión. Tu borrador se conserva." }
+    if s.flight.is_some() { return "The last command is still out. / La última orden sigue pendiente." }
+    if !s.bad.is_empty() { return s.bad[0].1.clone() }
+    if s.conflict { return "Somebody else changed this set too. Keep yours or reload. / Otra persona también cambió este set. Conserva lo tuyo o recarga." }
+    if !vs_dirty(s) { return "There are no unsaved changes. / No hay cambios sin guardar." }
+    let camera: u32 = if s.source is .Some(source) { source.camera } else { 0 }
+    let wrong = vs_body_refusal(s.mine, camera)
+    if !wrong.is_empty() { return wrong }
+    if (try vs_change(s.base, s.mine).validate()) is .Err(error) {
+        if error is .FieldValueTooLong { .. } { return "This is too much for one save. Save in smaller steps. / Es demasiado para guardarlo de una vez. Guarda por partes." }
+        return "A value of the set is out of range. / Un valor del set está fuera de rango."
+    }
+    ""
+}
+
+/// Why a control is off, or "" when it works.
+priv fn vs_refusal(s: VsState, tag: i64) -> str {
+    let last = "There is nothing more in this direction. / No hay más en esta dirección."
+    let edit = vs_edit_refusal(s)
+    match tag {
+        VS_SAVE => vs_save_refusal(s),
+        VS_RELOAD => if vs_saving(s) { edit } else if s.foreign || vs_unsaved(s) || s.conflict { "" } else { "There are no unsaved changes. / No hay cambios sin guardar." },
+        VS_KEEP => if !edit.is_empty() { edit } else if s.conflict { "" } else { "Nobody else changed the same rows. / Nadie más cambió las mismas filas." },
+        VS_MAKE => if !edit.is_empty() { edit } else if s.mine.exists { "This scene already has a set. / Esta escena ya tiene un set." } else { "" },
+        VS_DROP => {
+            if !edit.is_empty() { return edit }
+            if !s.online || s.flight.is_some() { return "The server cannot be asked now. / Ahora no se puede pedir al servidor." }
+            if !s.base.exists { return "This scene has no saved set. / Esta escena no tiene un set guardado." }
+            if vs_unsaved(s) || s.conflict { return "Save or reload your changes first. / Guarda o recarga antes tus cambios." }
+            ""
+        }
+        VS_ENABLE | VS_ADD => if !edit.is_empty() { edit } else if !s.mine.exists { "Make a set first. / Crea antes un set." }
+            else if tag == VS_ADD && s.mine.presets.len() >= freemix.protocol.MAX_VIRTUAL_DESK_PRESETS { "A set holds at most 64 presets. / Un set admite 64 encuadres como máximo." } else { "" },
+        VS_SHADOW | VS_MIRROR => {
+            if !edit.is_empty() { return edit }
+            let .Some(row) = vs_layer_of(s.mine, s.layer) else { return "Give the layer a role first. / Da antes un papel a la capa." }
+            if row.role == .Background { "A background casts no shadow or reflection. / Un fondo no tiene sombra ni reflejo." } else { "" }
+        }
+        VS_DELETE => {
+            if !edit.is_empty() { return edit }
+            if vs_preset_at(s.mine, s.preset).is_none() { return "Choose a preset. / Elige un encuadre." }
+            if s.source is .Some(source) && source.camera == s.preset { return "The camera is at this preset. Recall another first. / La cámara está en este encuadre. Usa otro antes." }
+            // A new set starts with its camera at the first one.
+            if s.mine.presets.len() == 1 || (!s.base.exists && s.preset == 1) { return "A set needs this preset. / El set necesita este encuadre." }
+            ""
+        }
+        VS_CAPTURE => if !edit.is_empty() { edit } else if vs_preset_at(s.mine, s.preset).is_none() { "Choose a preset. / Elige un encuadre." }
+            else if s.live.is_none() { "The camera's position is not known. / No se conoce la posición de la cámara." } else { "" },
+        VS_MOVE | VS_CUT => vs_recall_refusal(s),
+        VS_HOLD => {
+            let why = vs_live_refusal(s)
+            if !why.is_empty() { return why }
+            if s.live is .Some(live) && live.motion != .Moving { "The camera is not moving. / La cámara no se mueve." } else { "" }
+        }
+        VS_LAYERS_BACK => if s.layers_page > 0 { "" } else { last },
+        VS_LAYERS_NEXT => if (s.layers_page + 1) * VS_LAYER_ROWS < vs_scene_layers(s) { "" } else { last },
+        VS_PRESETS_BACK => if s.presets_page > 0 { "" } else { last },
+        VS_PRESETS_NEXT => if (s.presets_page + 1) * VS_PRESET_ROWS < vs_presets_listed(s).len() { "" } else { last },
+        _ => "",
+    }
+}
+
+// ---- Rows -----------------------------------------------------------------
+
+priv fn vs_scene_layers(s: VsState) -> u64 {
+    let .Some(source) = s.source else { return 0 }
+    source.layers.len()
+}
+
+/// The presets to choose from: the draft's, or for an operator the saved ones.
+priv fn vs_presets_listed(s: VsState) -> Vec<freemix.protocol.VirtualDeskCamera> {
+    let .Some(source) = s.source else { return [] }
+    if !source.full { return source.cameras.clone() }
+    if !s.mine.exists { return [] }
+    s.mine.presets.map { row => freemix.protocol.VirtualDeskCamera { preset: row.preset, name: row.name.clone(), move_frames: row.move_frames } }
+}
+
+// A choice must not carry unreadable text over to another row.
+priv fn vs_may_choose(mut s: VsState) -> bool {
+    if s.bad.is_empty() { return true }
+    s.note = s.bad[0].1.clone()
+    false
+}
+
+priv fn vs_choose_layer(mut s: VsState, id: u64) {
+    if id == s.layer || !vs_may_choose(mut s) { return }
+    s.layer = id
+    s.fill += 1
+}
+
+priv fn vs_choose_preset(mut s: VsState, id: u32) {
+    if id == s.preset || !vs_may_choose(mut s) { return }
+    s.preset = id
+    s.fill += 1
+}
+
+/// Opens a scene. False: there are changes that this would lose.
+priv fn vs_open(mut s: VsState, scene: u64) -> bool {
+    if scene == s.scene || scene == 0 { return true }
+    if s.foreign || s.flight.is_some() || s.pending.is_some() || vs_unsaved(s) || s.conflict {
+        s.note = "Save or reload your changes before opening another scene. / Guarda o recarga tus cambios antes de abrir otra escena."
+        return false
+    }
+    vs_forget(mut s)
+    s.scene = scene
+    true
+}
+
+// Leaves nothing of the scene that was open.
+priv fn vs_forget(mut s: VsState) {
+    s.scene = 0
+    s.asked = false
+    s.source = .None
+    s.base = VsBody {}
+    s.mine = VsBody {}
+    s.conflict = false
+    s.foreign = false
+    s.layer = 0
+    s.preset = 0
+    s.layers_page = 0
+    s.presets_page = 0
+    s.live = .None
+    s.bad = []
+    s.fill += 1
+    s.confirm = 0
+    s.note = ""
+}
+
+// ---- Following the server -------------------------------------------------
+
+priv fn vs_same_show(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id
+}
+
+/// Call once per pass, before `vs_next`.
+priv fn vs_sync(mut s: VsState, data: VsData) {
+    s.online = data.online
+    s.role = data.role
+    if data.server is .Some(server) {
+        if s.server is .Some(known) && !vs_same_show(known, server) {
+            // The same numbers mean other scenes there.
+            if vs_unsaved(s) || s.conflict { s.foreign = true } else { vs_forget(mut s) }
+        }
+        // A foreign draft keeps the show it belongs to, which may come back.
+        if s.foreign && s.server is .Some(known) && vs_same_show(known, server) { s.foreign = false }
+        if !s.foreign { s.server = .Some(server.clone()) }
+    }
+    if s.foreign {
+        s.live = .None
+        return
+    }
+    if s.scene == 0 && data.online {
+        for row in data.choices { if s.scene == 0 && row.has_set { let _ = vs_open(mut s, row.scene) } }
+        if s.scene == 0 && !data.choices.is_empty() { let _ = vs_open(mut s, data.choices[0].scene) }
+    }
+    s.live = if data.online && data.live_scene == s.scene { data.live } else { .None }
+    if data.source is .Some(source) && source.scene == s.scene { vs_take(mut s, source) }
+}
+
+priv fn vs_take(mut s: VsState, source: VsSource) {
+    let done: Option<u64> = if s.flight is .Some(flight) { flight.done } else { Option.None }
+    if done is .Some(revision) {
+        // Older than the save: it cannot show the result yet.
+        if source.revision < revision { return }
+        let dropped = s.flight is .Some(flight) && flight.removes
+        s.flight = .None
+        // What was sent is what the server held then. Anything else now is a
+        // later change by somebody else.
+        if dropped { s.mine = vs_fresh(false) }
+        s.base = s.mine.clone()
+        s.note = if dropped { "The set was removed. / Se quitó el set." } else { "Saved. / Guardado." }
+    }
+    let same = s.source is .Some(old) && old.stamp == source.stamp
+    if same && done.is_none() {
+        let moved = s.source is .Some(old) && old.revision != source.revision
+        if moved { s.source = .Some(source.clone()) }
+        return
+    }
+    // A question about the set as it was is no longer asked.
+    if s.confirm != 0 {
+        s.confirm = 0
+        s.note = ""
+    }
+    // An operator's reading has no design to compare a draft with.
+    if !source.full || source.missing {
+        if !vs_unsaved(s) {
+            s.base = VsBody {}
+            s.mine = VsBody {}
+        }
+        s.source = .Some(source.clone())
+        vs_settle_choice(mut s)
+        return
+    }
+    let first = s.source is .None || (s.source is .Some(old) && !old.full && !vs_unsaved(s))
+    let theirs = if source.body.exists { source.body.clone() } else { vs_fresh(false) }
+    if first {
+        s.base = theirs.clone()
+        s.mine = move theirs
+    } else {
+        // A layer that left the scene cannot stay in its set.
+        let lost = false
+        for row in s.mine.layers {
+            if !(source.layers.any { here => here.layer == row.layer }) && vs_layer_of(s.base, row.layer) != .Some(row) { lost = true }
+        }
+        s.base.layers.retain { row => source.layers.any { here => here.layer == row.layer } }
+        s.mine.layers.retain { row => source.layers.any { here => here.layer == row.layer } }
+        let (merged, clash) = vs_merge(s.base, s.mine, theirs)
+        s.base = move theirs
+        s.mine = move merged
+        if clash || lost { s.conflict = true }
+        // Both sides may have arrived at the same.
+        if !vs_dirty(s) && !lost { s.conflict = false }
+    }
+    s.source = .Some(source.clone())
+    vs_settle_choice(mut s)
+}
+
+// A chosen row that is gone leaves nothing chosen: the next one must not take
+// a press that was meant for it.
+priv fn vs_settle_choice(mut s: VsState) {
+    let .Some(source) = s.source.clone() else { return }
+    let fresh = s.layer == 0 && s.preset == 0
+    let presets = vs_presets_listed(s)
+    if s.layer != 0 && !(source.layers.any { row => row.layer == s.layer }) {
+        s.layer = 0
+        s.bad.retain { row => !vs_layer_field(row.0) }
+        s.fill += 1
+    }
+    if s.preset != 0 && !(presets.any { row => row.preset == s.preset }) {
+        s.preset = 0
+        s.bad.retain { row => vs_layer_field(row.0) }
+        s.fill += 1
+    }
+    if fresh {
+        if !source.layers.is_empty() { s.layer = source.layers[0].layer }
+        if source.camera != 0 && (presets.any { row => row.preset == source.camera }) { s.preset = source.camera }
+        s.fill += 1
+    }
+    while s.layers_page > 0 && s.layers_page * VS_LAYER_ROWS >= source.layers.len() { s.layers_page -= 1 }
+    while s.presets_page > 0 && s.presets_page * VS_PRESET_ROWS >= presets.len() { s.presets_page -= 1 }
+}
+
+/// Takes the answer to the command that is out. Others are too late.
+priv fn vs_answer(mut s: VsState, answer: VsAnswer) {
+    let .Some(flight) = s.flight else { return }
+    match answer {
+        .Done { token, revision } => if token == flight.token {
+            if flight.edit { s.flight = .Some(VsFlight { token, edit: true, removes: flight.removes, done: .Some(revision) }) } else {
+                s.flight = .None
+                s.note = ""
+            }
+        }
+        .Refused { token, why } => if token == flight.token {
+            s.flight = .None
+            s.note = why.clone()
+        }
+    }
+}
+
+/// The connection broke. A command that was out may or may not have been
+/// carried out, and only the operator may press again.
+priv fn vs_restarted(mut s: VsState) {
+    s.asked = false
+    s.pending = .None
+    s.confirm = 0
+    let .Some(flight) = s.flight.take() else { return }
+    // An accepted one is certain. The next reading shows it.
+    if flight.done.is_some() { return }
+    s.note = if flight.edit { "It is unknown whether the save arrived. The set is read again; your draft is kept. / No se sabe si se guardó. El set se vuelve a leer; tu borrador se conserva." } else {
+        "It is unknown whether the camera obeyed. Look before pressing again. / No se sabe si la cámara obedeció. Compruébalo antes de repetir."
+    }
+}
+
+/// What to ask of the session next.
+priv fn vs_next(mut s: VsState) -> Option<VsRequest> {
+    if !s.online { return .None }
+    if s.scene != 0 && !s.asked && !s.foreign {
+        s.asked = true
+        return .Some(.Open { scene: s.scene })
+    }
+    let .Some(order) = s.pending.take() else { return .None }
+    .Some(.Send(order))
+}
+
+priv fn vs_send(mut s: VsState, operation: freemix.protocol.VirtualDeskOperation) {
+    let stamp: u64 = if s.source is .Some(source) { source.stamp } else { return }
+    s.next_token += 1
+    s.flight = .Some(VsFlight { token: s.next_token, edit: !operation.is_live(), removes: operation is .Remove })
+    s.pending = .Some(VsOrder { token: s.next_token, scene: s.scene, stamp, operation: operation.clone() })
+    s.note = ""
+}
+
+// ---- Presses --------------------------------------------------------------
+
+// The first press asks, the second within a few seconds acts.
+priv fn vs_confirmed(mut s: VsState, tag: i64, now: u64, question: str) -> bool {
+    if s.confirm == tag && now < s.confirm_until {
+        s.confirm = 0
+        return true
+    }
+    s.confirm = tag
+    s.confirm_until = now.saturating_add(CONFIRM_NS)
+    s.note = question.clone()
+    false
+}
+
+/// Handles a tag from VS_FIRST to VS_LAST. `now` is in nanoseconds.
+priv fn vs_press(mut s: VsState, tag: i64, now: u64) {
+    if tag != s.confirm { s.confirm = 0 }
+    let why = vs_refusal(s, tag)
+    if !why.is_empty() {
+        s.note = why
+        return
+    }
+    s.note = ""
+    match tag {
+        VS_SAVE => {
+            let change = vs_change(s.base, s.mine)
+            vs_send(mut s, if s.base.exists { .Edit { change } } else { .Create { change } })
+        }
+        VS_RELOAD => if vs_confirmed(mut s, tag, now, "Press again to lose your changes. / Pulsa otra vez para perder tus cambios.") {
+            if s.foreign {
+                vs_forget(mut s)
+                s.server = .None
+            } else {
+                s.mine = s.base.clone()
+                s.conflict = false
+                s.bad = []
+                s.fill += 1
+                s.note = ""
+                vs_settle_choice(mut s)
+            }
+        }
+        VS_KEEP => {
+            s.conflict = false
+            s.note = "Yours is kept. Save sends it. / Se conserva lo tuyo. Guarda para enviarlo."
+        }
+        VS_MAKE => {
+            s.mine = vs_fresh(true)
+            s.preset = 1
+            s.fill += 1
+            s.note = "A new set. Give its layers roles, then save. / Un set nuevo. Da un papel a las capas y guarda."
+        }
+        VS_DROP => if vs_confirmed(mut s, tag, now, "Press again to remove the set. The scene stays. / Pulsa otra vez para quitar el set. La escena se queda.") {
+            vs_send(mut s, .Remove)
+        }
+        VS_ENABLE => { s.mine.enabled = !s.mine.enabled }
+        VS_SHADOW => vs_toggle(mut s, true),
+        VS_MIRROR => vs_toggle(mut s, false),
+        VS_ADD => vs_add_preset(mut s),
+        VS_DELETE => {
+            let id = s.preset
+            s.mine.presets.retain { row => row.preset != id }
+            s.bad.retain { row => vs_layer_field(row.0) }
+            s.preset = 0
+            s.fill += 1
+            vs_settle_choice(mut s)
+        }
+        VS_CAPTURE => if vs_preset_at(s.mine, s.preset) is .Some(i) && s.live is .Some(live) {
+            s.mine.presets[i].pose = live.pose
+            s.bad.retain { row => row.0 != .X && row.0 != .Y && row.0 != .Zoom }
+            s.fill += 1
+        }
+        VS_MOVE => vs_send(mut s, .Recall { preset: s.preset, cut: false }),
+        VS_CUT => vs_send(mut s, .Recall { preset: s.preset, cut: true }),
+        VS_HOLD => vs_send(mut s, .Hold),
+        VS_LAYERS_BACK => { s.layers_page -= 1 }
+        VS_LAYERS_NEXT => { s.layers_page += 1 }
+        VS_PRESETS_BACK => { s.presets_page -= 1 }
+        VS_PRESETS_NEXT => { s.presets_page += 1 }
+        _ => vs_press_row(mut s, tag),
+    }
+}
+
+priv fn vs_press_row(mut s: VsState, tag: i64) {
+    if tag >= VS_LAYER_ROW && tag < VS_LAYER_ROW + VS_LAYER_ROWS.to_i64() {
+        let at = s.layers_page * VS_LAYER_ROWS + (tag - VS_LAYER_ROW).to_u64()
+        let id: u64 = if s.source is .Some(source) && at < source.layers.len() { source.layers[at].layer } else { 0 }
+        if id != 0 { vs_choose_layer(mut s, id) }
+    }
+    if tag >= VS_PRESET_ROW && tag < VS_PRESET_ROW + VS_PRESET_ROWS.to_i64() {
+        let at = s.presets_page * VS_PRESET_ROWS + (tag - VS_PRESET_ROW).to_u64()
+        let rows = vs_presets_listed(s)
+        if at < rows.len() { vs_choose_preset(mut s, rows[at].preset) }
+    }
+}
+
+priv fn vs_toggle(mut s: VsState, shadow: bool) {
+    let .Some(i) = vs_layer_at(s.mine, s.layer) else { return }
+    let row = s.mine.layers[i]
+    if shadow {
+        row.shadow = if row.shadow.is_some() { Option.None } else { Option.Some(freemix.protocol.VirtualDeskShadow { x: 10, y: 15, blur: 12, opacity: 500 }) }
+    } else {
+        row.reflection = if row.reflection.is_some() { Option.None } else { Option.Some(freemix.protocol.VirtualDeskReflection { floor: 1_000, opacity: 300, fade: 500 }) }
+    }
+    s.mine.layers[i] = row
+    let field: VsField = if shadow { .Shadow } else { .Mirror }
+    s.bad.retain { bad => bad.0 != field }
+    s.fill += 1
+}
+
+priv fn vs_add_preset(mut s: VsState) {
+    if !vs_may_choose(mut s) { return }
+    // Also not a number that this change removes: a change names a row once.
+    let id: u32 = 1
+    while vs_preset_at(s.mine, id).is_some() || vs_preset_at(s.base, id).is_some() { id += 1 }
+    let number: u64 = s.mine.presets.len() + 1
+    while (s.mine.presets.any { row => row.name == "Shot ${number}" }) { number += 1 }
+    let pose = freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: 1_000 }
+    if vs_preset_of(s.mine, s.preset) is .Some(like) { pose = like.pose }
+    s.mine.presets.push(freemix.protocol.VirtualDeskPreset { preset: id, name: "Shot ${number}", pose, move_frames: 30, easing: .Smooth })
+    s.preset = id
+    s.presets_page = (s.mine.presets.len() - 1) / VS_PRESET_ROWS
+    s.fill += 1
+}
+
+/// The role of the chosen layer. `None` takes it out of the set.
+priv fn vs_set_role(mut s: VsState, role: Option<freemix.protocol.VirtualDeskRole>) {
+    let now = vs_layer_of(s.mine, s.layer)
+    let had: Option<freemix.protocol.VirtualDeskRole> = if now is .Some(row) { Option.Some(row.role) } else { Option.None }
+    if had == role || s.layer == 0 { return }
+    if !vs_edit_refusal(s).is_empty() || !s.mine.exists { return }
+    s.bad.retain { row => !vs_layer_field(row.0) }
+    s.fill += 1
+    let .Some(wanted) = role else {
+        let id = s.layer
+        s.mine.layers.retain { row => row.layer != id }
+        return
+    }
+    if vs_layer_at(s.mine, s.layer) is .Some(i) {
+        let row = s.mine.layers[i]
+        row.role = wanted
+        if wanted == .Background {
+            row.shadow = .None
+            row.reflection = .None
+        }
+        s.mine.layers[i] = row
+        return
+    }
+    s.mine.layers.push(freemix.protocol.VirtualDeskLayer { layer: s.layer, role: wanted, parallax: 1_000 })
+}
+
+/// 0 is linear and 1 smooth. 2 starts a curve of its own from a straight one.
+priv fn vs_set_easing(mut s: VsState, kind: u64) {
+    if vs_easing_kind(s) == .Some(kind) || !vs_edit_refusal(s).is_empty() { return }
+    let .Some(i) = vs_preset_at(s.mine, s.preset) else { return }
+    let ends: Vec<freemix.protocol.VirtualDeskEase> = [freemix.protocol.VirtualDeskEase { time: 0, value: 0 },
+        freemix.protocol.VirtualDeskEase { time: 500, value: 500 }, freemix.protocol.VirtualDeskEase { time: 1_000, value: 1_000 }].to_vec()
+    s.mine.presets[i].easing = if kind == 0 { .Linear } else if kind == 1 { .Smooth } else { .Curve { points: ends } }
+    s.bad.retain { row => row.0 != .Points }
+    s.fill += 1
+}
+
+priv fn vs_easing_kind(s: VsState) -> Option<u64> {
+    let .Some(row) = vs_preset_of(s.mine, s.preset) else { return .None }
+    .Some(match row.easing { .Linear => 0, .Smooth => 1, .Curve { .. } => 2 })
+}

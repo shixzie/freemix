@@ -41,10 +41,11 @@ test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
     let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(),
-        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec()]
+        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec()]
     let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
         "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
     for list in lists { for id in list { used.push(id.clone()) } }
+    for field in VS_FIELDS { used.push(guide_set_field(field)) }
     for id in used { gt_check("${id}", guide_entry(fields, id).is_some()) }
     for e in fields { gt_check("${e.id} is not used", used.contains(e.id)) }
 }
@@ -253,8 +254,9 @@ test "operator guidance: page tags have a range of their own" {
     assert TAG_PAGE == 3001 && TAG_PAGE_LAST == 3039
 }
 
-test "operator guidance: the ranges of Keyframes, Guests and Replay Quad stay theirs" {
+test "operator guidance: the ranges of the pages with sessions of their own stay theirs" {
     assert PAGE_TAG_RANGES[0] == (1201, 1249) && PAGE_TAG_RANGES[1] == (1301, 1399) && PAGE_TAG_RANGES[2] == (1401, 1499)
+    assert PAGE_TAG_RANGES[3] == (1501, 1599) && PAGE_TAG_RANGES[4] == (1601, 1699)
     let ranges = PAGE_TAG_RANGES.to_vec()
     ranges.push((TAG_PAGE, TAG_PAGE_LAST))
     for i in 0..ranges.len() {
@@ -287,12 +289,13 @@ test "operator guidance: every button with words has a Spanish title" {
         gt_check("${row.2} Spanish", !guide_button_title(rows, row.0, .Es).is_empty())
     }
     // Painted by their page, drawn as signs, sliders, or only in a menu. The
-    // Guests page writes all its titles: see `media_guest_title`.
+    // Guests page writes all its titles: see `media_guest_title`. So do the
+    // Virtual Set and Plugins pages, in both languages.
     let other = ["quit", "minimize", "record", "stream", "bar", "bar.less", "bar.more", "bar.less.far", "bar.more.far", "bar.zero", "bar.full", "input.row", "keys.leave",
         "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
         "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
         "anim.back", "anim.ahead", "quad.angle", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
-    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || e.id.starts_with("guest."))) }
+    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (["guest.", "virtual.", "plugin."].any { page => e.id.starts_with(page) }))) }
 }
 
 test "operator guidance: labels translate numbers and leave names alone" {

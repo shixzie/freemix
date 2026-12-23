@@ -231,13 +231,15 @@ priv fn guide_quad_reason(v: QuadView, tag: i64) -> str {
     }
 }
 
-/// None: the page is not one of these three.
+/// None: the page has no session of its own.
 priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) -> Option<str> {
     match page {
         .Keyframes => .Some(guide_keyframes_reason(n.keys.state, n.keys.data, c.tag, c.entry.id)),
         .Guests => .Some(if producer_panel_tag(c.tag) || c.entry.id.starts_with("guest.voice.") { guide_producer_reason(n.voice, n.guests.desk.guest, c.tag, c.entry.id) }
             else { guide_guest_reason(n.guests.desk, n.guests.data, c.tag, c.entry.id) }),
         .Quad => .Some(guide_quad_reason(n.quad, c.tag)),
+        .VirtualSet => .Some(guide_set_reason(n.virtual, c.tag, c.entry.id)),
+        .Plugins => .Some(guide_plugin_reason(n.plugins, c.tag, c.entry.id)),
         _ => .None,
     }
 }
@@ -330,6 +332,7 @@ priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs {
 
     page = .Some(.Quad)
     for row in p.quad.buttons { guide_bind(mut g, l, page, [row.view]) }
+    guide_bind_desks(mut g, l, p)
 }
 
 priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit } {
@@ -349,4 +352,6 @@ priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, button
     guide_relist(mut p.guests.sound, l)
     guide_relist(mut p.guests.slot, l)
     guide_relist(mut p.guests.lifetime, l)
+    virtual_set_language(mut p.virtual, l)
+    plugin_desk_language(mut p.plugins, l)
 }

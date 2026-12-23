@@ -143,11 +143,15 @@ priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -
     if tag_page(tag).is_some() {
         for page in WINDOW_PAGES { if page_titles()[page_index(page)] == title { return guide_page_name(page).es } }
     }
+    // This page translates its own menu.
+    if native_tag_page(tag) == .Some(.VirtualSet) {
+        for row in virtual_set_menu(locale.language) { if row.tag == tag { return row.title.clone() } }
+    }
     if tag != 0 && guide_tagged(guide_actions(), tag) is .Some(found) { return guide_name(found.0, locale, found.1) }
     match title {
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
         "Outputs" => "Salidas", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
-        "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos",
+        "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins",
         _ => title.clone(),
     }
 }

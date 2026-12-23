@@ -1,0 +1,77 @@
+namespace freemix_studio_main
+
+// What the camera of a virtual set sees, as outlines on the whole set. The
+// server tells neither the size of the picture nor where a layer without
+// corners lies, so the set is drawn 16:9 and such a layer is left out.
+
+priv const VS_STAGE_W: f64 = 304.0
+priv const VS_STAGE_H: f64 = 171.0
+priv const VS_STAGE_EDGE: f64 = 8.0
+
+/// Everything the picture depends on. Equal ones need no new picture.
+@derive(Eq)
+priv struct VsStage {
+    /// Whether there is a set to draw.
+    exists: bool
+    layers: Vec<freemix.protocol.VirtualDeskLayer>
+    layer: u64
+    poses: Vec<freemix.protocol.VirtualDeskPose>
+    /// The framing of the chosen preset.
+    chosen: Option<freemix.protocol.VirtualDeskPose>
+    live: Option<freemix.protocol.VirtualDeskPose>
+}
+
+priv fn vs_stage(s: VsState) -> VsStage {
+    let listed = !vs_presets_listed(s).is_empty()
+    let chosen: Option<freemix.protocol.VirtualDeskPose> = if vs_preset_of(s.mine, s.preset) is .Some(row) { Option.Some(row.pose) } else { Option.None }
+    let live: Option<freemix.protocol.VirtualDeskPose> = if s.live is .Some(now) { Option.Some(now.pose) } else { Option.None }
+    VsStage { exists: s.mine.exists || listed, layers: s.mine.layers.clone(), layer: s.layer, poses: s.mine.presets.map { row => row.pose }, chosen, live }
+}
+
+/// The part of the set a pose shows: left, top and size, each as a share of
+/// the set. The camera never looks past the edge.
+priv fn vs_view(pose: freemix.protocol.VirtualDeskPose) -> (f64, f64, f64) {
+    let size = 1_000.0 / std.num.max(pose.zoom, freemix.protocol.MIN_VIRTUAL_DESK_ZOOM).to_f64()
+    let left = std.f64.clamp(pose.x.to_f64() / 1_000.0 - size / 2.0, 0.0, 1.0 - size)
+    let top = std.f64.clamp(pose.y.to_f64() / 1_000.0 - size / 2.0, 0.0, 1.0 - size)
+    (left, top, size)
+}
+
+// From shares of the set to points of the picture.
+priv fn vs_spot(x: f64, y: f64) -> (f64, f64) {
+    (VS_STAGE_EDGE + x * (VS_STAGE_W - VS_STAGE_EDGE * 2.0), VS_STAGE_EDGE + y * (VS_STAGE_H - VS_STAGE_EDGE * 2.0))
+}
+
+priv fn vs_draw_view(mut p: KfPicture, pose: freemix.protocol.VirtualDeskPose, ink: (u8, u8, u8), thick: f64) {
+    let (left, top, size) = vs_view(pose)
+    kf_box(mut p, [vs_spot(left, top), vs_spot(left + size, top), vs_spot(left + size, top + size), vs_spot(left, top + size)], ink, thick)
+}
+
+priv fn vs_draw_corners(mut p: KfPicture, c: freemix.protocol.VirtualDeskCorners, ink: (u8, u8, u8), thick: f64) {
+    let points: Vec<(f64, f64)> = []
+    let corners: [freemix.protocol.VirtualDeskCorner; 4] = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+    let unit = freemix.protocol.VIRTUAL_DESK_CORNER_UNIT.to_f64()
+    for corner in corners { points.push(vs_spot(corner.x.to_f64() / unit, corner.y.to_f64() / unit)) }
+    kf_box(mut p, points, ink, thick)
+}
+
+/// Grey: placed layers and other presets. Orange: the chosen layer. Blue: the
+/// chosen preset. Red: the camera when the server was last asked.
+priv fn virtual_set_picture(v: VsStage) -> KfPicture {
+    let p = kf_blank(VS_STAGE_W, VS_STAGE_H)
+    if !v.exists { return p }
+    let from = vs_spot(0.0, 0.0)
+    let to = vs_spot(1.0, 1.0)
+    kf_fill(mut p, from.0, from.1, to.0 - from.0, to.1 - from.1, (0, 0, 0))
+    for pose in v.poses { vs_draw_view(mut p, pose, KF_BAND_INK, 1.0) }
+    for row in v.layers {
+        if row.corners is .Some(corners) && row.layer != v.layer { vs_draw_corners(mut p, corners, KF_LINE_INK, 1.0) }
+    }
+    for row in v.layers {
+        if row.corners is .Some(corners) && row.layer == v.layer { vs_draw_corners(mut p, corners, KF_PICK_INK, 1.5) }
+    }
+    if v.chosen is .Some(pose) { vs_draw_view(mut p, pose, KF_CURVE_INK, 1.5) }
+    // Thinner and last, so that both show where they meet.
+    if v.live is .Some(pose) { vs_draw_view(mut p, pose, KF_HEAD_INK, 0.5) }
+    p
+}

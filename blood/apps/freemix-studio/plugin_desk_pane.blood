@@ -1,0 +1,288 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Plugins page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `plugin_desk_turn` once per
+// pass, also while another page is shown, and `plugin_desk_pressed` for each
+// tag from PD_FIRST to PD_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct PluginDeskButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct PluginDeskLine { button: Ref, on: Option<Ref>, name: TextLine, text: TextLine, said: str = "", alarm: bool = false }
+
+priv struct PluginDeskPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    inputs: Picker<u64>
+    inputs_shown: u64 = 0
+    slots: Vec<PluginDeskLine>
+    detail: TextLine
+    live: TextLine
+    pages: TextLine
+    values: Vec<PluginDeskLine>
+    editor: TextLine
+    range: TextLine
+    slider: Ref
+    slider_said: str = ""
+    value: Ref
+    value_shown: str = ""
+    unit: TextLine
+    name: Ref
+    name_shown: str = ""
+    buttons: Vec<PluginDeskButton>
+    hint: TextLine
+    seen: PluginDeskSeen = PluginDeskSeen {}
+}
+
+priv fn plugin_desk_button(mut buttons: Vec<PluginDeskButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push(PluginDeskButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_plugin_desk_pane(root: Ref, picks: Ref) -> PluginDeskPane needs { OutputKit } {
+    let b: Vec<PluginDeskButton> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let inputs = picker<u64>(root, "Input", "Input whose plugins are shown. / Entrada cuyos plugins se muestran.", 16.0, 88.0, 420.0)
+    plugin_desk_button(mut b, root, picks, PD_REFRESH, 564.0, 87.0, 100.0)
+    let slots: Vec<PluginDeskLine> = []
+    for i in 0..PD_SLOTS {
+        let top = 122.0 + i.to_f64() * 25.0
+        let n = i.to_i64()
+        let button = push_button(root, picks, "", PD_SLOT_ROW + n, spot(15.0, top - 4.0, 56.0, 26.0))
+        let on = check_box(root, picks, "", spot(74.0, top - 2.0, 78.0, 22.0))
+        OutputKit.set_tag(on, PD_SLOT_ON + n)
+        slots.push(PluginDeskLine { button, on: .Some(on), name: text_line(root, 154.0, top, 216.0, true), text: text_line(root, 376.0, top, 284.0) })
+    }
+    plugin_desk_button(mut b, root, picks, PD_EARLIER, 15.0, 324.0, 96.0)
+    plugin_desk_button(mut b, root, picks, PD_LATER, 109.0, 324.0, 96.0)
+    plugin_desk_button(mut b, root, picks, PD_SWITCH, 203.0, 324.0, 110.0)
+    plugin_desk_button(mut b, root, picks, PD_RESTART, 311.0, 324.0, 120.0)
+    plugin_desk_button(mut b, root, picks, PD_PLAIN, 429.0, 324.0, 160.0)
+    let detail = text_line(root, 20.0, 360.0, 640.0, true)
+    let live = text_line(root, 20.0, 381.0, 640.0)
+
+    let pages = text_line(root, 20.0, 412.0, 220.0)
+    plugin_desk_button(mut b, root, picks, PD_VALUES_BACK, 244.0, 406.0, 44.0)
+    plugin_desk_button(mut b, root, picks, PD_VALUES_NEXT, 286.0, 406.0, 44.0)
+    let values: Vec<PluginDeskLine> = []
+    for i in 0..PD_VALUE_ROWS {
+        let top = 440.0 + i.to_f64() * 21.0
+        let button = push_button(root, picks, "", PD_VALUE_ROW + i.to_i64(), spot(15.0, top - 2.0, 50.0, 22.0))
+        values.push(PluginDeskLine { button, on: .None, name: text_line(root, 70.0, top, 154.0), text: text_line(root, 228.0, top, 104.0) })
+    }
+    let name = input_field(root, "Parameter name", "Exact name of another parameter. / Nombre exacto de otro parámetro.", 20.0, 570.0, 210.0)
+    plugin_desk_button(mut b, root, picks, PD_NAME, 236.0, 567.0, 94.0)
+
+    let editor = text_line(root, 350.0, 412.0, 310.0, true)
+    let range = text_line(root, 350.0, 433.0, 310.0)
+    let slider = OutputKit.slider(OutputKit.slider_class(), 0.0, 0.0, PLUGIN_DESK_STEPS.to_f64(), picks, select_name("addObject:"))
+    OutputKit.set_tag(slider, PD_SLIDER)
+    OutputKit.frame(slider, spot(350.0, 454.0, 306.0, 22.0))
+    // It only changes the unsaved value, once the pointer lets go.
+    OutputKit.continuous(slider, false)
+    OutputKit.add(root, slider)
+    let value = input_field(root, "Value", "New value. / Valor nuevo.", 350.0, 482.0, 130.0)
+    let unit = text_line(root, 486.0, 484.0, 30.0)
+    plugin_desk_button(mut b, root, picks, PD_LESS, 516.0, 479.0, 50.0)
+    plugin_desk_button(mut b, root, picks, PD_MORE, 564.0, 479.0, 50.0)
+    plugin_desk_button(mut b, root, picks, PD_SAVE, 345.0, 510.0, 96.0)
+    plugin_desk_button(mut b, root, picks, PD_RELOAD, 439.0, 510.0, 106.0)
+    plugin_desk_button(mut b, root, picks, PD_KEEP, 543.0, 510.0, 120.0)
+    plugin_desk_button(mut b, root, picks, PD_DEFAULT, 345.0, 538.0, 160.0)
+    plugin_desk_button(mut b, root, picks, PD_REPEAT, 345.0, 567.0, 160.0)
+    plugin_desk_button(mut b, root, picks, PD_DISMISS, 503.0, 567.0, 160.0)
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    PluginDeskPane { root, summary, inputs, slots: move slots, detail, live, pages, values: move values, editor, range, slider, value, unit, name, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn plugin_desk_language(mut p: PluginDeskPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+// Takes what the operator changed since the last pass, for the parameter it
+// was typed for, then follows the menu.
+priv fn plugin_desk_collect(mut p: PluginDeskPane, mut s: PluginDeskState) needs { OutputKit } {
+    if p.named.is_none() { return }
+    let value = exact_text(p.value)
+    if value != p.value_shown {
+        plugin_desk_typed(mut s, value)
+        p.value_shown = move value
+    }
+    let name = exact_text(p.name)
+    if name != p.name_shown {
+        // Too long to read. Painting brings the last good text back.
+        if name != "\n" { s.adding = name.clone() }
+        p.name_shown = move name
+    }
+    if selected(p.inputs) is .Some(input) && input != p.inputs_shown {
+        p.inputs_shown = input
+        plugin_desk_choose_input(mut s, input)
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_plugin_names(mut p: PluginDeskPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let input = freemix.ui.guide_text("Input whose plugins are shown", "Entrada cuyos plugins se muestran").pick(p.lang)
+    OutputKit.speak(p.inputs.view, words(input))
+    OutputKit.tip(p.inputs.view, words(input))
+    OutputKit.speak(p.name, words(freemix.ui.guide_text("Name of another parameter", "Nombre de otro parámetro").pick(p.lang)))
+    OutputKit.tip(p.name, words(freemix.ui.guide_text("The parameter's exact name, up to 64 bytes. Then press Edit.", "El nombre exacto del parámetro, hasta 64 bytes. Luego pulsa Editar.").pick(p.lang)))
+    OutputKit.speak(p.value, words(freemix.ui.guide_text("New value", "Valor nuevo").pick(p.lang)))
+    OutputKit.tip(p.value, words(freemix.ui.guide_text("Nothing is sent until you press Save.", "No se envía nada hasta que pulses Guardar.").pick(p.lang)))
+    let on = freemix.ui.guide_text("On", "Activo").pick(p.lang)
+    for line in p.slots { if line.on is .Some(box) { OutputKit.title(box, words(on)) } }
+}
+
+priv fn paint_plugin_slots(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+    let slots: Vec<freemix.protocol.PluginDeskSlot> = if plugin_desk_chain(s) is .Some(chain) { chain.slots.clone() } else { [] }
+    for i in 0..p.slots.len() {
+        let gone = i >= slots.len()
+        OutputKit.hide(p.slots[i].button, gone)
+        if p.slots[i].on is .Some(box) { OutputKit.hide(box, gone) }
+        if gone {
+            tool_line(mut p.slots[i].name, "")
+            tool_line(mut p.slots[i].text, "")
+            continue
+        }
+        let slot = slots[i]
+        let chosen = i == s.slot.to_u64()
+        let text = plugin_desk_slot_text(slot).pick(p.lang)
+        if p.slots[i].on is .Some(box) {
+            // A click has already switched the box: put back what is true.
+            OutputKit.set_state(box, if slot.bypassed { 0 } else { 1 })
+            OutputKit.enable(box, plugin_desk_enabled(s, data, PD_SLOT_ON + i.to_i64()))
+        }
+        tool_line(mut p.slots[i].name, slot.label)
+        tool_line(mut p.slots[i].text, text)
+        let alarm = !slot.bypassed && slot.live is .Some(live) && (live.edit_refused || live.phase is .NotGranted | .Restarting | .Quarantined | .Refused)
+        if p.slots[i].alarm != alarm {
+            p.slots[i].alarm = alarm
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.slots[i].text.view, if alarm { OutputKit.red(c) } else { OutputKit.plain_color(c) })
+        }
+        let title = "${if chosen { "▸ " } else { "" }}${i + 1}"
+        let name = "${i + 1}, ${slot.label}"
+        let said = "${title} ${name} ${text} ${p.lang}"
+        if p.slots[i].said == said { continue }
+        p.slots[i].said = said
+        let choice = if chosen { freemix.ui.guide_text("Plugin ${name}, chosen, ${text}", "Plugin ${name}, elegido, ${text}") } else { freemix.ui.guide_text("Choose plugin ${name}, ${text}", "Elegir plugin ${name}, ${text}") }
+        OutputKit.title(p.slots[i].button, words(title))
+        OutputKit.speak(p.slots[i].button, words(choice.pick(p.lang)))
+        if p.slots[i].on is .Some(box) { OutputKit.speak(box, words(freemix.ui.guide_text("Plugin ${name}, on", "Plugin ${name}, activo").pick(p.lang))) }
+    }
+}
+
+priv fn paint_plugin_values(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+    tool_line(mut p.pages, plugin_desk_values_text(s).pick(p.lang))
+    let names = plugin_desk_names_shown(s)
+    for i in 0..p.values.len() {
+        let gone = i >= names.len()
+        OutputKit.hide(p.values[i].button, gone)
+        if gone {
+            tool_line(mut p.values[i].name, "")
+            tool_line(mut p.values[i].text, "")
+            continue
+        }
+        let name = plugin_desk_name_text(s, names[i]).pick(p.lang)
+        let text = plugin_desk_value_text(s, names[i]).pick(p.lang)
+        let title = "${if names[i] == s.name { "▸ " } else { "" }}${s.values_page * PD_VALUE_ROWS + i + 1}"
+        tool_line(mut p.values[i].name, name)
+        tool_line(mut p.values[i].text, text)
+        let said = "${title} ${name} ${text} ${p.lang}"
+        if p.values[i].said == said { continue }
+        p.values[i].said = said
+        OutputKit.title(p.values[i].button, words(title))
+        OutputKit.speak(p.values[i].button, words(freemix.ui.guide_text("Edit ${name}, now ${text}", "Editar ${name}, ahora ${text}").pick(p.lang)))
+    }
+    tool_line(mut p.editor, plugin_desk_editor_text(s).pick(p.lang))
+    tool_line(mut p.range, plugin_desk_range_text(s).pick(p.lang))
+    let editable = plugin_desk_editable(s, data)
+    let knob = plugin_desk_knob(s, s.name)
+    OutputKit.hide(p.slider, knob.is_none())
+    put(mut p.unit, if knob.is_some() { "dB" } else { "" })
+    if knob is .Some(k) {
+        let level = plugin_desk_level(s, k)
+        let place = plugin_desk_place(k, level)
+        if OutputKit.integer(p.slider) != place { OutputKit.set_integer(p.slider, place) }
+        OutputKit.enable(p.slider, editable)
+        let said = freemix.ui.guide_text("${k.title.en}, ${designer_decimal(level, 3)} dB", "${k.title.es}, ${designer_decimal(level, 3)} dB").pick(p.lang)
+        if p.slider_said != said {
+            p.slider_said = said.clone()
+            OutputKit.speak(p.slider, words(said))
+            OutputKit.tip(p.slider, words(plugin_desk_help(PD_SLIDER).pick(p.lang)))
+        }
+    }
+    put_field(p.value, plugin_desk_text(s))
+    p.value_shown = exact_text(p.value)
+    OutputKit.enable(p.value, editable)
+    put_field(p.name, s.adding)
+    p.name_shown = exact_text(p.name)
+    OutputKit.enable(p.name, plugin_desk_enabled(s, data, PD_NAME))
+}
+
+priv fn paint_plugin_inputs(mut p: PluginDeskPane, s: PluginDeskState) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    if s.picture is .Some(picture) { for chain in picture.chains { rows.push((chain.input.value, "${chain.input.value}   ${chain.name}")) } }
+    let some = !rows.is_empty()
+    fill_picker(mut p.inputs, rows)
+    pick_value(p.inputs, s.input)
+    p.inputs_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some)
+}
+
+priv fn paint_plugin_desk(mut p: PluginDeskPane, s: PluginDeskState, data: PluginDeskData) needs { OutputKit } {
+    paint_plugin_names(mut p)
+    tool_line(mut p.summary, plugin_desk_header(s, data).pick(p.lang))
+    paint_plugin_inputs(mut p, s)
+    paint_plugin_slots(mut p, s, data)
+    tool_line(mut p.detail, plugin_desk_detail(s).pick(p.lang))
+    tool_line(mut p.live, plugin_desk_live_text(s).pick(p.lang))
+    paint_plugin_values(mut p, s, data)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, plugin_desk_enabled(s, data, tag))
+        if tag == PD_REPEAT || tag == PD_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
+        let title = plugin_desk_title(s, tag).pick(p.lang)
+        let help = plugin_desk_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title))
+        OutputKit.tip(p.buttons[i].view, words(help))
+        // Signs alone say nothing when read aloud.
+        let sign = tag == PD_LESS || tag == PD_MORE || tag == PD_VALUES_BACK || tag == PD_VALUES_NEXT
+        OutputKit.speak(p.buttons[i].view, words(if sign { help } else { said }))
+    }
+    tool_line(mut p.hint, plugin_desk_hint(s, data).pick(p.lang))
+    p.seen = plugin_desk_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn plugin_desk_turn(mut p: PluginDeskPane, mut m: PluginMount, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<PluginLinkJob>, frames: std.sync.Channel<PluginLinkFrame>) needs { OutputKit } {
+    if shown { plugin_desk_collect(mut p, mut m.state) }
+    plugin_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_plugin_desk(mut p, m.state, m.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from PD_FIRST to PD_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn plugin_desk_pressed(mut p: PluginDeskPane, mut m: PluginMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<PluginLinkJob>) needs { OutputKit } {
+    plugin_desk_collect(mut p, mut m.state)
+    plugin_desk_sync(mut m.state, m.data, now_ms)
+    if tag == PD_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = plugin_desk_press(mut m.state, m.data, tag, OutputKit.integer(p.slider), p.seen)
+    plugin_mount_send(mut m, next, jobs)
+}

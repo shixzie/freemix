@@ -1,0 +1,139 @@
+namespace freemix_studio_main
+
+// The explanations of the Virtual Set and Plugins pages: what each control is
+// and why it is off. Both pages write their own titles in both languages. The
+// Plugins page also brings the entries of its tags: see `plugin_desk_guides`.
+
+// The menus of the Virtual Set page. Its fields follow: see `guide_set_field`.
+priv const GUIDE_SET_MENUS: [str; 3] = ["virtual.scene", "virtual.role", "virtual.easing"]
+priv const GUIDE_PLUGIN_FIELDS: [str; 3] = ["plugin.input", "plugin.number", "plugin.parameter"]
+
+/// The entry of a text field on the Virtual Set page.
+priv fn guide_set_field(field: VsField) -> str {
+    match field {
+        .Parallax => "virtual.parallax", .Corners => "virtual.corners", .Shadow => "virtual.shadow.values", .Mirror => "virtual.mirror.values",
+        .Name => "virtual.name", .X => "virtual.x", .Y => "virtual.y", .Zoom => "virtual.zoom", .Frames => "virtual.frames", .Points => "virtual.points",
+    }
+}
+
+// ---- Entries -------------------------------------------------------------
+
+priv fn guide_set_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "virtual.save", VS_SAVE, 1, .Edit, "Save set", "Guardar set", "Sends every changed row at once.", "Envía a la vez todas las filas cambiadas.")
+    guide_add(mut o, "virtual.reload", VS_RELOAD, 1, .Open, "Reload set", "Recargar set", "Press twice. Drops your changes.", "Pulsa dos veces. Descarta tus cambios.")
+    guide_add(mut o, "virtual.keep", VS_KEEP, 1, .Edit, "Keep my set changes", "Conservar mis cambios del set", "Keeps your rows over another operator's. Then save.", "Conserva tus filas frente a las de otro operador. Luego guarda.")
+    guide_add(mut o, "virtual.make", VS_MAKE, 1, .Edit, "Make set", "Crear set", "Starts a virtual set for this scene. Save sends it.", "Empieza un set virtual en esta escena. Guardar lo envía.")
+    guide_add(mut o, "virtual.drop", VS_DROP, 1, .Edit, "Remove set", "Quitar set", "Press twice. The scene and its layers stay.", "Pulsa dos veces. La escena y sus capas se quedan.")
+    guide_add(mut o, "virtual.enable", VS_ENABLE, 1, .Edit, "Set on or off", "Activar o desactivar set", "While off, the scene draws as an ordinary scene.", "Desactivado, la escena se ve como una escena normal.")
+    guide_add(mut o, "virtual.shadow", VS_SHADOW, 1, .Edit, "Shadow on or off", "Activar o desactivar sombra", "Whether the chosen layer casts a shadow.", "Si la capa elegida proyecta sombra.")
+    guide_add(mut o, "virtual.mirror", VS_MIRROR, 1, .Edit, "Reflection on or off", "Activar o desactivar reflejo", "Whether the floor mirrors the chosen layer.", "Si el suelo refleja la capa elegida.")
+    guide_add(mut o, "virtual.layers.back", VS_LAYERS_BACK, 1, .Open, "Previous set layers", "Capas anteriores del set", "Shows the layers before.", "Muestra las capas anteriores.")
+    guide_add(mut o, "virtual.layers.next", VS_LAYERS_NEXT, 1, .Open, "Next set layers", "Capas siguientes del set", "Shows the next layers.", "Muestra las capas siguientes.")
+    guide_add(mut o, "virtual.presets.back", VS_PRESETS_BACK, 1, .Open, "Previous camera presets", "Encuadres anteriores", "Shows the presets before.", "Muestra los encuadres anteriores.")
+    guide_add(mut o, "virtual.presets.next", VS_PRESETS_NEXT, 1, .Open, "Next camera presets", "Encuadres siguientes", "Shows the next presets.", "Muestra los encuadres siguientes.")
+    guide_add(mut o, "virtual.add", VS_ADD, 1, .Edit, "Add preset", "Añadir encuadre", "Adds a preset framed like the chosen one.", "Añade un encuadre como el elegido.")
+    guide_add(mut o, "virtual.delete", VS_DELETE, 1, .Edit, "Remove preset", "Quitar encuadre", "Removes the chosen preset. Save sends it.", "Quita el encuadre elegido. Guardar lo envía.")
+    guide_add(mut o, "virtual.capture", VS_CAPTURE, 1, .Edit, "Preset from camera", "Encuadre de la cámara", "Gives the preset the framing the camera has now.", "Da al encuadre la vista actual de la cámara.")
+    guide_add(mut o, "virtual.move", VS_MOVE, 1, .Take, "Move camera", "Mover cámara", "Live. Travels to the chosen preset.", "En vivo. Va al encuadre elegido.")
+    guide_add(mut o, "virtual.cut", VS_CUT, 1, .Take, "Cut camera", "Cortar cámara", "Live. Is at the chosen preset at once.", "En vivo. Salta al encuadre elegido.")
+    guide_add(mut o, "virtual.hold", VS_HOLD, 1, .Take, "Hold camera", "Detener cámara", "Live. Stops the camera where it is.", "En vivo. Detiene la cámara donde está.")
+    guide_add(mut o, "virtual.layer", VS_LAYER_ROW, VS_LAYER_ROWS.to_i64(), .Open, "Set layer {n}", "Capa {n} del set", "Chooses this layer.", "Elige esta capa.")
+    guide_add(mut o, "virtual.preset", VS_PRESET_ROW, VS_PRESET_ROWS.to_i64(), .Open, "Camera preset {n}", "Encuadre {n}", "Chooses this preset. The camera does not move.", "Elige este encuadre. La cámara no se mueve.")
+}
+
+priv fn guide_desk_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "virtual.scene", .Open, "Scene of the set", "Escena del set", "The scene whose set you edit. A dot marks scenes with a set.", "La escena cuyo set editas. Un punto marca las que tienen set.")
+    guide_field(mut o, "virtual.role", .Edit, "Role of the layer", "Papel de la capa", "The camera leaves a layer without a role alone.", "La cámara no mueve una capa sin papel.")
+    guide_field(mut o, "virtual.easing", .Edit, "Easing of the move", "Aceleración del movimiento", "How the camera speeds up and slows down.", "Cómo acelera y frena la cámara.")
+    guide_field(mut o, "virtual.parallax", .Edit, "Parallax, percent", "Paralaje, por ciento", "100 moves fully with the camera, 0 stays in place.", "100 se mueve con la cámara, 0 no se mueve.")
+    guide_field(mut o, "virtual.corners", .Edit, "Corners, percent", "Esquinas, por ciento", "Across and down for each corner, clockwise from the top left. Empty uses the layer's own place.",
+        "Horizontal y vertical de cada esquina, desde arriba a la izquierda en sentido horario. Vacío usa el lugar de la capa.")
+    guide_field(mut o, "virtual.shadow.values", .Edit, "Shadow: right, down, blur, opacity", "Sombra: derecha, abajo, desenfoque, opacidad", "Percent of the set, blur in pixels.", "Por ciento del set, desenfoque en píxeles.")
+    guide_field(mut o, "virtual.mirror.values", .Edit, "Reflection: floor, opacity, fade", "Reflejo: suelo, opacidad, fundido", "Percent, for example 100 30 50.", "Por ciento, por ejemplo 100 30 50.")
+    guide_field(mut o, "virtual.name", .Edit, "Preset name", "Nombre del encuadre", "Unique in this set.", "Único en este set.")
+    guide_field(mut o, "virtual.x", .Edit, "Centre across, percent", "Centro horizontal, por ciento", "0 is the left edge of the set.", "0 es el borde izquierdo del set.")
+    guide_field(mut o, "virtual.y", .Edit, "Centre down, percent", "Centro vertical, por ciento", "0 is the top edge of the set.", "0 es el borde superior del set.")
+    guide_field(mut o, "virtual.zoom", .Edit, "Camera zoom", "Zoom de la cámara", "1 shows the whole set, 8 is closest.", "1 muestra todo el set, 8 es lo más cerca.")
+    guide_field(mut o, "virtual.frames", .Edit, "Length of the move, frames", "Duración del movimiento, fotogramas", "0 cuts.", "0 corta.")
+    guide_field(mut o, "virtual.points", .Edit, "Curve: time and way, percent", "Curva: tiempo y recorrido, por ciento", "Pairs from 0 0 to 100 100. Choose Custom first.", "Pares de 0 0 a 100 100. Elige antes Propia.")
+    guide_field(mut o, "plugin.input", .Open, "Input whose plugins are shown", "Entrada cuyos plugins se muestran", "Only inputs with audio plugins are listed.", "Solo aparecen las entradas con plugins de audio.")
+    guide_field(mut o, "plugin.number", .Audio, "New plugin value", "Valor nuevo del plugin", "Nothing is sent until you press Save.", "No se envía nada hasta que pulses Guardar.")
+    guide_field(mut o, "plugin.parameter", .Audio, "Name of another parameter", "Nombre de otro parámetro", "The parameter's exact name, up to 64 bytes. Then press Edit.", "El nombre exacto del parámetro, hasta 64 bytes. Luego pulsa Editar.")
+}
+
+// ---- Reasons -------------------------------------------------------------
+
+/// Why a control of the Virtual Set page is off. `id` names a field.
+priv fn guide_set_reason(port: VirtualSetPort, tag: i64, id: str) -> str {
+    let s = port.state
+    let data = port.data
+    let wait = if data.problem.is_empty() { "Waiting for the daemon." } else { data.problem.clone() }
+    // Before the first reading the page's own rules know no role and no set.
+    if !s.foreign {
+        if !data.online && (s.source.is_none() || s.role == .Viewer) { return wait }
+        if s.source.is_none() && !data.refusal.is_empty() { return data.refusal.clone() }
+    }
+    if tag != 0 {
+        let why = vs_refusal(s, tag)
+        return if why.is_empty() { GUIDE_NOT_NOW.clone() } else { why }
+    }
+    if id == "virtual.scene" { return if data.online { "There is no scene to choose yet. / Aún no hay ninguna escena que elegir." } else { wait } }
+    let edit = vs_edit_refusal(s)
+    if !edit.is_empty() { return edit }
+    if !s.mine.exists { return "Make a set first. / Crea antes un set." }
+    match id {
+        "virtual.role" | "virtual.parallax" | "virtual.corners" | "virtual.shadow.values" | "virtual.mirror.values" => {
+            if s.layer == 0 { return "Choose a layer first. / Elige antes una capa." }
+            if vs_layer_of(s.mine, s.layer).is_none() { return "Give the layer a role first. / Da antes un papel a la capa." }
+            if id == "virtual.shadow.values" { return "Switch the shadow on first. / Activa antes la sombra." }
+            if id == "virtual.mirror.values" { return "Switch the reflection on first. / Activa antes el reflejo." }
+        }
+        _ => {
+            if vs_preset_at(s.mine, s.preset).is_none() { return "Choose a preset. / Elige un encuadre." }
+            if id == "virtual.points" { return "Choose the Custom easing first. / Elige antes la aceleración Propia." }
+        }
+    }
+    GUIDE_NOT_NOW.clone()
+}
+
+// The form in which every page gives its reasons.
+priv fn guide_joined(text: freemix.ui.GuideText) -> str { if text.en.is_empty() { GUIDE_NOT_NOW.clone() } else { "${text.en} / ${text.es}" } }
+
+/// Why a control of the Plugins page is off. `id` names a field.
+priv fn guide_plugin_reason(m: PluginMount, tag: i64, id: str) -> str {
+    let s = m.state
+    if tag != 0 { return guide_joined(plugin_desk_off(s, m.data, tag)) }
+    let why = plugin_desk_blocked(s, m.data)
+    if !why.en.is_empty() { return guide_joined(why) }
+    if id == "plugin.input" { return "No input has audio plugins. / Ninguna entrada tiene plugins de audio." }
+    if plugin_desk_saved(s).is_none() { return "Reading the plugins. / Leyendo los plugins." }
+    if id == "plugin.number" {
+        if s.name.is_empty() { return "Choose a value first. / Elige antes un valor." }
+        if plugin_desk_drafted(s) is .Some(draft) && draft.conflict { return "The plugins changed since you typed. Keep yours or discard it. / Los plugins cambiaron desde que escribiste. Conserva el tuyo o descártalo." }
+        if s.draft.is_some() { return "Another value is not saved. Save or discard it first. / Hay otro valor sin guardar. Guárdalo o descártalo antes." }
+    }
+    GUIDE_NOT_NOW.clone()
+}
+
+// ---- Controls ------------------------------------------------------------
+
+priv fn guide_bind_desks(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.VirtualSet)
+    let s = p.virtual
+    guide_pair(mut g, l, page, GUIDE_SET_MENUS, [s.scenes.view, s.roles.view, s.easings.view])
+    for cell in s.cells { guide_put(mut g, page, cell.view, guide_entry(l.fields, guide_set_field(cell.field))) }
+    for row in s.buttons { guide_bind(mut g, l, page, [row.view]) }
+    for row in s.layers { guide_bind(mut g, l, page, [row.button]) }
+    for row in s.presets { guide_bind(mut g, l, page, [row.button]) }
+
+    page = .Some(.Plugins)
+    let d = p.plugins
+    guide_pair(mut g, l, page, GUIDE_PLUGIN_FIELDS, [d.inputs.view, d.value, d.name])
+    for row in d.slots {
+        guide_bind(mut g, l, page, [row.button])
+        if row.on is .Some(box) { guide_bind(mut g, l, page, [box]) }
+    }
+    for row in d.values { guide_bind(mut g, l, page, [row.button]) }
+    guide_bind(mut g, l, page, [d.slider])
+    for row in d.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

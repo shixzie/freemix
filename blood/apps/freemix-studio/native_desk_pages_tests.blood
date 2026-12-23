@@ -1,0 +1,187 @@
+namespace freemix_studio_main
+
+// Simulations only: pages without AppKit and channels in memory. No window,
+// socket or daemon. `mpt_known` checks that a reason has both languages.
+
+/// A Virtual Set page that has read the set of scene 7.
+priv fn dpt_set(role: freemix.protocol.Role) -> VirtualSetPort {
+    let port = new_virtual_set_port(1)
+    virtual_set_port_take(mut port, VsFrame { epoch: 1, data: vst_data(vst_source(1, 5), role) })
+    vs_sync(mut port.state, port.data)
+    port
+}
+
+priv fn dpt_told(data: VsData) -> VirtualSetPort {
+    let port = new_virtual_set_port(1)
+    virtual_set_port_take(mut port, VsFrame { epoch: 1, data: data.clone() })
+    vs_sync(mut port.state, port.data)
+    port
+}
+
+/// A Plugins page that has read input 5.
+priv fn dpt_plugins(data: PluginDeskData) -> PluginMount { PluginMount { state: pdt_state(data), data: data.clone() } }
+
+/// The page with a typed value that is not saved.
+priv fn dpt_typed(data: PluginDeskData) -> PluginMount {
+    let m = dpt_plugins(data)
+    let _ = pdt_press(mut m.state, data, PD_VALUE_ROW)
+    plugin_desk_typed(mut m.state, "-6")
+    m
+}
+
+test "native desk pages: closing asks once for each page with unsaved work, in turn" {
+    let n = npt_state()?
+    assert media_keep_open(mut n, 5).is_none()
+    n.keys = mpt_keys()
+    n.virtual = dpt_set(.Admin)
+    n.plugins = dpt_plugins(pdt_data(.Admin))
+    assert media_keep_open(mut n, 5).is_none()
+    assert n.keys.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 500 })
+    vs_choose_layer(mut n.virtual.state, 2)
+    assert vs_type(mut n.virtual.state, .Parallax, "50") && virtual_set_unsaved(n.virtual)
+    n.plugins = dpt_typed(pdt_data(.Admin))
+    assert plugin_desk_unsaved(n.plugins.state)
+
+    assert media_keep_open(mut n, 1_000) == .Some(.Keyframes) && n.virtual.state.note.is_empty()
+    assert media_keep_open(mut n, 2_000) == .Some(.VirtualSet) && n.virtual.state.note.starts_with("Unsaved set.")
+    assert media_keep_open(mut n, 3_000) == .Some(.Plugins)
+    assert plugin_desk_hint(n.plugins.state, n.plugins.data).en.starts_with("Unsaved value.")
+    // All three are given up only together, and only for a while.
+    assert media_keep_open(mut n, 2_999 + CONFIRM_NS).is_none()
+    assert media_keep_open(mut n, 3_000 + CONFIRM_NS) == .Some(.Keyframes)
+
+    // Typed after the question was answered for another page: asked again.
+    let other = npt_state()?
+    other.plugins = dpt_typed(pdt_data(.Audio))
+    assert media_keep_open(mut other, 1_000) == .Some(.Plugins) && other.leave_until == 0 && other.virtual.leave_until == 0
+    other.virtual = dpt_set(.Admin)
+    vs_choose_layer(mut other.virtual.state, 2)
+    assert vs_type(mut other.virtual.state, .Parallax, "50")
+    assert media_keep_open(mut other, 2_000) == .Some(.VirtualSet) && media_keep_open(mut other, 3_000).is_none()
+}
+
+test "native desk pages: the workers hear which page is open, and nothing is left when they end" {
+    let n = npt_state()?
+    let w = new_media_wires()
+    plugin_mount_pull(mut n.plugins, false, 1_000, w.plugin_jobs, w.plugin_frames)
+    assert w.plugin_jobs.try_recv().is_err()
+    plugin_mount_pull(mut n.plugins, true, 1_000, w.plugin_jobs, w.plugin_frames)
+    assert w.plugin_jobs.try_recv() is .Ok(.Show { visible: true })
+    assert w.plugin_frames.try_send(PluginLinkFrame { data: pdt_data(.Audio) }) is .Ok(_)
+    assert !media_reported(n, .Plugins)
+    plugin_mount_pull(mut n.plugins, true, 1_010, w.plugin_jobs, w.plugin_frames)
+    assert media_reported(n, .Plugins) && n.plugins.state.picture.is_some()
+    assert w.plugin_jobs.try_recv() is .Ok(.Focus { input: 5, .. })
+    plugin_mount_pull(mut n.plugins, false, 1_020, w.plugin_jobs, w.plugin_frames)
+    assert w.plugin_jobs.try_recv() is .Ok(.Show { visible: false })
+
+    assert w.virtual_jobs.try_send(.Show { visible: true }) is .Ok(_) && w.virtual_jobs.try_recv().is_ok()
+    media_hang_up(w)
+    assert w.virtual_jobs.try_recv() is .Err(.Closed) && w.plugin_jobs.try_recv() is .Err(.Closed)
+    // The last frames came after the window's last pass.
+    assert w.virtual_frames.try_send(VsFrame {}) is .Ok(_) && w.plugin_frames.try_send(PluginLinkFrame { data: pdt_data(.Audio) }) is .Ok(_)
+    media_desks_end(mut n, w)
+    assert w.virtual_frames.try_recv().is_err() && w.plugin_frames.try_recv().is_err()
+    assert n.plugins.state.picture.is_none() && !n.plugins.data.online
+    media_release(move w)
+}
+
+test "native desk pages: a snapshot waits for the page or for the reason it stays empty" {
+    let n = npt_state()?
+    assert !media_reported(n, .VirtualSet) && !media_reported(n, .Plugins)
+    n.virtual = dpt_set(.Operator)
+    assert media_reported(n, .VirtualSet)
+    n.virtual = dpt_told(VsData { online: true, role: .Audio, refusal: VSS_ROLE })
+    assert media_reported(n, .VirtualSet)
+    let data = pdt_data(.Audio)
+    data.values = .None
+    n.plugins = dpt_plugins(data)
+    assert !media_reported(n, .Plugins)
+    data.current = false
+    n.plugins = dpt_plugins(data)
+    assert !media_reported(n, .Plugins)
+    n.plugins = dpt_plugins(PluginDeskData { problem: freemix.ui.guide_text("The control connection was lost.", "Se perdió la conexión de control.") })
+    assert media_reported(n, .Plugins)
+    n.plugins = dpt_plugins(PluginDeskData { online: true, epoch: 1, role: .Some(.Graphics) })
+    assert media_reported(n, .Plugins)
+}
+
+test "native desk pages: every virtual set control says why it is off, in both languages" {
+    let bare = vst_source(1, 5)
+    bare.body = VsBody {}
+    bare.camera = 0
+    vst_list(mut bare)
+    let gone = vst_source(1, 5)
+    gone.missing = true
+    let refused = dpt_told(VsData { online: true, role: .Audio, refusal: VSS_ROLE })
+    let lost = dpt_told(VsData { problem: "The server's control port is unreachable. / No se alcanza el servidor." })
+    let conflict = dpt_set(.Admin)
+    conflict.state.conflict = true
+    let foreign = dpt_set(.Admin)
+    foreign.state.foreign = true
+    let unchosen = dpt_set(.Admin)
+    unchosen.state.layer = 0
+    unchosen.state.preset = 0
+    for port in [new_virtual_set_port(1), dpt_set(.Admin), dpt_set(.Graphics), dpt_set(.Operator), dpt_told(vst_data(bare)), dpt_told(vst_data(gone)), refused.clone(), lost.clone(),
+        conflict, foreign, unchosen.clone(), dpt_told(VsData { online: true, role: .Admin })] {
+        for e in guide_actions() { if e.first >= VS_FIRST && e.first <= VS_LAST { mpt_known(e.id, guide_set_reason(port, e.first, e.id)) } }
+        for id in GUIDE_SET_MENUS { mpt_known(id, guide_set_reason(port, 0, id)) }
+        for field in VS_FIELDS { mpt_known(guide_set_field(field), guide_set_reason(port, 0, guide_set_field(field))) }
+    }
+    // The connection comes before a role that is not known yet.
+    assert guide_set_reason(new_virtual_set_port(1), VS_SAVE, "") == "Waiting for the daemon."
+    assert guide_set_reason(lost, VS_MOVE, "").starts_with("The server's control port") && guide_set_reason(refused, VS_SAVE, "") == VSS_ROLE
+    assert guide_set_reason(dpt_set(.Operator), VS_SAVE, "").contains("graphics or admin") && guide_set_reason(dpt_set(.Graphics), VS_MOVE, "").contains("operator or admin")
+    assert guide_set_reason(unchosen, 0, "virtual.role").starts_with("Choose a layer") && guide_set_reason(unchosen, 0, "virtual.zoom").starts_with("Choose a preset")
+    assert guide_set_reason(dpt_told(vst_data(bare)), 0, "virtual.name").starts_with("Make a set first.")
+}
+
+test "native desk pages: every plugin control says why it is off, in both languages" {
+    let empty = pdt_data(.Admin)
+    let none = pdt_picture(5, 5, 70)
+    none.chains = []
+    empty.picture = .Some(none)
+    let reading = pdt_data(.Audio)
+    reading.values = .None
+    let conflict = dpt_typed(pdt_data(.Audio))
+    if conflict.state.draft.take() is .Some(draft) {
+        draft.conflict = true
+        conflict.state.draft = .Some(move draft)
+    }
+    let lost = PluginDeskData { problem: freemix.ui.guide_text("The control connection was lost.", "Se perdió la conexión de control.") }
+    for m in [PluginMount {}, dpt_plugins(pdt_data(.Audio)), dpt_plugins(pdt_data(.Admin)), dpt_plugins(pdt_data(.Graphics)), dpt_plugins(empty), dpt_plugins(reading),
+        dpt_plugins(lost), dpt_typed(pdt_data(.Operator)), conflict.clone()] {
+        for e in guide_actions() { if e.first >= PD_FIRST && e.first <= PD_LAST { mpt_known(e.id, guide_plugin_reason(m, e.first, e.id)) } }
+        for id in GUIDE_PLUGIN_FIELDS { mpt_known(id, guide_plugin_reason(m, 0, id)) }
+    }
+    assert guide_plugin_reason(dpt_plugins(pdt_data(.Audio)), PD_RESTART, "").starts_with("Only an operator") && guide_plugin_reason(dpt_plugins(pdt_data(.Graphics)), PD_SAVE, "").contains("audio, operator or admin")
+    assert guide_plugin_reason(dpt_plugins(pdt_data(.Audio)), 0, "plugin.number").starts_with("Choose a value") && guide_plugin_reason(conflict, 0, "plugin.number").contains("Keep yours")
+    assert guide_joined(freemix.ui.guide_text("", "")) == GUIDE_NOT_NOW
+}
+
+test "native desk pages: the roles in the help are those of the pages" {
+    let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    let actions = guide_actions()
+    for role in all {
+        for row in [(VS_SAVE, role.allows_edit()), (VS_MOVE, role.allows_transition()), (VS_HOLD, role.allows_transition()), (PD_SAVE, plugin_desk_audio(.Some(role))),
+            (PD_RESTART, plugin_desk_operator(.Some(role))), (VS_LAYERS_NEXT, true), (PD_REFRESH, true)] {
+            let .Some(found) = guide_tagged(actions, row.0) else { assert false; return }
+            gt_check("${found.0.id}: ${freemix.protocol.Role.token(role)}", (found.0.need == .Open || guide_allows(found.0.need, role)) == row.1)
+        }
+    }
+}
+
+test "native desk pages: menus and page names follow the language" {
+    let en = freemix.ui.guide_locale(.En)
+    let es = freemix.ui.guide_locale(.Es)
+    let rows = virtual_set_menu(.En)
+    let twins = virtual_set_menu(.Es)
+    assert rows.len() == twins.len()
+    for i in 0..rows.len() {
+        gt_check("${rows[i].title}", guide_menu_title(es, rows[i].title, rows[i].tag) == twins[i].title && guide_menu_title(en, rows[i].title, rows[i].tag) == rows[i].title)
+    }
+    for row in plugin_desk_menu() { gt_check("${row.title}", guide_menu_title(es, row.title, row.tag) != row.title) }
+    assert guide_menu_title(es, "Virtual Set", TAG_PAGE + page_index(.VirtualSet).to_i64()) == "Set virtual"
+    assert guide_menu_title(es, "Audio Plugins", TAG_PAGE + page_index(.Plugins).to_i64()) == "Plugins de audio"
+    assert t_options(["--project", "a.freemix", "--virtual-set"].to_vec())?.page == .VirtualSet && t_options(["--project", "a.freemix", "--plugins"].to_vec())?.page == .Plugins
+}

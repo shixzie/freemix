@@ -1,0 +1,270 @@
+namespace freemix_studio_main
+
+// The Plugins page without a session, a window or a plugin. `pdt_*` are also
+// used by the tests of its session.
+
+priv fn pdt_slot(label: str, phase: freemix.protocol.PluginDeskPhase, bypassed: bool = false) -> freemix.protocol.PluginDeskSlot {
+    freemix.protocol.PluginDeskSlot { label: label.clone(), bypassed, parameters: 1, has_state: true,
+        live: .Some(freemix.protocol.PluginDeskLive { phase, latency_frames: 480, starts: 1 }) }
+}
+
+// Input 5: a trim, a program and a program that nobody approved.
+priv fn pdt_chain(fingerprint: u32) -> freemix.protocol.PluginDeskChain {
+    freemix.protocol.PluginDeskChain { input: input_wire(5), name: "Host", generation: 3, fingerprint,
+        slots: [pdt_slot("freemix.reference.trim", .BuiltIn), pdt_slot("Plugin 2", .Running), pdt_slot("Plugin 3", .NotGranted, true)].to_vec() }
+}
+
+priv fn pdt_picture(revision: u64, touched: u64, fingerprint: u32) -> PluginDeskPicture {
+    PluginDeskPicture { server: td_server(), revision, touched, chains: [pdt_chain(fingerprint)].to_vec() }
+}
+
+priv fn pdt_values(slot: u32, fingerprint: u32, name: str, value: f32) -> PluginDeskValues {
+    PluginDeskValues { input: 5, slot, generation: 3, fingerprint, rows: [freemix.protocol.PluginDeskParameter { name: name.clone(), value_bits: std.f32.to_bits(value) }].to_vec() }
+}
+
+priv fn pdt_data(role: freemix.protocol.Role) -> PluginDeskData {
+    PluginDeskData { online: true, epoch: 1, role: .Some(role), current: true, picture: .Some(pdt_picture(5, 5, 70)),
+        values: .Some(pdt_values(0, 70, "gain_millidb", -3_000.0)) }
+}
+
+priv fn pdt_state(data: PluginDeskData) -> PluginDeskState {
+    let s = PluginDeskState {}
+    plugin_desk_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn pdt_press(mut s: PluginDeskState, data: PluginDeskData, tag: i64, place: i64 = 0) -> Option<PluginDeskOperation> {
+    let seen = plugin_desk_seen(s)
+    plugin_desk_press(mut s, data, tag, place, seen)
+}
+
+priv fn pdt_edit(operation: Option<PluginDeskOperation>) -> Option<freemix.protocol.PluginDeskCommand> {
+    let .Some(ready) = operation else { return .None }
+    if ready.act is .Edit { command, .. } { .Some(command.clone()) } else { .None }
+}
+
+test "plugin studio: tags are unique, in range, and every control has words in both languages" {
+    let tags: Vec<i64> = [PD_REFRESH, PD_SWITCH, PD_EARLIER, PD_LATER, PD_RESTART, PD_PLAIN, PD_VALUES_BACK, PD_VALUES_NEXT, PD_SLIDER, PD_LESS, PD_MORE,
+        PD_SAVE, PD_RELOAD, PD_KEEP, PD_DEFAULT, PD_NAME, PD_REPEAT, PD_DISMISS].to_vec()
+    for tag in tags {
+        let help = plugin_desk_help(tag)
+        assert !help.en.is_empty() && !help.es.is_empty() && help.en != help.es
+        let title = plugin_desk_title(PluginDeskState {}, tag)
+        assert tag == PD_SLIDER || (!title.en.is_empty() && !title.es.is_empty())
+    }
+    for i in 0..PD_SLOTS.to_i64() {
+        tags.push(PD_SLOT_ROW + i)
+        tags.push(PD_SLOT_ON + i)
+    }
+    for i in 0..PD_VALUE_ROWS.to_i64() { tags.push(PD_VALUE_ROW + i) }
+    for i in 0..tags.len() {
+        assert tags[i] >= PD_FIRST && tags[i] <= PD_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+    }
+    let guides: Vec<GuideEntry> = []
+    plugin_desk_guides(mut guides)
+    for tag in tags { assert guides.any({ g => tag >= g.first && tag < g.first + g.count }) }
+    for row in plugin_desk_menu() { assert row.key.is_empty() && tags.contains(row.tag) }
+}
+
+test "plugin studio: a switch names the input, the chain and the revision on screen and goes out once" {
+    let data = pdt_data(.Audio)
+    let s = pdt_state(data)
+    assert s.input == 5 && s.slot == 0
+    let sent = pdt_press(mut s, data, PD_SLOT_ON + 1)
+    let .Some(first) = sent else { assert false; return }
+    assert first.token == 1 && !first.again && first.act is .Edit { revision: 5, .. }
+    let .Some(command) = pdt_edit(.Some(first)) else { assert false; return }
+    assert command.input.value == 5 && command.generation == 3 && command.fingerprint == 70 && command.slot == 1
+    assert command.operation == .Bypass { bypassed: true }
+    // One at a time.
+    assert pdt_press(mut s, data, PD_SWITCH).is_none() && !plugin_desk_enabled(s, data, PD_LATER)
+    // A late answer to something else settles nothing.
+    assert !plugin_desk_answer(mut s, 9, .Accepted { revision: 6 }) && s.flight.is_some()
+    assert plugin_desk_answer(mut s, 1, .Accepted { revision: 6 }) && s.flight.is_none()
+    // Nobody approved a program for the third one.
+    assert pdt_press(mut s, data, PD_SLOT_ON + 2).is_none() && s.warn
+}
+
+test "plugin studio: nothing is sent when the chain is not the one that was painted" {
+    let data = pdt_data(.Admin)
+    let s = pdt_state(data)
+    let seen = plugin_desk_seen(s)
+    let next = pdt_data(.Admin)
+    next.picture = .Some(pdt_picture(6, 6, 71))
+    plugin_desk_sync(mut s, next, 1_050)
+    assert plugin_desk_press(mut s, next, PD_SWITCH, 0, seen).is_none() && s.flight.is_none() && s.warn
+    assert pdt_press(mut s, next, PD_SWITCH).is_some()
+}
+
+test "plugin studio: order stops at both ends and the selection follows the moved plugin" {
+    let data = pdt_data(.Operator)
+    let s = pdt_state(data)
+    assert !plugin_desk_enabled(s, data, PD_EARLIER) && plugin_desk_enabled(s, data, PD_LATER)
+    let .Some(command) = pdt_edit(pdt_press(mut s, data, PD_LATER)) else { assert false; return }
+    assert command.operation == .Move { to: 1 }
+    assert plugin_desk_answer(mut s, 1, .Accepted { revision: 6 })
+    let next = pdt_data(.Operator)
+    next.picture = .Some(pdt_picture(6, 6, 71))
+    plugin_desk_sync(mut s, next, 1_100)
+    assert s.slot == 1 && !s.warn
+    let _ = pdt_press(mut s, next, PD_SLOT_ROW + 2)
+    assert s.slot == 2 && !plugin_desk_enabled(s, next, PD_LATER)
+
+    let own = PluginDeskOwn { revision: 1, input: 5, from: 0, to: 2 }
+    assert plugin_desk_moved(own, 0) == 2 && plugin_desk_moved(own, 1) == 0 && plugin_desk_moved(own, 2) == 1 && plugin_desk_moved(own, 3) == 3
+    let back = PluginDeskOwn { revision: 1, input: 5, from: 2, to: 0 }
+    assert plugin_desk_moved(back, 2) == 0 && plugin_desk_moved(back, 0) == 1 && plugin_desk_moved(back, 1) == 2
+}
+
+test "plugin studio: a value is only saved by Save and only within the known range" {
+    let data = pdt_data(.Audio)
+    let s = pdt_state(data)
+    let _ = pdt_press(mut s, data, PD_VALUE_ROW)
+    assert s.name == "gain_millidb" && plugin_desk_text(s) == "-3"
+    assert pdt_press(mut s, data, PD_MORE).is_none() && plugin_desk_text(s) == "-2.5"
+    // Back at the saved value there is nothing to save.
+    assert pdt_press(mut s, data, PD_LESS).is_none() && s.draft.is_none() && !plugin_desk_enabled(s, data, PD_SAVE)
+    let .Some(knob) = plugin_desk_knob(s, s.name) else { assert false; return }
+    assert plugin_desk_placed(knob, 0) == -96_000 && plugin_desk_placed(knob, PLUGIN_DESK_STEPS) == 24_000 && plugin_desk_placed(knob, 5_000) == 24_000
+    for level in [-96_000i64, -3_000, 0, 24_000] { assert plugin_desk_placed(knob, plugin_desk_place(knob, level)) == level }
+    assert pdt_press(mut s, data, PD_SLIDER, plugin_desk_place(knob, -6_000)).is_none() && plugin_desk_text(s) == "-6"
+    for bad in ["", "abc", "24.001", "-96.5", "1.2345"] {
+        plugin_desk_typed(mut s, bad)
+        assert pdt_press(mut s, data, PD_SAVE).is_none() && s.flight.is_none() && plugin_desk_unsaved(s)
+    }
+    plugin_desk_typed(mut s, "-6.5")
+    let .Some(command) = pdt_edit(pdt_press(mut s, data, PD_SAVE)) else { assert false; return }
+    assert command.operation == .SetParameter { name: "gain_millidb", value_bits: std.f32.to_bits(-6_500.0) }
+    // A refusal keeps what was typed.
+    assert plugin_desk_answer(mut s, 1, .Refused { issue: "plugin_setting_refused" }) && plugin_desk_text(s) == "-6.5" && s.warn
+    let _ = pdt_press(mut s, data, PD_SAVE)
+    assert plugin_desk_answer(mut s, 2, .Accepted { revision: 6 }) && !plugin_desk_unsaved(s)
+}
+
+test "plugin studio: a parameter of a program is edited by its exact name and must be a finite number" {
+    let data = pdt_data(.Audio)
+    data.values = .Some(pdt_values(1, 70, "mix", 0.5))
+    let s = pdt_state(data)
+    let _ = pdt_press(mut s, data, PD_SLOT_ROW + 1)
+    assert plugin_desk_names(s) == ["mix"].to_vec()
+    s.adding = " size "
+    let _ = pdt_press(mut s, data, PD_NAME)
+    assert s.name == "size" && plugin_desk_text(s).is_empty() && !plugin_desk_enabled(s, data, PD_SLIDER) && !plugin_desk_enabled(s, data, PD_DEFAULT)
+    for bad in ["nan", "inf", "x"] {
+        plugin_desk_typed(mut s, bad)
+        assert pdt_press(mut s, data, PD_SAVE).is_none() && s.flight.is_none()
+    }
+    plugin_desk_typed(mut s, "0.25")
+    let .Some(command) = pdt_edit(pdt_press(mut s, data, PD_SAVE)) else { assert false; return }
+    assert command.slot == 1 && command.operation == .SetParameter { name: "size", value_bits: std.f32.to_bits(0.25) }
+}
+
+test "plugin studio: another person's change puts an unsaved value in conflict until it is kept or dropped" {
+    let data = pdt_data(.Audio)
+    let s = pdt_state(data)
+    let _ = pdt_press(mut s, data, PD_VALUE_ROW)
+    plugin_desk_typed(mut s, "-9")
+    let next = pdt_data(.Audio)
+    next.picture = .Some(pdt_picture(6, 6, 71))
+    next.values = .Some(pdt_values(0, 71, "gain_millidb", -1_000.0))
+    plugin_desk_sync(mut s, next, 1_100)
+    assert plugin_desk_text(s) == "-9" && !plugin_desk_enabled(s, next, PD_SAVE) && plugin_desk_enabled(s, next, PD_KEEP)
+    assert pdt_press(mut s, next, PD_SAVE).is_none() && s.flight.is_none()
+    let kept = s.clone()
+    let _ = pdt_press(mut kept, next, PD_KEEP)
+    let .Some(command) = pdt_edit(pdt_press(mut kept, next, PD_SAVE)) else { assert false; return }
+    assert command.fingerprint == 71
+    let _ = pdt_press(mut s, next, PD_RELOAD)
+    assert plugin_desk_text(s) == "-1" && !plugin_desk_unsaved(s)
+}
+
+test "plugin studio: only operators restart, and only with a second press in time" {
+    for role in [freemix.protocol.Role.Audio, .Operator, .Admin] {
+        let data = pdt_data(role)
+        let s = pdt_state(data)
+        // The first one runs inside the server.
+        assert !plugin_desk_enabled(s, data, PD_RESTART)
+        let _ = pdt_press(mut s, data, PD_SLOT_ROW + 1)
+        let may = role != .Audio
+        assert plugin_desk_enabled(s, data, PD_RESTART) == may
+        assert pdt_press(mut s, data, PD_RESTART).is_none() && s.flight.is_none()
+        if !may {
+            assert pdt_press(mut s, data, PD_RESTART).is_none() && s.flight.is_none()
+            continue
+        }
+        plugin_desk_sync(mut s, data, 1_000 + PLUGIN_DESK_AGAIN_MS)
+        assert pdt_press(mut s, data, PD_RESTART).is_none() && s.flight.is_none()
+        let .Some(operation) = pdt_press(mut s, data, PD_RESTART) else { assert false; return }
+        assert operation.act == .Restart { input: 5, generation: 3, fingerprint: 70, slot: 1 }
+    }
+}
+
+test "plugin studio: an edit in doubt blocks the page and repeats only with its first token" {
+    let data = pdt_data(.Operator)
+    let s = pdt_state(data)
+    let .Some(first) = pdt_press(mut s, data, PD_SWITCH) else { assert false; return }
+    let broken = PluginDeskData { epoch: 2, role: .None }
+    plugin_desk_sync(mut s, broken, 1_100)
+    assert s.doubt.is_some() && s.flight.is_none()
+    // Not before the chain was read again.
+    assert !plugin_desk_enabled(s, broken, PD_REPEAT) && !plugin_desk_enabled(s, broken, PD_DISMISS)
+    let again = pdt_data(.Operator)
+    again.epoch = 2
+    plugin_desk_sync(mut s, again, 1_200)
+    assert plugin_desk_verdict(s, again) == .Untouched && !plugin_desk_enabled(s, again, PD_LATER) && pdt_press(mut s, again, PD_SWITCH).is_none()
+    let left = s.clone()
+    let _ = pdt_press(mut left, again, PD_DISMISS)
+    assert left.doubt.is_none() && left.flight.is_none() && plugin_desk_enabled(left, again, PD_SWITCH)
+    let .Some(second) = pdt_press(mut s, again, PD_REPEAT) else { assert false; return }
+    assert second.again && second.token == first.token && second.act == first.act
+    // The door was shut, which says nothing about the first try.
+    assert plugin_desk_answer(mut s, first.token, .Refused { issue: "resource_exhausted" }) && s.doubt.is_some()
+}
+
+test "plugin studio: an edit in doubt cannot be repeated in another show, and a restart never" {
+    let data = pdt_data(.Admin)
+    let s = pdt_state(data)
+    let _ = pdt_press(mut s, data, PD_SWITCH)
+    assert plugin_desk_answer(mut s, 1, .Unknown)
+    let other = pdt_data(.Admin)
+    let picture = pdt_picture(5, 5, 70)
+    picture.server.log_id = "restored"
+    other.picture = .Some(picture)
+    plugin_desk_sync(mut s, other, 1_100)
+    assert plugin_desk_verdict(s, other) == .Gone && pdt_press(mut s, other, PD_REPEAT).is_none() && s.flight.is_none()
+
+    let r = pdt_state(data)
+    let _ = pdt_press(mut r, data, PD_SLOT_ROW + 1)
+    let _ = pdt_press(mut r, data, PD_RESTART)
+    assert pdt_press(mut r, data, PD_RESTART).is_some()
+    // No answer at all.
+    plugin_desk_sync(mut r, data, 1_000 + PLUGIN_DESK_WAIT_MS)
+    assert r.doubt.is_some() && !plugin_desk_enabled(r, data, PD_REPEAT) && pdt_press(mut r, data, PD_REPEAT).is_none()
+    assert r.flight.is_none() && plugin_desk_enabled(r, data, PD_DISMISS)
+}
+
+test "plugin studio: a role without audio sees no plugin and can press nothing" {
+    let data = pdt_data(.Operator)
+    let s = pdt_state(data)
+    let _ = pdt_press(mut s, data, PD_VALUE_ROW)
+    plugin_desk_typed(mut s, "-9")
+    let denied = pdt_data(.Viewer)
+    plugin_desk_sync(mut s, denied, 1_100)
+    assert s.picture.is_none() && s.values.is_none() && s.draft.is_none() && s.input == 0
+    for tag in PD_FIRST..=PD_LAST { assert !plugin_desk_enabled(s, denied, tag) && pdt_press(mut s, denied, tag).is_none() }
+    for text in [plugin_desk_header(s, denied), plugin_desk_detail(s), plugin_desk_live_text(s), plugin_desk_hint(s, denied)] {
+        assert !text.en.contains("Host") && !text.en.contains("Plugin 2") && !text.en.contains("reference")
+    }
+}
+
+test "plugin studio: unknown codes and faults become fixed sentences" {
+    let secret = "/Users/someone/key"
+    assert plugin_desk_reason(secret) == freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio.")
+    assert plugin_desk_fault(secret) == freemix.ui.guide_text("it failed", "falló")
+    for phase in [freemix.protocol.PluginDeskPhase.BuiltIn, .NotGranted, .Starting, .Running, .Restarting, .Quarantined, .Refused] {
+        let text = plugin_desk_phase(phase)
+        assert !text.en.is_empty() && !text.es.is_empty()
+    }
+}

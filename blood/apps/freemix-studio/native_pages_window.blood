@@ -84,7 +84,7 @@ priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, freemix.d
 
 priv fn new_native_state() -> NativeState needs { std.sys.Random } fails { OutputsError } {
     let designer = new_designer_state(native_token()?) catch { _ => fail OutputsError.WindowUnavailable }
-    NativeState { designer: move designer, keys: new_keyframes_port(native_token()?) }
+    NativeState { designer: move designer, keys: new_keyframes_port(native_token()?), virtual: new_virtual_set_port(native_token()?) }
 }
 
 // Seven bytes, so that counting on from it cannot overflow.
@@ -100,7 +100,9 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     let titles = title_desk_menu()
     titles.push(menu_row("Show or Hide Draft Preview", NP_PREVIEW, "p", 0x140000))
     [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu()),
-        ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu())].to_vec()
+        ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu()),
+        // `guide_menu_title` has the Spanish rows, as for every menu.
+        ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu())].to_vec()
 }
 
 /// Offers an event to the page on screen before AppKit and before shortcuts.

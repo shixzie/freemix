@@ -17,8 +17,9 @@ priv const TAG_MINIMIZE: i64 = 6
 // One for each page, in menu order, with room for later pages.
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3039
-// Tags that belong to one page each: Keyframes, Guests and Replay Quad.
-priv const PAGE_TAG_RANGES: [(i64, i64); 3] = [(1201, 1249), (1301, 1399), (1401, 1499)]
+// Tags that belong to one page each: Keyframes, Guests, Replay Quad, Virtual
+// Set and Plugins.
+priv const PAGE_TAG_RANGES: [(i64, i64); 5] = [(1201, 1249), (1301, 1399), (1401, 1499), (1501, 1599), (1601, 1699)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_STREAM: i64 = 20
 // A stop must be pressed again within this time.
@@ -810,9 +811,10 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         } else { released = 0 }
         let now = std.sys.Clock.now()
         let input = take_input(mut b, frame.view, now)
-        if input.quit && media_keep_open(mut native, now) {
+        if input.quit { media_collect(mut panes.media, mut native, b.page) }
+        if input.quit && media_keep_open(mut native, now) is .Some(unsaved) {
             input.quit = false
-            set_page(mut b, .Keyframes)
+            set_page(mut b, unsaved)
             // Quit also works while the window is minimized or hidden, where
             // nobody would see why it stays.
             OutputKit.show(b.win, .None)
@@ -875,9 +877,10 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             let waited = now - started
             if (reported && waited > 300_000_000) || waited > 6_000_000_000 { break }
         } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) {
-            if !media_keep_open(mut native, now) { break }
-            // Closed with unsaved keys. The window still exists.
-            set_page(mut b, .Keyframes)
+            media_collect(mut panes.media, mut native, b.page)
+            let .Some(unsaved) = media_keep_open(mut native, now) else { break }
+            // Closed with unsaved work. The window still exists.
+            set_page(mut b, unsaved)
             OutputKit.show(b.win, .None)
         }
     }
@@ -886,7 +889,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
-/// `deck` is where the Keyframes and Guests pages and the producer's voice connect, and `quad` where the
+/// `deck` is where the pages with sessions of their own and the producer's voice connect, and `quad` where the
 /// angles come from, or why there are none.
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
     locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls)
@@ -929,6 +932,8 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
             let keys = fork { if deck is .Some(to) { keyframes_worker(to, nonce.text(), wires.key_jobs, wires.key_frames) } }
             let guests = fork { if deck is .Some(to) { guest_worker(to, nonce.text(), wires.guest_jobs, wires.guest_frames) } }
+            let sets = fork { if deck is .Some(to) { virtual_set_worker(to, nonce.text(), wires.virtual_jobs, wires.virtual_frames) } }
+            let plugins = fork { if deck is .Some(to) { plugin_worker(to, nonce.text(), wires.plugin_jobs, wires.plugin_frames) } }
             let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
             // Without this worker no microphone or loudspeaker can be opened.
             let voice = fork { if !offscreen && deck is .Some(to) { producer_worker(to, nonce.text(), wires.voice_jobs, wires.voice_frames) } }
@@ -946,10 +951,13 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             keys.join_ok()
             guests.join_ok()
             angles.join_ok()
+            sets.join_ok()
+            plugins.join_ok()
             view
         }
         guest_mount_end(mut native.guests, wires.guest_frames)
         producer_panel_end(mut native.voice, wires.voice_jobs, wires.voice_frames)
+        media_desks_end(mut native, wires)
         media_release(move wires)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move views)

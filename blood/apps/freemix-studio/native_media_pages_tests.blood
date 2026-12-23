@@ -28,18 +28,22 @@ priv fn mpt_keys() -> KeyframesPort {
 }
 
 test "native media pages: each page owns its whole range, its menu, a key and a scope" {
-    let rows = [(WindowPage.Keyframes, KF_FIRST, KF_LAST), (WindowPage.Guests, GD_FIRST, GD_LAST), (WindowPage.Quad, QV_FIRST, QV_LAST)]
+    let rows = [(WindowPage.Keyframes, KF_FIRST, KF_LAST), (WindowPage.Guests, GD_FIRST, GD_LAST), (WindowPage.Quad, QV_FIRST, QV_LAST),
+        (WindowPage.VirtualSet, VS_FIRST, VS_LAST), (WindowPage.Plugins, PD_FIRST, PD_LAST)]
+    assert rows.len() == PAGE_TAG_RANGES.len()
     for i in 0..rows.len() {
         assert (rows[i].1, rows[i].2) == PAGE_TAG_RANGES[i] && native_page(rows[i].0)
         for tag in rows[i].1..=rows[i].2 { assert native_tag_page(tag) == .Some(rows[i].0) }
         for tag in [rows[i].1 - 1, rows[i].2 + 1] { assert native_tag_page(tag) != .Some(rows[i].0) }
-        assert page_key(page_index(rows[i].0)) == ("${6 + i}", 0x140000u64)
+        let key = if rows[i].0 == .Plugins { "a" } else { "${6 + i}" }
+        assert page_key(page_index(rows[i].0)) == (key, 0x140000u64)
         assert tag_page(TAG_PAGE + page_index(rows[i].0).to_i64()) == .Some(rows[i].0)
     }
     assert native_scope(.Keyframes) == .Some("animation") && native_scope(.Quad) == .Some("replay") && native_scope(.Guests).is_none()
+    assert native_scope(.VirtualSet).is_none() && native_scope(.Plugins).is_none()
     for page in [WindowPage.Keyframes, .Quad] { if native_scope(page) is .Some(scope) { assert freemix.protocol.shortcut_scope_is_valid(scope) } }
     let es = freemix.ui.guide_locale(.Es)
-    for name in ["Keyframes", "Guests", "Replay Angles"] { assert guide_menu_title(es, name, 0) != name }
+    for name in ["Keyframes", "Guests", "Replay Angles", "Virtual Set"] { assert guide_menu_title(es, name, 0) != name }
 }
 
 test "native media pages: a guest request goes out once and its answer comes back to the page" {
@@ -134,13 +138,13 @@ test "native media pages: the angles take only the HTTP token, and never print i
 
 test "native media pages: a save belongs to its connection, and closing asks once about unsaved keys" {
     let n = npt_state()?
-    assert !media_keep_open(mut n, 5) && !media_reported(n, .Keyframes)
+    assert media_keep_open(mut n, 5).is_none() && !media_reported(n, .Keyframes)
     n.keys = mpt_keys()
-    assert media_reported(n, .Keyframes) && !media_keep_open(mut n, 5)
+    assert media_reported(n, .Keyframes) && media_keep_open(mut n, 5).is_none()
     assert n.keys.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 500 })
-    assert media_keep_open(mut n, 1_000) && keyframes_hint(n.keys.state, n.keys.data).starts_with("Unsaved keys.")
+    assert media_keep_open(mut n, 1_000) == .Some(.Keyframes) && keyframes_hint(n.keys.state, n.keys.data).starts_with("Unsaved keys.")
     // The second try counts, but only for a while.
-    assert !media_keep_open(mut n, 2_000) && media_keep_open(mut n, 1_000 + CONFIRM_NS)
+    assert media_keep_open(mut n, 2_000).is_none() && media_keep_open(mut n, 1_000 + CONFIRM_NS) == .Some(.Keyframes)
 
     let w = new_media_wires()
     n.keys.state.asked = true

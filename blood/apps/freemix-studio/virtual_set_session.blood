@@ -1,0 +1,799 @@
+namespace freemix_studio_main
+
+// The control session of the Virtual Set page. The worker owns the socket and
+// what was read; the main thread owns the page and its draft. Only jobs and
+// frames pass between them, over channels with little room.
+//
+// A set is read in parts that answer for themselves, so they are joined only
+// when no change came between them. A command is sent at most once, names the
+// revision it was planned on, and is never sent again by itself. When its
+// outcome is unknown the epoch changes and everything is read anew.
+
+priv const VSS_SEND_MS: u64 = 5_000
+/// How long a command may wait for a reading that is under way.
+priv const VSS_HOLD_MS: u64 = 2_000
+priv const VSS_ASK_MS: u64 = 1_000
+/// Between two looks at the camera, while it moves and while it stands.
+priv const VSS_MOVING_MS: u64 = 120
+priv const VSS_STILL_MS: u64 = 1_000
+priv const VIRTUAL_SET_JOB_ROOM: u64 = 8
+priv const VIRTUAL_SET_FRAME_ROOM: u64 = 2
+
+/// From the page to the worker.
+@derive(Eq, Show)
+priv enum VsJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Open { scene: u64 }
+    /// `epoch` is that of the frame the command was made on.
+    Send { epoch: u64, order: VsOrder }
+}
+
+/// From the worker to the page. The answers belong to `epoch`.
+priv struct VsFrame {
+    epoch: u64 = 0
+    data: VsData = VsData {}
+    answers: Vec<VsAnswer> = []
+}
+
+// One part, read in pages.
+priv struct VsReader {
+    view: freemix.protocol.VirtualDeskView
+    ask: Option<freemix.protocol.VirtualDeskRequest> = .None
+    asked_at: Option<u64> = .None
+}
+
+priv struct VsSent { id: str, token: u64, until_ms: u64 }
+
+priv struct VsSession {
+    nonce: str
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    serial: u64 = 0
+    wanted: bool = false
+    stopped: bool = false
+    hidden_at: u64 = 0
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    synced_at: u64 = 0
+    ask_at: u64 = 0
+    look_at: u64 = 0
+    resync: bool = false
+    // The server of the connection, and the one that was last read from.
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    known: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    role: freemix.protocol.Role = .Viewer
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
+    // Scenes, for whoever may edit. Others choose among the sets.
+    scenes: KsList = KsList { kind: .Scene }
+    scene: u64 = 0
+    // Readings of the open scene older than this no longer hold.
+    touched: u64 = 0
+    looking: Option<VsReader> = .None
+    parts: Vec<VsReader> = []
+    // The sets as last read whole, and when.
+    sets: Vec<freemix.protocol.VirtualDeskSet> = []
+    sets_at: Option<u64> = .None
+    source: Option<VsSource> = .None
+    stamp: u64 = 0
+    held: Option<VsOrder> = .None
+    held_until: u64 = 0
+    sent: Option<VsSent> = .None
+    answers: Vec<VsAnswer> = []
+    problem: str = ""
+    refusal: str = ""
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+priv fn new_virtual_set_session(nonce: str) -> VsSession { VsSession { nonce: nonce.clone() } }
+
+priv const VSS_ROLE: str = "Virtual sets need the graphics, operator or admin role. / Los sets virtuales requieren el rol de gráficos, operador o administrador."
+priv const VSS_STATE: str = "Unexpected show state. / Estado inesperado."
+
+// ---- Connection -----------------------------------------------------------
+
+priv fn vss_write(s: VsSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn vss_offline(mut s: VsSession, problem: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that a command still out is uncertain.
+    if s.known.is_some() { s.epoch += 1 }
+    s.known = .None
+    s.phase = .Idle
+    s.server = .None
+    s.pending_sheet = .None
+    s.resync = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+    vss_unread(mut s)
+    s.problem = problem.clone()
+    s.stopped = stop
+    s.attempts += 1
+    s.retry_at = now_ms.saturating_add(if s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) })
+    s.changed = true
+}
+
+// Nothing that was read may be used to plan a command any more.
+priv fn vss_unread(mut s: VsSession) {
+    s.looking = .None
+    s.parts = []
+    s.sets = []
+    s.sets_at = .None
+    s.source = .None
+    s.refusal = ""
+    ks_list_reset(mut s.scenes)
+}
+
+priv fn vss_lost(mut s: VsSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    vss_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+}
+
+priv fn vss_greet(mut s: VsSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.pending_sheet = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return vss_offline(mut s, "Virtual sets work only over local control. / Solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return vss_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return vss_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !vss_write(s, "Bearer ${target.token}\n") || !vss_write(s, hello) { vss_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn virtual_set_session_step(mut s: VsSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        vss_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return vss_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            vss_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return vss_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return vss_offline(mut s, "The server closed the virtual set session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { return vss_offline(mut s, "The server did not answer the command. / El servidor no respondió.", now_ms) }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return vss_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if !s.wanted && s.sent.is_none() && s.held.is_none() && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        vss_offline(mut s, "", now_ms)
+        s.attempts = 0
+        return
+    }
+    if s.resync && s.sent.is_none() {
+        // Only a new handshake returns the present revision.
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return vss_greet(mut s, target, now_ms)
+    }
+    vss_send(mut s, now_ms)
+    if s.phase == .Live { vss_ask(mut s, now_ms) }
+}
+
+/// Ends the session. A command still out may have been carried out.
+priv fn VsSession.close(mut s: VsSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+}
+
+// ---- Reading --------------------------------------------------------------
+
+priv fn vss_id(mut s: VsSession) -> str {
+    s.serial += 1
+    "${s.nonce}-vset-${s.serial}"
+}
+
+priv fn vss_reader(server: freemix.protocol.ServerIdentity, part: freemix.protocol.VirtualDeskPart) -> VsReader {
+    VsReader { view: freemix.protocol.VirtualDeskView.new(server, part) }
+}
+
+// Reads the part from the start, as if last asked at `asked_at`.
+priv fn vss_reader_again(mut r: VsReader, asked_at: Option<u64>) {
+    let server = r.view.server.clone()
+    let part = r.view.part
+    r.view = freemix.protocol.VirtualDeskView.new(server, part)
+    r.ask = .None
+    r.asked_at = asked_at
+}
+
+// The next page of a part, unless its last question is still fresh.
+priv fn vss_reader_due(mut r: VsReader, id: str, now_ms: u64) -> Option<freemix.protocol.VirtualDeskRequest> {
+    if r.asked_at is .Some(at) && now_ms.saturating_sub(at) < VSS_ASK_MS { return .None }
+    let .Some(query) = r.view.next_query() else { return .None }
+    let request = freemix.protocol.VirtualDeskRequest { request_id: id.clone(), query }
+    r.ask = .Some(request.clone())
+    r.asked_at = .Some(now_ms)
+    .Some(request)
+}
+
+priv fn vss_look_due(mut s: VsSession, id: str, now_ms: u64) -> Option<freemix.protocol.VirtualDeskRequest> {
+    let .Some(reader) = s.looking.take() else { return .None }
+    let request = vss_reader_due(mut reader, id, now_ms)
+    s.looking = .Some(move reader)
+    request
+}
+
+/// Whether a reading of the open scene at `revision` still holds.
+priv fn vss_holds(s: VsSession, revision: Option<u64>) -> bool { revision is .Some(at) && at >= s.touched }
+
+// Sends one read if one is due.
+priv fn vss_ask(mut s: VsSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted || now_ms < s.ask_at || !s.refusal.is_empty() { return }
+    let .Some(server) = s.server.clone() else { return }
+    if !freemix.protocol.VirtualDeskPart.allowed(.Sets, s.role, false) { return }
+    // A set that changed is read before the camera is looked at again.
+    let stale = !vss_holds(s, s.sets_at)
+    if s.looking.is_none() && (stale || now_ms >= s.look_at) { s.looking = .Some(vss_reader(server, .Sets)) }
+    if s.scene != 0 && s.parts.is_empty() && !(s.source is .Some(source) && source.revision >= s.touched) {
+        let scene = s.scene
+        if s.role.allows_edit() {
+            s.parts.push(vss_reader(server, .Layers { scene }))
+            s.parts.push(vss_reader(server, .Presets { scene }))
+        } else { s.parts.push(vss_reader(server, .Cameras { scene })) }
+    }
+    let id = "${s.nonce}-vset-${s.serial + 1}"
+    let ask: Option<freemix.protocol.ClientMessage> = .None
+    if vss_look_due(mut s, id, now_ms) is .Some(request) { ask = .Some(.VirtualDeskRequest(request)) }
+    for i in 0..s.parts.len() {
+        if ask.is_some() { break }
+        if vss_reader_due(mut s.parts[i], id, now_ms) is .Some(request) { ask = .Some(.VirtualDeskRequest(request)) }
+    }
+    if ask.is_none() && s.role.allows_edit() && ks_list_due(mut s.scenes, now_ms) {
+        s.scenes.id = id.clone()
+        ask = .Some(.SceneLayoutRequest(freemix.protocol.SceneLayoutRequest { request_id: id.clone(), query: .Index { offset: s.scenes.offset } }))
+    }
+    let .Some(message) = ask else { return }
+    s.serial += 1
+    s.ask_at = now_ms + KS_ASK_GAP_MS
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return }
+    if !vss_write(s, line) { vss_lost(mut s, now_ms) }
+}
+
+priv fn vss_answers(r: VsReader, msg: freemix.protocol.VirtualDeskMessage) -> bool {
+    r.ask is .Some(ask) && msg.answers(ask)
+}
+
+priv fn vss_take(mut s: VsSession, msg: freemix.protocol.VirtualDeskMessage, now_ms: u64) {
+    if s.server != .Some(msg.server.clone()) || !msg.safe_for(s.role, false) { return }
+    let looked = s.looking is .Some(reader) && vss_answers(reader, msg)
+    if looked {
+        let .Some(reader) = s.looking.take() else { return }
+        reader.ask = .None
+        reader.asked_at = .None
+        let used = reader.view.install(msg) catch { _ => false }
+        if !used || !reader.view.is_complete() {
+            // A page that cannot be used is asked for again, but not at once.
+            if !used { reader.asked_at = .Some(now_ms) }
+            s.looking = .Some(move reader)
+            return
+        }
+        s.sets = reader.view.sets.clone()
+        s.sets_at = reader.view.revision
+        let moving = s.sets.any { row => row.scene == s.scene && row.live is .Some(live) && live.motion == .Moving }
+        s.look_at = now_ms + (if moving { VSS_MOVING_MS } else { VSS_STILL_MS })
+        s.changed = true
+    } else {
+        for i in 0..s.parts.len() {
+            if !vss_answers(s.parts[i], msg) { continue }
+            s.parts[i].ask = .None
+            s.parts[i].asked_at = .None
+            let used = s.parts[i].view.install(msg) catch { _ => false }
+            if !used { s.parts[i].asked_at = .Some(now_ms) }
+            break
+        }
+    }
+    vss_compose(mut s, now_ms)
+}
+
+/// Joins the parts into one reading once all of them hold at the revision
+/// this session has followed the show to.
+priv fn vss_compose(mut s: VsSession, now_ms: u64) {
+    // Whether there is a set, its switch and its camera come from the look at
+    // all sets, so that must hold too.
+    if s.scene == 0 || s.resync || s.parts.is_empty() || !vss_holds(s, s.sets_at) { return }
+    let top = s.sets_at ?? 0
+    for part in s.parts {
+        if !part.view.is_complete() { return }
+        top = std.num.max(top, part.view.revision ?? 0)
+    }
+    // Something may have changed that this session has not heard of yet.
+    if top > s.revision { return }
+    let old = false
+    for i in 0..s.parts.len() {
+        if vss_holds(s, s.parts[i].view.revision) { continue }
+        vss_reader_again(mut s.parts[i], .None)
+        old = true
+    }
+    if old { return }
+    let source = VsSource { scene: s.scene, revision: s.revision, full: s.role.allows_edit() }
+    let body = VsBody {}
+    let listed = false
+    for row in s.sets {
+        if row.scene != s.scene { continue }
+        listed = true
+        body.exists = true
+        body.enabled = row.enabled
+        source.camera = row.camera
+    }
+    let lacking = false
+    for part in s.parts {
+        let view = part.view
+        if view.part is .Layers { .. } {
+            source.missing = view.missing
+            source.layers = view.layers.clone()
+        } else if view.missing { lacking = true }
+        for row in view.presets { body.presets.push(row.clone()) }
+        for row in view.cameras { source.cameras.push(row.clone()) }
+    }
+    // Two answers about the same show that cannot both be true.
+    if listed == lacking {
+        for i in 0..s.parts.len() { vss_reader_again(mut s.parts[i], .Some(now_ms)) }
+        s.look_at = now_ms
+        return
+    }
+    if source.full {
+        for row in source.layers { if row.placed is .Some(placed) { body.layers.push(placed) } }
+        for row in body.presets {
+            source.cameras.push(freemix.protocol.VirtualDeskCamera { preset: row.preset, name: row.name.clone(), move_frames: row.move_frames })
+        }
+    }
+    source.body = move body
+    s.parts = []
+    source.stamp = s.stamp
+    if s.source != .Some(source.clone()) {
+        // Another revision or a moved camera alone is not another set, so a
+        // recall may follow the one before it at once.
+        let same = false
+        if s.source is .Some(before) {
+            let now = source.clone()
+            now.revision = before.revision
+            now.camera = before.camera
+            same = before == now
+        }
+        if !same {
+            s.stamp += 1
+            source.stamp = s.stamp
+        }
+    }
+    s.source = .Some(move source)
+    s.changed = true
+}
+
+// ---- Commands -------------------------------------------------------------
+
+priv fn vss_refuse(mut s: VsSession, token: u64, why: str) {
+    s.answers.push(.Refused { token, why: why.clone() })
+    s.changed = true
+}
+
+// Sends the command that waits, once what it was planned on is known to hold.
+priv fn vss_send(mut s: VsSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.sent.is_some() || s.held.is_none() || s.resync { return }
+    let hold = s.held is .Some(held) && held.operation is .Hold
+    // Stopping the camera does not depend on how the set is built.
+    let ready = s.source is .Some(source) && source.revision == s.revision && source.revision >= s.touched
+    if !hold && !ready && now_ms < s.held_until { return }
+    let .Some(order) = s.held.take() else { return }
+    let live = order.operation.is_live()
+    if (live && !s.role.allows_transition()) || (!live && !s.role.allows_edit()) {
+        return vss_refuse(mut s, order.token, "Your role does not allow this. / Tu rol no lo permite.")
+    }
+    if !hold {
+        if !ready { return vss_refuse(mut s, order.token, "The show is changing. Nothing was sent; try again. / El proyecto está cambiando. No se envió nada; repite.") }
+        let same = s.source is .Some(source) && source.scene == order.scene && source.stamp == order.stamp
+        if !same { return vss_refuse(mut s, order.token, "The set changed first. Nothing was sent; look again. / El set cambió antes. No se envió nada; revísalo.") }
+    }
+    let command = freemix.protocol.VirtualDeskCommand { scene: order.scene, operation: order.operation.clone() }
+    if (try command.validate()).is_err() { return vss_refuse(mut s, order.token, "This set cannot be sent. / Este set no se puede enviar.") }
+    let id = vss_id(mut s)
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .Some(s.revision), deadline_ms: .None, payload: .VirtualSet { operation: command },
+    })) catch { _ => return vss_refuse(mut s, order.token, "This set cannot be sent. / Este set no se puede enviar.") }
+    s.sent = .Some(VsSent { id, token: order.token, until_ms: now_ms.saturating_add(VSS_SEND_MS) })
+    // Part of the line may have left.
+    if !vss_write(s, line) { vss_lost(mut s, now_ms) }
+}
+
+/// What a refusal means to the operator. The server's own words, in English,
+/// are kept for what this page does not know.
+priv fn vss_reason(code: str, issue: str, message: str) -> str {
+    match issue {
+        "revision_conflict" => return "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite.",
+        "permission_denied" => return "Your role does not allow this. / Tu rol no lo permite.",
+        "virtual_set_exists" => return "The scene already has a set. / La escena ya tiene un set.",
+        "no_virtual_set" => return "The scene has no set any more. / La escena ya no tiene un set.",
+        "unknown_scene" => return "This scene is gone. / Esta escena ya no existe.",
+        "unknown_layer" => return "A layer is gone from the scene. / Una capa ya no está en la escena.",
+        "unknown_camera_preset" => return "This preset is gone. / Este encuadre ya no existe.",
+        "camera_at_preset" => return "The camera is at that preset. Recall another first. / La cámara está en ese encuadre. Usa otro antes.",
+        "duplicate_preset_name" => return "Two presets have the same name. / Dos encuadres tienen el mismo nombre.",
+        "invalid_corners" => return "The corners of a layer cross or make a sliver. / Las esquinas de una capa se cruzan o casi se tocan.",
+        "virtual_set_limit" => return "The show or this set is full. / El proyecto o este set están llenos.",
+        "project_locked" => return "The project padlock is engaged. / El candado del proyecto está puesto.",
+        "input_locked" => return "An input that shows this scene is padlocked. / Una entrada que muestra esta escena tiene el candado puesto.",
+        _ => {},
+    }
+    if code == "revision_conflict" { return "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite." }
+    message.clone()
+}
+
+priv fn vss_result(mut s: VsSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = freemix.client.command_result_id(result)
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if ours {
+        let .Some(sent) = s.sent.take() else { return }
+        match result {
+            .Accepted { revision, .. } => {
+                s.answers.push(.Done { token: sent.token, revision })
+                s.changed = true
+            }
+            .Rejected { code, message, fields, .. } => {
+                // The daemon says so when its store may or may not have acted.
+                if message.contains("outcome unknown") {
+                    return vss_offline(mut s, "The server could not confirm the command. / El servidor no pudo confirmar la orden.", now_ms)
+                }
+                let issue: str = if fields.is_empty() { "" } else { fields[0].code.clone() }
+                vss_refuse(mut s, sent.token, vss_reason(code, issue, message))
+            }
+        }
+        return
+    }
+    // A read can be refused this way too.
+    if result is .Rejected { message, retryable, .. } { vss_read_refused(mut s, id, message, retryable) }
+}
+
+// Without an answer a question is asked again by itself, so one that may
+// succeed later needs nothing here.
+priv fn vss_read_refused(mut s: VsSession, id: str, message: str, retryable: bool) {
+    if s.phase != .Live || id.is_empty() { return }
+    if id == s.scenes.id {
+        if !retryable { ks_list_finish(mut s.scenes) }
+        s.changed = true
+        return
+    }
+    let mine = s.looking is .Some(reader) && reader.ask is .Some(ask) && ask.request_id == id
+    for part in s.parts { if part.ask is .Some(ask) && ask.request_id == id { mine = true } }
+    if !mine || retryable { return }
+    s.refusal = message.clone()
+    s.changed = true
+}
+
+priv fn vss_error(mut s: VsSession, id: str, code: str, message: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let limited = code == "resource_exhausted"
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if ours {
+        // Only the rate limit is certain to be checked before the command.
+        if !limited { return vss_offline(mut s, "The server could not confirm the command. / El servidor no pudo confirmar la orden.", now_ms) }
+        let .Some(sent) = s.sent.take() else { return }
+        return vss_refuse(mut s, sent.token, "Too many commands. Nothing was done; try again. / Demasiadas órdenes. No se hizo nada; repite.")
+    }
+    vss_read_refused(mut s, id, message, limited)
+}
+
+// ---- Messages -------------------------------------------------------------
+
+priv fn vss_accept(mut s: VsSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return vss_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms) }
+            // A change that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) { return vss_offline(mut s, VSS_STATE, now_ms) }
+    match move frame {
+        .CommandResult(result) => vss_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return vss_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return vss_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+                }
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+                s.role = response.granted_role
+            }
+            .Snapshot(snapshot) => {
+                if s.phase != .Greeting || s.server.is_none() || s.revision != snapshot.revision { return vss_offline(mut s, VSS_STATE, now_ms) }
+                if snapshot.playlist_follows { s.pending_sheet = .Some(move snapshot) } else { vss_install(mut s, snapshot, now_ms) }
+            }
+            .PlaylistState(message) => {
+                // Live playlist reports are the other session's business.
+                let .Some(snapshot) = s.pending_sheet.take() else { return }
+                if !message.matches(snapshot) { return vss_offline(mut s, VSS_STATE, now_ms) }
+                vss_install(mut s, snapshot, now_ms)
+            }
+            .DurableEventBatch(batch) => {
+                vss_commit(mut s, batch)
+                // The parts may only have waited for this.
+                vss_compose(mut s, now_ms)
+            }
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return vss_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !vss_write(s, answer) { vss_lost(mut s, now_ms) }
+            }
+            .VirtualDesk(page) => if s.phase == .Live { vss_take(mut s, page, now_ms) }
+            .SceneLayout(page) => {
+                if s.phase != .Live || s.server != .Some(page.server.clone()) { return }
+                if page.reply is .Index { offset, total, scenes } {
+                    let rows: Vec<(u64, str)> = []
+                    for row in scenes { rows.push((row.scene.value, row.name.clone())) }
+                    ks_list_take(mut s.scenes, page.request_id, offset, total, rows)
+                    s.changed = true
+                }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return vss_offline(mut s, "The server refused the virtual set session. / El servidor rechazó la sesión.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { vss_error(mut s, id, error.error.code, error.error.message, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn vss_install(mut s: VsSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(server) = s.server.clone() else { return vss_offline(mut s, VSS_STATE, now_ms) }
+    if server.engine_identity() != snapshot.engine { return vss_offline(mut s, VSS_STATE, now_ms) }
+    let other = s.known is .Some(known) && known != server
+    if other {
+        s.epoch += 1
+        s.held = .None
+        s.answers = []
+    }
+    // After a gap anything may have changed, so nothing read before is used.
+    // The page keeps its draft and compares it with what is read next.
+    vss_unread(mut s)
+    s.known = .Some(server)
+    s.touched = s.revision
+    s.look_at = now_ms
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.problem = ""
+    s.changed = true
+}
+
+/// Whether an event may have changed the open scene, its set, or a name in it.
+priv fn vss_touch(scene: u64, event: freemix.protocol.DurableEvent) -> KsTouch {
+    if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) && payload is .VirtualSetChanged { change, .. } {
+        // Which scenes have a set is in the look at all of them.
+        return KsTouch { keys: change.scene == scene, titles: true }
+    }
+    ks_touch(if scene == 0 { Option.None } else { Option.Some(freemix.protocol.AnimationOwner.Scene { scene }) }, event)
+}
+
+priv fn vss_commit(mut s: VsSession, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    if revision != s.revision + 1 {
+        s.resync = true
+        return
+    }
+    let before = s.revision
+    s.revision = revision
+    let touched = false
+    for event in batch.events {
+        let one = vss_touch(s.scene, event)
+        if one.scenes { s.scenes.due = true }
+        // Layers are named after their inputs.
+        if one.keys || one.scenes { touched = true }
+        if one.titles { s.look_at = 0 }
+    }
+    if touched {
+        s.touched = revision
+        // What was refused may be answered now.
+        s.refusal = ""
+    } else if s.source is .Some(source) && source.revision == before && before >= s.touched {
+        let next = source.clone()
+        next.revision = revision
+        s.source = .Some(move next)
+    }
+    s.changed = true
+}
+
+// ---- Work -----------------------------------------------------------------
+
+priv fn virtual_set_session_job(mut s: VsSession, job: VsJob, now_ms: u64) {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            if visible && !s.wanted {
+                s.look_at = now_ms
+                s.refusal = ""
+            }
+            s.wanted = visible
+            if visible && s.phase == .Idle {
+                s.stopped = false
+                s.attempts = 0
+                s.retry_at = now_ms
+                s.problem = ""
+            }
+        }
+        .Open { scene } => if scene != s.scene {
+            s.scene = scene
+            s.parts = []
+            s.source = .None
+            s.refusal = ""
+            s.look_at = now_ms
+        }
+        // An order of an older epoch: the page has given it up.
+        .Send { epoch, order } => if epoch == s.epoch && s.phase != .Idle {
+            if s.held.is_some() || s.sent.is_some() { vss_refuse(mut s, order.token, "The last command is still out. / La última orden sigue pendiente.") } else {
+                s.held = .Some(order.clone())
+                s.held_until = now_ms.saturating_add(VSS_HOLD_MS)
+            }
+        }
+    }
+    s.changed = true
+}
+
+priv fn virtual_set_session_frame(s: VsSession) -> VsFrame {
+    let online = s.known.is_some()
+    let data = VsData { online, server: s.known.clone(), role: s.role, problem: s.problem.clone(), refusal: s.refusal.clone() }
+    if online && !freemix.protocol.VirtualDeskPart.allowed(.Sets, s.role, false) { data.refusal = VSS_ROLE.clone() }
+    // The page opens a scene by itself, so wait for both lists.
+    if s.sets_at.is_some() && s.role.allows_edit() && s.scenes.ready {
+        for row in s.scenes.rows {
+            data.choices.push(VsChoice { scene: row.owner, name: row.name.clone(), has_set: s.sets.any { set => set.scene == row.owner } })
+        }
+    }
+    if s.sets_at.is_some() && !s.role.allows_edit() {
+        for row in s.sets { data.choices.push(VsChoice { scene: row.scene, name: row.name.clone(), has_set: true }) }
+    }
+    data.source = s.source.clone()
+    data.live_scene = s.scene
+    for row in s.sets { if row.scene == s.scene { data.live = row.live } }
+    VsFrame { epoch: s.epoch, data, answers: s.answers.clone() }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn virtual_set_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<VsJob>, frames: std.sync.Channel<VsFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_virtual_set_session(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..KS_JOBS {
+                match jobs.try_recv() {
+                    .Ok(job) => virtual_set_session_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            virtual_set_session_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(virtual_set_session_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ----------------------------------------------------
+
+/// The Virtual Set page and what it knows of its session. Main thread.
+priv struct VirtualSetPort {
+    state: VsState
+    data: VsData = VsData {}
+    epoch: u64 = 0
+    // What the worker was told about the page.
+    told: bool = false
+    // Until then, closing the window again loses the draft.
+    leave_until: u64 = 0
+}
+
+/// `token` must be a fresh random number.
+priv fn new_virtual_set_port(token: u64) -> VirtualSetPort { VirtualSetPort { state: new_virtual_set_state(token) } }
+
+/// Whether closing the window would lose a draft.
+priv fn virtual_set_unsaved(port: VirtualSetPort) -> bool { vs_unsaved(port.state) || port.state.conflict }
+
+priv fn virtual_set_port_take(mut port: VirtualSetPort, frame: VsFrame) {
+    if frame.epoch != port.epoch {
+        port.epoch = frame.epoch
+        vs_restarted(mut port.state)
+    }
+    for answer in frame.answers { vs_answer(mut port.state, answer) }
+    port.data = frame.data.clone()
+}
+
+priv fn virtual_set_port_job(port: VirtualSetPort, request: VsRequest) -> VsJob {
+    match request {
+        .Open { scene } => .Open { scene }
+        .Send(order) => .Send { epoch: port.epoch, order: order.clone() }
+    }
+}
+
+/// The worker had no room for the job, so it was not sent.
+priv fn virtual_set_port_unsent(mut port: VirtualSetPort, job: VsJob) {
+    match job {
+        .Show { .. } => {}
+        .Open { .. } => { port.state.asked = false }
+        .Send { order, .. } => vs_answer(mut port.state, .Refused { token: order.token,
+            why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
+    }
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: a command that is out is followed to its end. `now` is in
+/// nanoseconds. It reads and paints controls only when `shown`.
+priv fn virtual_set_turn(mut pane: VirtualSetPane, mut port: VirtualSetPort, shown: bool, now: u64,
+    jobs: std.sync.Channel<VsJob>, frames: std.sync.Channel<VsFrame>) needs { OutputKit } {
+    while frames.try_recv() is .Ok(frame) { virtual_set_port_take(mut port, frame) }
+    if shown { virtual_set_collect(mut pane, mut port.state) }
+    vs_sync(mut port.state, port.data)
+    if shown { paint_virtual_set(mut pane, mut port.state, port.data, now) }
+    let visible = shown || port.state.flight.is_some()
+    if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
+    let .Some(made) = vs_next(mut port.state) else { return }
+    let job = virtual_set_port_job(port, made)
+    if jobs.try_send(job.clone()) is .Err(_) { virtual_set_port_unsent(mut port, job) }
+}

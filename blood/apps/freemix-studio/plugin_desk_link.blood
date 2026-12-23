@@ -1,0 +1,675 @@
+namespace freemix_studio_main
+
+// The control session of the Plugins page. It has a connection of its own,
+// like Keyframes and Guests: the other sessions do not carry plugin chains.
+// The worker owns the socket and reads; the main thread owns the page.
+//
+// Every operation is written at most once. An edit's key comes from its token,
+// so a repeat that the operator asks for carries the first key and the server
+// answers with the first receipt. Nothing here says or keeps a line, a path,
+// the credential or a message of the server.
+
+priv const PLUGIN_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const PLUGIN_LINK_SILENCE_MS: u64 = 16_000
+// Shorter than the page's own limit, so that the page hears it from here.
+priv const PLUGIN_LINK_COMMAND_MS: u64 = 8_000
+/// An unanswered or failed read is asked again after this long.
+priv const PLUGIN_LINK_ASK_MS: u64 = 2_000
+// Phases, starts and dropped blocks have no event, so they are read.
+priv const PLUGIN_LINK_POLL_MS: u64 = 1_000
+/// After the server said that it has no plugin service.
+priv const PLUGIN_LINK_REST_MS: u64 = 5_000
+/// A session nobody looks at is closed after this long.
+priv const PLUGIN_LINK_HIDDEN_MS: u64 = 30_000
+/// Connecting stops after this many failures, until Refresh.
+priv const PLUGIN_LINK_ATTEMPTS: u64 = 8
+priv const PLUGIN_LINK_LINES: u64 = 256
+/// Room in the channels between the page and its worker.
+priv const PLUGIN_JOB_ROOM: u64 = 8
+priv const PLUGIN_FRAME_ROOM: u64 = 2
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum PluginLinkJob {
+    /// Whether the page is on screen or waits for an answer. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    /// The slot whose values the page shows.
+    Focus { input: u64, slot: u32 }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the operation was made on.
+    Send { epoch: u64, operation: PluginDeskOperation }
+}
+
+@derive(Eq)
+priv struct PluginLinkAnswer { token: u64, outcome: PluginDeskOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct PluginLinkFrame { data: PluginDeskData, answers: Vec<PluginLinkAnswer> = [] }
+
+@derive(Copy, Eq, Show)
+priv enum PluginLinkPhase { Idle, Greeting, Live }
+
+priv struct PluginLinkSent { token: u64, id: str, restart: bool, until_ms: u64 }
+
+priv struct PluginLinkAsk { id: str, query: freemix.protocol.PluginDeskQuery, at_ms: u64 }
+
+// Pages of one revision, until all are here.
+priv struct PluginLinkPages { revision: u64, rows: Vec<freemix.protocol.PluginDeskChain> = [] }
+
+/// The slot whose values are read.
+@derive(Copy, Eq)
+priv struct PluginLinkFocus { input: u64 = 0, slot: u32 = 0 }
+
+priv struct PluginLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // A revision was missed or could not be read. Only a new connection helps.
+    resync: bool = false
+    // The last revision that may have changed a chain.
+    due: u64 = 0
+    stale: bool = true
+    picture: Option<PluginDeskPicture> = .None
+    pages: Option<PluginLinkPages> = .None
+    focus: PluginLinkFocus = PluginLinkFocus {}
+    values: Option<PluginDeskValues> = .None
+    ask: Option<PluginLinkAsk> = .None
+    poll_at: u64 = 0
+    values_at: u64 = 0
+    sent: Option<PluginLinkSent> = .None
+    last_token: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<PluginLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_plugin_link(nonce: str) -> PluginLink { PluginLink { nonce: nonce.clone() } }
+
+priv fn plugin_link_report(mut s: PluginLink, token: u64, outcome: PluginDeskOutcome) {
+    s.answers.push(PluginLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn plugin_link_write(s: PluginLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn plugin_link_offline(mut s: PluginLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.resync = false
+    s.stale = true
+    s.due = 0
+    s.picture = .None
+    s.pages = .None
+    s.values = .None
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { freemix.ui.guide_text("${en} Press Refresh to try again.", "${es} Pulsa Leer para reintentar.") } else { freemix.ui.guide_text(en, es) }
+    s.changed = true
+}
+
+priv fn plugin_link_lost(mut s: PluginLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    plugin_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn plugin_link_greet(mut s: PluginLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return plugin_link_offline(mut s, "Plugins work only over local control.", "Los plugins solo funcionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return plugin_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return plugin_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !plugin_link_write(s, "Bearer ${target.token}\n") || !plugin_link_write(s, hello) { plugin_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn plugin_link_step(mut s: PluginLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        plugin_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return plugin_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            plugin_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return plugin_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return plugin_link_offline(mut s, "The server closed the plugin session.", "El servidor cerró la sesión de plugins.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return plugin_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    if late { plugin_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+        plugin_link_offline(mut s, "", "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync { return plugin_link_offline(mut s, "Reading the show again.", "Volviendo a leer el proyecto.", now_ms) }
+    plugin_link_ask(mut s, now_ms)
+}
+
+/// Ends the session. An operation still out may be done.
+priv fn PluginLink.close(mut s: PluginLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.picture = .None
+    s.values = .None
+    s.sent = .None
+    s.answers = []
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// What was read may no longer be true. `revision` is 0 when it is not known.
+priv fn plugin_link_stale(mut s: PluginLink, revision: u64) {
+    s.due = std.num.max(s.due, revision)
+    s.stale = true
+    s.pages = .None
+    s.ask = .None
+    s.poll_at = 0
+    s.changed = true
+}
+
+// The parameters to read, if the picture names a chain they belong to.
+priv fn plugin_link_missing(s: PluginLink) -> Option<freemix.protocol.PluginDeskQuery> {
+    let .Some(picture) = s.picture else { return .None }
+    let (input, slot) = (s.focus.input, s.focus.slot)
+    for chain in picture.chains {
+        if chain.input.value != input || slot.to_u64() >= chain.slots.len() { continue }
+        if s.values is .Some(held) && held.input == input && held.slot == slot && held.generation == chain.generation
+            && held.fingerprint == chain.fingerprint { return .None }
+        return .Some(.Parameters { input: input_wire(input), slot })
+    }
+    .None
+}
+
+priv fn plugin_link_ask(mut s: PluginLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted || !plugin_desk_audio(s.role) { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < PLUGIN_LINK_ASK_MS { return }
+        s.ask = .None
+    }
+    let query: Option<freemix.protocol.PluginDeskQuery> = .None
+    if s.pages is .Some(pages) { query = .Some(.Chains { offset: pages.rows.len().to_u32() }) }
+    else if s.stale && now_ms >= s.poll_at { query = .Some(.Chains { offset: 0 }) }
+    else if !s.stale && now_ms >= s.values_at && plugin_link_missing(s) is .Some(missing) { query = .Some(missing) }
+    else if now_ms >= s.poll_at { query = .Some(.Chains { offset: 0 }) }
+    let .Some(next) = query else { return }
+    s.serial += 1
+    let id = "${s.nonce}-plugin-read-${s.serial}"
+    let line = freemix.protocol.encode_client_line(.PluginDeskRequest(freemix.protocol.PluginDeskRequest { request_id: id.clone(), query: next })) catch { _ => return }
+    s.ask = .Some(PluginLinkAsk { id, query: next, at_ms: now_ms })
+    if !plugin_link_write(s, line) { plugin_link_lost(mut s, now_ms) }
+}
+
+/// Takes one answer. Whatever does not fit the question is dropped.
+priv fn plugin_link_take(mut s: PluginLink, message: freemix.protocol.PluginDeskMessage, now_ms: u64) {
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != message.request_id || s.phase != .Live || !plugin_desk_audio(s.role) { return }
+    s.ask = .None
+    let asked: Option<u32> = if ask.query is .Chains { offset } { Option.Some(offset) } else { Option.None }
+    let good = (try message.validate()).is_ok() && s.server == .Some(message.server.clone())
+    match message.reply {
+        .Chains { offset, total, chains } if good && asked is .Some(from) && (offset == from || (offset == total && from > total)) => {
+            let pages = PluginLinkPages { revision: message.revision }
+            if s.pages is .Some(held) { pages = PluginLinkPages { revision: held.revision, rows: held.rows.clone() } }
+            // Halves of two states must not be joined.
+            if pages.revision != message.revision || offset.to_u64() != pages.rows.len() {
+                s.pages = .None
+                s.poll_at = 0
+                return
+            }
+            for row in chains {
+                if pages.rows.any({ old => old.input == row.input }) { return plugin_link_unreadable(mut s, now_ms) }
+                pages.rows.push(row.clone())
+            }
+            if pages.rows.len() < total.to_u64() {
+                if chains.is_empty() { return plugin_link_unreadable(mut s, now_ms) }
+                s.pages = .Some(pages)
+                return
+            }
+            s.pages = .None
+            // Older than a change that is known of.
+            if pages.revision < s.due {
+                s.poll_at = now_ms
+                return
+            }
+            plugin_link_finish(mut s, pages, message.server, now_ms)
+        }
+        .Parameters { input, slot, generation, fingerprint, parameters } if good && ask.query == .Parameters { input, slot } => {
+            s.values_at = now_ms
+            // Of another chain than the one on screen: read that first.
+            let fits = false
+            if s.picture is .Some(picture) {
+                for chain in picture.chains { if chain.input == input && chain.generation == generation && chain.fingerprint == fingerprint { fits = true } }
+            }
+            if !fits { return plugin_link_stale(mut s, 0) }
+            s.values = .Some(PluginDeskValues { input: input.value, slot, generation, fingerprint, rows: parameters.clone() })
+            s.changed = true
+        }
+        _ => plugin_link_unreadable(mut s, now_ms),
+    }
+}
+
+priv fn plugin_link_unreadable(mut s: PluginLink, now_ms: u64) {
+    s.pages = .None
+    s.stale = true
+    s.poll_at = now_ms.saturating_add(PLUGIN_LINK_REST_MS)
+    s.problem = freemix.ui.guide_text("The server's plugin report cannot be read.", "No se puede leer el informe de plugins del servidor.")
+    s.changed = true
+}
+
+priv fn plugin_link_finish(mut s: PluginLink, pages: PluginLinkPages, server: freemix.protocol.ServerIdentity, now_ms: u64) {
+    // The read can be ahead of the events, whose changes are not known yet.
+    let touched = if pages.revision > s.revision { pages.revision } else { s.due }
+    let next = PluginDeskPicture { server: server.clone(), revision: std.num.max(pages.revision, s.revision), touched, chains: pages.rows.clone() }
+    let same = s.picture is .Some(old) && old == next
+    if !same || s.stale || !s.problem.en.is_empty() { s.changed = true }
+    s.picture = .Some(next)
+    s.stale = false
+    s.problem = freemix.ui.guide_text("", "")
+    s.poll_at = now_ms.saturating_add(PLUGIN_LINK_POLL_MS)
+}
+
+/// Whether a durable event leaves every chain, and the inputs and names they
+/// are listed under, as they were. An event that is not known here does not.
+priv fn plugin_link_apart(kind: str) -> bool {
+    match kind {
+        "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "mixer_changed" | "mic_automix_changed" | "output_renamed"
+            | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live"
+            | "stinger_slots_changed" | "playlist_changed" | "logical_output_changed" | "display_output_changed" | "replay_changed" | "reel_changed"
+            | "reel_removed" | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed"
+            | "cue_changed" | "shortcut_changed" | "scene_layout_changed" | "title_changed" | "animation_changed" | "virtual_set_changed" => true,
+        _ => false,
+    }
+}
+
+priv fn plugin_link_commit(mut s: PluginLink, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    let apart = true
+    for event in batch.events { if !plugin_link_apart(event.event_type) { apart = false } }
+    if !apart {
+        // A read that was ahead of the events has this change already.
+        if s.picture is .Some(held) && !s.stale && held.revision >= revision { s.due = std.num.max(s.due, revision) }
+        else { plugin_link_stale(mut s, revision) }
+        return
+    }
+    // Nothing to read, but the next edit must name the newest revision.
+    if !s.stale && s.picture is .Some(held) && revision > held.revision {
+        s.picture = .Some(PluginDeskPicture { revision, ..held.clone() })
+        s.changed = true
+    }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn plugin_link_accept(mut s: PluginLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return plugin_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => plugin_link_result(mut s, result),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return plugin_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return plugin_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms)
+                }
+                let role = response.granted_role
+                if !role.allows_audio() {
+                    plugin_link_offline(mut s, "Audio plugins need the audio, operator or admin role.", "Los plugins requieren el rol de audio, operador o administrador.", now_ms, true)
+                    // The page then drops what an earlier role let it show.
+                    s.role = .Some(role)
+                    return
+                }
+                s.role = .Some(role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return plugin_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                plugin_link_stale(mut s, snapshot.revision)
+            }
+            .DurableEventBatch(batch) => plugin_link_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return plugin_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !plugin_link_write(s, answer) { plugin_link_lost(mut s, now_ms) }
+            }
+            .PluginDesk(page) => plugin_link_take(mut s, page, now_ms),
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return plugin_link_offline(mut s, "The server refused the plugin session.", "El servidor rechazó la sesión de plugins.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { plugin_link_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that an edit was not made: the rest can also mean a lost store or reply.
+priv fn plugin_link_outcome(result: freemix.protocol.CommandResult, restart: bool) -> PluginDeskOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() {
+                let issue = fields[0].code.clone()
+                return if issue == "input_changed" || issue == "plugins_changed" { .Stale } else { .Refused { issue } }
+            }
+            // The daemon refuses a restart this way before it does anything.
+            if code == "unavailable" && !restart { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn plugin_link_settle(mut s: PluginLink, outcome: PluginDeskOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    let revision: u64 = if outcome is .Accepted { revision } && !sent.restart { revision } else { 0 }
+    if !(outcome is .Refused { .. }) || sent.restart { plugin_link_stale(mut s, revision) }
+    plugin_link_report(mut s, sent.token, outcome)
+}
+
+priv fn plugin_link_result(mut s: PluginLink, result: freemix.protocol.CommandResult) {
+    let .Some(sent) = s.sent.clone() else { return }
+    // Late answers to a first try find another ID here, and are dropped.
+    if sent.id != freemix.client.command_result_id(result) { return }
+    let outcome = plugin_link_outcome(result, sent.restart)
+    plugin_link_settle(mut s, outcome)
+}
+
+priv fn plugin_link_error(mut s: PluginLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return plugin_link_settle(mut s, if certain { PluginDeskOutcome.Refused { issue: code.clone() } } else { PluginDeskOutcome.Unknown })
+    }
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != id { return }
+    s.ask = .None
+    s.changed = true
+    if ask.query is .Parameters { .. } {
+        // The slot is gone, or the rate limit was met.
+        s.values_at = now_ms.saturating_add(PLUGIN_LINK_ASK_MS)
+        if code == "unavailable" { s.poll_at = now_ms }
+        return
+    }
+    s.pages = .None
+    s.poll_at = now_ms.saturating_add(if code == "resource_exhausted" { PLUGIN_LINK_ASK_MS } else { PLUGIN_LINK_REST_MS })
+    if code == "resource_exhausted" { return }
+    s.stale = true
+    if code == "permission_denied" {
+        s.picture = .None
+        s.values = .None
+        s.problem = plugin_desk_reason(code)
+        return
+    }
+    s.problem = freemix.ui.guide_text("The server has no plugin service.", "El servidor no ofrece plugins.")
+}
+
+// ---- Work ----------------------------------------------------------------
+
+/// The key an edit has from its first try on.
+priv fn plugin_link_key(s: PluginLink, token: u64) -> str { "${s.nonce}-plugin-${token}" }
+
+priv fn plugin_link_send(mut s: PluginLink, epoch: u64, operation: PluginDeskOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != s.epoch { return }
+    let token = operation.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    if s.phase != .Live || s.sent.is_some() || s.resync { return plugin_link_report(mut s, token, .Unsent) }
+    let key = plugin_link_key(s, token)
+    let id = key.clone()
+    let restart = false
+    let message: Option<freemix.protocol.ClientMessage> = .None
+    match operation.act {
+        .Edit { command, revision } => {
+            if !plugin_desk_audio(s.role) { return plugin_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            let expected = revision
+            if operation.again {
+                // Its own ID, so that a late first answer is not taken for this one.
+                s.serial += 1
+                id = "${key}-r${s.serial}"
+            } else {
+                // Other work may have moved the show since the page was painted.
+                // The guards are still those of the chain the operator saw.
+                let same: Option<u64> = .None
+                if !s.stale && s.picture is .Some(picture) {
+                    for chain in picture.chains {
+                        if chain.input == command.input && chain.generation == command.generation && chain.fingerprint == command.fingerprint { same = .Some(picture.revision) }
+                    }
+                }
+                let .Some(now) = same else { return plugin_link_report(mut s, token, .Stale) }
+                expected = now
+            }
+            message = .Some(.Command(freemix.protocol.CommandMessage {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key,
+                expected_revision: .Some(expected), deadline_ms: .None, payload: .Plugins { operation: command.clone() },
+            }))
+        }
+        .Restart { input, generation, fingerprint, slot } => {
+            // It has no key, so a second one would be a second restart.
+            if operation.again { return plugin_link_report(mut s, token, .Unsent) }
+            if !plugin_desk_operator(s.role) { return plugin_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            restart = true
+            message = .Some(.PluginRestartRequest(freemix.protocol.PluginRestartRequest { request_id: id.clone(), input: input_wire(input), generation, fingerprint, slot }))
+        }
+    }
+    let .Some(ready) = message else { return }
+    let line = freemix.protocol.encode_client_line(ready) catch { _ => return plugin_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(PluginLinkSent { token, id, restart, until_ms: now_ms.saturating_add(PLUGIN_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !plugin_link_write(s, line) { plugin_link_lost(mut s, now_ms) }
+}
+
+priv fn plugin_link_job(mut s: PluginLink, job: PluginLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { plugin_link_retry(mut s, now_ms) }
+        }
+        .Focus { input, slot } => {
+            let next = PluginLinkFocus { input, slot }
+            if s.focus == next { return }
+            s.focus = next
+            s.values = .None
+            s.values_at = 0
+        }
+        .Refresh => if s.phase == .Idle { plugin_link_retry(mut s, now_ms) } else if s.phase == .Live { plugin_link_stale(mut s, 0) },
+        .Send { epoch, operation } => plugin_link_send(mut s, epoch, operation, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn plugin_link_retry(mut s: PluginLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn plugin_link_frame(s: PluginLink) -> PluginLinkFrame {
+    PluginLinkFrame {
+        data: PluginDeskData { online: s.phase == .Live, epoch: s.epoch, role: if s.phase == .Greeting { .None } else { s.role }, problem: s.problem.clone(),
+            current: s.phase == .Live && !s.stale, picture: s.picture.clone(), values: s.values.clone() },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn plugin_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<PluginLinkJob>, frames: std.sync.Channel<PluginLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_plugin_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..PLUGIN_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => plugin_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            plugin_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(plugin_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Plugins page and what it knows of its session. Main thread.
+priv struct PluginMount {
+    state: PluginDeskState = PluginDeskState {}
+    data: PluginDeskData = PluginDeskData {}
+    // What the worker was told.
+    told: bool = false
+    focus: PluginLinkFocus = PluginLinkFocus {}
+}
+
+priv fn plugin_mount_take(mut m: PluginMount, frame: PluginLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch {
+        for answer in frame.answers { let _ = plugin_desk_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Plugins page is on screen.
+priv fn plugin_mount_pull(mut m: PluginMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<PluginLinkJob>, frames: std.sync.Channel<PluginLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        plugin_mount_take(mut m, frame)
+        // One frame at a time, so that no picture between two is skipped.
+        plugin_desk_sync(mut m.state, m.data, now_ms)
+    }
+    plugin_desk_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+    let focus = PluginLinkFocus { input: m.state.input, slot: m.state.slot }
+    if focus != m.focus && jobs.try_send(.Focus { input: focus.input, slot: focus.slot }) is .Ok(_) { m.focus = focus }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn plugin_mount_send(mut m: PluginMount, operation: Option<PluginDeskOperation>, jobs: std.sync.Channel<PluginLinkJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = plugin_desk_answer(mut m.state, token, .Unsent)
+    }
+}
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn plugin_mount_end(mut m: PluginMount, frames: std.sync.Channel<PluginLinkFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.data = PluginDeskData {}
+    plugin_desk_blank(mut m.state)
+}

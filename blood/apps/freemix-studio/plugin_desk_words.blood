@@ -1,0 +1,297 @@
+namespace freemix_studio_main
+
+// What the Plugins page says, in every language of the window. Names of
+// inputs, plugins and parameters are the show's own and are not translated.
+// The daemon's messages are never shown, only sentences for its codes.
+
+/// For a refusal code or a field's issue code.
+priv fn plugin_desk_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" | "plugins_forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => freemix.ui.guide_text("This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        "input_changed" | "plugins_changed" => freemix.ui.guide_text("The plugins changed first, so nothing was done. Look again.", "Los plugins cambiaron antes, así que no se hizo nada. Revísalos."),
+        "unknown_input" | "unknown_plugin" | "unknown_plugin_slot" => freemix.ui.guide_text("This plugin is no longer there.", "Este plugin ya no está."),
+        "plugin_not_granted" => freemix.ui.guide_text("No program was approved for this plugin on the server.", "En el servidor no se aprobó ningún programa para este plugin."),
+        "plugin_setting_refused" => freemix.ui.guide_text("The plugin cannot run with this value.", "El plugin no puede funcionar con este valor."),
+        "invalid_parameter" | "invalid_plugin_chain" | "invalid_plugin_state" | "invalid_plugin_command" =>
+            freemix.ui.guide_text("The server does not take this value.", "El servidor no admite este valor."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn plugin_desk_phase(phase: freemix.protocol.PluginDeskPhase) -> freemix.ui.GuideText {
+    match phase {
+        .BuiltIn => freemix.ui.guide_text("built in", "integrado"),
+        .NotGranted => freemix.ui.guide_text("NOT APPROVED, skipped", "SIN APROBAR, se omite"),
+        .Starting => freemix.ui.guide_text("starting", "iniciando"),
+        .Running => freemix.ui.guide_text("running", "en marcha"),
+        .Restarting => freemix.ui.guide_text("RESTARTING", "REINICIANDO"),
+        .Quarantined => freemix.ui.guide_text("STOPPED after crashes", "DETENIDO tras varios fallos"),
+        .Refused => freemix.ui.guide_text("STOPPED", "DETENIDO"),
+    }
+}
+
+priv fn plugin_desk_fault(word: str) -> freemix.ui.GuideText {
+    match word {
+        "program_changed" => freemix.ui.guide_text("its program changed", "su programa cambió"),
+        "launch" => freemix.ui.guide_text("it did not start", "no arrancó"),
+        "exited" => freemix.ui.guide_text("it ended by itself", "terminó por sí solo"),
+        "handshake" | "stalled" => freemix.ui.guide_text("it did not answer in time", "no respondió a tiempo"),
+        "settings_refused" => freemix.ui.guide_text("it refused its settings", "rechazó sus ajustes"),
+        "latency" => freemix.ui.guide_text("it needs too much delay", "necesita demasiado retardo"),
+        _ => freemix.ui.guide_text("it failed", "falló"),
+    }
+}
+
+priv fn plugin_desk_header(s: PluginDeskState, data: PluginDeskData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !plugin_desk_audio(data.role) { return freemix.ui.guide_text("Audio plugins   ·   No access", "Plugins de audio   ·   Sin acceso") }
+    if !data.online { return if s.picture.is_none() { freemix.ui.guide_text("Audio plugins   ·   Offline", "Plugins de audio   ·   Sin conexión") }
+        else { freemix.ui.guide_text("Audio plugins   ·   OFFLINE, last known state", "Plugins de audio   ·   SIN CONEXIÓN, último estado conocido") } }
+    let .Some(picture) = s.picture else { return freemix.ui.guide_text("Audio plugins   ·   Loading", "Plugins de audio   ·   Cargando") }
+    let bad: u64 = 0
+    let total: u64 = 0
+    for chain in picture.chains {
+        for slot in chain.slots {
+            total += 1
+            if !slot.bypassed && slot.live is .Some(live) && (live.edit_refused || live.phase is .NotGranted | .Restarting | .Quarantined | .Refused) { bad += 1 }
+        }
+    }
+    let en = "Audio plugins   ·   ${total} on ${picture.chains.len()} inputs"
+    let es = "Plugins de audio   ·   ${total} en ${picture.chains.len()} entradas"
+    if bad == 0 { return freemix.ui.guide_text(en, es) }
+    freemix.ui.guide_text("${en}   ·   ${bad} NEED ATTENTION", "${es}   ·   ${bad} REQUIEREN ATENCIÓN")
+}
+
+/// One place of the chain, beside its name.
+priv fn plugin_desk_slot_text(slot: freemix.protocol.PluginDeskSlot) -> freemix.ui.GuideText {
+    let en = if slot.bypassed { "bypassed" } else { "on" }
+    let es = if slot.bypassed { "omitido" } else { "activo" }
+    let .Some(live) = slot.live else { return freemix.ui.guide_text("${en}, no live report", "${es}, sin informe en directo") }
+    let phase = plugin_desk_phase(live.phase)
+    en.push(", ${phase.en}")
+    es.push(", ${phase.es}")
+    if live.edit_refused {
+        en.push(", SETTINGS REFUSED")
+        es.push(", AJUSTES RECHAZADOS")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// The chosen place, in words.
+priv fn plugin_desk_detail(s: PluginDeskState) -> freemix.ui.GuideText {
+    let .Some(slot) = plugin_desk_slot(s) else { return freemix.ui.guide_text("No plugin chosen.", "Ningún plugin elegido.") }
+    let state = if slot.has_state { freemix.ui.guide_text("saved state", "estado guardado") } else { freemix.ui.guide_text("default state", "estado de fábrica") }
+    freemix.ui.guide_text("${s.slot.to_u64() + 1}. ${slot.label}   ·   ${slot.parameters} saved values   ·   ${state.en}",
+        "${s.slot.to_u64() + 1}. ${slot.label}   ·   ${slot.parameters} valores guardados   ·   ${state.es}")
+}
+
+/// How the chosen plugin runs.
+priv fn plugin_desk_live_text(s: PluginDeskState) -> freemix.ui.GuideText {
+    let .Some(slot) = plugin_desk_slot(s) else { return freemix.ui.guide_text("", "") }
+    let .Some(live) = slot.live else { return freemix.ui.guide_text("The server does not report on this chain.", "El servidor no informa sobre esta cadena.") }
+    if live.edit_refused { return freemix.ui.guide_text("It refused the saved settings and plays with earlier ones.", "Rechazó los ajustes guardados y suena con los anteriores.") }
+    if live.phase is .NotGranted { return freemix.ui.guide_text("The sound passes by it. An administrator approves programs when the server starts.", "El sonido no pasa por él. Un administrador aprueba los programas al iniciar el servidor.") }
+    if live.phase is .BuiltIn { return freemix.ui.guide_text("Runs inside the server.", "Funciona dentro del servidor.") }
+    // Whole frames of 48 kHz sound, to a tenth of a millisecond.
+    let ms = designer_decimal(std.num.min(live.latency_frames, 48_000_000).to_i64() * 10 / 48, 1)
+    let en = "Latency ${ms} ms   ·   Starts ${live.starts}   ·   Dropped blocks ${live.dropped_blocks}"
+    let es = "Latencia ${ms} ms   ·   Arranques ${live.starts}   ·   Bloques perdidos ${live.dropped_blocks}"
+    if live.fault is .Some(word) {
+        let fault = plugin_desk_fault(word)
+        en.push("   ·   Last fault: ${fault.en}")
+        es.push("   ·   Último fallo: ${fault.es}")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn plugin_desk_name_text(s: PluginDeskState, name: str) -> freemix.ui.GuideText {
+    if plugin_desk_knob(s, name) is .Some(knob) { knob.title.clone() } else { freemix.ui.guide_text(name, name) }
+}
+
+/// The value of a listed parameter.
+priv fn plugin_desk_value_text(s: PluginDeskState, name: str) -> freemix.ui.GuideText {
+    let .Some(bits) = plugin_desk_bits(s, name) else { return freemix.ui.guide_text("default", "de fábrica") }
+    let text = plugin_desk_number(s, name, .Some(bits))
+    if text.is_empty() { return freemix.ui.guide_text("not a number", "no es un número") }
+    if plugin_desk_knob(s, name).is_some() { text.push(" dB") }
+    freemix.ui.guide_text(text, text)
+}
+
+/// What the parameter list says above its rows.
+priv fn plugin_desk_values_text(s: PluginDeskState) -> freemix.ui.GuideText {
+    if plugin_desk_slot(s).is_none() { return freemix.ui.guide_text("", "") }
+    if plugin_desk_saved(s).is_none() { return freemix.ui.guide_text("Reading the values.", "Leyendo los valores.") }
+    let count = plugin_desk_names(s).len()
+    if count == 0 { return freemix.ui.guide_text("All values are the plugin's own.", "Todos los valores son los de fábrica.") }
+    let first = s.values_page * PD_VALUE_ROWS + 1
+    let last = std.num.min(count, first + PD_VALUE_ROWS - 1)
+    freemix.ui.guide_text("Values ${first} to ${last} of ${count}", "Valores ${first} a ${last} de ${count}")
+}
+
+/// Above the value field: what it edits, and whether it is saved.
+priv fn plugin_desk_editor_text(s: PluginDeskState) -> freemix.ui.GuideText {
+    if s.name.is_empty() { return freemix.ui.guide_text("Choose a value on the left.", "Elige un valor a la izquierda.") }
+    let name = plugin_desk_name_text(s, s.name)
+    if plugin_desk_drafted(s) is .Some(draft) {
+        return if draft.conflict { freemix.ui.guide_text("${name.en}   ·   CHANGED ELSEWHERE", "${name.es}   ·   CAMBIÓ EN OTRO SITIO") }
+            else { freemix.ui.guide_text("${name.en}   ·   not saved", "${name.es}   ·   sin guardar") }
+    }
+    let value = plugin_desk_value_text(s, s.name)
+    freemix.ui.guide_text("${name.en}   ·   ${value.en}", "${name.es}   ·   ${value.es}")
+}
+
+priv fn plugin_desk_range_text(s: PluginDeskState) -> freemix.ui.GuideText {
+    if s.name.is_empty() { return freemix.ui.guide_text("", "") }
+    if plugin_desk_knob(s, s.name) is .Some(knob) {
+        return freemix.ui.guide_text("${knob.low / 1_000} to ${knob.high / 1_000} dB", "De ${knob.low / 1_000} a ${knob.high / 1_000} dB")
+    }
+    freemix.ui.guide_text("The plugin does not tell its range.", "El plugin no indica su rango.")
+}
+
+/// The change whose outcome is unknown.
+priv fn plugin_desk_act_text(act: PluginDeskAct) -> freemix.ui.GuideText {
+    let .Edit { command, .. } = act else { return freemix.ui.guide_text("Restart", "Reinicio") }
+    match command.operation {
+        .Bypass { bypassed } => if bypassed { freemix.ui.guide_text("Bypass", "Omitir") } else { freemix.ui.guide_text("Enable", "Activar") },
+        .SetParameter { name, .. } => freemix.ui.guide_text("Save ${name}", "Guardar ${name}"),
+        .ClearParameter { name } => freemix.ui.guide_text("Default of ${name}", "Valor de fábrica de ${name}"),
+        .SetState { .. } => freemix.ui.guide_text("Default state", "Estado de fábrica"),
+        .Move { .. } => freemix.ui.guide_text("Change of order", "Cambio de orden"),
+    }
+}
+
+priv fn plugin_desk_doubt_text(s: PluginDeskState, data: PluginDeskData, doubt: PluginDeskDoubt) -> freemix.ui.GuideText {
+    let what = plugin_desk_act_text(doubt.operation.act)
+    let en = "UNKNOWN OUTCOME: ${what.en}. "
+    let es = "RESULTADO DESCONOCIDO: ${what.es}. "
+    let more = match plugin_desk_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Waiting to read the plugins again.", "Se espera a leer otra vez los plugins."),
+        .Untouched => freemix.ui.guide_text("The chain has not changed. Repeat it or dismiss it.", "La cadena no ha cambiado. Repítelo o descártalo."),
+        .Looks => freemix.ui.guide_text("The chain looks as if it was done.", "La cadena parece indicar que se hizo."),
+        .Changed => freemix.ui.guide_text("The chain has changed. Repeating cannot do it twice.", "La cadena ha cambiado. Repetirlo no lo hace dos veces."),
+        .Gone => freemix.ui.guide_text("The show or the input was replaced. Dismiss it.", "El proyecto o la entrada se reemplazó. Descártalo."),
+        .Restarted => freemix.ui.guide_text("Look at the number of starts, then dismiss it.", "Mira el número de arranques y descártalo."),
+    }
+    en.push(more.en)
+    es.push(more.es)
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn plugin_desk_hint(s: PluginDeskState, data: PluginDeskData) -> freemix.ui.GuideText {
+    if s.again == PD_RESTART { return freemix.ui.guide_text("Press again to restart. The sound skips this plugin meanwhile.", "Pulsa otra vez para reiniciar. Mientras tanto el sonido omite este plugin.") }
+    if s.again == PD_PLAIN { return freemix.ui.guide_text("Press again to drop the saved state, which is not shown here.", "Pulsa otra vez para borrar el estado guardado, que aquí no se muestra.") }
+    if s.doubt is .Some(doubt) && data.online { return plugin_desk_doubt_text(s, data, doubt) }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    let why = plugin_desk_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if s.draft is .Some(draft) && plugin_desk_drafted(s).is_none() {
+        return freemix.ui.guide_text("${draft.name} on input ${draft.input}, plugin ${draft.slot.to_u64() + 1}, is not saved. Discard drops it.",
+            "${draft.name} en la entrada ${draft.input}, plugin ${draft.slot.to_u64() + 1}, está sin guardar. Descartar lo borra.")
+    }
+    freemix.ui.guide_text("The sound runs through the plugins from top to bottom. Switches act at once.", "El sonido pasa por los plugins de arriba abajo. Los interruptores actúan al instante.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button now.
+priv fn plugin_desk_title(s: PluginDeskState, tag: i64) -> freemix.ui.GuideText {
+    if s.again == tag && plugin_desk_twice(tag) { return freemix.ui.guide_text("Press again", "Otra vez") }
+    let off = plugin_desk_slot(s) is .Some(slot) && slot.bypassed
+    match tag {
+        PD_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        PD_SWITCH => if off { freemix.ui.guide_text("Enable", "Activar") } else { freemix.ui.guide_text("Bypass", "Omitir") },
+        PD_EARLIER => freemix.ui.guide_text("Earlier", "Antes"),
+        PD_LATER => freemix.ui.guide_text("Later", "Después"),
+        PD_RESTART => freemix.ui.guide_text("Restart", "Reiniciar"),
+        PD_PLAIN => freemix.ui.guide_text("Default state", "Estado de fábrica"),
+        PD_VALUES_BACK => freemix.ui.guide_text("‹", "‹"),
+        PD_VALUES_NEXT => freemix.ui.guide_text("›", "›"),
+        PD_LESS => freemix.ui.guide_text("−", "−"),
+        PD_MORE => freemix.ui.guide_text("+", "+"),
+        PD_SAVE => freemix.ui.guide_text("Save", "Guardar"),
+        PD_RELOAD => freemix.ui.guide_text("Discard", "Descartar"),
+        PD_KEEP => freemix.ui.guide_text("Keep mine", "Conservar"),
+        PD_DEFAULT => freemix.ui.guide_text("Default value", "Valor de fábrica"),
+        PD_NAME => freemix.ui.guide_text("Edit", "Editar"),
+        PD_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        PD_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn plugin_desk_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        PD_REFRESH => freemix.ui.guide_text("Read the plugins again.", "Volver a leer los plugins."),
+        PD_SWITCH => freemix.ui.guide_text("Switch the chosen plugin on or off at once.", "Activar u omitir al instante el plugin elegido."),
+        PD_EARLIER => freemix.ui.guide_text("Process the sound one place earlier.", "Procesar el sonido un lugar antes."),
+        PD_LATER => freemix.ui.guide_text("Process the sound one place later.", "Procesar el sonido un lugar después."),
+        PD_RESTART => freemix.ui.guide_text("Press twice. Starts the plugin's process again. Operators only.", "Pulsa dos veces. Reinicia el proceso del plugin. Solo operadores."),
+        PD_PLAIN => freemix.ui.guide_text("Press twice. Drops the plugin's saved state.", "Pulsa dos veces. Borra el estado guardado del plugin."),
+        PD_VALUES_BACK => freemix.ui.guide_text("Previous values.", "Valores anteriores."),
+        PD_VALUES_NEXT => freemix.ui.guide_text("Next values.", "Valores siguientes."),
+        PD_SLIDER => freemix.ui.guide_text("Moves the unsaved value. Save sends it.", "Cambia el valor sin guardar. Guardar lo envía."),
+        PD_LESS => freemix.ui.guide_text("Half a decibel less. Save sends it.", "Medio decibelio menos. Guardar lo envía."),
+        PD_MORE => freemix.ui.guide_text("Half a decibel more. Save sends it.", "Medio decibelio más. Guardar lo envía."),
+        PD_SAVE => freemix.ui.guide_text("Save this value to the show. It is heard at once.", "Guardar este valor en el proyecto. Se oye al instante."),
+        PD_RELOAD => freemix.ui.guide_text("Drop the unsaved value.", "Descartar el valor sin guardar."),
+        PD_KEEP => freemix.ui.guide_text("Keep your value for the plugin on screen.", "Conservar tu valor para el plugin en pantalla."),
+        PD_DEFAULT => freemix.ui.guide_text("Remove the saved value, so the plugin uses its own.", "Quitar el valor guardado para que el plugin use el suyo."),
+        PD_NAME => freemix.ui.guide_text("Edit the parameter with the typed name.", "Editar el parámetro con el nombre escrito."),
+        PD_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        PD_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// No shortcuts: each of these changes the sound.
+priv fn plugin_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Plugins", PD_REFRESH), menu_row("Enable or Bypass Plugin", PD_SWITCH), menu_row("Process Plugin Earlier", PD_EARLIER),
+        menu_row("Process Plugin Later", PD_LATER), menu_row("Save Plugin Value", PD_SAVE), menu_row("Restart Plugin", PD_RESTART)].to_vec()
+}
+
+/// For the window's Help. `.Audio` and `.Run` are only what to say: the page
+/// itself decides what is on.
+priv fn plugin_desk_guides(mut o: Vec<GuideEntry>) {
+    for row in [("plugin.refresh", PD_REFRESH), ("plugin.switch", PD_SWITCH), ("plugin.earlier", PD_EARLIER), ("plugin.later", PD_LATER), ("plugin.restart", PD_RESTART),
+        ("plugin.plain", PD_PLAIN), ("plugin.back", PD_VALUES_BACK), ("plugin.next", PD_VALUES_NEXT), ("plugin.slider", PD_SLIDER), ("plugin.less", PD_LESS),
+        ("plugin.more", PD_MORE), ("plugin.save", PD_SAVE), ("plugin.discard", PD_RELOAD), ("plugin.keep", PD_KEEP), ("plugin.default", PD_DEFAULT),
+        ("plugin.name", PD_NAME), ("plugin.repeat", PD_REPEAT), ("plugin.dismiss", PD_DISMISS)] {
+        let title = match row.1 {
+            PD_SWITCH => freemix.ui.guide_text("Enable or bypass plugin", "Activar u omitir el plugin"),
+            PD_VALUES_BACK => freemix.ui.guide_text("Previous plugin values", "Valores anteriores del plugin"),
+            PD_VALUES_NEXT => freemix.ui.guide_text("Next plugin values", "Valores siguientes del plugin"),
+            PD_SLIDER => freemix.ui.guide_text("Plugin value slider", "Deslizador del valor"),
+            PD_LESS => freemix.ui.guide_text("Lower the plugin value", "Bajar el valor del plugin"),
+            PD_MORE => freemix.ui.guide_text("Raise the plugin value", "Subir el valor del plugin"),
+            _ => plugin_desk_title(PluginDeskState {}, row.1),
+        }
+        let help = plugin_desk_help(row.1)
+        let need: GuideNeed = if row.1 == PD_REFRESH || row.1 == PD_RELOAD || row.1 == PD_DISMISS { .Open } else if row.1 == PD_RESTART { .Run } else { .Audio }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "plugin.slot", PD_SLOT_ROW, PD_SLOTS.to_i64(), .Open, "Plugin {n}", "Plugin {n}", "Chooses this plugin.", "Elige este plugin.")
+    guide_add(mut o, "plugin.on", PD_SLOT_ON, PD_SLOTS.to_i64(), .Audio, "Plugin {n} on", "Plugin {n} activo", "Switches this plugin on or off at once.", "Activa u omite este plugin al instante.")
+    guide_add(mut o, "plugin.value", PD_VALUE_ROW, PD_VALUE_ROWS.to_i64(), .Open, "Plugin value {n}", "Valor {n} del plugin", "Chooses this value to edit.", "Elige este valor para editarlo.")
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn plugin_desk_off(s: PluginDeskState, data: PluginDeskData, tag: i64) -> freemix.ui.GuideText {
+    if tag == PD_VALUES_BACK || tag == PD_VALUES_NEXT { return freemix.ui.guide_text("There are no more values that way.", "No hay más valores en ese sentido.") }
+    if tag == PD_REPEAT { return plugin_desk_unrepeatable(s, data) }
+    if tag == PD_DISMISS { return if s.doubt.is_none() { freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") } else { freemix.ui.guide_text("Reading the plugins first.", "Antes se leen los plugins.") } }
+    if tag == PD_RELOAD { return freemix.ui.guide_text("There is no unsaved value.", "No hay ningún valor sin guardar.") }
+    if tag == PD_KEEP { return freemix.ui.guide_text("Your value has no conflict.", "Tu valor no tiene ningún conflicto.") }
+    let why = plugin_desk_blocked(s, data)
+    if !why.en.is_empty() { return why }
+    if tag == PD_SLIDER || tag == PD_LESS || tag == PD_MORE {
+        return if s.name.is_empty() { freemix.ui.guide_text("Choose a value first.", "Elige antes un valor.") } else { freemix.ui.guide_text("The plugin does not tell its range. Type the value.", "El plugin no indica su rango. Escribe el valor.") }
+    }
+    if plugin_desk_plan(s, data, tag) is .Err(bad) && !bad.en.is_empty() { return bad }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}

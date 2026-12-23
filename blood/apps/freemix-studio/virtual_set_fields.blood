@@ -1,0 +1,186 @@
+namespace freemix_studio_main
+
+// The text fields of the Virtual Set page. Each names one value of the chosen
+// layer or preset. Percentages, not thousandths, as nobody thinks in those.
+// Numbers in one field are divided by spaces, so a comma may be a decimal one.
+
+/// Whether the field belongs to the chosen layer and not to the preset.
+priv fn vs_layer_field(field: VsField) -> bool { field is .Parallax | .Corners | .Shadow | .Mirror }
+
+/// The words of a text, between spaces or semicolons.
+priv fn vs_split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) != ' ' && text.byte(i) != ';' && text.byte(i) != '\t' { continue }
+        if i > from { out.push(text[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// One number per entry of `places`, or `None`.
+priv fn vs_numbers(text: str, places: [u64]) -> Option<Vec<i64>> {
+    let parts = vs_split(text)
+    if parts.len() != places.len() { return .None }
+    let out: Vec<i64> = []
+    for i in 0..parts.len() {
+        let .Some(value) = designer_parse(parts[i], places[i]) else { return .None }
+        out.push(value)
+    }
+    .Some(out)
+}
+
+priv fn vs_within(value: i64, low: i64, high: i64) -> bool { value >= low && value <= high }
+
+priv fn vs_corners_text(c: freemix.protocol.VirtualDeskCorners) -> str {
+    let corners: [freemix.protocol.VirtualDeskCorner; 4] = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+    let parts: Vec<str> = []
+    for p in corners { parts.push("${designer_decimal(p.x.to_i64(), 2)} ${designer_decimal(p.y.to_i64(), 2)}") }
+    std.text.join(parts, "; ")
+}
+
+/// What the field shows for the draft, or "" when the value is absent.
+priv fn vs_field_text(s: VsState, field: VsField) -> str {
+    if vs_layer_field(field) {
+        let .Some(row) = vs_layer_of(s.mine, s.layer) else { return "" }
+        return match field {
+            .Parallax => designer_decimal(row.parallax.to_i64(), 1),
+            .Corners => if row.corners is .Some(c) { vs_corners_text(c) } else { "" },
+            .Shadow => if row.shadow is .Some(v) {
+                "${designer_decimal(v.x.to_i64(), 1)} ${designer_decimal(v.y.to_i64(), 1)} ${v.blur} ${designer_decimal(v.opacity.to_i64(), 1)}"
+            } else { "" },
+            _ => if row.reflection is .Some(v) {
+                "${designer_decimal(v.floor.to_i64(), 1)} ${designer_decimal(v.opacity.to_i64(), 1)} ${designer_decimal(v.fade.to_i64(), 1)}"
+            } else { "" },
+        }
+    }
+    let .Some(row) = vs_preset_of(s.mine, s.preset) else { return "" }
+    match field {
+        .Name => row.name.clone(),
+        .X => designer_decimal(row.pose.x.to_i64(), 1),
+        .Y => designer_decimal(row.pose.y.to_i64(), 1),
+        .Zoom => designer_decimal(row.pose.zoom.to_i64(), 3),
+        .Frames => "${row.move_frames}",
+        _ => if row.easing is .Curve { points } {
+            let parts: Vec<str> = []
+            for p in points { parts.push("${designer_decimal(p.time.to_i64(), 1)} ${designer_decimal(p.value.to_i64(), 1)}") }
+            std.text.join(parts, "; ")
+        } else { "" },
+    }
+}
+
+/// Whether the field can be typed in now.
+priv fn vs_field_open(s: VsState, field: VsField) -> bool {
+    if !vs_edit_refusal(s).is_empty() { return false }
+    if !vs_layer_field(field) { return vs_preset_at(s.mine, s.preset).is_some() && (field != .Points || vs_easing_kind(s) == .Some(2)) }
+    let .Some(row) = vs_layer_of(s.mine, s.layer) else { return false }
+    match field { .Shadow => row.shadow.is_some(), .Mirror => row.reflection.is_some(), _ => true }
+}
+
+/// What a text must be for its field to take it.
+priv fn vs_field_need(field: VsField) -> str {
+    match field {
+        .Parallax => "Parallax is 0 to 100 percent. / El paralaje va de 0 a 100 por ciento.",
+        .Corners => "Corners are eight numbers from 0 to 100, clockwise from the top left, or nothing. / Las esquinas son ocho números de 0 a 100, desde arriba a la izquierda en sentido horario, o nada.",
+        .Shadow => "A shadow is right and down from -25 to 25 percent, blur 0 to 64, opacity 0 to 100. / La sombra es derecha y abajo de -25 a 25, desenfoque de 0 a 64 y opacidad de 0 a 100.",
+        .Mirror => "A reflection is floor and opacity from 0 to 100 percent, and fade above 0. / El reflejo es suelo y opacidad de 0 a 100, y un fundido mayor que 0.",
+        .Name => "A preset needs a name of at most 64 bytes, without spaces around it. / El encuadre necesita un nombre de 64 bytes como máximo, sin espacios alrededor.",
+        .X | .Y => "The centre is 0 to 100 percent. / El centro va de 0 a 100 por ciento.",
+        .Zoom => "Zoom is 1 to 8. / El zoom va de 1 a 8.",
+        .Frames => "The move takes 0 to 36000 frames. / El movimiento dura de 0 a 36000 fotogramas.",
+        .Points => "A curve is 2 to 16 pairs of time and way, from 0 0 to 100 100, with rising times. / La curva son de 2 a 16 pares de tiempo y recorrido, de 0 0 a 100 100, con tiempos crecientes.",
+    }
+}
+
+/// Takes what was typed. False: the draft keeps its value, and the page says
+/// what the field needs until it is right.
+priv fn vs_type(mut s: VsState, field: VsField, text: str) -> bool {
+    if !vs_field_open(s, field) {
+        // The text would claim a change that is not there.
+        s.fill += 1
+        return false
+    }
+    // A line break stands for a text too long to read.
+    let ok = if text == "\n" { false } else if vs_layer_field(field) { vs_type_layer(mut s, field, text) } else { vs_type_preset(mut s, field, text) }
+    s.bad.retain { row => row.0 != field }
+    if !ok { s.bad.push((field, vs_field_need(field))) }
+    ok
+}
+
+priv fn vs_type_layer(mut s: VsState, field: VsField, text: str) -> bool {
+    let .Some(i) = vs_layer_at(s.mine, s.layer) else { return false }
+    let row = s.mine.layers[i]
+    match field {
+        .Parallax => {
+            let .Some(value) = designer_parse(text, 1) else { return false }
+            if !vs_within(value, 0, 1_000) { return false }
+            row.parallax = value.to_u32()
+        }
+        .Corners => if text.trim().is_empty() { row.corners = .None } else {
+            let .Some(v) = vs_numbers(text, [2, 2, 2, 2, 2, 2, 2, 2]) else { return false }
+            for n in v { if !vs_within(n, 0, freemix.protocol.VIRTUAL_DESK_CORNER_UNIT.to_i64()) { return false } }
+            // Whether they cross is said by the save: a shape is often wrong
+            // on the way to a right one.
+            row.corners = .Some(freemix.protocol.VirtualDeskCorners {
+                top_left: freemix.protocol.VirtualDeskCorner { x: v[0].to_u32(), y: v[1].to_u32() },
+                top_right: freemix.protocol.VirtualDeskCorner { x: v[2].to_u32(), y: v[3].to_u32() },
+                bottom_right: freemix.protocol.VirtualDeskCorner { x: v[4].to_u32(), y: v[5].to_u32() },
+                bottom_left: freemix.protocol.VirtualDeskCorner { x: v[6].to_u32(), y: v[7].to_u32() },
+            })
+        }
+        .Shadow => {
+            let .Some(v) = vs_numbers(text, [1, 1, 0, 1]) else { return false }
+            let reach = freemix.protocol.MAX_VIRTUAL_DESK_SHADOW_OFFSET.to_i64()
+            if !vs_within(v[0], -reach, reach) || !vs_within(v[1], -reach, reach) { return false }
+            if !vs_within(v[2], 0, freemix.protocol.MAX_VIRTUAL_DESK_SHADOW_BLUR.to_i64()) || !vs_within(v[3], 0, 1_000) { return false }
+            row.shadow = .Some(freemix.protocol.VirtualDeskShadow { x: v[0].to_i32(), y: v[1].to_i32(), blur: v[2].to_u32(), opacity: v[3].to_u32() })
+        }
+        _ => {
+            let .Some(v) = vs_numbers(text, [1, 1, 1]) else { return false }
+            if !vs_within(v[0], 0, 1_000) || !vs_within(v[1], 0, 1_000) || !vs_within(v[2], 1, 1_000) { return false }
+            row.reflection = .Some(freemix.protocol.VirtualDeskReflection { floor: v[0].to_u32(), opacity: v[1].to_u32(), fade: v[2].to_u32() })
+        }
+    }
+    s.mine.layers[i] = row
+    true
+}
+
+priv fn vs_type_preset(mut s: VsState, field: VsField, text: str) -> bool {
+    let .Some(i) = vs_preset_at(s.mine, s.preset) else { return false }
+    let row = s.mine.presets[i].clone()
+    match field {
+        .Name => { row.name = text.clone() }
+        .X | .Y => {
+            let .Some(value) = designer_parse(text, 1) else { return false }
+            if !vs_within(value, 0, 1_000) { return false }
+            if field == .X { row.pose.x = value.to_u32() } else { row.pose.y = value.to_u32() }
+        }
+        .Zoom => {
+            let .Some(value) = designer_parse(text, 3) else { return false }
+            if !vs_within(value, freemix.protocol.MIN_VIRTUAL_DESK_ZOOM.to_i64(), freemix.protocol.MAX_VIRTUAL_DESK_ZOOM.to_i64()) { return false }
+            row.pose.zoom = value.to_u32()
+        }
+        .Frames => {
+            let .Some(value) = designer_parse(text, 0) else { return false }
+            if !vs_within(value, 0, freemix.protocol.MAX_VIRTUAL_DESK_MOVE_FRAMES.to_i64()) { return false }
+            row.move_frames = value.to_u32()
+        }
+        _ => {
+            let parts = vs_split(text)
+            if parts.len() % 2 != 0 { return false }
+            let points: Vec<freemix.protocol.VirtualDeskEase> = []
+            for at in 0..parts.len() / 2 {
+                let .Some(time) = designer_parse(parts[at * 2], 1) else { return false }
+                let .Some(value) = designer_parse(parts[at * 2 + 1], 1) else { return false }
+                if !vs_within(time, 0, 1_000) || !vs_within(value, 0, 1_000) { return false }
+                points.push(freemix.protocol.VirtualDeskEase { time: time.to_u32(), value: value.to_u32() })
+            }
+            row.easing = .Curve { points }
+        }
+    }
+    // The name, and the ends and order of a curve.
+    if (try row.validate()) is .Err(_) { return false }
+    s.mine.presets[i] = move row
+    true
+}

@@ -1,0 +1,340 @@
+namespace freemix_studio_main
+
+// The page's draft, fields and presses, without a session.
+
+priv fn vst_server(project: str = "7") -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: 1, log_id: "log" }
+}
+
+priv fn vst_layer(id: u64, role: freemix.protocol.VirtualDeskRole = .Talent) -> freemix.protocol.VirtualDeskLayer {
+    freemix.protocol.VirtualDeskLayer { layer: id, role, parallax: 1_000 }
+}
+
+priv fn vst_preset(id: u32, name: str, zoom: u32 = 1_000) -> freemix.protocol.VirtualDeskPreset {
+    freemix.protocol.VirtualDeskPreset { preset: id, name: name.clone(), pose: freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom }, move_frames: 30, easing: .Smooth }
+}
+
+/// Scene 7 with the layers 1 to 3. 1 and 2 are in the set.
+priv fn vst_source(stamp: u64, revision: u64) -> VsSource {
+    let source = VsSource { scene: 7, stamp, revision, full: true, camera: 1 }
+    source.body = VsBody { exists: true, layers: [vst_layer(1, .Background), vst_layer(2)].to_vec(), presets: [vst_preset(1, "Wide"), vst_preset(2, "Close", 2_000)].to_vec() }
+    vst_list(mut source)
+    source
+}
+
+priv fn vst_list(mut source: VsSource) {
+    source.layers = []
+    source.cameras = []
+    for id in 1..=3u64 {
+        source.layers.push(freemix.protocol.VirtualDeskSceneLayer { layer: id, name: "Layer ${id}", keyed: id == 2, placed: vs_layer_of(source.body, id) })
+    }
+    for row in source.body.presets { source.cameras.push(freemix.protocol.VirtualDeskCamera { preset: row.preset, name: row.name.clone(), move_frames: row.move_frames }) }
+}
+
+priv fn vst_data(source: VsSource, role: freemix.protocol.Role = .Admin) -> VsData {
+    VsData {
+        online: true, server: .Some(vst_server()), role, live_scene: 7, source: .Some(source.clone()),
+        choices: [VsChoice { scene: 6, name: "Plain", has_set: false }, VsChoice { scene: 7, name: "Studio", has_set: true }].to_vec(),
+        live: .Some(freemix.protocol.VirtualDeskLive { pose: freemix.protocol.VirtualDeskPose { x: 400, y: 600, zoom: 1_500 }, motion: .Moving }),
+    }
+}
+
+priv fn vst_state(role: freemix.protocol.Role = .Admin) -> VsState {
+    let s = new_virtual_set_state(10)
+    let data = vst_data(vst_source(1, 5), role)
+    vs_sync(mut s, data)
+    let _ = vs_next(mut s)
+    s
+}
+
+priv fn vst_order(mut s: VsState) -> Option<VsOrder> { if vs_next(mut s) is .Some(.Send(order)) { .Some(order.clone()) } else { .None } }
+
+test "virtual studio: it opens the first scene with a set and is not dirty" {
+    let s = new_virtual_set_state(10)
+    vs_sync(mut s, vst_data(vst_source(1, 5)))
+    assert s.scene == 7 && vs_next(mut s) == .Some(.Open { scene: 7 }) && vs_next(mut s).is_none()
+    assert vs_ready(s) && !vs_unsaved(s) && s.layer == 1 && s.preset == 1
+    assert !vs_refusal(s, VS_SAVE).is_empty() && vs_refusal(s, VS_MOVE).is_empty() && vs_refusal(s, VS_HOLD).is_empty()
+}
+
+test "virtual studio: a save sends only the changed rows, once, and settles on the reading after it" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Parallax, "62,5") && vs_field_text(s, .Parallax) == "62.5"
+    vs_choose_layer(mut s, 3)
+    vs_set_role(mut s, .Some(.Foreground))
+    vs_press(mut s, VS_SAVE, 1)
+    let .Some(order) = vst_order(mut s) else { assert false; return }
+    assert order.stamp == 1 && order.scene == 7
+    let .Edit { change } = order.operation else { assert false; return }
+    assert change.layers.len() == 2 && change.layers[0].layer == 2 && change.layers[0].parallax == 625 && change.layers[1].layer == 3
+    assert change.presets.is_empty() && change.remove_layers.is_empty() && change.enabled.is_none()
+    // Nothing else can be sent or changed until it is answered.
+    vs_press(mut s, VS_SAVE, 2)
+    assert vst_order(mut s).is_none() && !vs_field_open(s, .Parallax) && !vs_refusal(s, VS_MOVE).is_empty()
+    vs_answer(mut s, .Done { token: order.token, revision: 6 })
+    assert vs_unsaved(s)
+    // The old reading does not settle it.
+    vs_sync(mut s, vst_data(vst_source(1, 5)))
+    assert vs_saving(s)
+    let next = vst_source(2, 6)
+    next.body = s.mine.clone()
+    vst_list(mut next)
+    vs_sync(mut s, vst_data(next))
+    assert !vs_unsaved(s) && !s.conflict && s.flight.is_none()
+}
+
+test "virtual studio: changes of others are merged by row, and only the same row is a conflict" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Parallax, "50")
+    let other = vst_source(2, 6)
+    other.body.presets[1].name = "Tight"
+    vst_list(mut other)
+    vs_sync(mut s, vst_data(other))
+    assert !s.conflict && vs_dirty(s) && s.mine.presets[1].name == "Tight" && vs_field_text(s, .Parallax) == "50"
+    other.stamp = 3
+    other.revision = 7
+    other.body.layers[1].parallax = 250
+    vst_list(mut other)
+    vs_sync(mut s, vst_data(other))
+    assert s.conflict && vs_field_text(s, .Parallax) == "50" && !vs_refusal(s, VS_SAVE).is_empty()
+    vs_press(mut s, VS_KEEP, 1)
+    assert vs_refusal(s, VS_SAVE).is_empty() && vs_change(s.base, s.mine).layers.len() == 1
+    // Two presses give the draft up.
+    vs_press(mut s, VS_RELOAD, 10)
+    assert vs_dirty(s)
+    vs_press(mut s, VS_RELOAD, 20)
+    assert !vs_unsaved(s) && vs_field_text(s, .Parallax) == "25"
+}
+
+test "virtual studio: a set that somebody removed is kept whole and can be made again" {
+    let s = vst_state()
+    vs_choose_preset(mut s, 2)
+    assert vs_type(mut s, .Zoom, "3")
+    let gone = vst_source(2, 6)
+    gone.body = VsBody {}
+    gone.camera = 0
+    vst_list(mut gone)
+    vs_sync(mut s, vst_data(gone))
+    assert s.conflict && s.mine.exists && s.mine.layers.len() == 2
+    vs_press(mut s, VS_KEEP, 1)
+    vs_press(mut s, VS_SAVE, 2)
+    let .Some(order) = vst_order(mut s) else { assert false; return }
+    let .Create { change } = order.operation else { assert false; return }
+    // "Wide" is what a new set starts with.
+    assert change.layers.len() == 2 && change.presets.len() == 1 && change.presets[0].pose.zoom == 3_000
+}
+
+test "virtual studio: a layer that left the scene leaves the draft too" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Parallax, "50")
+    let next = vst_source(2, 6)
+    next.body.layers = [vst_layer(1, .Background)].to_vec()
+    vst_list(mut next)
+    next.layers.retain { row => row.layer != 2 }
+    vs_sync(mut s, vst_data(next))
+    // No other row takes the place of the chosen one.
+    assert s.conflict && vs_layer_at(s.mine, 2).is_none() && s.layer == 0 && !vs_field_open(s, .Parallax)
+}
+
+test "virtual studio: an unknown outcome keeps the draft and sends nothing by itself" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Parallax, "50")
+    vs_press(mut s, VS_SAVE, 1)
+    let .Some(order) = vst_order(mut s) else { assert false; return }
+    vs_restarted(mut s)
+    assert s.flight.is_none() && vs_dirty(s) && s.note.contains("unknown")
+    vs_sync(mut s, vst_data(vst_source(2, 5)))
+    assert vs_next(mut s) == .Some(.Open { scene: 7 }) && vs_next(mut s).is_none() && vs_dirty(s)
+    // An answer that comes too late changes nothing.
+    vs_answer(mut s, .Done { token: order.token, revision: 6 })
+    assert vs_dirty(s)
+    // It had arrived after all.
+    let there = vst_source(3, 6)
+    there.body = s.mine.clone()
+    vst_list(mut there)
+    vs_sync(mut s, vst_data(there))
+    assert !vs_dirty(s) && !s.conflict
+}
+
+test "virtual studio: a refused removal leaves the set, an accepted one clears it" {
+    let s = vst_state()
+    vs_press(mut s, VS_DROP, 1)
+    assert vst_order(mut s).is_none() && s.confirm == VS_DROP
+    // Too late for the first press.
+    vs_press(mut s, VS_DROP, 2 + CONFIRM_NS)
+    assert vst_order(mut s).is_none()
+    vs_press(mut s, VS_DROP, 3 + CONFIRM_NS)
+    let .Some(first) = vst_order(mut s) else { assert false; return }
+    assert first.operation == .Remove
+    vs_answer(mut s, .Refused { token: first.token, why: "The project padlock is engaged." })
+    assert !vs_dirty(s) && s.mine.exists && s.note.contains("padlock")
+    vs_press(mut s, VS_DROP, 10)
+    vs_press(mut s, VS_DROP, 11)
+    let .Some(second) = vst_order(mut s) else { assert false; return }
+    vs_answer(mut s, .Done { token: second.token, revision: 6 })
+    let gone = vst_source(2, 6)
+    gone.body = VsBody {}
+    gone.camera = 0
+    vst_list(mut gone)
+    vs_sync(mut s, vst_data(gone))
+    assert !vs_unsaved(s) && !s.conflict && !s.mine.exists && vs_refusal(s, VS_MAKE).is_empty() && !vs_refusal(s, VS_MOVE).is_empty()
+}
+
+test "virtual studio: a new set is a draft until it is saved" {
+    let s = vst_state()
+    let plain = vst_source(2, 6)
+    plain.body = VsBody {}
+    plain.camera = 0
+    vst_list(mut plain)
+    vs_sync(mut s, vst_data(plain))
+    vs_press(mut s, VS_MAKE, 1)
+    assert vs_unsaved(s) && !vs_refusal(s, VS_MOVE).is_empty() && !vs_refusal(s, VS_DELETE).is_empty()
+    s.layer = 1
+    vs_set_role(mut s, .Some(.Background))
+    vs_press(mut s, VS_SAVE, 2)
+    let .Some(order) = vst_order(mut s) else { assert false; return }
+    assert order.operation is .Create { change } && change.layers == [vst_layer(1, .Background)].to_vec() && change.presets.is_empty()
+}
+
+test "virtual studio: text without a meaning blocks the save and the choice of another row" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert !vs_type(mut s, .Parallax, "101") && !vs_type(mut s, .Parallax, "") && !vs_type(mut s, .Parallax, "\n")
+    assert s.bad.len() == 1 && vs_unsaved(s) && vs_field_text(s, .Parallax) == "100"
+    vs_choose_layer(mut s, 1)
+    assert s.layer == 2 && s.note.contains("Parallax")
+    assert vs_type(mut s, .Parallax, "0") && s.bad.is_empty() && vs_refusal(s, VS_SAVE).is_empty()
+    assert !vs_open(mut s, 6) && s.scene == 7
+}
+
+test "virtual studio: fields take percentages and refuse what the server would" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Corners, "0 0; 100 0; 100 100; 0 99,5") && vs_field_text(s, .Corners) == "0 0; 100 0; 100 100; 0 99.5"
+    assert !vs_type(mut s, .Corners, "0 0 100 0 100 100 0")
+    assert vs_type(mut s, .Corners, "0 0; 100 100; 100 0; 0 100") && vs_save_refusal(s).contains("corners")
+    assert vs_type(mut s, .Corners, " ") && s.mine.layers[1].corners.is_none()
+    vs_press(mut s, VS_SHADOW, 1)
+    vs_press(mut s, VS_MIRROR, 1)
+    assert vs_field_text(s, .Shadow) == "1 1.5 12 50" && vs_field_text(s, .Mirror) == "100 30 50"
+    assert vs_type(mut s, .Shadow, "-25 25 64 100") && !vs_type(mut s, .Shadow, "-26 0 0 0") && !vs_type(mut s, .Mirror, "100 30 0")
+    // A background has neither, and what was typed for them goes with them.
+    vs_set_role(mut s, .Some(.Background))
+    assert s.bad.is_empty() && s.mine.layers[1].shadow.is_none() && s.mine.layers[1].reflection.is_none() && !vs_refusal(s, VS_SHADOW).is_empty()
+    assert !vs_type(mut s, .Zoom, "0.9") && vs_type(mut s, .Zoom, "8") && !vs_type(mut s, .Frames, "36001") && vs_type(mut s, .Frames, "0")
+    assert !vs_type(mut s, .Name, " Wide") && !vs_type(mut s, .Name, "") && vs_type(mut s, .Name, "Close") && vs_save_refusal(s).contains("same name")
+    assert !vs_field_open(s, .Points)
+    vs_set_easing(mut s, 2)
+    assert vs_field_text(s, .Points) == "0 0; 50 50; 100 100" && !vs_type(mut s, .Points, "0 0; 100 90") && vs_type(mut s, .Points, "0 0; 20 80; 100 100")
+    assert (try vs_change(s.base, s.mine).validate()).is_ok()
+}
+
+test "virtual studio: a set has room for eight of each effect" {
+    let body = vs_fresh(true)
+    for id in 1..=8u64 {
+        let row = vst_layer(id)
+        row.shadow = .Some(freemix.protocol.VirtualDeskShadow { x: 0, y: 0, blur: 0, opacity: 500 })
+        body.layers.push(row)
+    }
+    assert vs_body_refusal(body, 1).is_empty()
+    body.layers.push(vst_layer(9))
+    assert vs_body_refusal(body, 1).contains("talent")
+    body.layers[8].role = .Foreground
+    assert vs_body_refusal(body, 1).is_empty() && vs_body_refusal(body, 2).contains("camera")
+    body.layers[8].shadow = body.layers[0].shadow
+    assert vs_body_refusal(body, 1).contains("shadows")
+}
+
+test "virtual studio: presets are added, framed from the camera and removed, but not under the camera" {
+    let s = vst_state()
+    assert !vs_refusal(s, VS_DELETE).is_empty()
+    vs_press(mut s, VS_ADD, 1)
+    assert s.preset == 3 && s.mine.presets[2].name == "Shot 3"
+    // What the server does not have yet cannot be recalled.
+    assert vs_refusal(s, VS_MOVE).contains("Save")
+    vs_press(mut s, VS_CAPTURE, 1)
+    assert s.mine.presets[2].pose == (freemix.protocol.VirtualDeskPose { x: 400, y: 600, zoom: 1_500 })
+    vs_press(mut s, VS_DELETE, 1)
+    assert s.preset == 0 && !vs_dirty(s) && !vs_refusal(s, VS_MOVE).is_empty()
+    vs_choose_preset(mut s, 2)
+    vs_press(mut s, VS_DELETE, 1)
+    // The number of a removed preset is not used again in the same save.
+    vs_press(mut s, VS_ADD, 1)
+    assert s.preset == 3 && vs_change(s.base, s.mine).remove_presets == [2u32].to_vec()
+}
+
+test "virtual studio: the camera is moved by operators and the set edited by graphics" {
+    let s = vst_state()
+    vs_choose_preset(mut s, 2)
+    vs_press(mut s, VS_CUT, 1)
+    let .Some(order) = vst_order(mut s) else { assert false; return }
+    assert order.operation == (.Recall { preset: 2, cut: true }) && !vs_unsaved(s) && !vs_refusal(s, VS_HOLD).is_empty()
+    vs_answer(mut s, .Done { token: order.token, revision: 6 })
+    vs_press(mut s, VS_HOLD, 2)
+    assert vst_order(mut s) is .Some(hold) && hold.operation == .Hold
+
+    let graphics = vst_state(.Graphics)
+    assert !vs_refusal(graphics, VS_MOVE).is_empty() && !vs_refusal(graphics, VS_HOLD).is_empty() && vs_refusal(graphics, VS_ENABLE).is_empty()
+
+    let operator = new_virtual_set_state(1)
+    let source = vst_source(1, 5)
+    source.full = false
+    source.layers = []
+    source.body = VsBody { exists: true }
+    vs_sync(mut operator, vst_data(source, .Operator))
+    assert operator.preset == 1 && vs_presets_listed(operator).len() == 2 && !vs_unsaved(operator)
+    assert vs_refusal(operator, VS_MOVE).is_empty() && !vs_refusal(operator, VS_ENABLE).is_empty() && !vs_field_open(operator, .Name)
+}
+
+test "virtual studio: a draft is never put onto another show" {
+    let s = vst_state()
+    vs_choose_layer(mut s, 2)
+    assert vs_type(mut s, .Parallax, "50")
+    let other = vst_data(vst_source(9, 40))
+    other.server = .Some(vst_server("8"))
+    vs_sync(mut s, other)
+    assert s.foreign && vs_dirty(s) && !vs_refusal(s, VS_SAVE).is_empty() && !vs_refusal(s, VS_MOVE).is_empty() && s.live.is_none()
+    // Its own show came back.
+    vs_sync(mut s, vst_data(vst_source(10, 5)))
+    assert !s.foreign && vs_dirty(s) && !s.conflict && vs_refusal(s, VS_SAVE).is_empty()
+    vs_sync(mut s, other)
+    vs_press(mut s, VS_RELOAD, 1)
+    vs_press(mut s, VS_RELOAD, 2)
+    vs_sync(mut s, other)
+    assert !s.foreign && !vs_unsaved(s) && s.scene == 7 && vs_ready(s)
+}
+
+test "virtual studio: the camera's view stays inside the set" {
+    let (left, top, size) = vs_view(freemix.protocol.VirtualDeskPose { x: 1_000, y: 0, zoom: 2_000 })
+    assert left == 0.5 && top == 0.0 && size == 0.5
+    let s = vst_state()
+    let stage = vs_stage(s)
+    assert stage.exists && stage.poses.len() == 2 && stage.live.is_some() && stage == vs_stage(s)
+    let picture = virtual_set_picture(stage)
+    assert picture.w == 608 && picture.h == 342 && picture.pixels.len() == 608 * 342 * 4
+}
+
+test "virtual studio: every sentence has both languages" {
+    let s = vst_state()
+    for field in VS_FIELDS { assert freemix.ui.guide_split(vs_field_need(field)).is_some() }
+    for tag in VS_FIRST.to_u64()..=VS_HOLD.to_u64() {
+        let why = vs_refusal(s, tag.to_i64())
+        assert why.is_empty() || freemix.ui.guide_split(why).is_some()
+    }
+    for text in [VS_SCENES_HELP, VS_ROLES_HELP, VS_EASINGS_HELP, VS_STAGE_HELP, VSS_ROLE, VSS_STATE] { assert freemix.ui.guide_split(text).is_some() }
+    assert vs_say("Hold / Detener", .Es) == "Detener" && vs_say("Hold / Detener", .En) == "Hold" && vs_say("plain", .Es) == "plain"
+    assert virtual_set_menu(.En).len() == 14 && virtual_set_menu(.Es)[0].title == "Guardar set"
+    // A slash in a name is left alone.
+    let data = vst_data(vst_source(1, 5))
+    s.source = .Some(vst_source(1, 5))
+    if s.source is .Some(source) {
+        let named = source.clone()
+        named.cameras[0].name = "Left / right"
+        s.source = .Some(move named)
+    }
+    assert virtual_set_camera_text(s, .Es).contains("Left / right") && virtual_set_header(s, .Es).contains("Al día") && virtual_set_hint(s, data, .Es).is_empty()
+}

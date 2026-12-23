@@ -219,6 +219,8 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     guide_guest_entries(mut out)
     guide_producer_entries(mut out)
     guide_quad_entries(mut out)
+    guide_set_entries(mut out)
+    plugin_desk_guides(mut out)
     guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
         "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
     guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
@@ -234,5 +236,6 @@ priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
         .Controls => "Grabación y emisión", .Routing => "Rutas y pantallas", .Mixes => "Mezclas secundarias", .Stingers => "Cortinillas",
         .Playlist => "Lista de reproducción", .Inputs => "Entradas", .Shortcuts => "Atajos", .Designer => "Diseño de capas", .Titles => "Títulos",
         .Mixer => "Mezclador de audio", .Cues => "Cues", .Keyframes => "Fotogramas clave", .Guests => "Invitados", .Quad => "Ángulos de repetición",
+        .VirtualSet => "Set virtual", .Plugins => "Plugins de audio",
     })
 }
