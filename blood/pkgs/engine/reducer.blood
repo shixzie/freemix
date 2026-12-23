@@ -104,6 +104,7 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
         match command {
             .RenameInput { input: target, .. }
             | .RemoveInput { input: target }
+            | .SetMediaPlayback { input: target, .. }
             | .SetInputVideoDelay { input: target, .. } => {
                 if target == input.id { return .Err(reject_input_locked(input.id)) }
             }
@@ -345,6 +346,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.grading = source.grading.clone()
     target.titles = source.titles.clone()
     target.media = source.media.clone()
+    target.media_lists = source.media_lists.clone()
     target.playlist = source.playlist.clone()
     target.cues = source.cues.clone()
     target.scripts = source.scripts.clone()
@@ -1106,26 +1108,11 @@ fn apply_command_body(
             .Ok(.None)
         }
         .MediaControl { input, operation } => {
-            let index = match show.media_index(input) {
-                .Some(i) => i,
-                .None => return .Err(reject_not_found("input", "unknown_media", "input ${input.value} has no configured media"))
-            }
-            let playback = show.media[index].playback.clone()
-            let cue = match operation {
-                .Stop | .Restart | .Seek { .. } => true,
-                .Play => playback.state == .Ended,
-                _ => false,
-            }
-            apply_media_operation(mut playback, operation)?
-            let new_state = media_state_token(playback.state)
-            show.media[index].playback = playback
-            if cue {
-                show.media[index].cue_generation = show.media[index].cue_generation.wrapping_add(1)
-            }
-            events.push(EngineEvent.MediaStateChanged {
-                input
-                state: new_state
-            })
+            apply_media_control(mut show, input, operation, mut events)?
+            .Ok(.None)
+        }
+        .SetMediaPlayback { input, settings } => {
+            apply_media_settings(mut show, input, settings, mut events)?
             .Ok(.None)
         }
         .ReplayControl { operation } => {
@@ -1293,6 +1280,7 @@ fn remove_auxiliary_input_state(mut show: ShowState, input: freemix.types.InputI
         .Some(i) => { let _ = show.media.try_remove(i) }
         .None => {}
     }
+    if show.media_list_index(input) is .Some(i) { let _ = show.media_lists.try_remove(i) }
     let kept: Vec<ShowScriptRun> = []
     for run in show.script_runs {
         if run.fault is .None { kept.push(run.clone()) }
@@ -2001,6 +1989,7 @@ fn apply_media_operation(
 ) -> Result<(), freemix.command.Rejection> {
     match operation {
         .Play => playback.play(),
+        .Next | .Previous => return .Err(reject_unavailable("operation", "not_a_media_list", "only a media list has a next or previous item")),
         .Pause => playback.pause(),
         .Stop => playback.stop(),
         .Restart => {

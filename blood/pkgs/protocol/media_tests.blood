@@ -1,0 +1,31 @@
+namespace freemix.protocol
+
+priv fn media_command(payload: CommandPayload) -> CommandMessage {
+    CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION, id: "m1", idempotency_key: "m1",
+        expected_revision: .None, deadline_ms: .None, payload: payload.clone(),
+    }
+}
+
+test "media: transport and settings commands round-trip and refuse bad bounds" {
+    let input = WireInputId { value: 1 }
+    let good: Vec<CommandPayload> = [
+        .Media { input, operation: .Pause },
+        .Media { input, operation: .Seek { frame: 30 } },
+        .Media { input, operation: .Previous },
+        .ConfigureMedia { input, patch: MediaSettingsPatch { trim_out: .Some(90), end_action: .Some(.Loop) } },
+        .ConfigureMedia { input, patch: MediaSettingsPatch { clear_trim_out: true, default_audio: true } },
+    ]
+    for payload in good {
+        let message = ClientMessage.Command(media_command(payload))
+        assert decode_client_line(encode_client_line(message)?)? == message
+    }
+    let bad: Vec<CommandPayload> = [
+        .Media { input, operation: .Seek { frame: MAX_MEDIA_FRAME + 1 } },
+        .ConfigureMedia { input, patch: MediaSettingsPatch {} },
+        .ConfigureMedia { input, patch: MediaSettingsPatch { trim_out: .Some(9), clear_trim_out: true } },
+        .ConfigureMedia { input, patch: MediaSettingsPatch { speed_basis_points: .Some(2_499) } },
+        .ConfigureMedia { input, patch: MediaSettingsPatch { end_trigger_lead_frames: .Some(3_601) } },
+    ]
+    for payload in bad { assert (try CommandMessage.validate(media_command(payload))).is_err() }
+}

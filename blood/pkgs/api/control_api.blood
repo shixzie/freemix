@@ -73,6 +73,16 @@ pub service ControlApi {
     @http.headers(auth: "Authorization")
     fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
 
+    @http.post(path: "/api/media/control")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/media/settings")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { ApiError }
+
     @http.get(path: "/api", kind: .Reply)
     @http.headers(auth: "Authorization")
     @http.request(req)
@@ -244,6 +254,39 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
             cmd_id,
             .None,
         )?
+    }
+
+    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let input = require_input_id(body.input)?
+        let operation = require_media_operation(body.operation, body.frame)?
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.Media { input, operation },
+            cmd_id,
+            body.expected_revision,
+        )?
+    }
+
+    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let input = require_input_id(body.input)?
+        let patch = require_media_patch(body)?
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+        let ack = submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.ConfigureMedia { input, patch },
+            cmd_id,
+            body.expected_revision,
+        )?
+        let snapshot = authority_snapshot()?
+        ApiMediaSettingsAck {
+            accepted: ack.accepted,
+            id: ack.id.clone(),
+            revision: ack.revision,
+            reload_required: snapshot.media_reload.contains(input),
+        }
     }
 
     fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response {

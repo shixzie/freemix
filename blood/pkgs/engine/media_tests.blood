@@ -1,0 +1,67 @@
+namespace freemix.engine
+
+priv fn movie() -> ShowState {
+    let show = ok(ShowState.demo(), .AddInput { input: input5(), name: "Movie", source: .Media { asset_uri: "asset://m.mp4" } }).show
+    let track = freemix.playback.AudioTrack {
+        stream_index: 1, sample_rate: 48_000, channels: 2, language: .None, title: .None, default: true,
+    }
+    let show = ok(show, .MediaConfigure { input: input5(), config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 100,
+        complete: true, audio_tracks: [track], selected_audio: .Some(1),
+    } }).show
+    show.media[0].provider_clock = true
+    show
+}
+
+test "media settings: live fields apply, decoder fields wait for a reload and undo restores both" {
+    let show = movie()
+    let settings = freemix.model.MediaPlaybackSettings { speed_basis_points: 20_000, audio_speed_policy: .Resample, end_action: .Stop }
+    let fast = ok(show, .SetMediaPlayback { input: input5(), settings }).show
+    assert fast.media[0].playback.rate.numerator == 2 * fast.media[0].playback.rate.denominator
+    assert fast.media[0].playback.audio_policy == .Resample && fast.media[0].playback.end_action == .Stop
+    assert fast.media_reload_inputs().is_empty()
+    settings.trim_in = 10
+    settings.trim_out = .Some(60)
+    let trimmed = ok(fast, .SetMediaPlayback { input: input5(), settings }).show
+    assert trimmed.media[0].playback.trim_in == 0 && trimmed.media_reload_inputs() == [input5()].to_vec()
+    assert ok(trimmed, .MediaControl { input: input5(), operation: .Seek { frame: 80 } }).accepted()
+    let undone = ok(trimmed, .Undo { expected_edit: .None }).show
+    assert undone.media_reload_inputs().is_empty() && undone.inputs[4].playback == fast.inputs[4].playback
+    for bad in [
+        freemix.model.MediaPlaybackSettings { trim_out: .Some(101) },
+        freemix.model.MediaPlaybackSettings { audio_stream: .Some(7) },
+        freemix.model.MediaPlaybackSettings { start_frame: 100 },
+        freemix.model.MediaPlaybackSettings { trim_out: .Some(20), start_frame: 20 },
+        freemix.model.MediaPlaybackSettings { speed_basis_points: 1 },
+    ] { let _ = refused(show, .SetMediaPlayback { input: input5(), settings: bad }) }
+    let _ = refused(show, .SetMediaPlayback { input: input1(), settings })
+    show.inputs[4].locked = true
+    let _ = refused(show, .SetMediaPlayback { input: input5(), settings })
+    show.inputs[4].lifecycle.paused = true
+    let _ = refused(show, .MediaControl { input: input5(), operation: .Play })
+    show.inputs[4].lifecycle.closed = true
+    let _ = refused(show, .MediaControl { input: input5(), operation: .Pause })
+}
+
+test "media lists: stepping needs a player, follows play order and stops or wraps at the ends" {
+    let show = movie()
+    let _ = refused(show, .MediaControl { input: input5(), operation: .Next })
+    show.media.clear()
+    show.media_lists.push(ShowMediaList { input: input5(), list: freemix.model.MediaList { items: [
+        freemix.model.MediaListItem { id: 4, asset_uri: "asset://a.mp4" },
+        freemix.model.MediaListItem { id: 9, asset_uri: "asset://b.mp4" },
+    ], active: 4 } })
+    let _ = refused(show, .MediaControl { input: input5(), operation: .Next })
+    show.media_lists[0].provider = true
+    let next = ok(show, .MediaControl { input: input5(), operation: .Next })
+    assert next.events == [EngineEvent.MediaListItemChanged { input: input5(), item: 9 }].to_vec()
+    assert next.show.media_lists[0].list.active == 9 && next.show.media_lists[0].cue_generation == 1
+    let _ = refused(next.show, .MediaControl { input: input5(), operation: .Next })
+    let _ = refused(next.show, .MediaControl { input: input5(), operation: .Seek { frame: 1 } })
+    next.show.media_lists[0].list.options.loop_list = true
+    let wrapped = ok(next.show, .MediaControl { input: input5(), operation: .Next }).show
+    assert wrapped.media_lists[0].list.active == 4
+    let paused = ok(wrapped, .MediaControl { input: input5(), operation: .Pause }).show
+    assert !paused.media_lists[0].playing
+    assert ok(paused, .MediaControl { input: input5(), operation: .Previous }).show.media_lists[0].list.active == 9
+}

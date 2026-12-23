@@ -685,6 +685,8 @@ pub struct SnapshotMessage {
     pub media_states: u16,
     pub paged_states: u16,
     pub frozen_inputs: Vec<WireInputId>,
+    /// Media inputs still playing with settings older than the saved ones.
+    pub media_reload: Vec<WireInputId> = [],
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
@@ -749,6 +751,13 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
         }
     }
     validate_edit_history(msg.edit_history, msg.revision)?
+    if msg.media_reload.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "media_reload",
+            count: msg.media_reload.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
     if msg.media_states > MAX_LIST_ITEMS.to_u16() {
         fail WireError.OutOfBounds {
             field: "media_states",
@@ -1037,6 +1046,8 @@ pub enum CommandPayload {
     RemoveScript { script: u64 }
     RunScript { script: u64 }
     StopScript { runs: Vec<u64> }
+    Media { input: WireInputId, operation: MediaOperation }
+    ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1063,6 +1074,8 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .RemoveScript { .. } => "script_remove",
         .RunScript { .. } => "script_run",
         .StopScript { .. } => "script_stop",
+        .Media { .. } => "media",
+        .ConfigureMedia { .. } => "media_configure",
     }
 }
 
@@ -1094,6 +1107,8 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
     match command.payload {
+        .Media { operation, .. } => MediaOperation.validate(operation)?,
+        .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
         .Fade { duration_frames } => if duration_frames == 0 || duration_frames > 3_600 {
             fail WireError.OutOfBounds {
                 field: "duration_frames",

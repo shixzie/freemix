@@ -1,0 +1,194 @@
+namespace freemix.engine
+
+fn apply_media_control(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    operation: MediaTransportOperation,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let row = require_input_index(show, input)?
+    check_input_open(show, input)?
+    // The input's own pause holds the reader whatever the transport says.
+    if show.inputs[row].lifecycle.paused && operation is .Play | .Restart {
+        return .Err(reject_conflict("input", "input_paused", "input ${input.value} is paused; resume the input first"))
+    }
+    if show.media_list_index(input) is .Some(i) {
+        return apply_list_control(mut show, i, operation, mut events)
+    }
+    let index = match show.media_index(input) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("input", "unknown_media", "input ${input.value} has no configured media"))
+    }
+    let playback = show.media[index].playback.clone()
+    let cue = match operation {
+        .Stop | .Restart | .Seek { .. } => true,
+        .Play => playback.state == .Ended,
+        _ => false,
+    }
+    apply_media_operation(mut playback, operation)?
+    let new_state = media_state_token(playback.state)
+    show.media[index].playback = playback
+    if cue {
+        show.media[index].cue_generation = show.media[index].cue_generation.wrapping_add(1)
+    }
+    events.push(EngineEvent.MediaStateChanged { input, state: new_state })
+    .Ok(())
+}
+
+fn apply_list_control(
+    mut show: ShowState,
+    index: u64,
+    operation: MediaTransportOperation,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let slot = show.media_lists[index].clone()
+    if !slot.provider {
+        return .Err(reject_unavailable("input", "media_list_unavailable", "no running player controls this media list"))
+    }
+    match operation {
+        .Play | .Pause => {
+            slot.playing = operation == .Play
+            events.push(EngineEvent.MediaStateChanged {
+                input: slot.input
+                state: if slot.playing { "playing" } else { "paused" }
+            })
+        }
+        .Restart => {
+            slot.playing = true
+            slot.cue_generation = slot.cue_generation.wrapping_add(1)
+            events.push(EngineEvent.MediaStateChanged { input: slot.input, state: "playing" })
+        }
+        .Next | .Previous => {
+            let order = slot.list.play_order()
+            let .Some(at) = slot.list.position() else {
+                return .Err(reject_conflict("input", "no_active_item", "the media list has no active item"))
+            }
+            let wraps = slot.list.options.loop_list
+            let to = at
+            if operation == .Next {
+                if at + 1 < order.len() { to = at + 1 }
+                else if wraps { to = 0 }
+                else { return .Err(reject_conflict("operation", "no_next_item", "the last item is active")) }
+            } else if at > 0 {
+                to = at - 1
+            } else if wraps {
+                to = order.len() - 1
+            } else {
+                return .Err(reject_conflict("operation", "no_previous_item", "the first item is active"))
+            }
+            slot.list.active = order[to]
+            slot.cue_generation = slot.cue_generation.wrapping_add(1)
+            events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
+        }
+        .Stop | .Seek { .. } | .SetRate { .. } => {
+            return .Err(reject_unavailable("operation", "media_list_operation", "media lists support play, pause, restart, next and previous"))
+        }
+    }
+    show.media_lists[index] = slot
+    .Ok(())
+}
+
+/// The track a reader opens when the settings do not name one.
+fn default_audio_track(playback: freemix.playback.MediaPlayback) -> Option<u32> {
+    let found: Option<u32> = .None
+    for track in playback.audio_tracks {
+        if track.default || found is .None { found = .Some(track.stream_index) }
+    }
+    found
+}
+
+/// Whether the open source still uses older trim, loop or audio track settings.
+/// A decoder fixes those when it opens; speed and the other settings apply live.
+pub fn media_reload_required(slot: ShowMedia, settings: freemix.model.MediaPlaybackSettings) -> bool {
+    let playback = slot.playback
+    let audio = if settings.audio_stream is .Some(_) { settings.audio_stream } else { default_audio_track(playback) }
+    playback.trim_in != settings.trim_in || playback.trim_out != settings.trim_out
+        || (playback.end_action == .Loop) != (settings.end_action == .Loop) || playback.selected_audio != audio
+}
+
+/// Media inputs whose running source does not yet use the saved settings.
+pub fn ShowState.media_reload_inputs(show: ShowState) -> Vec<freemix.types.InputId> {
+    let out: Vec<freemix.types.InputId> = []
+    for slot in show.media {
+        if !slot.provider_clock { continue }
+        if show.input_index(slot.input) is .Some(i) {
+            if show.inputs[i].playback is .Some(settings) {
+                if media_reload_required(slot, settings) { out.push(slot.input) }
+            }
+        }
+    }
+    out
+}
+
+/// Applies settings to a source of known length, or fails without a partial change.
+fn configured_playback(
+    current: freemix.playback.MediaPlayback,
+    settings: freemix.model.MediaPlaybackSettings,
+) -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
+    let next = current.clone()
+    let rate = freemix.playback.PlaybackRate.from_basis_points(settings.speed_basis_points.to_u64())?
+    if rate != next.rate { next.set_rate(rate)? }
+    let last: Option<freemix.playback.FrameIndex> = if settings.trim_out is .Some(end) {
+        .Some(freemix.playback.FrameIndex.new(end))
+    } else { .None }
+    next.set_trim(freemix.playback.FrameIndex.new(settings.trim_in), last)?
+    next.select_audio_track(if settings.audio_stream is .Some(_) { settings.audio_stream } else { default_audio_track(next) })?
+    if settings.start_frame >= next.playable_end().value {
+        fail freemix.playback.MediaControlError.SeekOutOfRange {
+            requested: settings.start_frame, start: settings.trim_in, end: next.playable_end().value,
+        }
+    }
+    next.set_end_action(match settings.end_action { .Loop => .Loop, .Stop => .Stop, .Hold => .HoldLastFrame })
+    next.set_audio_policy(if settings.audio_speed_policy == .Mute { .Mute } else { .Resample })
+    let lead = settings.end_trigger_lead_frames.to_u64()
+    next.set_end_trigger_lead(if lead > 0 { .Some(lead) } else { .None })
+    next
+}
+
+fn apply_media_settings(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    settings: freemix.model.MediaPlaybackSettings,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let row = require_input_index(show, input)?
+    if show.inputs[row].playback is .None {
+        return .Err(reject_conflict("input", "not_media", "input ${input.value} is not a media file"))
+    }
+    if show.media_list_index(input) is .Some(_) {
+        return .Err(reject_unavailable("input", "media_list_settings", "media list items carry their own marks"))
+    }
+    let valid = try {
+        settings.validate()?
+        true
+    } catch { _ => false }
+    if !valid || (settings.trim_out is .Some(end) && settings.start_frame >= end) {
+        return .Err(reject_invalid("settings", "invalid_settings", "playback settings are out of range"))
+    }
+    if show.media_index(input) is .Some(i) {
+        let slot = show.media[i].clone()
+        let next = try { configured_playback(slot.playback, settings)? } catch {
+            _ => return .Err(reject_invalid("settings", "settings_do_not_fit_source", "the source has no such frames or audio track"))
+        }
+        if slot.provider_clock {
+            // Keep the transport on what the open decoder really plays.
+            let live = slot.playback.clone()
+            let applied = try {
+                if next.rate != live.rate { live.set_rate(next.rate)? }
+                true
+            } catch { _ => false }
+            if !applied {
+                return .Err(reject_invalid("settings", "rate_out_of_range", "playback rate is out of range"))
+            }
+            live.set_audio_policy(next.audio_policy)
+            live.set_end_trigger_lead(next.end_trigger_lead)
+            if live.end_action != .Loop && next.end_action != .Loop { live.set_end_action(next.end_action) }
+            show.media[i].playback = live
+        } else {
+            show.media[i].playback = next
+        }
+    }
+    show.inputs[row].playback = .Some(settings)
+    events.push(EngineEvent.MediaSettingsChanged { input, settings })
+    .Ok(())
+}

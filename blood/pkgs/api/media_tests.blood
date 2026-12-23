@@ -1,0 +1,40 @@
+namespace freemix.api
+
+test "ControlApi media routes submit exact commands and report a pending reload" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let auth: Option<str> = .Some("Bearer test-token")
+            let input = api_id(1)
+            let paused = std.json.decode<ApiMediaControlRequest>("{\"input\":1,\"operation\":\"pause\"}")?
+            assert client.media_control(paused, auth)?.accepted
+            let seek = ApiMediaControlRequest { input: 1, operation: "seek", frame: .Some(30), idempotency_key: .Some("k") }
+            assert client.media_control(seek, auth)?.revision == 8
+            let commands = AuthorityProbe.commands()
+            assert commands[0].payload == .Media { input, operation: .Pause }
+            assert commands[1].payload == .Media { input, operation: .Seek { frame: 30 } }
+            assert commands[1].idempotency_key == "retry-42-1-k"
+            for bad in [
+                ApiMediaControlRequest { input: 1, operation: "seek" },
+                ApiMediaControlRequest { input: 1, operation: "play", frame: .Some(1) },
+                ApiMediaControlRequest { input: 1, operation: "eject" },
+                ApiMediaControlRequest { input: 0, operation: "play" },
+            ] {
+                assert try { let _ = client.media_control(bad, auth)?; false } catch { error => client_status(error) == 400 }
+            }
+            assert try { let _ = client.media_control(seek, .None)?; false } catch { error => client_status(error) == 401 }
+            assert AuthorityProbe.commands().len() == 2
+
+            let snapshot = api_snapshot(8)
+            snapshot.media_reload = [input]
+            AuthorityProbe.set_snapshot(snapshot)
+            let settings = ApiMediaSettingsRequest { input: 1, trim_in: .Some(5), end_action: .Some("loop") }
+            assert client.media_settings(settings, auth)?.reload_required
+            assert AuthorityProbe.commands()[2].payload == .ConfigureMedia {
+                input, patch: freemix.protocol.MediaSettingsPatch { trim_in: .Some(5), end_action: .Some(.Loop) },
+            }
+            settings.end_action = .Some("bounce")
+            assert try { let _ = client.media_settings(settings, auth)?; false } catch { error => client_status(error) == 400 }
+        }
+    }
+}

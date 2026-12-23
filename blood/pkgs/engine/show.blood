@@ -76,6 +76,13 @@ pub fn ShowState.media_by_input(show: ShowState, input: freemix.types.InputId) -
     }
 }
 
+pub fn ShowState.media_list_index(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    for i in 0..show.media_lists.len() {
+        if show.media_lists[i].input == input { return .Some(i) }
+    }
+    .None
+}
+
 pub fn ShowState.bus_index(show: ShowState, bus: freemix.types.BusId) -> Option<u64> {
     let i = 0
     while i < show.buses.len() {
@@ -312,6 +319,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
             video_delay_frames: delay
             frozen: false
             locked
+            playback: if model_input.kind is .Media { playback, .. } { .Some(playback) } else { .None }
         })
     }
     let program = match project.main_mix {
@@ -376,6 +384,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         grading: project.grading.clone()
         titles: []
         media: []
+        media_lists: project.media_lists.map { entry => ShowMediaList { input: entry.input, list: entry.list.clone() } }
         playlist: project.playlist.clone()
         cues: []
         scripts

@@ -1,0 +1,42 @@
+namespace freemix.control
+
+fn media_operation_to_engine(operation: freemix.protocol.MediaOperation) -> freemix.engine.MediaTransportOperation {
+    match operation {
+        .Play => .Play,
+        .Pause => .Pause,
+        .Stop => .Stop,
+        .Restart => .Restart,
+        .Seek { frame } => .Seek { frame },
+        .Next => .Next,
+        .Previous => .Previous,
+    }
+}
+
+/// Resolves a patch against the saved settings, so undo restores them exactly.
+fn media_settings_plan(
+    input: freemix.protocol.WireInputId,
+    patch: freemix.protocol.MediaSettingsPatch,
+    show: freemix.engine.ShowState,
+) -> Result<ControlCommandPlan, ControlRefusal> {
+    let id = wire_input(input)?
+    let saved: Option<freemix.model.MediaPlaybackSettings> = .None
+    if show.input_index(id) is .Some(i) { saved = show.inputs[i].playback }
+    let .Some(settings) = saved else {
+        return .Err(ControlRefusal.invalid("input", "not_media", "the input is not a media file of this show"))
+    }
+    if patch.trim_in is .Some(frame) { settings.trim_in = frame }
+    if patch.trim_out is .Some(_) || patch.clear_trim_out { settings.trim_out = patch.trim_out }
+    if patch.start_frame is .Some(frame) { settings.start_frame = frame }
+    if patch.end_action is .Some(action) {
+        settings.end_action = match action { .Stop => .Stop, .Hold => .Hold, .Loop => .Loop }
+    }
+    if patch.end_trigger_lead_frames is .Some(lead) { settings.end_trigger_lead_frames = lead }
+    if patch.speed_basis_points is .Some(speed) { settings.speed_basis_points = speed }
+    if patch.audio_policy is .Some(policy) {
+        settings.audio_speed_policy = match policy { .Mute => .Mute, .Resample => .Resample }
+    }
+    if patch.audio_stream is .Some(_) || patch.default_audio { settings.audio_stream = patch.audio_stream }
+    .Ok(ControlCommandPlan {
+        commands: [freemix.engine.EngineCommand.SetMediaPlayback { input: id, settings }].to_vec(),
+    })
+}

@@ -1,0 +1,80 @@
+namespace freemix.api
+
+/// Request body for `/api/media/control`. `frame` belongs to `seek` only and
+/// counts source frames from the start of the file.
+@derive(Eq, Show, std.Json)
+pub struct ApiMediaControlRequest {
+    pub input: u64
+    /// play, pause, stop, restart, seek, next or previous.
+    pub operation: str
+    pub frame: Option<u64> = .None
+    pub expected_revision: Option<u64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+/// Request body for `/api/media/settings`. Omitted fields keep their value.
+@derive(Eq, Show, std.Json)
+pub struct ApiMediaSettingsRequest {
+    pub input: u64
+    pub trim_in: Option<u64> = .None
+    pub trim_out: Option<u64> = .None
+    pub clear_trim_out: bool = false
+    pub start_frame: Option<u64> = .None
+    /// stop, hold or loop.
+    pub end_action: Option<str> = .None
+    pub end_trigger_lead_frames: Option<u32> = .None
+    pub speed_basis_points: Option<u32> = .None
+    /// mute or resample.
+    pub audio_policy: Option<str> = .None
+    pub audio_stream: Option<u32> = .None
+    pub default_audio: bool = false
+    pub expected_revision: Option<u64> = .None
+    pub idempotency_key: Option<str> = .None
+}
+
+/// Saved settings. `reload_required` says the open source still plays with the
+/// previous trim, loop or audio track.
+@derive(Eq, Show, std.Json)
+pub struct ApiMediaSettingsAck {
+    pub accepted: bool
+    pub id: str
+    pub revision: u64
+    pub reload_required: bool
+}
+
+pub fn require_media_operation(
+    operation: str,
+    frame: Option<u64>,
+) -> freemix.protocol.MediaOperation fails { ApiError } {
+    if operation == "seek" {
+        let .Some(target) = frame else { fail ApiError.BadRequest { detail: "seek requires a frame" } }
+        return .Seek { frame: target }
+    }
+    if frame is .Some(_) { fail ApiError.BadRequest { detail: "only seek takes a frame" } }
+    match operation {
+        "play" => .Play,
+        "pause" => .Pause,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        "next" => .Next,
+        "previous" => .Previous,
+        _ => fail ApiError.BadRequest { detail: "unknown media operation" },
+    }
+}
+
+fn require_media_patch(body: ApiMediaSettingsRequest) -> freemix.protocol.MediaSettingsPatch fails { ApiError } {
+    let patch = freemix.protocol.MediaSettingsPatch {
+        trim_in: body.trim_in, trim_out: body.trim_out, clear_trim_out: body.clear_trim_out,
+        start_frame: body.start_frame, end_trigger_lead_frames: body.end_trigger_lead_frames,
+        speed_basis_points: body.speed_basis_points, audio_stream: body.audio_stream, default_audio: body.default_audio,
+    }
+    if body.end_action is .Some(token) {
+        patch.end_action = freemix.protocol.WireMediaEndAction.from_token(token)
+        if patch.end_action is .None { fail ApiError.BadRequest { detail: "end_action must be stop, hold or loop" } }
+    }
+    if body.audio_policy is .Some(token) {
+        patch.audio_policy = freemix.protocol.WireMediaAudioPolicy.from_token(token)
+        if patch.audio_policy is .None { fail ApiError.BadRequest { detail: "audio_policy must be mute or resample" } }
+    }
+    patch
+}

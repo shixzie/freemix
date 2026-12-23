@@ -341,6 +341,16 @@ pub fn command_payload_to_engine_plan(
                 commands: [freemix.engine.EngineCommand.StreamStop { target: target.value }].to_vec(),
             })
         }
+        .Media { input, operation } => match wire_input(input) {
+            .Ok(id) => .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.MediaControl {
+                    input: id
+                    operation: media_operation_to_engine(operation)
+                }].to_vec(),
+            }),
+            .Err(error) => .Err(error),
+        },
+        .ConfigureMedia { input, patch } => media_settings_plan(input, patch, show),
         .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
             "operation",
             "paged_unsupported",
@@ -529,7 +539,8 @@ pub fn payload_required_action(
         }
         .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
-        .PageNavigate { .. } => freemix.auth.Action.MediaTransport,
+        .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
+        .ConfigureMedia { .. } => freemix.auth.Action.EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,

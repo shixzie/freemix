@@ -475,5 +475,6 @@ pub fn snapshot_from_show(
         media_states
         paged_states: 0u16
         frozen_inputs: sorted_wire_input_values(frozen_values)
+        media_reload: sorted_wire_ids_ascending(show.media_reload_inputs())
     }
 }

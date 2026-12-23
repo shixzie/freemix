@@ -1,0 +1,95 @@
+namespace freemix.protocol
+
+/// Largest source frame a media command may name.
+pub const MAX_MEDIA_FRAME: u64 = 4_294_967_295
+
+/// One operator transport step on a media input. Frames count from the start
+/// of the source file, not from the trim in point.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MediaOperation {
+    Play
+    Pause
+    Stop
+    Restart
+    Seek { frame: u64 }
+    /// The next or previous item of a media list input.
+    Next
+    Previous
+}
+
+pub fn MediaOperation.validate(operation: MediaOperation) -> () fails { WireError } {
+    if operation is .Seek { frame } { check_media_frame("frame", frame)? }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireMediaEndAction { Stop, Hold, Loop }
+
+pub fn WireMediaEndAction.from_token(token: str) -> Option<WireMediaEndAction> {
+    match token {
+        "stop" => .Some(.Stop),
+        "hold" => .Some(.Hold),
+        "loop" => .Some(.Loop),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireMediaAudioPolicy { Mute, Resample }
+
+pub fn WireMediaAudioPolicy.from_token(token: str) -> Option<WireMediaAudioPolicy> {
+    match token {
+        "mute" => .Some(.Mute),
+        "resample" => .Some(.Resample),
+        _ => .None,
+    }
+}
+
+/// A change to the saved playback settings. Absent fields keep their value, so
+/// clients never overwrite settings they have not seen.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MediaSettingsPatch {
+    pub trim_in: Option<u64> = .None
+    pub trim_out: Option<u64> = .None
+    /// Play to the end of the source again.
+    pub clear_trim_out: bool = false
+    pub start_frame: Option<u64> = .None
+    pub end_action: Option<WireMediaEndAction> = .None
+    pub end_trigger_lead_frames: Option<u32> = .None
+    pub speed_basis_points: Option<u32> = .None
+    pub audio_policy: Option<WireMediaAudioPolicy> = .None
+    /// Container stream index of the audio track.
+    pub audio_stream: Option<u32> = .None
+    /// Follow the default track of the file again.
+    pub default_audio: bool = false
+}
+
+pub fn MediaSettingsPatch.validate(patch: MediaSettingsPatch) -> () fails { WireError } {
+    if patch == (MediaSettingsPatch {}) {
+        fail WireError.InvalidField { field: "patch", value: "empty" }
+    }
+    if patch.clear_trim_out && patch.trim_out is .Some(_) {
+        fail WireError.InvalidField { field: "trim_out", value: "set and cleared" }
+    }
+    if patch.default_audio && patch.audio_stream is .Some(_) {
+        fail WireError.InvalidField { field: "audio_stream", value: "set and cleared" }
+    }
+    if patch.trim_in is .Some(frame) { check_media_frame("trim_in", frame)? }
+    if patch.trim_out is .Some(frame) { check_media_frame("trim_out", frame)? }
+    if patch.start_frame is .Some(frame) { check_media_frame("start_frame", frame)? }
+    if patch.speed_basis_points is .Some(speed) {
+        if speed < 2_500 || speed > 40_000 {
+            fail WireError.OutOfBounds { field: "speed_basis_points", value: speed.to_u64(), maximum: 40_000 }
+        }
+    }
+    if patch.end_trigger_lead_frames is .Some(lead) {
+        if lead > 3_600 {
+            fail WireError.OutOfBounds { field: "end_trigger_lead_frames", value: lead.to_u64(), maximum: 3_600 }
+        }
+    }
+}
+
+priv fn check_media_frame(field: str, frame: u64) -> () fails { WireError } {
+    if frame > MAX_MEDIA_FRAME {
+        fail WireError.OutOfBounds { field: field.clone(), value: frame, maximum: MAX_MEDIA_FRAME }
+    }
+}

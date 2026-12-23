@@ -217,6 +217,13 @@ pub fn project_from_show(
                 break
             }
         }
+        if kind is .Media { asset_uri, playback } {
+            let uri = asset_uri.clone()
+            if show.media_list_index(input.id) is .Some(i) {
+                if show.media_lists[i].list.active_item() is .Some(item) { uri = item.asset_uri.clone() }
+            }
+            kind = .Media { asset_uri: uri, playback: input.playback ?? playback }
+        }
         inputs.push(freemix.model.Input {
             id: input.id
             name: input.name.clone()
@@ -278,6 +285,14 @@ pub fn project_from_show(
             target.running = stream.running || show.deferred_streams.contains(target.id)
         }
     }
+    let lists: Vec<freemix.model.MediaListEntry> = []
+    for entry in template.media_lists {
+        if !show.has_input(entry.input) { continue }
+        let saved = entry.clone()
+        if show.media_list_index(entry.input) is .Some(i) { saved.list = show.media_lists[i].list.clone() }
+        lists.push(saved)
+    }
+    project.media_lists = lists
     project.main_mix = project_main_mix(show)
     project
 }

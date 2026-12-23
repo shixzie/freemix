@@ -1,0 +1,79 @@
+namespace freemix.control
+
+priv fn media_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.inputs[0].kind = .Media {
+        asset_uri: "asset://media/clip.mp4", playback: freemix.model.MediaPlaybackSettings { end_action: .Loop },
+    }
+    project.inputs[1].kind = .Media { asset_uri: "asset://media/a.mp4", playback: freemix.model.MediaPlaybackSettings {} }
+    project.media_lists = [freemix.model.MediaListEntry {
+        input: freemix.types.InputId { value: 2 },
+        list: freemix.model.MediaList { items: [
+            freemix.model.MediaListItem { id: 1, asset_uri: "asset://media/a.mp4" },
+            freemix.model.MediaListItem { id: 2, asset_uri: "asset://media/b.mp4" },
+        ] },
+    }]
+    project
+}
+
+/// What the daemon registers after opening the real decoders.
+priv fn register_players(mut core: ControlCore) fails { freemix.playback.MediaControlError } {
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 120,
+        complete: true, audio_tracks: [], selected_audio: .None,
+    })?
+    playback.set_end_action(.Loop)
+    playback.play()
+    core.engine.runtime_update { mut show =>
+        show.media = [freemix.engine.ShowMedia { input: freemix.types.InputId { value: 1 }, playback: playback.clone(), provider_clock: true }]
+        show.media_lists[0].provider = true
+    }
+}
+
+priv fn refusal_of(result: freemix.protocol.CommandResult) -> str {
+    match result { .Rejected { code, .. } => code.clone(), .Accepted { .. } => "accepted" }
+}
+
+test "media: transport receipts replay once, roles are separate and settings survive recovery" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "media.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(0, 0)
+            let core = ControlCore.from_project(config, media_project()?)?
+            let _ = save_control_project(mut core)?
+            let pause = pc_cmd("p", "p", .Media { input: pc_id(1), operation: .Pause })
+            // Without a player there is nothing to control.
+            assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), pc_cmd("n", "n", pause.payload), 1)?) == "not_found"
+            register_players(mut core)?
+            assert refusal_of(control_submit_at(mut core, pc_caller(.Viewer), pause, 1)?) == "forbidden"
+            let first = control_submit_at(mut core, pc_caller(.Operator), pause, 1)?
+            assert pc_accepted_revision(first) == 1 && core.show().media[0].playback.state == .Paused
+            let seek = pc_cmd("s", "s", .Media { input: pc_id(1), operation: .Seek { frame: 30 } })
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), seek, 2)?) == 2
+            assert control_submit_at(mut core, pc_caller(.Operator), seek, 3)? == control_submit_at(mut core, pc_caller(.Operator), seek, 4)?
+            assert core.revision() == 2 && core.show().media[0].cue_generation == 1
+            assert core.show().media[0].playback.position().value == 30
+            let past = pc_cmd("x", "x", .Media { input: pc_id(1), operation: .Seek { frame: 120 } })
+            assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), past, 4)?) == "invalid_command"
+
+            let patch = freemix.protocol.MediaSettingsPatch { trim_in: .Some(5), trim_out: .Some(90), speed_basis_points: .Some(15_000) }
+            let save = pc_cmd("c", "c", .ConfigureMedia { input: pc_id(1), patch })
+            assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), save, 5)?) == "forbidden"
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), save, 5)?) == 3
+            assert core.snapshot().media_reload == [pc_id(1)].to_vec()
+            let next = pc_cmd("l", "l", .Media { input: pc_id(2), operation: .Next })
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), next, 6)?) == 4
+
+            let restored = recover_control_core(config, root)?
+            assert restored.revision() == 4 && restored.show().media.is_empty()
+            assert restored.show().inputs[0].playback == .Some(freemix.model.MediaPlaybackSettings {
+                trim_in: 5, trim_out: .Some(90), speed_basis_points: 15_000, end_action: .Loop,
+            })
+            assert restored.show().media_lists[0].list.active == 2 && !restored.show().media_lists[0].provider
+            let uri = match restored.project_template.inputs[1].kind { .Media { asset_uri, .. } => asset_uri.clone(), _ => "" }
+            assert uri == "asset://media/b.mp4"
+            assert pc_accepted_revision(control_submit_at(mut restored, pc_caller(.Operator), seek, 9)?) == 2
+            assert restored.revision() == 4
+        }
+    }
+}

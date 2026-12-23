@@ -23,6 +23,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .RemoveInput { .. }
         | .SetInputLifecycle { .. }
         | .SetInputVideoDelay { .. }
+        | .SetMediaPlayback { .. }
         | .AddSceneLayer { .. }
         | .UpdateSceneLayer { .. }
         | .RemoveSceneLayer { .. }
@@ -58,6 +59,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .AddInput { input: id, .. }
         | .RemoveInput { input: id }
         | .RenameInput { input: id, .. }
+        | .SetMediaPlayback { input: id, .. }
         | .SetInputVideoDelay { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => match edit {
             .SetCategory { input: target, .. }
@@ -177,6 +179,13 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 input,
                 frames: existing.video_delay_frames,
             }),
+            .None => .None,
+        },
+        .SetMediaPlayback { input, .. } => match show.input_by_id(input) {
+            .Some(existing) => match existing.playback {
+                .Some(settings) => .Some(EngineCommand.SetMediaPlayback { input, settings }),
+                .None => .None,
+            },
             .None => .None,
         },
         .AddSceneLayer { scene, layer, .. } => .Some(EngineCommand.RemoveSceneLayer { scene, layer: layer.id }),

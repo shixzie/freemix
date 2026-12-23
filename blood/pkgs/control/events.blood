@@ -102,6 +102,8 @@ pub fn engine_event_to_payload(
         | .PlaylistEntryChanged { .. }
         | .MediaConfigured { .. }
         | .MediaStateChanged { .. }
+        | .MediaListItemChanged { .. }
+        | .MediaSettingsChanged { .. }
         | .ReplayChanged
         | .ClockChanged { .. }
         | .CueListSet { .. }
@@ -260,6 +262,8 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .PlaylistEntryChanged { .. } => "playlist_entry_changed".clone(),
         .MediaConfigured { .. } => "media_configured".clone(),
         .MediaStateChanged { .. } => "media_state_changed".clone(),
+        .MediaListItemChanged { .. } => "media_list_item_changed".clone(),
+        .MediaSettingsChanged { .. } => "media_settings_changed".clone(),
         .ReplayChanged => "replay_changed".clone(),
         .ClockChanged { .. } => "clock_changed".clone(),
         .CueListSet { .. } => "cue_list_set".clone(),

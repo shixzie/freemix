@@ -282,6 +282,8 @@ pub struct ShowInput {
     pub video_delay_frames: u32
     pub frozen: bool
     pub locked: bool
+    /// Saved playback settings; only media file inputs have them.
+    pub playback: Option<freemix.model.MediaPlaybackSettings> = .None
 }
 
 pub fn ShowInput.initial(id: freemix.types.InputId, name: str, source: EngineInputSource) -> ShowInput {
@@ -294,6 +296,7 @@ pub fn ShowInput.initial(id: freemix.types.InputId, name: str, source: EngineInp
         video_delay_frames: 0
         frozen: false
         locked: false
+        playback: if source is .Media { .. } { .Some(freemix.model.MediaPlaybackSettings {}) } else { .None }
     }
 }
 
@@ -314,6 +317,19 @@ pub struct ShowMedia {
     /// A decoder consumes ticks only when it delivered a complete block.
     pub provider_clock: bool = false
     /// Increment on a discontinuity even if several commands land between frames.
+    pub cue_generation: u64 = 0
+}
+
+/// A media list input. The active item is saved with the project.
+@derive(Eq, Show)
+pub struct ShowMediaList {
+    pub input: freemix.types.InputId
+    pub list: freemix.model.MediaList
+    /// Set by the runtime once a reader follows `playing` and `cue_generation`.
+    /// Until then transport commands are refused.
+    pub provider: bool = false
+    pub playing: bool = true
+    /// Increments when the reader must start at the active item.
     pub cue_generation: u64 = 0
 }
 
@@ -476,6 +492,9 @@ pub enum MediaTransportOperation {
     Restart
     Seek { frame: u64 }
     SetRate { numerator: u64, denominator: u64 }
+    /// Steps through a media list in play order.
+    Next
+    Previous
 }
 
 /// Replay deck operations.
@@ -632,6 +651,7 @@ pub enum EngineCommand {
     PlaylistControl { operation: PlaylistOperation, frame: u64 }
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
+    SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
 
@@ -681,6 +701,8 @@ pub enum EngineEvent {
     PlaylistEntryChanged { entry: u64 }
     MediaConfigured { input: freemix.types.InputId }
     MediaStateChanged { input: freemix.types.InputId, state: str }
+    MediaListItemChanged { input: freemix.types.InputId, item: u32 }
+    MediaSettingsChanged { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     ReplayChanged
     ClockChanged { name: str }
     CueListSet { list: u64 }
@@ -760,6 +782,7 @@ pub struct ShowState {
     pub grading: freemix.model.ProjectGrading
     pub titles: Vec<ShowTitle>
     pub media: Vec<ShowMedia>
+    pub media_lists: Vec<ShowMediaList> = []
     pub playlist: freemix.model.Playlist
     pub cues: Vec<ShowCueList>
     pub scripts: Vec<ShowScript>
