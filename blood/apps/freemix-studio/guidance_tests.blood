@@ -1,0 +1,314 @@
+namespace freemix_studio_main
+
+// The sentence was translated, not merely marked as English.
+priv fn gt_known(text: str) -> bool {
+    let both = guide_say(text)
+    !both.en.is_empty() && !both.es.is_empty() && !both.es.contains("(en inglés)") && both.es != both.en && !both.es.contains("{")
+}
+
+priv fn gt_check(label: str, ok: bool) needs { std.test.Asserts } { std.test.assert_eq(label, ok, true) }
+
+priv fn gt_same_names(a: str, b: str) -> bool {
+    let first = freemix.ui.guide_names(a)
+    let second = freemix.ui.guide_names(b)
+    first.len() == second.len() && !(first.any { name => !second.contains(name) })
+}
+
+test "operator guidance: every action and field has one complete entry in both languages" {
+    let actions = guide_actions()
+    let fields = guide_fields()
+    let ids: Vec<str> = []
+    for list in [guide_actions(), guide_fields()] {
+        for e in list {
+            gt_check("${e.id} twice", !ids.contains(e.id))
+            ids.push(e.id.clone())
+            for text in [e.name.clone(), e.what.clone()] {
+                gt_check("${e.id}", !text.en.trim().is_empty() && !text.es.trim().is_empty() && gt_same_names(text.en, text.es))
+                gt_check("${e.id}", !text.en.contains(" / ") && !text.es.contains(" / "))
+            }
+            gt_check("${e.id}", e.what.en != e.what.es && e.what.en.ends_with(".") && e.what.es.ends_with("."))
+        }
+    }
+    for i in 0..actions.len() {
+        let a = actions[i]
+        gt_check("${a.id}", a.count > 0 && a.first > 0 && (a.count > 1 && a.id != "guide.language") == a.name.en.contains("{n}"))
+        for b in actions[i + 1..] { gt_check("${a.id} and ${b.id}", a.first + a.count <= b.first || b.first + b.count <= a.first) }
+    }
+    assert !(fields.any { e => e.count != 0 })
+}
+
+test "operator guidance: every list of page fields names real entries" {
+    let fields = guide_fields()
+    let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
+        GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(),
+        GUIDE_KEYMAP_FIELDS.to_vec()]
+    let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
+        "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
+    for list in lists { for id in list { used.push(id.clone()) } }
+    for id in used { gt_check("${id}", guide_entry(fields, id).is_some()) }
+    for e in fields { gt_check("${e.id} is not used", used.contains(e.id)) }
+}
+
+test "operator guidance: every menu command is explained and shows its key" {
+    let actions = guide_actions()
+    let menus = guide_menus()
+    let es = freemix.ui.guide_locale(.Es)
+    for row in menus {
+        if row.tag == 0 { continue }
+        gt_check("${row.title}", guide_tagged(actions, row.tag).is_some())
+        assert !guide_menu_title(es, row.title, row.tag).is_empty() && guide_menu_title(freemix.ui.guide_locale(.En), row.title, row.tag) == row.title
+    }
+    assert guide_key(menus, TAG_REDO) == "⇧⌘Z" && guide_key(menus, IN_UP) == "⌥⌘[" && guide_key(menus, MIX_LESS_FAR) == "⌥⇧⌘←"
+    assert guide_key(menus, GUIDE_NEXT) == "⌃⌘N" && guide_key(menus, GUIDE_LANGUAGE).is_empty() && guide_key(menus, 99_999).is_empty()
+    // Two commands on one key would make one of the explanations wrong.
+    for i in 0..menus.len() {
+        for j in i + 1..menus.len() {
+            let same = menus[i].key == menus[j].key && menus[i].flags == menus[j].flags
+            gt_check("${menus[i].title} and ${menus[j].title}", !same || menus[i].key.is_empty() || menus[i].tag == menus[j].tag)
+        }
+    }
+    assert guide_menu_title(es, "Cues", TAG_PAGE + page_index(.Cues).to_i64()) == "Cues" && guide_menu_title(es, "Help", 0) == "Ayuda"
+    assert guide_menu_title(es, "Español", GUIDE_LANGUAGE + 1) == "Español"
+    assert guide_tag_language(GUIDE_LANGUAGE) == .Some(.En) && guide_tag_language(GUIDE_LANGUAGE + 1) == .Some(.Es)
+    for tag in [GUIDE_HERE, GUIDE_NEXT, GUIDE_BACK] { assert guide_tag(tag) && guide_tag_language(tag).is_none() }
+    for tag in [0i64, SAVE_MIX, NP_PREVIEW, TK_KEEP, GUIDE_LANGUAGE - 1, GUIDE_BACK + 1] { assert !guide_tag(tag) }
+}
+
+test "operator guidance: roles follow the permission table" {
+    let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    let needs: [GuideNeed; 5] = [.Preview, .Take, .Run, .Audio, .Edit]
+    for need in needs {
+        let .Some(permission) = guide_permission(need) else { assert false; return }
+        let line = guide_roles(need, .En)
+        for role in all {
+            let name = freemix.protocol.Role.token(role)
+            gt_check("${name}: ${line}", line.contains(name) == freemix.ui.session_permissions_for_role(role).allows(permission))
+        }
+        assert guide_roles(need, .Es).contains("administrador")
+    }
+    assert guide_roles(.Open, .En).is_empty()
+}
+
+test "operator guidance: phrases keep their values and every setting has a Spanish name" {
+    let phrases = guide_phrases()
+    for i in 0..phrases.len() {
+        gt_check("${phrases[i].0}", !phrases[i].1.is_empty() && gt_same_names(phrases[i].0, phrases[i].1))
+        for j in i + 1..phrases.len() { gt_check("${phrases[i].0} twice", phrases[i].0 != phrases[j].0) }
+    }
+    for section in DESIGNER_SECTIONS {
+        for slot in designer_slots(section) {
+            gt_check("${slot.name}", !guide_say(slot.name).es.contains("(en inglés)"))
+            gt_check("${slot.name}", freemix.ui.guide_split(slot.help).is_some() || (section == .Snap && slot.help.is_empty()))
+        }
+    }
+    for section in MIXER_SECTIONS {
+        for slot in mixer_slots(.Strip(1), section) {
+            gt_check("${slot.name}", !guide_say(slot.name).es.contains("(en inglés)") && freemix.ui.guide_split(slot.help).is_some())
+        }
+    }
+    for slot in mixer_slots(.Aux(1), .Level) {
+        gt_check("${slot.name}", !guide_say(slot.name).es.contains("(en inglés)") && freemix.ui.guide_split(slot.help).is_some())
+    }
+}
+
+test "operator guidance: session refusals are translated through every wrapper" {
+    let all: Vec<freemix.ui.SwitchingRefusal> = [.ProtocolMismatch, .ConnectionFailed, .NoConnection, .NotReady, .NotSynchronized,
+        .PermissionDenied(.SelectPreview), .PermissionDenied(.Transition), .PermissionDenied(.ControlAudio), .PermissionDenied(.EditProject),
+        .ManualTransitionInFlight, .TransitionInFlight, .NoManualActive, .StateDisallows, .PreviewOnProgram]
+    for refusal in all {
+        let text = freemix.ui.switching_refusal_text(refusal)
+        for form in [text.clone(), "Read-only: ${text}", "Not fired: ${text}."] { gt_check("${form}", gt_known(form)) }
+    }
+    let nested = guide_say("Read-only: this session lacks the edit_project permission")
+    assert nested.es == "Solo lectura: esta sesión no puede editar el proyecto"
+    let .Some(quit) = t_key("Cmd+Q") else { assert false; return }
+    let inside = guide_say("${key_owner(quit, [])} Choose another key.")
+    assert inside.es.contains("es de macOS.") && inside.es.ends_with("Elige otra tecla.")
+    // An unknown reason is shown as it is, and marked.
+    assert guide_say("Something new.").es == "Something new. (en inglés)" && guide_say("Something new.").en == "Something new."
+    let page = guide_say("Guest / Host: another operator changed it. Reload theirs or keep yours. / Otro operador lo cambió. Recarga o conserva.")
+    assert page.es.starts_with("Guest / Host: otro operador") && page.en.ends_with("keep yours.")
+}
+
+test "operator guidance: every page explains each of its commands in both languages" {
+    let view = cbt_view()
+    let off = view.clone()
+    off.online = false
+    let locked = view.clone()
+    locked.edit_refusal = .Some("the project is locked against edits")
+    let busy = view.clone()
+    busy.busy = true
+    let actions = guide_actions()
+    let forms = [InputForm {}, InputForm { chosen: 1 }, InputForm { chosen: 2, conflict: true, new_name: "Host", new_id: "1", group: 7, group_name: "Remote" },
+        InputForm { chosen: 77, kind: "color", source: "nope", new_name: "New", new_id: "88", files: "x" }].to_vec()
+    for v in [view.clone(), off, locked, busy] {
+        for e in actions {
+            if e.first >= IN_FIRST && e.first < IN_ROW { for form in forms { gt_check("${e.id}", gt_known(guide_input_reason(v, form, e.first, true))) } }
+            if e.first >= CB_GO && e.first <= CB_LAST {
+                let why = guide_cue_reason(cbt_open(view), v, e.first)
+                gt_check("${e.id}: ${why}", gt_known(why))
+            }
+            if e.first >= PL_START && e.first <= PL_RELOAD {
+                for sheet in [GuideSheet {}, GuideSheet { current: false }, GuideSheet { changed: true, from: true }] {
+                    gt_check("${e.id}", gt_known(guide_playlist_reason(v, e.first, sheet, "Choose a future show frame.")))
+                }
+            }
+            if e.first >= MIX_PREVIEW && e.first <= MIX_CANCEL {
+                for number in [1u8, 5, 16] {
+                    for source in [mix_check_view(), v.clone()] { gt_check("${e.id}", gt_known(guide_mix_reason(source, e.first, MixTake { number }))) }
+                }
+            }
+        }
+        let data = tt_data()
+        let mixer = mixt_data(3)
+        let scene = dz_data([dz_layer(1), dz_layer(2)], 9)?
+        let open = (tt_open(data), mixt_open(mixer), dz_open(scene)?)
+        data.view = v.clone()
+        mixer.view = v.clone()
+        scene.view = v.clone()
+        let keys = t_source()
+        keys.online = v.online
+        keys.busy = v.busy
+        keys.edit_refusal = v.edit_refusal.clone()
+        for e in actions {
+            let why = if e.first >= TK_TITLES_BACK && e.first < TK_MORE + TK_FIELDS.to_i64() && !guide_tag(e.first) { guide_title_reason(open.0, data, e.first) }
+                else if e.id.starts_with("audio.") { guide_mixer_reason(open.1, mixer, e.first) }
+                else if e.id.starts_with("layer.") || e.id.starts_with("matte.") || e.id.starts_with("canvas.") { guide_designer_reason(open.2, scene, e.first) }
+                else if e.id.starts_with("keys.") { guide_keymap_reason(keys, t_loaded(t_source()), keymap_menu(), e.first) }
+                else { continue }
+            gt_check("${e.id}: ${why}", gt_known(why))
+        }
+    }
+}
+
+test "operator guidance: the session's refusal comes first and names the real cause" {
+    let view = cbt_view()
+    view.can_preview_mix = true
+    for need in [GuideNeed.Open, .Preview, .Take, .Run, .Edit] { assert guide_gate(need, view, .None).is_empty() }
+    view.can_take_mix = false
+    assert guide_gate(.Take, view, .None) == freemix.ui.ControlPermission.message(.Transition) && guide_gate(.Open, view, .None).is_empty()
+    assert guide_gate(.Audio, view, .Some("no")) == "no"
+    view.online = false
+    assert guide_gate(.Open, view, .None) == "Waiting for the daemon."
+    let mixes = mix_check_view()
+    assert guide_mix_reason(mixes, MIX_COMMIT, MixTake { number: 5 }) == "Start the T-bar first."
+    assert guide_mix_reason(mixes, MIX_CUT, MixTake { number: 9 }).starts_with("This mix does not exist yet.")
+    mixes.secondary_mix_states[0].manual = true
+    assert guide_mix_reason(mixes, MIX_CUT, MixTake { number: 5 }).starts_with("Commit or cancel")
+    assert guide_playlist_reason(playlist_check_view(), PL_JUMP, GuideSheet {}, "") == "The playlist is not running."
+}
+
+test "operator guidance: an explanation switches language as a whole" {
+    let .Some(found) = guide_tagged(guide_actions(), TAG_RECORD + 1) else { assert false; return }
+    let en = guide_lines(found.0, freemix.ui.guide_locale(.En), found.1, "Waiting for the last command.", "⌘2")
+    assert en == ["Recorder 2. Starts recording. To stop, press twice.", "Off now: Waiting for the last command.", "Key: ⌘2",
+        "Roles: ${guide_roles(.Run, .En)}"].to_vec()
+    let es = guide_lines(found.0, freemix.ui.guide_locale(.Es), found.1, "Waiting for the last command.", "")
+    assert es.len() == 3 && es[0] == "Grabador 2. Empieza a grabar. Para detener, pulsa dos veces."
+    assert es[1] == "Desactivado: Esperando el último comando." && es[2].starts_with("Roles: ")
+    let mirrored = freemix.ui.guide_locale_from_tag("en-XB") ?? freemix.ui.guide_locale(.En)
+    assert guide_lines(found.0, mirrored, 2, "", "⌘2")[1] == "Key: \u{2068}⌘2\u{2069}"
+}
+
+test "operator guidance: stepping reaches every control on screen, also those that are off" {
+    let shown = [false, true, false, true, true]
+    assert guide_step(shown, .None, true) == .Some(1) && guide_step(shown, .None, false) == .Some(4)
+    assert guide_step(shown, .Some(1), true) == .Some(3) && guide_step(shown, .Some(4), true) == .Some(1)
+    assert guide_step(shown, .Some(1), false) == .Some(4) && guide_step(shown, .Some(99), true) == .Some(1)
+    assert guide_step([], .None, true).is_none() && guide_step([false, false], .Some(0), true).is_none()
+}
+
+test "operator guidance: the launch option wins, then the first variable that is set" {
+    assert guide_first_locale(.Some(freemix.ui.guide_locale(.Es)), ["en_US.UTF-8"]).language == .Es
+    assert guide_first_locale(.None, ["", "es_MX.UTF-8", "en_US"]) == (freemix.ui.guide_locale_from_tag("es-MX") ?? freemix.ui.guide_locale(.En))
+    assert guide_first_locale(.None, ["C", "es_ES"]).language == .En && guide_first_locale(.None, []).language == .En
+}
+
+test "operator guidance: the language is a launch option of the Outputs window only" {
+    let open = t_options(["--project", "a.freemix", "--mixes", "--lang", "es-MX"].to_vec())?
+    assert open.language == freemix.ui.guide_locale_from_tag("es-MX") && open.language.is_some()
+    assert t_options(["--control", "127.0.0.1:9100", "--outputs-snapshot", "a.png", "--lang", "en"].to_vec())?.language == .Some(freemix.ui.guide_locale(.En))
+    assert t_options(["--project", "a.freemix", "--mixes"].to_vec())?.language.is_none()
+    for tail in [["--lang"].to_vec(), ["--lang", "fr"].to_vec(), ["--lang", "--outputs"].to_vec(), ["--lang", "en", "--lang", "es"].to_vec()] {
+        let args = ["--project", "a.freemix", "--mixes"].to_vec()
+        for word in tail { args.push(word.clone()) }
+        assert t_parse_fails(args)
+    }
+    assert t_parse_fails(["--demo", "--lang", "es"].to_vec())
+    assert help_text().contains("--lang <en|es>") && help_text().contains(GUIDE_VARIABLES[0])
+}
+
+test "operator guidance: page tags have a range of their own" {
+    // Page Cues once had the tag of Save Mix.
+    assert WINDOW_PAGES.len().to_i64() <= TAG_PAGE_LAST - TAG_PAGE + 1
+    let others = guide_actions()
+    for tag in TAG_PAGE..=TAG_PAGE_LAST {
+        gt_check("${tag}", guide_tagged(others, tag).is_none() && !guide_tag(tag) && native_tag_page(tag).is_none())
+        let at = (tag - TAG_PAGE).to_u64()
+        let page: Option<WindowPage> = if at < WINDOW_PAGES.len() { .Some(WINDOW_PAGES[at]) } else { .None }
+        gt_check("${tag}", tag_page(tag) == page)
+    }
+    for row in guide_menus() { gt_check("${row.title}", tag_page(row.tag).is_none()) }
+    for tag in [0i64, SAVE_MIX, 60, TAG_PAGE - 1, TAG_PAGE_LAST + 1] { assert tag_page(tag).is_none() }
+    assert TAG_PAGE == 3001 && TAG_PAGE_LAST == 3039
+}
+
+test "operator guidance: the ranges of Keyframes, Guests and Replay Quad stay theirs" {
+    assert PAGE_TAG_RANGES[0] == (1201, 1249) && PAGE_TAG_RANGES[1] == (1301, 1399) && PAGE_TAG_RANGES[2] == (1401, 1499)
+    let ranges = PAGE_TAG_RANGES.to_vec()
+    ranges.push((TAG_PAGE, TAG_PAGE_LAST))
+    for i in 0..ranges.len() {
+        assert ranges[i].0 <= ranges[i].1
+        for j in i + 1..ranges.len() { gt_check("${ranges[i].0} and ${ranges[j].0}", ranges[i].1 < ranges[j].0 || ranges[j].1 < ranges[i].0) }
+    }
+    // Every other action and menu row stays outside. A page that is mounted in
+    // a range of its own may use that one.
+    let actions = guide_actions()
+    let menus = guide_menus()
+    for range in PAGE_TAG_RANGES {
+        for tag in range.0..=range.1 {
+            gt_check("${tag}", tag_page(tag).is_none() && !guide_tag(tag) && !bar_tag(tag))
+            if native_tag_page(tag).is_none() {
+                gt_check("${tag} action", guide_tagged(actions, tag).is_none())
+                gt_check("${tag} menu", !(menus.any { row => row.tag == tag }))
+            }
+        }
+    }
+}
+
+test "operator guidance: every button with words has a Spanish title" {
+    let actions = guide_actions()
+    let rows = guide_buttons()
+    for row in rows {
+        gt_check("${row.2}", !guide_short(row.2).is_empty())
+        let .Some(found) = guide_tagged(actions, row.0) else { assert false; return }
+        gt_check("${row.2} count", found.0.count == row.1 && found.1 == 1)
+        gt_check("${row.2} English", guide_button_title(rows, row.0, .En) == row.2)
+        gt_check("${row.2} Spanish", !guide_button_title(rows, row.0, .Es).is_empty())
+    }
+    // Painted by their page, drawn as signs, sliders, or only in a menu.
+    let other = ["quit", "minimize", "record", "stream", "bar", "bar.less", "bar.more", "bar.less.far", "bar.more.far", "bar.zero", "bar.full", "input.row", "keys.leave",
+        "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
+        "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "guide.language", "guide.here", "guide.next", "guide.back"].to_vec()
+    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == other.contains(e.id)) }
+}
+
+test "operator guidance: labels translate numbers and leave names alone" {
+    assert guide_label("Recorder 12", .Es) == "Grabador 12" && guide_label("Recorder 12", .En) == "Recorder 12"
+    assert guide_label("Fire Stinger 3", .Es) == "Lanzar cortinilla 3" && guide_label("Fire Stinger", .Es) == "Lanzar cortinilla"
+    for name in ["", " ", "Camera 2", "7", "Guest", "Recorder two"] { gt_check("${name}", guide_label(name, .Es) == name) }
+    let both = guide_label_text("One. / Uno.")
+    assert both.en == "One." && both.es == "Uno." && guide_label_text("Name").es == "Nombre"
+    for word in ["Confirm Stop", "Confirm", "Resume", "Reopen", "Cut To", "Auto To", "Retry Preload", "Add entry", "Stop: again", "Reset: again", "Canvas keys: on", "Canvas keys: off",
+        "Take", "Save and take", "Show", "Add layer", "Press a Key…", "Show preview", "Hide preview", "Feather px", "Enabled", "Main"] {
+        gt_check("${word}", !guide_short(word).is_empty())
+    }
+    let seen: Vec<str> = []
+    for section in DESIGNER_SECTIONS {
+        // Two equal lines would become one in a menu.
+        let title = guide_section_title(section, .Es)
+        gt_check("${title}", title != designer_section_title(section) && !seen.contains(title))
+        seen.push(title)
+    }
+    for section in MIXER_SECTIONS { gt_check("section", !guide_short(mixer_section_title(section)).is_empty()) }
+}

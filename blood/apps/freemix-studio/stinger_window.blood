@@ -15,12 +15,15 @@ priv struct StingerPage {
     fire: Ref
     reason: TextLine
     number: u8 = 0
+    faces: Vec<Face>
+    lang: freemix.ui.GuideLanguage = .En
     initial: Option<freemix.protocol.BankCommand> = .None
 }
 
 priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputKit } {
-    heading(root, 65.0, "Stinger slots")
-    caption_at(root, 370.0, 65.0, 290.0, "Readiness comes from the live daemon")
+    let faces: Vec<Face> = []
+    heading(root, mut faces, 65.0, "Stinger slots")
+    caption_at(root, mut faces, 370.0, 65.0, 290.0, "Readiness comes from the live daemon")
     let rows: Vec<TextLine> = []
     for i in 0..8 { rows.push(text_line(root, 20.0, 91.0 + i.to_f64()*21.0, 640.0)) }
     let slot = pop_up(root, "Stinger slot to edit and fire", spot(16.0, 275.0, 108.0, 26.0))
@@ -30,32 +33,32 @@ priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputK
         130.0, 275.0, 373.0)
     let preload = check_box(root, picks, "Preload media", spot(514.0, 276.0, 149.0, 22.0))
     OutputKit.tip(preload, words("Arm the slot before taking it. / Preparar antes de lanzar."))
-    caption_at(root, 20.0, 317.0, 75.0, "Cut frame")
+    caption_at(root, mut faces, 20.0, 317.0, 75.0, "Cut frame")
     let cut = route_field(root, "Cut frame", "Swap at this frame, starting at zero. / Cambio desde el fotograma cero.",
         99.0, 315.0, 64.0)
-    caption_at(root, 180.0, 317.0, 47.0, "Audio")
+    caption_at(root, mut faces, 180.0, 317.0, 47.0, "Audio")
     let sound = picker<freemix.protocol.StingerAudioPolicy>(root, "Stinger audio", "Audio during the take. / Audio durante la transición.",
         230.0, 313.0, 166.0)
     fill_picker(mut sound, [(freemix.protocol.StingerAudioPolicy.Muted, "Mute clip"), (.MixWithProgram, "Mix with Program"),
         (.StingerOnly, "Clip only")].to_vec())
-    caption_at(root, 407.0, 317.0, 77.0, "If missing")
+    caption_at(root, mut faces, 407.0, 317.0, 77.0, "If missing")
     let fallback = picker<freemix.protocol.StingerMissingMediaFallback>(root, "Missing media policy",
         "Applies to automation and API takes. / Para automatización y API.", 489.0, 313.0, 174.0)
     fill_picker(mut fallback, [(freemix.protocol.StingerMissingMediaFallback.KeepProgram, "Keep Program"),
         (.Cut, "Cut"), (.Fade, "Fade")].to_vec())
     let edit = edit_buttons(root, picks, "Slot", SAVE_STINGER, 352.0)
-    heading(root, 406.0, "Take on selected mixes")
+    heading(root, mut faces, 406.0, "Take on selected mixes")
     let targets = target_boxes(root, picks, 431.0, "Stinger")
     OutputKit.set_state(targets[0], 1)
-    caption_at(root, 20.0, 502.0, 135.0, "Duration in frames")
+    caption_at(root, mut faces, 20.0, 502.0, 135.0, "Duration in frames")
     let duration = route_field(root, "Stinger duration", "1–3600 frames, including the cut point. / Duración en fotogramas.",
         153.0, 500.0, 82.0)
     OutputKit.set_text(duration, words("30"))
     let fire = push_button(root, picks, "Fire Stinger", FIRE_STINGER, spot(249.0, 497.0, 173.0, 28.0))
     OutputKit.tip(fire, words("Take all selected Preview buses together. / Lanzar en todos los previos seleccionados."))
     let reason = text_line(root, 20.0, 539.0, 641.0)
-    caption_at(root, 20.0, 574.0, 640.0, "Studio requires a ready clip and idle Preview buses. Automation uses the saved fallback.")
-    StingerPage { root, rows, slot, media, preload, cut, sound, fallback, edit, targets, duration, fire, reason }
+    caption_at(root, mut faces, 20.0, 574.0, 640.0, "Studio requires a ready clip and idle Preview buses. Automation uses the saved fallback.")
+    StingerPage { faces, root, rows, slot, media, preload, cut, sound, fallback, edit, targets, duration, fire, reason }
 }
 
 priv fn stinger_summary(view: freemix.studio_admin.OutputView, n: u8) -> str {
@@ -158,12 +161,12 @@ priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView
         else if draft.is_none() { "Choose input and cut frame (0–3600)" } else { "" }
     paint_edit(mut p.edit, view, now, saved.is_some() && !locked, draft != saved || retry, issue,
         if retry { "Retry a failed preload" } else if draft == saved { "Matches saved slot" } else { "Save to update this slot" })
-    OutputKit.title(p.edit.save, words(if retry { "Retry Preload" } else { "Save Slot" }))
+    OutputKit.title(p.edit.save, words(guide_label(if retry { "Retry Preload" } else { "Save Slot" }, p.lang)))
     paint_targets(p.targets, view)
     OutputKit.enable(p.duration, view.online && view.can_take_mix)
     let reason = fire_refusal(p, view)
     OutputKit.enable(p.fire, reason.is_none())
-    OutputKit.title(p.fire, words("Fire Stinger ${n}"))
+    OutputKit.title(p.fire, words(guide_label("Fire Stinger ${n}", p.lang)))
     put(mut p.reason, reason ?? "Ready. Fire takes every checked Preview bus at the saved cut frame.")
 }
 

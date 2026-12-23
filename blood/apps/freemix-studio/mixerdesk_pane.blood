@@ -21,7 +21,7 @@ priv struct MixerLine {
     ink: u64 = 0
 }
 
-priv struct MixerSheet { controls: Vec<(bool, Ref)>, captions: Vec<Option<Ref>> }
+priv struct MixerSheet { controls: Vec<(bool, Ref)>, captions: Vec<Option<Ref>>, faces: Vec<Face> }
 
 priv struct MixerDeskPane {
     root: Ref
@@ -83,6 +83,7 @@ priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: Mi
     let slots = mixer_slots(target, section)
     let controls: Vec<(bool, Ref)> = []
     let captions: Vec<Option<Ref>> = []
+    let faces: Vec<Face> = []
     for i in 0..slots.len() {
         let slot = slots[i]
         let x = 20.0 + (i % 4).to_f64() * 161.0
@@ -99,6 +100,7 @@ priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: Mi
             OutputKit.tip(view, words(slot.help))
             controls.push((true, view))
             captions.push(.None)
+            faces.push(Face { view, text: guide_slot_text(slot.name), button: true })
         } else {
             let line = text_line(root, x, top, w)
             put(mut line, slot.name)
@@ -106,10 +108,11 @@ priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: Mi
             OutputKit.spoken(line.view, false)
             controls.push((false, input_field(root, slot.name, slot.help, x, top + 18.0, w)))
             captions.push(.Some(line.view))
+            faces.push(Face { view: line.view, text: guide_slot_text(slot.name) })
         }
     }
     for i in 0..controls.len() { mixer_desk_hide(controls[i].1, captions[i], true) }
-    MixerSheet { controls: move controls, captions: move captions }
+    MixerSheet { controls: move controls, captions: move captions, faces: move faces }
 }
 
 priv fn mixer_desk_hide(view: Ref, caption: Option<Ref>, hide: bool) needs { OutputKit } {

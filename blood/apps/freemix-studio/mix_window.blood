@@ -89,10 +89,13 @@ priv struct MixPage {
     hand: BarHand = BarHand {}
     number: u8 = 0
     inspected: u64 = 0
+    faces: Vec<Face>
+    lang: freemix.ui.GuideLanguage = .En
     initial: Option<freemix.protocol.WireSecondaryMixConfig> = .None
 }
 
 priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
+    let faces: Vec<Face> = []
     let bank = pop_up(root, "Secondary mix", spot(16.0, 65.0, 140.0, 26.0))
     OutputKit.tip(bank, words("Select the live bank and load its saved buses. / Selecciona una mezcla y carga sus buses."))
     for n in 2..=16 { OutputKit.add_choice(bank, words("Mix ${n}")) }
@@ -115,7 +118,7 @@ priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
         (.CrossZoom, "Cross zoom"), (.Merge, "Merge")].to_vec())
     let duration = route_field(root, "Transition frames", "1–3600 frames, also for black. / 1–3600 fotogramas.", 200.0, 160.0, 67.0)
     OutputKit.set_text(duration, words("30"))
-    caption_at(root, 274.0, 162.0, 65.0, "frames")
+    caption_at(root, mut faces, 274.0, 162.0, 65.0, "frames")
     buttons.push(push_button(root, picks, "Fade to Black", MIX_BLACK, spot(341.0, 157.0, 151.0, 28.0)))
     buttons.push(push_button(root, picks, "Return to Live", MIX_LIVE, spot(493.0, 157.0, 172.0, 28.0)))
     buttons.push(push_button(root, picks, "Start T-bar", MIX_START, spot(14.0, 192.0, 125.0, 28.0)))
@@ -131,7 +134,7 @@ priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
     let position = text_line(root, 385.0, 197.0, 64.0)
     buttons.push(push_button(root, picks, "Commit", MIX_COMMIT, spot(451.0, 192.0, 108.0, 28.0)))
     buttons.push(push_button(root, picks, "Cancel", MIX_CANCEL, spot(560.0, 192.0, 105.0, 28.0)))
-    heading(root, 239.0, "Overlay targets")
+    heading(root, mut faces, 239.0, "Overlay targets")
     let keys = text_line(root, 162.0, 239.0, 499.0)
     let targets = target_boxes(root, picks, 264.0, "Overlay")
     let channel = pop_up(root, "Overlay channel", spot(16.0, 320.0, 116.0, 26.0))
@@ -140,24 +143,24 @@ priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
         136.0, 320.0, 242.0)
     let fade = route_field(root, "Overlay frames", "0 for a cut, up to 3600. / 0 para corte, hasta 3600.", 387.0, 322.0, 58.0)
     OutputKit.set_text(fade, words("0"))
-    caption_at(root, 451.0, 324.0, 54.0, "frames")
+    caption_at(root, mut faces, 451.0, 324.0, 54.0, "frames")
     let on = push_button(root, picks, "On", MIX_ON, spot(510.0, 319.0, 77.0, 28.0))
     let off = push_button(root, picks, "Off", MIX_OFF, spot(588.0, 319.0, 77.0, 28.0))
     let overlay_hint = text_line(root, 20.0, 356.0, 640.0)
-    heading(root, 397.0, "Saved mix settings")
-    caption_at(root, 20.0, 431.0, 72.0, "Name")
+    heading(root, mut faces, 397.0, "Saved mix settings")
+    caption_at(root, mut faces, 20.0, 431.0, 72.0, "Name")
     let name = route_field(root, "Mix name", "Up to 128 UTF-8 bytes. / Hasta 128 bytes UTF-8.", 100.0, 429.0, 286.0)
     let mode = pop_up(root, "Bus mode", spot(396.0, 427.0, 267.0, 26.0))
     OutputKit.add_choice(mode, words("Preview and Program"))
     OutputKit.add_choice(mode, words("Output only"))
-    caption_at(root, 20.0, 470.0, 76.0, "Program")
+    caption_at(root, mut faces, 20.0, 470.0, 76.0, "Program")
     let first = picker<str>(root, "Saved Program", "Initial Program. / Programa inicial.", 96.0, 466.0, 236.0)
-    caption_at(root, 345.0, 470.0, 70.0, "Preview")
+    caption_at(root, mut faces, 345.0, 470.0, 70.0, "Preview")
     let second = picker<str>(root, "Saved Preview", "Initial Preview. / Previo inicial.", 421.0, 466.0, 242.0)
     let edit = edit_buttons(root, picks, "Mix", SAVE_MIX, 507.0)
-    caption_at(root, 20.0, 557.0, 640.0, "Saving a new bus assignment changes the live picture. Cuts and fades leave saved buses intact.")
-    caption_at(root, 20.0, 580.0, 640.0, "Each upstream mix adds one frame of delay. Use Routing & Displays to send a mix to an output.")
-    MixPage { root, bank, program, preview, progress, source, buttons, style, duration, bar, position,
+    caption_at(root, mut faces, 20.0, 557.0, 640.0, "Saving a new bus assignment changes the live picture. Cuts and fades leave saved buses intact.")
+    caption_at(root, mut faces, 20.0, 580.0, 640.0, "Each upstream mix adds one frame of delay. Use Routing & Displays to send a mix to an output.")
+    MixPage { faces, root, bank, program, preview, progress, source, buttons, style, duration, bar, position,
         keys, targets, channel, key, fade, on, off, overlay_hint, name, mode, first, second, edit }
 }
 
@@ -277,8 +280,8 @@ priv fn paint_mixes(mut p: MixPage, view: freemix.studio_admin.OutputView, now: 
         let tag = OutputKit.tag(button)
         let held = tag == MIX_POSITION || tag == MIX_COMMIT || tag == MIX_CANCEL
         OutputKit.enable(button, if held { bar_ready(p.hand, view, n) } else { take_operation(view, tag, take).is_some() })
-        if tag == MIX_CUT { OutputKit.title(button, words(if direct { "Cut To" } else { "Cut" })) }
-        if tag == MIX_AUTO { OutputKit.title(button, words(if direct { "Auto To" } else { "Auto" })) }
+        if tag == MIX_CUT { OutputKit.title(button, words(guide_label(if direct { "Cut To" } else { "Cut" }, p.lang))) }
+        if tag == MIX_AUTO { OutputKit.title(button, words(guide_label(if direct { "Auto To" } else { "Auto" }, p.lang))) }
     }
     let enabled = view.online && view.can_take_mix
     for control in [p.channel, p.key.view, p.fade] { OutputKit.enable(control, enabled) }

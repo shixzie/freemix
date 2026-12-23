@@ -27,6 +27,8 @@ priv struct CueBoardPane {
     input_shown: u64 = 0
     wait_shown: str = ""
     again_shown: i64 = 0
+    faces: Vec<Face>
+    lang: freemix.ui.GuideLanguage = .En
     held_shown: bool = false
     seen: CueBoardSeen = CueBoardSeen {}
 }
@@ -40,6 +42,7 @@ priv fn cue_board_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i6
 
 /// Builds the page inside `root`, which must fill the window's content view.
 priv fn build_cue_board_pane(root: Ref, picks: Ref) -> CueBoardPane needs { OutputKit } {
+    let faces: Vec<Face> = []
     let buttons: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let lists = picker<u64>(root, "Cue list / Lista de cues", "Cue list to run. / Lista de cues que se controla.", 16.0, 88.0, 330.0)
@@ -57,7 +60,7 @@ priv fn build_cue_board_pane(root: Ref, picks: Ref) -> CueBoardPane needs { Outp
             mark: text_line(root, 80.0, y, 140.0, true), name: text_line(root, 224.0, y, 216.0), steps: text_line(root, 444.0, y, 216.0) })
     }
     let detail = text_line(root, 20.0, 406.0, 640.0, true)
-    caption_at(root, 20.0, 434.0, 110.0, "Selected input")
+    caption_at(root, mut faces, 20.0, 434.0, 110.0, "Selected input")
     let input = picker<u64>(root, "Input for cues that use the selected one / Entrada elegida para los cues",
         "Sent with GO and Arm when the cue uses the selected input. / Se envía si el cue usa la entrada elegida.", 130.0, 430.0, 250.0)
     let binding = text_line(root, 390.0, 434.0, 270.0)
@@ -68,18 +71,18 @@ priv fn build_cue_board_pane(root: Ref, picks: Ref) -> CueBoardPane needs { Outp
     buttons.push((CB_BACK, cue_board_button(root, picks, "Back", "Move standby to the cue before. / Volver al cue anterior.", CB_BACK, 332.0, 488.0, 163.0)))
     buttons.push((CB_SKIP, cue_board_button(root, picks, "Skip", "Move standby on without firing. / Saltar sin lanzar.", CB_SKIP, 497.0, 488.0, 167.0)))
     buttons.push((CB_ARM, cue_board_button(root, picks, "Arm", "Fire the cue on standby after this time. / Lanzar tras este tiempo.", CB_ARM, 15.0, 524.0, 80.0)))
-    caption_at(root, 100.0, 529.0, 20.0, "in")
+    caption_at(root, mut faces, 100.0, 529.0, 20.0, "in")
     let wait = input_field(root, "Seconds until the armed cue fires / Segundos hasta lanzar", "0.001 to 86400 seconds. / Segundos.", 122.0, 527.0, 60.0)
-    caption_at(root, 188.0, 529.0, 60.0, "seconds")
+    caption_at(root, mut faces, 188.0, 529.0, 60.0, "seconds")
     buttons.push((CB_CONFIRM, cue_board_button(root, picks, "Confirm timers", "Start the timers held since a restart. Their steps can go on air. / Reanudar los temporizadores retenidos.",
         CB_CONFIRM, 250.0, 524.0, 140.0)))
     buttons.push((CB_STOP, cue_board_button(root, picks, "Stop", "Press twice. Drops waiting steps, the armed cue and held timers. / Pulsa dos veces para detener.",
         CB_STOP, 392.0, 524.0, 135.0)))
     buttons.push((CB_RESET, cue_board_button(root, picks, "Reset", "Press twice. Starts the list over. / Pulsa dos veces para reiniciar la lista.",
         CB_RESET, 529.0, 524.0, 135.0)))
-    caption_at(root, 20.0, 566.0, 640.0, "Firing a cue also drops the steps still waiting in its list. / Lanzar un cue descarta los pasos pendientes.")
+    caption_at(root, mut faces, 20.0, 566.0, 640.0, "Firing a cue also drops the steps still waiting in its list. / Lanzar un cue descarta los pasos pendientes.")
     let hint = text_line(root, 20.0, 598.0, 640.0)
-    CueBoardPane { root, summary, lists, pages, place, timers, fault, lines: move lines, detail, input, binding, targets, wait, buttons: move buttons, hint }
+    CueBoardPane { faces, root, summary, lists, pages, place, timers, fault, lines: move lines, detail, input, binding, targets, wait, buttons: move buttons, hint }
 }
 
 // Takes what the operator changed since the last pass.
@@ -166,7 +169,7 @@ priv fn paint_cue_board(mut p: CueBoardPane, s: CueBoardState, view: freemix.stu
         })
         if p.again_shown != s.again && (row.0 == CB_STOP || row.0 == CB_RESET) {
             let name = if row.0 == CB_STOP { "Stop" } else { "Reset" }
-            OutputKit.title(row.1, words(if s.again == row.0 { "${name}: again" } else { name }))
+            OutputKit.title(row.1, words(guide_label(if s.again == row.0 { "${name}: again" } else { name }, p.lang)))
         }
     }
     p.again_shown = s.again

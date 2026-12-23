@@ -27,6 +27,13 @@ priv fn page_titles() -> Vec<str> {
 
 priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
 
+/// The page that a menu tag opens. Tags kept for later pages open none.
+priv fn tag_page(tag: i64) -> Option<WindowPage> {
+    if tag < TAG_PAGE || tag > TAG_PAGE_LAST { return .None }
+    let at = (tag - TAG_PAGE).to_u64()
+    if at < WINDOW_PAGES.len() { .Some(WINDOW_PAGES[at]) } else { .None }
+}
+
 priv fn page_index(page: WindowPage) -> u64 {
     for i in 0..WINDOW_PAGES.len() { if WINDOW_PAGES[i] == page { return i } }
     0

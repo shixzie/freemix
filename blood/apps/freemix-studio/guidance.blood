@@ -1,0 +1,318 @@
+namespace freemix_studio_main
+
+// Explanations of the Outputs window without AppKit: what a control does, its
+// menu key, the roles that may use it, and why it is off now. The reasons come
+// from the same plans and refusals that switch the controls off.
+
+// Between the tags of the Titles page and its preview button.
+priv const GUIDE_LANGUAGE: i64 = 771
+priv const GUIDE_HERE: i64 = 775
+priv const GUIDE_NEXT: i64 = 776
+priv const GUIDE_BACK: i64 = 777
+
+priv const GUIDE_NOT_NOW: str = "This is not available in the current state."
+priv const GUIDE_SAVED: str = "There are no unsaved changes."
+priv const GUIDE_LAST: str = "There is nothing more in this direction."
+
+/// Whether `guidance_press` handles this tag.
+priv fn guide_tag(tag: i64) -> bool { guide_tag_language(tag).is_some() || (tag >= GUIDE_HERE && tag <= GUIDE_BACK) }
+
+priv fn guide_tag_language(tag: i64) -> Option<freemix.ui.GuideLanguage> {
+    for i in 0..freemix.ui.GUIDE_LANGUAGES.len() { if tag == GUIDE_LANGUAGE + i.to_i64() { return .Some(freemix.ui.GUIDE_LANGUAGES[i]) } }
+    .None
+}
+
+/// Read in this order when `--lang` is not given.
+priv const GUIDE_VARIABLES: [str; 4] = ["FREEMIX_STUDIO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+
+/// The locale to start with: the launch option, then the first tag that names a
+/// shipped language, then English.
+priv fn guide_first_locale(choice: Option<freemix.ui.GuideLocale>, tags: [str]) -> freemix.ui.GuideLocale {
+    if choice is .Some(locale) { return locale }
+    for tag in tags {
+        // An empty variable is not set. "C" is set, and asks for plain English.
+        if tag.is_empty() { continue }
+        return freemix.ui.guide_locale_from_tag(tag) ?? freemix.ui.guide_locale(.En)
+    }
+    freemix.ui.guide_locale(.En)
+}
+
+// ---- Lookup --------------------------------------------------------------
+
+priv fn guide_entry(list: [GuideEntry], id: str) -> Option<GuideEntry> {
+    for row in list { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// The action of a tag, and which of its numbered controls this is, from 1.
+priv fn guide_tagged(list: [GuideEntry], tag: i64) -> Option<(GuideEntry, i64)> {
+    for row in list { if row.count > 0 && tag >= row.first && tag < row.first + row.count { return .Some((row.clone(), tag - row.first + 1)) } }
+    .None
+}
+
+// ---- Roles ---------------------------------------------------------------
+
+priv fn guide_permission(need: GuideNeed) -> Option<freemix.ui.ControlPermission> {
+    match need { .Open => .None, .Preview => .Some(.SelectPreview), .Take | .Run => .Some(.Transition), .Audio => .Some(.ControlAudio), .Edit => .Some(.EditProject) }
+}
+
+priv fn guide_role(role: freemix.protocol.Role) -> freemix.ui.GuideText {
+    let token = freemix.protocol.Role.token(role)
+    freemix.ui.guide_text(token, match role {
+        .Viewer => "espectador", .Graphics => "gráficos", .Audio => "audio", .Replay => "repetición", .Operator => "operador", .Admin => "administrador",
+    })
+}
+
+/// The roles that the permission table allows, or "" for everyone.
+priv fn guide_roles(need: GuideNeed, language: freemix.ui.GuideLanguage) -> str {
+    let .Some(permission) = guide_permission(need) else { return "" }
+    let names: Vec<str> = []
+    let all: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in all {
+        if freemix.ui.session_permissions_for_role(role).allows(permission) { names.push(guide_role(role).pick(language)) }
+    }
+    std.text.join(names, ", ")
+}
+
+// ---- Menu keys -----------------------------------------------------------
+
+/// The items that `build_menus` writes itself.
+priv fn guide_shell_menu() -> Vec<MenuRow> {
+    let rows = [menu_row("Minimize", TAG_MINIMIZE, "m"), menu_row("Quit FreeMix Studio", TAG_QUIT, "q"), menu_row("Undo Show Edit", TAG_UNDO, "z"),
+        menu_row("Redo Show Edit", TAG_REDO, "z", 0x120000), menu_row("Apply LiveLAN Settings", TAG_APPLY, "s"), menu_row("Revert LiveLAN Settings", TAG_REVERT, "r")].to_vec()
+    for i in 0..2 { rows.push(menu_row("Start or Stop Recorder ${i + 1}", TAG_RECORD + i.to_i64(), "${i + 1}")) }
+    rows
+}
+
+/// The Help menu.
+priv fn guidance_menu() -> Vec<MenuRow> {
+    let rows = [menu_row("Explain This Control", GUIDE_HERE, "h", 0x140000), menu_row("Explain Next Control", GUIDE_NEXT, "n", 0x140000),
+        menu_row("Explain Previous Control", GUIDE_BACK, "b", 0x140000)].to_vec()
+    for i in 0..freemix.ui.GUIDE_LANGUAGES.len() {
+        rows.push(menu_row(freemix.ui.guide_language_name(freemix.ui.GUIDE_LANGUAGES[i]), GUIDE_LANGUAGE + i.to_i64(), "", 0))
+    }
+    rows
+}
+
+/// Every menu item of the window that acts on a control.
+priv fn guide_menus() -> Vec<MenuRow> {
+    let rows = guide_shell_menu()
+    for list in [input_menu(), bar_menu(), guidance_menu()] { for row in list { rows.push(row.clone()) } }
+    for group in native_menus() {
+        for row in group.1 { if !guide_tag(row.tag) { rows.push(row.clone()) } }
+    }
+    rows
+}
+
+priv fn guide_key_name(key: str) -> str {
+    match key {
+        "\u{F700}" => "↑", "\u{F701}" => "↓", "\u{F702}" => "←", "\u{F703}" => "→", "\r" => "↩",
+        _ => if key.len() == 1 && key.byte(0) >= 'a' && key.byte(0) <= 'z' { std.text.from_scalar(key.byte(0).to_u32() - 32) } else { key.clone() },
+    }
+}
+
+/// The menu key of an action as macOS writes it, or "".
+priv fn guide_key(rows: [MenuRow], tag: i64) -> str {
+    for row in rows {
+        if row.tag != tag || row.key.is_empty() { continue }
+        let out = ""
+        for mark in [(0x40000u64, "⌃"), (0x80000, "⌥"), (0x20000, "⇧"), (0x100000, "⌘")] { if (row.flags & mark.0) != 0 { out.push(mark.1) } }
+        out.push(guide_key_name(row.key))
+        return out
+    }
+    ""
+}
+
+/// The title of a menu item. English keeps the menu's own words.
+priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -> str {
+    if locale.language == .En || guide_tag_language(tag).is_some() { return title.clone() }
+    if tag_page(tag).is_some() {
+        for page in WINDOW_PAGES { if page_titles()[page_index(page)] == title { return guide_page_name(page).es } }
+    }
+    if tag != 0 && guide_tagged(guide_actions(), tag) is .Some(found) { return guide_name(found.0, locale, found.1) }
+    match title {
+        "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
+        "Outputs" => "Salidas", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
+        _ => title.clone(),
+    }
+}
+
+// ---- Reasons -------------------------------------------------------------
+
+/// What the session itself refuses, in its own words, or "". `audio` is why it
+/// may not mix.
+priv fn guide_gate(need: GuideNeed, view: freemix.studio_admin.OutputView, audio: Option<str>) -> str {
+    if !view.online { return "Waiting for the daemon." }
+    let why: Option<str> = match need {
+        .Open => .None
+        .Preview => if view.can_preview_mix { .None } else { .Some(freemix.ui.ControlPermission.message(.SelectPreview)) },
+        .Take => if view.can_take_mix { .None } else { .Some(freemix.ui.ControlPermission.message(.Transition)) },
+        .Run => view.run_refusal.clone(),
+        .Audio => audio.clone(),
+        .Edit => view.edit_refusal.clone(),
+    }
+    if why is .Some(text) { return text }
+    if view.busy { "Waiting for the last command." } else { "" }
+}
+
+/// Why `take_operation` has nothing to send for an online, permitted session.
+priv fn guide_mix_reason(view: freemix.studio_admin.OutputView, tag: i64, take: MixTake) -> str {
+    let .Some(state) = mix_state_at(view, take.number) else { return "This mix does not exist yet. Save its settings first." }
+    let frames = "Enter 1 to 3600 frames."
+    if tag == MIX_BLACK || tag == MIX_LIVE {
+        if state.fade_to_black.target_active == (tag == MIX_BLACK) {
+            return if tag == MIX_BLACK { "This mix is already black or going there." } else { "This mix is already live." }
+        }
+        return if take.duration.is_none() { frames.clone() } else { GUIDE_NOT_NOW.clone() }
+    }
+    let held = tag == MIX_COMMIT || tag == MIX_CANCEL || tag == MIX_POSITION
+    if state.manual { return if held { GUIDE_NOT_NOW.clone() } else { "Commit or cancel the T-bar first." } }
+    if held { return "Start the T-bar first." }
+    if state.kind.is_some() { return freemix.ui.switching_refusal_text(.TransitionInFlight) }
+    if state.preview.is_none() && (tag == MIX_PREVIEW || tag == MIX_START) { return "This mix has no Preview bus." }
+    if tag == MIX_AUTO && take.duration.is_none() { return frames.clone() }
+    if tag == MIX_PREVIEW || state.preview.is_none() { return "Choose a live source that is not already there." }
+    GUIDE_NOT_NOW.clone()
+}
+
+/// How the playlist page stands. `changed` is an unsaved entry or loop mode,
+/// and `current` that the page shows the newest revision.
+@derive(Copy)
+priv struct GuideSheet {
+    chosen: u64 = 0
+    start: Option<freemix.protocol.PlaylistStart> = .None
+    from: bool = false
+    current: bool = true
+    changed: bool = false
+}
+
+priv fn guide_playlist_reason(view: freemix.studio_admin.OutputView, tag: i64, s: GuideSheet, hint: str) -> str {
+    let p = view.playlist
+    let idle = playlist_idle(p)
+    let stale = "The show changed. Reload before editing or using the selection."
+    let enabled = p.entry(s.chosen) is .Some(row) && row.enabled
+    if tag >= PL_START && tag < PL_SAVE {
+        if idle && tag != PL_START { return "The playlist is not running." }
+        if !idle && tag == PL_START { return "The playlist is already running." }
+        if tag == PL_JUMP || (tag == PL_START && s.from) {
+            if !s.current { return stale.clone() }
+            if !enabled { return "Select an enabled entry." }
+        }
+        if tag == PL_START {
+            if !(p.entries.any { row => row.enabled }) { return "The running order has no enabled entry." }
+            if s.start.is_none() { return "Enter a valid start frame or delay." }
+            if s.start is .Some(.At { .. }) { return "Choose a future show frame." }
+        }
+        return if tag == PL_PREVIOUS || tag == PL_NEXT { GUIDE_LAST.clone() } else { GUIDE_NOT_NOW.clone() }
+    }
+    if !s.current { return stale.clone() }
+    if !idle { return "Stop the playlist before editing." }
+    match tag {
+        PL_UP | PL_DOWN => if s.changed || s.chosen == 0 { "Save or reload the changed entry first." } else { GUIDE_LAST.clone() },
+        PL_REMOVE => "Save or reload the changed entry first.",
+        PL_LOOP => if s.changed { "Save or reload the changed entry first." } else { GUIDE_SAVED.clone() },
+        PL_SAVE => if s.changed { hint.clone() } else { GUIDE_SAVED.clone() },
+        _ => "Another setting on this page turns this off.",
+    }
+}
+
+priv fn guide_designer_reason(s: DesignerState, data: DesignerData, tag: i64) -> str {
+    let refused = designer_refusal(s, data)
+    if !refused.is_empty() { return refused }
+    if !s.loaded || s.stale { return "Loading the scene." }
+    if tag >= MT_FIRST && tag <= MT_LAST {
+        let c = designer_matte_context(s, data)
+        let why = matte_refusal(c)
+        if !why.is_empty() { return why }
+        if tag == MT_SAVE { return match matte_plan(s.mattes, c) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(off) => off } }
+        if tag == MT_RELOAD { return GUIDE_SAVED.clone() }
+        if tag == MT_KEEP { return "No other operator changed this." }
+        if tag >= MT_ADD { return "A matte needs 3 to 8 points." }
+        return "This matte has no points. Rectangle starts one."
+    }
+    if tag == DS_RELOAD { return GUIDE_SAVED.clone() }
+    if tag == DS_KEEP { return "No other operator changed this." }
+    // Save is also off without a draft, whatever the plan makes of it.
+    match designer_plan(s, data, tag) { .Ok(_) => "These settings are already saved.", .Err(why) => why }
+}
+
+priv fn guide_title_reason(s: TitleDeskState, data: TitleDeskData, tag: i64) -> str {
+    if tag >= TK_TITLES_BACK && tag <= TK_FIELDS_NEXT { return GUIDE_LAST.clone() }
+    if tag == TK_DISCARD || (tag >= TK_RELOAD && tag < TK_KEEP) { return GUIDE_SAVED.clone() }
+    if tag == TK_SAVE || tag == TK_TAKE || tag == TK_OFF {
+        return match title_desk_plan(s, data, tag) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(why) => why }
+    }
+    let why = title_desk_blocked(s, data)
+    if why.is_empty() { why = guide_gate(.Edit, data.view, .None) }
+    if !why.is_empty() { return why }
+    if tag >= TK_KEEP && tag < TK_LESS { "No other operator changed this." } else { GUIDE_NOT_NOW.clone() }
+}
+
+priv fn guide_mixer_reason(s: MixerDeskState, data: MixerDeskData, tag: i64) -> str {
+    if tag == MD_BACK || tag == MD_NEXT { return GUIDE_LAST.clone() }
+    if tag == MD_RELOAD { return GUIDE_SAVED.clone() }
+    if tag == MD_SET { return match mixer_desk_plan(s, data) { .Ok(_) => GUIDE_NOT_NOW.clone(), .Err(why) => why } }
+    let why = mixer_desk_blocked(s, data)
+    if !why.is_empty() { return why }
+    if tag == MD_CLEAR { "No input is soloed." } else if tag == MD_KEEP { "No other operator changed this." } else { "Another setting on this page turns this off." }
+}
+
+priv fn guide_cue_reason(s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64) -> str {
+    if tag == CB_PREVIOUS || tag == CB_NEXT { return GUIDE_LAST.clone() }
+    if cue_board_plan(s, view, tag) is .Err(why) && !why.is_empty() { return why }
+    GUIDE_NOT_NOW.clone()
+}
+
+priv fn guide_input_reason(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64, current: bool) -> str {
+    let gate = guide_gate(.Open, view, .None)
+    if !gate.is_empty() { return gate }
+    if tag == IN_PREVIOUS || tag == IN_NEXT { return GUIDE_LAST.clone() }
+    if tag == IN_RELOAD { return GUIDE_SAVED.clone() }
+    match plan_input(view, form, tag) { .Err(why) => why, .Ok(_) => if current { GUIDE_NOT_NOW.clone() } else { "The inputs just changed. Check them and try again." } }
+}
+
+priv fn guide_keymap_reason(s: KeymapSource, f: KeymapForm, menus: [MenuRow], tag: i64) -> str {
+    if tag == KM_BACK || tag == KM_MORE { return GUIDE_LAST.clone() }
+    if tag == KM_SAVE && plan_save(s, f, menus) is .Err(why) { return why }
+    if tag == KM_REMOVE && plan_remove(s, f) is .Err(why) { return why }
+    if tag == KM_FIRE && plan_fire_form(s, f) is .Err(why) { return why }
+    let why = edit_block(s)
+    if !why.is_empty() { return why }
+    match tag {
+        KM_RELOAD | KM_NEW => GUIDE_SAVED.clone()
+        KM_DROP => if f.action.mode == .Steps { "The shortcut has no steps yet." } else { "Another setting on this page turns this off." }
+        _ => "Another setting on this page turns this off."
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// The control's name.
+priv fn guide_name(e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64) -> str {
+    locale.fill(e.name.pick(locale.language), [("n", locale.whole(place))])
+}
+
+/// One line each: what it is and does, why it is off, its key and its roles.
+priv fn guide_lines(e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Vec<str> {
+    let language = locale.language
+    let out = ["${guide_name(e, locale, place)}. ${e.what.pick(language)}"].to_vec()
+    if !reason.is_empty() { out.push("${freemix.ui.guide_text("Off now", "Desactivado").pick(language)}: ${guide_say(reason).pick(language)}") }
+    if !key.is_empty() { out.push("${freemix.ui.guide_text("Key", "Tecla").pick(language)}: ${locale.isolate(key)}") }
+    let roles = guide_roles(e.need, language)
+    if !roles.is_empty() { out.push("${freemix.ui.guide_text("Roles", "Roles").pick(language)}: ${roles}") }
+    out
+}
+
+/// The next control on screen in either direction, around the end. Controls
+/// that are off count too: those need an explanation most.
+priv fn guide_step(shown: [bool], at: Option<u64>, forward: bool) -> Option<u64> {
+    let count = shown.len()
+    if count == 0 { return .None }
+    let i = at ?? (if forward { count - 1 } else { 0 })
+    if i >= count { i = 0 }
+    for _ in 0..count {
+        i = if forward { (i + 1) % count } else { (i + count - 1) % count }
+        if shown[i] { return .Some(i) }
+    }
+    .None
+}

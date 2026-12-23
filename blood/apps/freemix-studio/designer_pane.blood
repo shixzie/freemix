@@ -13,7 +13,7 @@ priv const DS_SCALE: f64 = 2.0
 priv enum DesignerControl { Field(Ref), Check(Ref), Menu(Picker<str>) }
 
 // One inspector section. `views` includes captions and buttons, to hide together.
-priv struct DesignerSheet { section: DesignerSection, controls: Vec<DesignerControl>, views: Vec<Ref> }
+priv struct DesignerSheet { section: DesignerSection, controls: Vec<DesignerControl>, views: Vec<Ref>, faces: Vec<Face> }
 
 priv struct DesignerLine { button: Ref, name: TextLine, spoken: str = "" }
 
@@ -42,11 +42,13 @@ priv struct DesignerPane {
     focus: bool = false
     held: bool = false
     drawn: bool = false
+    lang: freemix.ui.GuideLanguage = .En
 }
 
 priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> DesignerSheet needs { OutputKit } {
     let controls: Vec<DesignerControl> = []
     let views: Vec<Ref> = []
+    let faces: Vec<Face> = []
     let slots = designer_slots(section)
     let column: u64 = 0
     let row: u64 = 0
@@ -75,6 +77,7 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
             // The control itself carries this name.
             OutputKit.spoken(line.view, false)
             views.push(line.view)
+            faces.push(Face { view: line.view, text: guide_slot_text(slot.name) })
         }
         match slot.kind {
             .Text => {
@@ -87,6 +90,7 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
                 if !slot.help.is_empty() { OutputKit.tip(view, words(slot.help)) }
                 views.push(view)
                 controls.push(.Check(view))
+                faces.push(Face { view, text: guide_slot_text(slot.name), button: true })
             }
             .Pick => {
                 let menu = picker<str>(root, slot.name, slot.help, x - 3.0, top + 16.0, w + 6.0)
@@ -95,7 +99,7 @@ priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> Desig
             }
         }
     }
-    DesignerSheet { section, controls: move controls, views: move views }
+    DesignerSheet { section, controls: move controls, views: move views, faces: move faces }
 }
 
 /// Builds the page inside `root`, which must fill the content view of `win`.
@@ -120,9 +124,9 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
     }
     buttons.push((DS_FORWARD, push_button(root, picks, "Forward", DS_FORWARD, spot(449.0, 313.0, 108.0, 28.0))))
     buttons.push((DS_BACKWARD, push_button(root, picks, "Backward", DS_BACKWARD, spot(556.0, 313.0, 108.0, 28.0))))
-    buttons.push((DS_SHOW, push_button(root, picks, "Hide", DS_SHOW, spot(449.0, 341.0, 66.0, 28.0))))
-    buttons.push((DS_COPY, push_button(root, picks, "Copy", DS_COPY, spot(513.0, 341.0, 66.0, 28.0))))
-    buttons.push((DS_REMOVE, push_button(root, picks, "Remove", DS_REMOVE, spot(577.0, 341.0, 87.0, 28.0))))
+    buttons.push((DS_SHOW, push_button(root, picks, "Hide", DS_SHOW, spot(449.0, 341.0, 72.0, 28.0))))
+    buttons.push((DS_COPY, push_button(root, picks, "Copy", DS_COPY, spot(519.0, 341.0, 62.0, 28.0))))
+    buttons.push((DS_REMOVE, push_button(root, picks, "Remove", DS_REMOVE, spot(579.0, 341.0, 85.0, 28.0))))
     let detail = text_line(root, 20.0, 372.0, 640.0)
     let sections = picker<u64>(root, "Layer settings", "Settings to edit below. / Ajustes que se editan abajo.", 16.0, 393.0, 160.0)
     let titles: Vec<(u64, str)> = []
@@ -329,11 +333,11 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
             _ => designer_plan(s, data, tag).is_ok(),
         }
         OutputKit.enable(row.1, on)
-        if tag == DS_REMOVE { OutputKit.title(row.1, words(if s.confirm > 0 { "Confirm" } else { "Remove" })) }
-        if tag == DS_SHOW { OutputKit.title(row.1, words(if hidden { "Show" } else { "Hide" })) }
-        if tag == DS_APPLY { OutputKit.title(row.1, words(if s.section == .Add { "Add layer" } else { "Save" })) }
+        if tag == DS_REMOVE { OutputKit.title(row.1, words(guide_label(if s.confirm > 0 { "Confirm" } else { "Remove" }, p.lang))) }
+        if tag == DS_SHOW { OutputKit.title(row.1, words(guide_label(if hidden { "Show" } else { "Hide" }, p.lang))) }
+        if tag == DS_APPLY { OutputKit.title(row.1, words(guide_label(if s.section == .Add { "Add layer" } else { "Save" }, p.lang))) }
         if tag == DS_KEYS {
-            let title = if p.focus { "Canvas keys: on" } else { "Canvas keys: off" }
+            let title = guide_label(if p.focus { "Canvas keys: on" } else { "Canvas keys: off" }, p.lang)
             if p.keys_title != title {
                 p.keys_title = title.clone()
                 OutputKit.title(row.1, words(title))

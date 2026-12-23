@@ -34,6 +34,7 @@ priv struct TitleDeskPane {
     hint: TextLine
     buttons: Vec<(i64, Ref)>
     take_title: str = "Take"
+    lang: freemix.ui.GuideLanguage = .En
     seen: TitleDeskPainted = TitleDeskPainted {}
 }
 
@@ -217,7 +218,7 @@ priv fn paint_title_desk(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDes
             TK_DISCARD => unsaved,
             tag => title_desk_plan(s, data, tag).is_ok(),
         })
-        let title = if unsaved { "Save and take" } else { "Take" }
+        let title = guide_label(if unsaved { "Save and take" } else { "Take" }, p.lang)
         if row.0 == TK_TAKE && p.take_title != title {
             p.take_title = title.clone()
             OutputKit.title(row.1, words(title))

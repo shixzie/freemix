@@ -1,0 +1,262 @@
+namespace freemix_studio_main
+
+// Why a control is off, in Spanish. The pages and the session own the English
+// sentences. These patterns read them, so a sentence that changes there shows
+// up as untranslated instead of being wrong here.
+
+// A value named `why` is itself a sentence from this list.
+priv fn guide_session_phrases() -> Vec<(str, str)> {
+    [("Waiting for the daemon.", "Esperando al servidor."), ("Waiting for the last change.", "Esperando el último cambio."),
+        ("Waiting for the last command.", "Esperando el último comando."), ("Waiting for the previous command.", "Esperando el comando anterior."),
+        ("the daemon did not select the current protocol", "el servidor no usa el protocolo actual"),
+        ("the control connection failed", "falló la conexión de control"),
+        ("there is no control connection", "no hay conexión de control"),
+        ("the control connection is not ready yet", "la conexión de control aún no está lista"),
+        ("project state is not synchronized yet", "el proyecto aún no está sincronizado"),
+        ("this session lacks the select_preview permission", "esta sesión no puede cambiar el Previo"),
+        ("this session lacks the transition permission", "esta sesión no puede hacer transiciones"),
+        ("this session lacks the control_audio permission", "esta sesión no puede controlar el audio"),
+        ("this session lacks the edit_project permission", "esta sesión no puede editar el proyecto"),
+        ("a manual T-bar transition is in progress", "hay una transición manual en curso"),
+        ("a transition is in progress; wait for it to finish", "hay una transición en curso; espera a que termine"),
+        ("no manual transition is active", "no hay ninguna transición manual activa"),
+        ("the current state does not allow it", "el estado actual no lo permite"),
+        ("this input is on Program", "esta entrada está en Programa"),
+        ("the input no longer exists", "la entrada ya no existe"),
+        ("the project is locked against edits", "el proyecto está bloqueado"),
+        ("this input is locked against edits", "esta entrada está bloqueada"),
+        ("there is no project edit to undo; only edits made since the server opened the show can be undone",
+            "no hay nada que deshacer; solo se deshacen ediciones hechas desde que el servidor abrió el proyecto"),
+        ("there is no project edit to redo", "no hay nada que rehacer"),
+        ("Read-only: {why}", "Solo lectura: {why}"), ("Read-only", "Solo lectura")].to_vec()
+}
+
+priv fn guide_window_phrases() -> Vec<(str, str)> {
+    [("There are no unsaved changes.", "No hay cambios sin guardar."), ("There is nothing more in this direction.", "No hay nada más en esta dirección."),
+        ("No other operator changed this.", "Ningún otro operador cambió esto."),
+        ("Another setting on this page turns this off.", "Otro ajuste de esta página lo desactiva."),
+        ("This is not available in the current state.", "No está disponible en el estado actual."),
+        ("The show has no recorder or stream here.", "El proyecto no tiene grabador ni emisión aquí."),
+        ("Enter a new PIN or remove the current one, not both", "Escribe un PIN nuevo o quita el actual, no ambas cosas"),
+        ("The PIN must be 4 to 12 digits", "El PIN debe tener de 4 a 12 cifras"),
+        ("There is no PIN to remove.", "No hay ningún PIN que quitar."),
+        ("Waiting for the daemon", "Esperando al servidor"), ("Show changed. Reload to edit.", "El proyecto cambió. Recarga para editar."),
+        ("Press Confirm to remove this assignment", "Pulsa Confirmar para quitar esta asignación"),
+        ("No project outputs", "El proyecto no tiene salidas"), ("Check the grid or channel list", "Revisa la cuadrícula o la lista de canales"),
+        ("Output in use or invalid grid reference", "Salida en uso o referencia de cuadrícula no válida"),
+        ("Grid input {n} is missing", "Falta la entrada {n} de la cuadrícula"), ("Grid mix {n} is missing", "Falta la mezcla {n} de la cuadrícula"),
+        ("Save applies to all users of this output", "Guardar afecta a todo lo que usa esta salida"),
+        ("Used by another grid. Clear disabled.", "La usa otra cuadrícula. No se puede quitar."), ("Matches saved route", "Igual que la ruta guardada"),
+        ("Display used by the other slot", "La otra asignación ya usa esta pantalla"), ("Choose a display", "Elige una pantalla"),
+        ("Matches saved slot", "Igual que lo guardado"), ("Refreshing display settings", "Actualizando las pantallas"),
+        ("Blank until a grid is configured", "En negro hasta configurar una cuadrícula"),
+        ("Save for a future launch", "Se guarda para el próximo inicio"), ("Applies to the live display", "Se aplica a la pantalla en directo")].to_vec()
+}
+
+priv fn guide_live_phrases() -> Vec<(str, str)> {
+    [("Wait for the transition to finish", "Espera a que termine la transición"), ("Check name and distinct bus sources", "Revisa el nombre y que los buses tengan fuentes distintas"),
+        ("Check upstream mix dependencies", "Revisa de qué otras mezclas depende"), ("Save applies this mix immediately", "Guardar aplica la mezcla al instante"),
+        ("Mix in use. Clear disabled.", "Mezcla en uso. No se puede quitar."), ("Matches saved buses", "Igual que los buses guardados"),
+        ("Live overlay controls are unavailable.", "Los controles de superposición no están disponibles."),
+        ("Select available targets and a duration of 0–3600 frames.", "Marca mezclas disponibles y una duración de 0 a 3600 fotogramas."),
+        ("Choose an input or another mix. Main accepts input keys only.", "Elige una entrada u otra mezcla. La principal solo admite entradas."),
+        ("This mix does not exist yet. Save its settings first.", "Esta mezcla aún no existe. Guarda antes sus ajustes."),
+        ("This mix is already black or going there.", "Esta mezcla ya está en negro o va hacia él."), ("This mix is already live.", "Esta mezcla ya está en directo."),
+        ("Enter 1 to 3600 frames.", "Escribe de 1 a 3600 fotogramas."), ("Start the T-bar first.", "Inicia antes la palanca."),
+        ("Commit or cancel the T-bar first.", "Confirma o cancela antes la palanca."),
+        ("This mix has no Preview bus.", "Esta mezcla no tiene bus de Previo."),
+        ("Choose a live source that is not already there.", "Elige una fuente en directo que no esté ya ahí."),
+        ("Slot in use. Editing locked.", "Cortinilla en uso. Edición bloqueada."), ("Choose input and cut frame (0–3600)", "Elige la entrada y el fotograma de corte (0–3600)"),
+        ("Retry a failed preload", "Reintenta una precarga fallida"), ("Save to update this slot", "Guarda para actualizar la cortinilla"),
+        ("This role cannot take transitions.", "Este rol no puede hacer transiciones."), ("The show changed. Reload this slot.", "El proyecto cambió. Recarga la cortinilla."),
+        ("Save a clip in this slot before firing.", "Guarda un clip antes de lanzar."), ("Save or reload the edited slot before firing.", "Guarda o recarga los cambios antes de lanzar."),
+        ("Choose a duration of 1 to 3600 frames.", "Elige una duración de 1 a 3600 fotogramas."), ("Select at least one target mix.", "Marca al menos una mezcla."),
+        ("Enable preload and save this slot before firing.", "Activa la precarga y guarda antes de lanzar."), ("Wait for this Stinger slot to be ready.", "Espera a que la cortinilla esté lista."),
+        ("The Stinger cut point exceeds this duration.", "El corte de la cortinilla supera esta duración."), ("Configure this Stinger slot first.", "Configura antes esta cortinilla."),
+        ("Main needs an idle Preview bus for this Stinger.", "La mezcla principal necesita un Previo libre."), ("Mix {n} needs an idle Preview bus for this Stinger.", "La mezcla {n} necesita un Previo libre."),
+        ("The playlist is not running.", "La lista no está en marcha."), ("The playlist is already running.", "La lista ya está en marcha."),
+        ("The running order has no enabled entry.", "La escaleta no tiene entradas activadas."), ("Select an enabled entry.", "Elige una entrada activada."),
+        ("The show changed. Reload before editing or using the selection.", "El proyecto cambió. Recarga antes de editar o usar la selección."),
+        ("Stop the playlist before editing.", "Detén la lista antes de editar."), ("Save or reload the changed entry first.", "Guarda o recarga antes la entrada cambiada."),
+        ("Enter a valid start frame or delay.", "Escribe un fotograma de inicio o una demora válidos."), ("Choose a future show frame.", "Elige un fotograma futuro."),
+        ("That entry ID is in use. Enter a different positive number.", "Ese ID ya está en uso. Escribe otro número positivo."),
+        ("Select a movie or uncheck Follow movie end.", "Elige un vídeo o desmarca Seguir el final del vídeo."),
+        ("Check the ID and length. A transition needs 1–3600 frames and must fit the entry.", "Revisa el ID y la duración. La transición necesita de 1 a 3600 fotogramas y caber en la entrada.")].to_vec()
+}
+
+priv fn guide_input_phrases() -> Vec<(str, str)> {
+    [("Enter an unused name of 1 to 128 bytes.", "Escribe un nombre sin usar de 1 a 128 bytes."), ("Choose an input command.", "Elige una acción de entrada."),
+        ("The inputs just changed. Check them and try again.", "Las entradas acaban de cambiar. Revísalas e inténtalo de nuevo."),
+        ("List show files to import, one per line.", "Escribe los archivos que importar, uno por línea."), ("Import at most 64 files at once.", "Importa como máximo 64 archivos a la vez."),
+        ("This show has the maximum number of inputs.", "El proyecto tiene el máximo de entradas."), ("Enter an unused positive input ID.", "Escribe un ID positivo sin usar."),
+        ("This category changed. Reload before editing it.", "Esta categoría cambió. Recarga antes de editarla."), ("Choose a category to remove.", "Elige la categoría que eliminar."),
+        ("Inputs still use this category. Move them to another one first.", "Hay entradas en esta categoría. Muévelas antes a otra."),
+        ("The category name is unchanged.", "El nombre de la categoría no cambió."), ("Choose an input. If it was removed, reload.", "Elige una entrada. Si se eliminó, recarga."),
+        ("This input is locked.", "Esta entrada está bloqueada."), ("Another operator changed these settings. Reload to see them.", "Otro operador cambió estos ajustes. Recarga para verlos."),
+        ("The name is unchanged.", "El nombre no cambió."), ("The category is unchanged.", "La categoría no cambió."), ("Choose an existing category.", "Elige una categoría que exista."),
+        ("The color is unchanged.", "El color no cambió."), ("Choose a color.", "Elige un color."), ("Reopen this input before pausing it.", "Reabre esta entrada antes de pausarla."),
+        ("Take this input off Program before closing it.", "Quita esta entrada de Programa antes de cerrarla."),
+        ("The order cannot change while an input is locked.", "El orden no puede cambiar con una entrada bloqueada."), ("This input is already at that end of the list.", "Esta entrada ya está en ese extremo de la lista."),
+        ("Take this input off Program and Preview before removing it.", "Quita esta entrada de Programa y Previo antes de eliminarla."),
+        ("Remove this input from the playlist first.", "Quita antes esta entrada de la lista de reproducción."),
+        ("Take this input off Program before replacing its source.", "Quita esta entrada de Programa antes de reemplazar su fuente."),
+        ("The inputs changed while you entered this source. Reload, check the input, then replace it.", "Las entradas cambiaron mientras escribías. Recarga, revisa la entrada y reemplaza."),
+        ("Add a Replay deck as a new input.", "Añade la repetición como entrada nueva."),
+        ("Use a unique category name of 1 to 48 bytes. A show has at most 32 categories.", "Usa un nombre único de 1 a 48 bytes. Un proyecto admite 32 categorías."),
+        ("Check the input settings.", "Revisa los ajustes de la entrada."), ("Leave the value empty, or enter a tone from 1 to 20000 Hz.", "Deja el valor vacío o escribe un tono de 1 a 20000 Hz."),
+        ("Enter a color as RRGGBB or RRGGBBAA, then :HZ for a tone.", "Escribe un color RRGGBB o RRGGBBAA, y :HZ para un tono."),
+        ("Enter the name of a file in the show, such as clip.mov.", "Escribe el nombre de un archivo del proyecto, como clip.mov."),
+        ("Enter the device key reported by this computer.", "Escribe la clave del dispositivo que da este equipo."),
+        ("Enter a stream address without a user name, password, ? or #.", "Escribe una dirección sin usuario, contraseña, ? ni #."), ("A Replay deck needs no value.", "La repetición no necesita valor.")].to_vec()
+}
+
+priv fn guide_keymap_phrases() -> Vec<(str, str)> {
+    [("This show's shortcut list is too large to send here. Edit it with the command line.", "La lista de atajos es demasiado grande para mostrarla. Edítala desde la línea de comandos."),
+        ("The last command still waits for its answer.", "El último comando aún espera respuesta."),
+        ("Another operator changed or removed this shortcut. Reload to see it.", "Otro operador cambió o eliminó este atajo. Recarga para verlo."),
+        ("Another operator changed this shortcut. Reload to see it.", "Otro operador cambió este atajo. Recarga para verlo."),
+        ("The shortcuts just changed. Check them and try again.", "Los atajos acaban de cambiar. Revísalos e inténtalo de nuevo."),
+        ("Enter a name of up to 64 bytes on one line.", "Escribe un nombre de hasta 64 bytes en una línea."), ("{why} Choose another key.", "{why} Elige otra tecla."),
+        ("Tab moves between controls.", "Tab pasa de un control a otro."), ("Escape cancels.", "Escape cancela."),
+        ("{key} belongs to {title} in the menus.", "{key} ya es de {title} en los menús."), ("{key} belongs to macOS.", "{key} es de macOS."),
+        ("Write the key as Cmd+Shift+Option+K, with only the parts you need, or press Record Key.", "Escribe la tecla como Cmd+Shift+Option+K, solo con lo que necesites, o usa «Record Key»."),
+        ("Conflict: {users}", "Conflicto con otro atajo: {users}"),
+        ("Choose where this key works.", "Elige dónde funciona esta tecla."), ("Enter a key, or choose Everywhere.", "Escribe una tecla o elige «Everywhere»."),
+        ("This key has no name a show can save. Use a letter, digit, F key or a named key.", "Esta tecla no se puede guardar. Usa una letra, cifra, tecla F o tecla con nombre."),
+        ("An OSC name has up to 32 of a-z, 0-9, - and _.", "Un nombre OSC tiene hasta 32 caracteres: a-z, 0-9, - y _."),
+        ("A show holds up to 64 shortcuts. Remove one first.", "Un proyecto admite 64 atajos. Elimina uno antes."), ("Choose what this shortcut does.", "Elige qué hace este atajo."),
+        ("Nothing to save.", "No hay nada que guardar."), ("Check the name, key, OSC name and action.", "Revisa el nombre, la tecla, el nombre OSC y la acción."),
+        ("Select a saved shortcut to remove.", "Elige un atajo guardado para eliminarlo."), ("Save this shortcut before firing it.", "Guarda este atajo antes de ejecutarlo."),
+        ("Save or reload first: Fire runs the saved shortcut.", "Guarda o recarga antes: se ejecuta el atajo guardado."), ("Not fired: {why}", "No ejecutado: {why}"),
+        ("waiting for the daemon.", "esperando al servidor."), ("this shortcut is not in the show.", "este atajo no está en el proyecto."), ("“{name}” is disabled.", "«{name}» está desactivado."),
+        ("“{name}” acts on the selected input. Select one on the Inputs page.", "«{name}» actúa sobre la entrada elegida. Elige una en la página de entradas."),
+        ("the last command still waits for its answer.", "el último comando aún espera respuesta."),
+        ("Choose an input for this step.", "Elige una entrada para este paso."), ("The input chosen for this step is no longer in the show.", "La entrada de este paso ya no está en el proyecto."),
+        ("A step uses an input that is no longer in the show.", "Un paso usa una entrada que ya no está en el proyecto."), ("Add at least one step.", "Añade al menos un paso."),
+        ("Enter the fade length, 1 to 3600 frames.", "Escribe la duración del fundido, de 1 a 3600 fotogramas."), ("Enter the overlay channel, 1 to 8.", "Escribe el canal, del 1 al 8."),
+        ("Title text must be one line of up to 512 bytes.", "El texto debe ser una línea de hasta 512 bytes."), ("Enter the title field number, 1 or more.", "Escribe el número de campo, 1 o más."),
+        ("Enter the frame to go to.", "Escribe el fotograma al que ir."), ("Enter the script number, 1 or more.", "Escribe el número de guion, 1 o más."),
+        ("Enter the cue list number, 1 or more.", "Escribe el número de la lista de cues, 1 o más."),
+        ("Enter a cue number of 1 or more, or leave it empty for the next cue.", "Escribe un número de cue de 1 o más, o déjalo vacío para el siguiente."),
+        ("Use at most 16 steps, one take, and 512 bytes of title text.", "Usa como máximo 16 pasos, un pase y 512 bytes de texto."),
+        ("The shortcut has no steps yet.", "El atajo aún no tiene pasos.")].to_vec()
+}
+
+priv fn guide_desk_phrases() -> Vec<(str, str)> {
+    [("Loading the scene.", "Cargando la escena."), ("An input that shows this scene is locked.", "Una entrada que muestra esta escena está bloqueada."),
+        ("A scene holds at most 192 layers.", "Una escena admite 192 capas."), ("Choose a source for the new layer.", "Elige una fuente para la capa nueva."),
+        ("A scene cannot contain itself.", "Una escena no puede contenerse a sí misma."), ("No layer ID is free.", "No queda ningún ID de capa libre."),
+        ("Snapping applies as you change it, in this window only.", "El ajuste se aplica al cambiarlo, solo en esta ventana."),
+        ("Another operator changed these settings. Reload them, or keep yours.", "Otro operador cambió estos ajustes. Recárgalos o conserva los tuyos."),
+        ("These settings are already saved.", "Estos ajustes ya están guardados."), ("This layer is already there.", "Esta capa ya está ahí."), ("Choose a layer command.", "Elige una acción de capa."),
+        ("A scene draws at most 64 visible layers. Hide one first.", "Una escena dibuja 64 capas visibles. Oculta una antes."), ("Enter a layer name of 1 to 80 bytes.", "Escribe un nombre de capa de 1 a 80 bytes."),
+        ("Check the layer settings.", "Revisa los ajustes de la capa."), ("Select a single layer.", "Elige una sola capa."), ("This layer was removed.", "Esta capa se eliminó."),
+        ("This matte is already saved.", "Esta máscara ya está guardada."), ("This layer was replaced. Select it again.", "Esta capa se reemplazó. Elígela de nuevo."),
+        ("Another operator changed this matte. Reload theirs, or Keep mine and then Save.", "Otro operador cambió esta máscara. Recarga la suya, o conserva la tuya y guarda."),
+        ("This layer just changed. Check the matte and try again.", "Esta capa acaba de cambiar. Revisa la máscara e inténtalo de nuevo."),
+        ("A matte needs 3 to 8 points.", "Una máscara necesita de 3 a 8 puntos."), ("Point {n} needs X and Y from 0 to 100, with up to one decimal.", "El punto {n} necesita X e Y de 0 a 100, con un decimal como máximo."),
+        ("The points are all on one line, so the matte has no inside.", "Los puntos están en línea, así que la máscara no tiene interior."),
+        ("This matte has no points. Rectangle starts one.", "Esta máscara no tiene puntos. Rectángulo la empieza."), ("No input is soloed.", "Ninguna entrada está en solo."),
+        ("the audio permission is not known yet", "aún no se conoce el permiso de audio"),
+        ("Select a layer.", "Elige una capa."), ("This layer is already in front.", "Esta capa ya está delante."), ("This layer is already at the back.", "Esta capa ya está detrás."),
+        ("Reload this layer.", "Recarga esta capa."),
+        ("Position must be a whole number within 1,000,000 pixels.", "La posición debe ser un número entero de hasta 1 000 000 píxeles."),
+        ("Width and height must be whole numbers from 1 to 8192.", "El ancho y el alto deben ser enteros de 1 a 8192."),
+        ("Rotation must be degrees with up to three decimals.", "La rotación va en grados, con tres decimales como máximo."),
+        ("The anchor must be from 0 to 100 percent.", "El ancla debe estar entre 0 y 100 por ciento."),
+        ("Opacity must be from 0 to 100 percent.", "La opacidad debe estar entre 0 y 100 por ciento."),
+        ("Stack order must be a 32-bit whole number.", "El orden de apilado debe ser un entero de 32 bits."),
+        ("The crop must stay inside {w} by {h} pixels.", "El recorte debe quedar dentro de {w} por {h} píxeles."),
+        ("The mask must stay inside {w} by {h} pixels.", "La máscara debe quedar dentro de {w} por {h} píxeles."),
+        ("Clip black must be below clip white.", "El corte de negro debe ser menor que el de blanco."), ("Low must be below High.", "El mínimo debe ser menor que el máximo."),
+        ("Choke must be from -8 to 8.", "La contracción debe estar entre -8 y 8."), ("Edge softness must be from 0 to 8.", "El borde suave debe estar entre 0 y 8."),
+        ("Wrap width must be from 0 to 8.", "La anchura de la luz debe estar entre 0 y 8."),
+        ("Light wrap needs both an amount and a width.", "La luz envolvente necesita intensidad y anchura."),
+        ("Enter the key color as RRGGBB.", "Escribe el color clave como RRGGBB."), ("Choose the input that carries the matte.", "Elige la entrada que lleva la máscara."),
+        ("Levels: black must be below white.", "Niveles: el negro debe ser menor que el blanco."),
+        ("{name} takes whole numbers from {low} to {high}.", "{name} admite enteros de {low} a {high}."),
+        ("Despill strength must be a whole number from 0 to 255.", "La intensidad debe ser un entero de 0 a 255."),
+        ("{why} must be a whole number from 0 to 255.", "{why} debe ser un entero de 0 a 255."),
+        ("Guides look like v960 h540.", "Las guías se escriben como v960 h540."), ("Use at most 64 guides.", "Usa como máximo 64 guías."),
+        ("The grid must be from 0 to 8192 pixels.", "La cuadrícula debe estar entre 0 y 8192 píxeles."), ("Reach must be from 0 to 64 points.", "El alcance debe estar entre 0 y 64 puntos."),
+        ("Feather must be a whole number from 0 to 64 pixels.", "El difuminado debe ser un entero de 0 a 64 píxeles."),
+        // The Spanish halves of these leave out which field it is.
+        ("{field}: another operator changed it. Reload theirs or keep yours.", "{field}: otro operador lo cambió. Recarga el suyo o conserva el tuyo."),
+        ("{field}: Enter a whole number.", "{field}: escribe un número entero."),
+        ("{why} must be from {low} to {high}.", "{why}: escribe un valor entre {low} y {high}."),
+        // These carry a Spanish half that leaves out the reason.
+        ("Discard the unsaved text to take without editing. {why}", "Descarta el texto sin guardar para sacarlo sin editar. {why}"),
+        ("Read-only: {why}.", "Solo lectura: {why}."), ("Aux names are read-only: {why}.", "No se puede cambiar el nombre: {why}."),
+        ("Listen only: {why}. Ask for the audio, operator or admin role.", "Solo lectura: {why}. Pide el rol de audio, operador o administrador."),
+        ("This cue edits the show: {why}.", "El cue edita el proyecto: {why}.")].to_vec()
+}
+
+/// Names of layer and channel settings, without the units.
+priv fn guide_slot_phrases() -> Vec<(str, str)> {
+    [("X", "X"), ("Y", "Y"), ("Width", "Ancho"), ("Height", "Alto"), ("Rotation °", "Rotación °"), ("Anchor X %", "Ancla X %"), ("Anchor Y %", "Ancla Y %"),
+        ("Visible", "Visible"), ("Opacity %", "Opacidad %"), ("Stack order", "Orden de apilado"), ("Crop", "Recorte"), ("Crop X", "Recorte X"), ("Crop Y", "Recorte Y"),
+        ("Crop width", "Ancho del recorte"), ("Crop height", "Alto del recorte"), ("Mask", "Máscara"), ("Mask X", "Máscara X"), ("Mask Y", "Máscara Y"),
+        ("Mask width", "Ancho de la máscara"), ("Mask height", "Alto de la máscara"), ("Invert mask", "Invertir máscara"), ("Key", "Incrustación"), ("Key color", "Color clave"),
+        ("Similarity", "Similitud"), ("Smoothness", "Suavidad"), ("Spill", "Derrame"), ("Low", "Mínimo"), ("High", "Máximo"), ("Softness", "Suavizado"), ("Channel", "Canal"),
+        ("Invert key", "Invertir incrustación"), ("Key input", "Entrada de incrustación"), ("Clip black", "Corte de negro"), ("Clip white", "Corte de blanco"), ("Choke", "Contracción"),
+        ("Edge soft", "Borde suave"), ("Despill", "Quitar derrame"), ("Strength", "Intensidad"), ("Light wrap", "Luz envolvente"), ("Wrap width", "Anchura de la luz"),
+        ("Effect {n} first value", "Efecto {n}, primer valor"), ("Effect {n} second value", "Efecto {n}, segundo valor"), ("Effect {n}", "Efecto {n}"),
+        ("New layer name", "Nombre de la capa nueva"), ("New layer source", "Fuente de la capa nueva"), ("Snapping", "Ajuste al arrastrar"), ("Canvas edges", "Bordes del lienzo"),
+        ("Center", "Centro"), ("Safe areas", "Áreas seguras"), ("Other layers", "Otras capas"), ("Grid", "Cuadrícula"), ("Reach", "Alcance"), ("Guides", "Guías"),
+        ("Gain dB", "Ganancia dB"), ("Aux name", "Nombre del auxiliar"), ("Pan %", "Panorama %"), ("Balance %", "Balance %"), ("Delay samples", "Retardo en muestras"),
+        ("Follow video", "Seguir vídeo"), ("To Master", "Al Máster"), ("Send {n}", "Envío {n}"), ("Pre {n}", "Pre {n}"), ("Level {n} dB", "Nivel {n} dB"),
+        ("Bypass", "Omitir proceso"), ("Invert polarity", "Invertir polaridad"), ("Delay ms", "Retardo ms"), ("High pass", "Paso alto"), ("High pass Hz", "Paso alto Hz"),
+        ("Equalizer", "Ecualizador"), ("Gate", "Puerta"), ("Gate dB", "Puerta dB"), ("Compressor", "Compresor"), ("Limiter", "Limitador"), ("Ceiling dB", "Techo dB")].to_vec()
+}
+
+priv fn guide_phrases() -> Vec<(str, str)> {
+    let out = guide_session_phrases()
+    for list in [guide_window_phrases(), guide_live_phrases(), guide_input_phrases(), guide_keymap_phrases(), guide_desk_phrases(), guide_slot_phrases()] {
+        for row in list { out.push((row.0.clone(), row.1.clone())) }
+    }
+    out
+}
+
+/// The Spanish of an English sentence. A closing period is optional, because
+/// some sentences are used inside others.
+priv fn guide_spanish(phrases: [(str, str)], text: str, depth: u64) -> Option<str> {
+    // Exact sentences first, so that a pattern cannot swallow one.
+    for row in phrases { if row.0 == text { return .Some(row.1.clone()) } }
+    let locale = freemix.ui.guide_locale(.Es)
+    for row in phrases {
+        if !row.0.contains("{") { continue }
+        let .Some(found) = freemix.ui.guide_match(row.0, text) else { continue }
+        let values: Vec<(str, str)> = []
+        for value in found {
+            let inner = value.1.clone()
+            if value.0 == "why" {
+                if depth == 0 { return .None }
+                let .Some(known) = guide_spanish(phrases, value.1, depth - 1) else { continue }
+                inner = move known
+            }
+            values.push((value.0.clone(), inner))
+        }
+        // Another pattern may know the reason inside.
+        if values.len() == found.len() { return .Some(locale.fill(row.1, values)) }
+    }
+    if text.len() > 1 && text.ends_with(".") {
+        if guide_spanish(phrases, text[0..text.len() - 1].clone(), depth) is .Some(open) {
+            return .Some(if open.ends_with(".") { open } else { "${open}." })
+        }
+    }
+    .None
+}
+
+/// Whether the text ends like a sentence, so that a slash after it divides
+/// languages rather than words.
+priv fn guide_sentence(text: str) -> bool { text.ends_with(".") || text.ends_with("!") || text.ends_with("?") }
+
+/// Reads a sentence from a page or the session in every language. One that
+/// nobody translated stays in English and says so.
+priv fn guide_say(raw: str) -> freemix.ui.GuideText {
+    let phrases = guide_phrases()
+    if freemix.ui.guide_split(raw) is .Some(both) && guide_sentence(both.en) {
+        return freemix.ui.guide_text(both.en, guide_spanish(phrases, both.en, 2) ?? both.es)
+    }
+    freemix.ui.guide_text(raw, guide_spanish(phrases, raw, 2) ?? "${raw} (en inglés)")
+}

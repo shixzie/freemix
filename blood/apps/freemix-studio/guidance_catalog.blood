@@ -1,0 +1,229 @@
+namespace freemix_studio_main
+
+// What every control of the Outputs window is and does, in each shipped
+// language. A control with a tag is found by the tag that performs its action.
+// The rest are fields, found by name. `{n}` counts from the first tag.
+
+/// What a session needs before the control does anything.
+@derive(Copy, Eq, Show)
+priv enum GuideNeed {
+    /// Everyone who can see the window.
+    Open
+    Preview
+    Take
+    /// Like Take, and also refused while another transition runs.
+    Run
+    Audio
+    Edit
+}
+
+@derive(Eq, Show)
+priv struct GuideEntry { id: str, first: i64, count: i64, need: GuideNeed, name: freemix.ui.GuideText, what: freemix.ui.GuideText }
+
+priv fn guide_add(mut out: Vec<GuideEntry>, id: str, first: i64, count: i64, need: GuideNeed, en: str, es: str, does: str, hace: str) {
+    out.push(GuideEntry { id: id.clone(), first, count, need, name: freemix.ui.guide_text(en, es), what: freemix.ui.guide_text(does, hace) })
+}
+
+priv fn guide_window_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "lan.apply", TAG_APPLY, 1, .Edit, "Apply LiveLAN settings", "Aplicar ajustes de LiveLAN", "Saves these settings to the show at once.", "Guarda estos ajustes en el proyecto al instante.")
+    guide_add(mut o, "lan.revert", TAG_REVERT, 1, .Open, "Revert LiveLAN settings", "Revertir ajustes de LiveLAN", "Drops your changes and loads the saved settings.", "Descarta tus cambios y carga los ajustes guardados.")
+    guide_add(mut o, "undo", TAG_UNDO, 1, .Edit, "Undo show edit", "Deshacer edición", "Takes back the last edit of the show, by any operator.", "Revierte la última edición del proyecto, de cualquier operador.")
+    guide_add(mut o, "redo", TAG_REDO, 1, .Edit, "Redo show edit", "Rehacer edición", "Makes the edit that was last undone again.", "Repite la última edición deshecha.")
+    guide_add(mut o, "quit", TAG_QUIT, 1, .Open, "Quit FreeMix Studio", "Salir de FreeMix Studio", "Closes this window.", "Cierra esta ventana.")
+    guide_add(mut o, "minimize", TAG_MINIMIZE, 1, .Open, "Minimize", "Minimizar", "Puts this window in the Dock.", "Guarda esta ventana en el Dock.")
+    guide_add(mut o, "record", TAG_RECORD, 2, .Run, "Recorder {n}", "Grabador {n}", "Starts recording. To stop, press twice.", "Empieza a grabar. Para detener, pulsa dos veces.")
+    guide_add(mut o, "stream", TAG_STREAM, STREAM_ROWS.to_i64(), .Run, "Stream {n}", "Emisión {n}", "Starts the stream. To stop, press twice.", "Inicia la emisión. Para detener, pulsa dos veces.")
+    guide_add(mut o, "route.save", SAVE_ROUTE, 1, .Edit, "Save route", "Guardar ruta", "Applies this route to everything that uses the output.", "Aplica la ruta a todo lo que usa esta salida.")
+    guide_add(mut o, "route.clear", CLEAR_ROUTE, 1, .Edit, "Clear route", "Quitar ruta", "Press twice to remove the assignment.", "Pulsa dos veces para quitar la asignación.")
+    guide_add(mut o, "route.load", LOAD_ROUTE, 1, .Open, "Reload route", "Recargar ruta", "Drops your changes and loads the saved route.", "Descarta tus cambios y carga la ruta guardada.")
+    guide_add(mut o, "screen.save", SAVE_SCREEN, 1, .Edit, "Save display", "Guardar pantalla", "Applies this fullscreen assignment at once.", "Aplica esta asignación de pantalla al instante.")
+    guide_add(mut o, "screen.clear", CLEAR_SCREEN, 1, .Edit, "Clear display", "Quitar pantalla", "Press twice to remove the assignment.", "Pulsa dos veces para quitar la asignación.")
+    guide_add(mut o, "screen.load", LOAD_SCREEN, 1, .Open, "Reload display", "Recargar pantalla", "Drops your changes and loads the saved assignment.", "Descarta tus cambios y carga la asignación guardada.")
+}
+
+priv fn guide_mix_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "mix.save", SAVE_MIX, 1, .Edit, "Save mix", "Guardar mezcla", "Saves the buses. A new assignment changes the live picture.", "Guarda los buses. Una nueva asignación cambia la imagen en directo.")
+    guide_add(mut o, "mix.clear", CLEAR_MIX, 1, .Edit, "Clear mix", "Quitar mezcla", "Press twice to remove this mix.", "Pulsa dos veces para quitar esta mezcla.")
+    guide_add(mut o, "mix.load", LOAD_MIX, 1, .Open, "Reload mix", "Recargar mezcla", "Drops your changes and loads the saved buses.", "Descarta tus cambios y carga los buses guardados.")
+    guide_add(mut o, "mix.preview", MIX_PREVIEW, 1, .Preview, "Set Preview", "Poner en Previo", "Puts the live source on this mix's Preview.", "Pone la fuente en el Previo de esta mezcla.")
+    guide_add(mut o, "mix.cut", MIX_CUT, 1, .Take, "Cut", "Corte", "Takes Preview at once. An output-only mix takes the live source.", "Pasa el Previo al instante. Una mezcla de solo salida toma la fuente.")
+    guide_add(mut o, "mix.auto", MIX_AUTO, 1, .Take, "Auto", "Automática", "Runs the chosen transition over the chosen frames.", "Hace la transición elegida en los fotogramas indicados.")
+    guide_add(mut o, "mix.black", MIX_BLACK, 1, .Take, "Fade to black", "Fundir a negro", "Fades this mix to black over the chosen frames.", "Funde esta mezcla a negro en los fotogramas indicados.")
+    guide_add(mut o, "mix.live", MIX_LIVE, 1, .Take, "Return to live", "Volver al directo", "Fades this mix back from black.", "Recupera esta mezcla desde negro.")
+    guide_add(mut o, "bar.start", MIX_START, 1, .Take, "Start T-bar", "Iniciar palanca", "Starts a transition that you move by hand.", "Inicia una transición que mueves a mano.")
+    guide_add(mut o, "bar", MIX_POSITION, 1, .Take, "T-bar position", "Posición de la palanca", "Moves the live transition. Only Commit completes it.", "Mueve la transición en directo. Solo Confirmar la completa.")
+    guide_add(mut o, "bar.commit", MIX_COMMIT, 1, .Take, "Commit T-bar", "Confirmar palanca", "Completes the manual transition.", "Completa la transición manual.")
+    guide_add(mut o, "bar.cancel", MIX_CANCEL, 1, .Take, "Cancel T-bar", "Cancelar palanca", "Returns to the picture from before the transition.", "Vuelve a la imagen anterior a la transición.")
+    guide_add(mut o, "key.on", MIX_ON, 1, .Take, "Overlay on", "Activar superposición", "Shows the key source on every checked mix together.", "Muestra la fuente en todas las mezclas marcadas a la vez.")
+    guide_add(mut o, "key.off", MIX_OFF, 1, .Take, "Overlay off", "Quitar superposición", "Removes this channel from every checked mix together.", "Quita este canal de todas las mezclas marcadas a la vez.")
+    guide_add(mut o, "bar.less", MIX_LESS, 1, .Take, "Move back 1%", "Retroceder 1 %", "Moves the held T-bar back a little.", "Retrocede un poco la palanca.")
+    guide_add(mut o, "bar.more", MIX_MORE, 1, .Take, "Move forward 1%", "Avanzar 1 %", "Moves the held T-bar on a little.", "Avanza un poco la palanca.")
+    guide_add(mut o, "bar.less.far", MIX_LESS_FAR, 1, .Take, "Move back 10%", "Retroceder 10 %", "Moves the held T-bar back.", "Retrocede la palanca.")
+    guide_add(mut o, "bar.more.far", MIX_MORE_FAR, 1, .Take, "Move forward 10%", "Avanzar 10 %", "Moves the held T-bar on.", "Avanza la palanca.")
+    guide_add(mut o, "bar.zero", MIX_ZERO, 1, .Take, "Move to 0%", "Ir al 0 %", "Moves the T-bar to the start and keeps it held.", "Lleva la palanca al inicio sin soltarla.")
+    guide_add(mut o, "bar.full", MIX_FULL, 1, .Take, "Move to 100%", "Ir al 100 %", "Moves the T-bar to the end. Commit still completes it.", "Lleva la palanca al final. Falta confirmar.")
+    guide_add(mut o, "stinger.save", SAVE_STINGER, 1, .Edit, "Save stinger slot", "Guardar cortinilla", "Saves this clip, its cut frame and its sound.", "Guarda el clip, el fotograma de corte y el sonido.")
+    guide_add(mut o, "stinger.clear", CLEAR_STINGER, 1, .Edit, "Clear stinger slot", "Quitar cortinilla", "Press twice to empty this slot.", "Pulsa dos veces para vaciar este hueco.")
+    guide_add(mut o, "stinger.load", LOAD_STINGER, 1, .Open, "Reload stinger slot", "Recargar cortinilla", "Drops your changes and loads the saved slot.", "Descarta tus cambios y carga lo guardado.")
+    guide_add(mut o, "stinger.fire", FIRE_STINGER, 1, .Take, "Fire stinger", "Lanzar cortinilla", "Takes Preview on every checked mix behind the clip.", "Pasa el Previo de cada mezcla marcada tras el clip.")
+}
+
+priv fn guide_playlist_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "list.start", PL_START, 1, .Take, "Start playlist", "Iniciar lista", "Starts now, or arms the chosen start time.", "Empieza ahora o prepara la hora elegida.")
+    guide_add(mut o, "list.pause", PL_PAUSE, 1, .Take, "Pause or resume playlist", "Pausar o reanudar lista", "Holds the current entry, or goes on.", "Retiene la entrada actual o continúa.")
+    guide_add(mut o, "list.previous", PL_PREVIOUS, 1, .Take, "Previous entry", "Entrada anterior", "Takes the enabled entry before this one.", "Pasa a la entrada activada anterior.")
+    guide_add(mut o, "list.next", PL_NEXT, 1, .Take, "Next entry", "Entrada siguiente", "Takes the next enabled entry.", "Pasa a la siguiente entrada activada.")
+    guide_add(mut o, "list.jump", PL_JUMP, 1, .Take, "Jump to selection", "Ir a la selección", "Takes the selected entry. A paused list stays paused.", "Pasa a la entrada elegida. Si está en pausa, sigue en pausa.")
+    guide_add(mut o, "list.stop", PL_STOP, 1, .Take, "Stop playlist", "Detener lista", "Stops or disarms the list. Program keeps its picture.", "Detiene o desarma la lista. Programa conserva la imagen.")
+    guide_add(mut o, "list.save", PL_SAVE, 1, .Edit, "Save entry", "Guardar entrada", "Adds or changes this row of the running order.", "Añade o cambia esta fila de la escaleta.")
+    guide_add(mut o, "list.up", PL_UP, 1, .Edit, "Move entry up", "Subir entrada", "Moves the saved entry one place earlier.", "Adelanta un puesto la entrada guardada.")
+    guide_add(mut o, "list.down", PL_DOWN, 1, .Edit, "Move entry down", "Bajar entrada", "Moves the saved entry one place later.", "Atrasa un puesto la entrada guardada.")
+    guide_add(mut o, "list.remove", PL_REMOVE, 1, .Edit, "Remove entry", "Eliminar entrada", "Press twice to remove this entry.", "Pulsa dos veces para eliminar esta entrada.")
+    guide_add(mut o, "list.loop", PL_LOOP, 1, .Edit, "Set loop", "Fijar repetición", "Saves only the loop setting.", "Guarda solo el modo de repetición.")
+    guide_add(mut o, "list.reload", PL_RELOAD, 1, .Open, "Reload entry", "Recargar entrada", "Drops your changes and loads the saved entry.", "Descarta tus cambios y carga la entrada guardada.")
+}
+
+priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "input.previous", IN_PREVIOUS, 1, .Open, "Previous input", "Entrada anterior", "Selects the input before this one in the list.", "Selecciona la entrada anterior de la lista.")
+    guide_add(mut o, "input.next", IN_NEXT, 1, .Open, "Next input", "Entrada siguiente", "Selects the next input in the list.", "Selecciona la entrada siguiente de la lista.")
+    guide_add(mut o, "input.rename", IN_RENAME, 1, .Edit, "Rename input", "Renombrar entrada", "Saves the name for every operator.", "Guarda el nombre para todos los operadores.")
+    guide_add(mut o, "input.category", IN_CATEGORY, 1, .Edit, "Set category", "Fijar categoría", "Saves the category of this input.", "Guarda la categoría de esta entrada.")
+    guide_add(mut o, "input.color", IN_COLOR, 1, .Edit, "Set color", "Fijar color", "Saves the color label of this input.", "Guarda la etiqueta de color de esta entrada.")
+    guide_add(mut o, "input.pause", IN_PAUSE, 1, .Edit, "Pause or resume input", "Pausar o reanudar entrada", "Holds this input's picture, or lets it run again.", "Congela la imagen de esta entrada o la reanuda.")
+    guide_add(mut o, "input.close", IN_CLOSE, 1, .Edit, "Close or reopen input", "Cerrar o reabrir entrada", "Releases the source but keeps the input, or opens it again.", "Libera la fuente sin quitar la entrada, o la abre de nuevo.")
+    guide_add(mut o, "input.up", IN_UP, 1, .Edit, "Move input up", "Subir entrada", "Moves this input one place up for everyone.", "Sube esta entrada un puesto para todos.")
+    guide_add(mut o, "input.down", IN_DOWN, 1, .Edit, "Move input down", "Bajar entrada", "Moves this input one place down for everyone.", "Baja esta entrada un puesto para todos.")
+    guide_add(mut o, "input.remove", IN_REMOVE, 1, .Edit, "Remove input", "Eliminar entrada", "Press twice to remove this input from the show.", "Pulsa dos veces para eliminar esta entrada del proyecto.")
+    guide_add(mut o, "input.reload", IN_RELOAD, 1, .Open, "Reload input settings", "Recargar ajustes de entrada", "Drops your changes. The new source text stays.", "Descarta tus cambios. El texto de la fuente nueva se conserva.")
+    guide_add(mut o, "input.group.save", IN_GROUP_SAVE, 1, .Edit, "Save category", "Guardar categoría", "Adds this category, or saves its new name.", "Añade esta categoría o guarda su nuevo nombre.")
+    guide_add(mut o, "input.group.remove", IN_GROUP_REMOVE, 1, .Edit, "Remove category", "Eliminar categoría", "Removes a category that no input uses.", "Elimina una categoría que ninguna entrada usa.")
+    guide_add(mut o, "input.add", IN_ADD, 1, .Edit, "Add input", "Añadir entrada", "Adds an input with this name, ID and source.", "Añade una entrada con este nombre, ID y fuente.")
+    guide_add(mut o, "input.copy", IN_DUPLICATE, 1, .Edit, "Duplicate input", "Duplicar entrada", "Adds a copy of the selected input under this ID.", "Añade una copia de la entrada elegida con este ID.")
+    guide_add(mut o, "input.replace", IN_REPLACE, 1, .Edit, "Replace source", "Reemplazar fuente", "Press twice to give the selected input this source.", "Pulsa dos veces para dar esta fuente a la entrada elegida.")
+    guide_add(mut o, "input.import", IN_IMPORT, 1, .Edit, "Import files", "Importar archivos", "Adds every listed show file in one edit.", "Añade todos los archivos listados en una sola edición.")
+    guide_add(mut o, "input.row", IN_ROW, IN_ROWS.to_i64(), .Open, "Input line {n}", "Línea de entrada {n}", "Selects this input to edit.", "Selecciona esta entrada para editarla.")
+}
+
+priv fn guide_keymap_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "keys.save", KM_SAVE, 1, .Edit, "Save shortcut", "Guardar atajo", "Saves only what you changed, for every console.", "Guarda solo lo que cambiaste, para todas las consolas.")
+    guide_add(mut o, "keys.reload", KM_RELOAD, 1, .Open, "Reload shortcut", "Recargar atajo", "Drops your changes and loads the saved shortcut.", "Descarta tus cambios y carga el atajo guardado.")
+    guide_add(mut o, "keys.remove", KM_REMOVE, 1, .Edit, "Remove shortcut", "Eliminar atajo", "Press twice to remove this shortcut.", "Pulsa dos veces para eliminar este atajo.")
+    guide_add(mut o, "keys.fire", KM_FIRE, 1, .Take, "Fire shortcut", "Ejecutar atajo", "Runs the saved action now, on air if it takes.", "Ejecuta ahora la acción guardada, al aire si hace un pase.")
+    guide_add(mut o, "keys.new", KM_NEW, 1, .Edit, "New shortcut", "Atajo nuevo", "Starts an empty shortcut.", "Empieza un atajo vacío.")
+    guide_add(mut o, "keys.back", KM_BACK, 1, .Open, "Previous shortcuts", "Atajos anteriores", "Shows the page before.", "Muestra la página anterior.")
+    guide_add(mut o, "keys.more", KM_MORE, 1, .Open, "Next shortcuts", "Atajos siguientes", "Shows the next page.", "Muestra la página siguiente.")
+    guide_add(mut o, "keys.record", KM_RECORD, 1, .Edit, "Record key", "Capturar tecla", "Takes the next key you press. Escape stops.", "Toma la próxima tecla que pulses. Escape cancela.")
+    guide_add(mut o, "keys.clear.key", KM_CLEAR_KEY, 1, .Edit, "Clear key", "Quitar tecla", "Leaves the shortcut without a key.", "Deja el atajo sin tecla.")
+    guide_add(mut o, "keys.clear.osc", KM_CLEAR_OSC, 1, .Edit, "Clear OSC name", "Quitar nombre OSC", "Leaves the shortcut without an OSC name.", "Deja el atajo sin nombre OSC.")
+    guide_add(mut o, "keys.add", KM_ADD, 1, .Edit, "Add step", "Añadir paso", "Adds the step described on the left to the action.", "Añade a la acción el paso descrito a la izquierda.")
+    guide_add(mut o, "keys.drop", KM_DROP, 1, .Edit, "Remove last step", "Quitar último paso", "Removes the last step of the action.", "Quita el último paso de la acción.")
+    guide_add(mut o, "keys.leave", KM_LEAVE, 1, .Open, "Leave text field", "Salir del campo de texto", "Ends typing, so that shortcut keys work again.", "Termina de escribir para que los atajos vuelvan a funcionar.")
+    guide_add(mut o, "keys.row", KM_ROW, KM_ROWS.to_i64(), .Open, "Shortcut line {n}", "Línea de atajo {n}", "Selects this shortcut to edit.", "Selecciona este atajo para editarlo.")
+}
+
+priv fn guide_designer_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "layer.flatten", DS_FLATTEN, 1, .Edit, "Precompose", "Precomponer", "Draws the scene once and reuses the picture.", "Compone la escena una sola vez y reutiliza la imagen.")
+    guide_add(mut o, "canvas.out", DS_ZOOM_OUT, 1, .Open, "Zoom out", "Alejar", "Shows more around the scene. Nothing on air changes.", "Muestra más alrededor de la escena. Nada cambia al aire.")
+    guide_add(mut o, "canvas.fit", DS_ZOOM_FIT, 1, .Open, "Zoom to fit", "Ajustar a la vista", "Shows the whole scene.", "Muestra toda la escena.")
+    guide_add(mut o, "canvas.in", DS_ZOOM_IN, 1, .Open, "Zoom in", "Acercar", "Shows the scene larger. Nothing on air changes.", "Amplía la escena. Nada cambia al aire.")
+    guide_add(mut o, "canvas.keys", DS_KEYS, 1, .Open, "Canvas keys", "Teclas del lienzo", "Arrows move layers, with Shift by 10. Tab selects, Escape leaves.", "Las flechas mueven capas, con Mayúsculas de 10 en 10. Tab elige y Escape sale.")
+    guide_add(mut o, "layer.forward", DS_FORWARD, 1, .Edit, "Bring layer forward", "Traer capa adelante", "Passes the next layer in front.", "Pasa delante de la capa siguiente.")
+    guide_add(mut o, "layer.backward", DS_BACKWARD, 1, .Edit, "Send layer backward", "Enviar capa atrás", "Passes the next layer behind.", "Pasa detrás de la capa anterior.")
+    guide_add(mut o, "layer.show", DS_SHOW, 1, .Edit, "Hide or show layer", "Ocultar o mostrar capa", "Changes the scene at once, also on air.", "Cambia la escena al instante, también al aire.")
+    guide_add(mut o, "layer.copy", DS_COPY, 1, .Edit, "Copy layer", "Duplicar capa", "Adds a copy in front of this layer.", "Añade una copia delante de esta capa.")
+    guide_add(mut o, "layer.remove", DS_REMOVE, 1, .Edit, "Remove layer", "Eliminar capa", "Press twice to remove this layer.", "Pulsa dos veces para eliminar esta capa.")
+    guide_add(mut o, "layer.save", DS_APPLY, 1, .Edit, "Save layer settings", "Guardar ajustes de capa", "Sends these settings to the show.", "Envía estos ajustes al proyecto.")
+    guide_add(mut o, "layer.reload", DS_RELOAD, 1, .Open, "Reload layer settings", "Recargar ajustes de capa", "Drops what you typed here.", "Descarta lo que escribiste aquí.")
+    guide_add(mut o, "layer.keep", DS_KEEP, 1, .Edit, "Keep my layer settings", "Conservar mis ajustes de capa", "Keeps your values over another operator's. Then save.", "Conserva tus valores frente a los de otro operador. Luego guarda.")
+    guide_add(mut o, "layer.center", DS_CENTER, 1, .Edit, "Center layer", "Centrar capa", "Moves this layer to the middle at once.", "Lleva esta capa al centro al instante.")
+    guide_add(mut o, "layer.full", DS_FULL, 1, .Edit, "Full frame", "Cuadro completo", "Fills the canvas and removes rotation.", "Llena el lienzo y quita la rotación.")
+    guide_add(mut o, "layer.row", DS_ROW, DS_ROWS.to_i64(), .Open, "Layer line {n}", "Línea de capa {n}", "Selects this layer.", "Selecciona esta capa.")
+    guide_add(mut o, "matte.save", MT_SAVE, 1, .Edit, "Save matte", "Guardar máscara", "Sends this matte to the show.", "Envía esta máscara al proyecto.")
+    guide_add(mut o, "matte.reload", MT_RELOAD, 1, .Open, "Reload matte", "Recargar máscara", "Drops what you changed here.", "Descarta lo que cambiaste aquí.")
+    guide_add(mut o, "matte.keep", MT_KEEP, 1, .Edit, "Keep my matte", "Conservar mi máscara", "Keeps your matte over another operator's. Then save.", "Conserva tu máscara frente a la de otro operador. Luego guarda.")
+    guide_add(mut o, "matte.rectangle", MT_RECTANGLE, 1, .Edit, "Rectangle", "Rectángulo", "Replaces the points with a rectangle. Save applies it.", "Sustituye los puntos por un rectángulo. Guardar lo aplica.")
+    guide_add(mut o, "matte.clear", MT_CLEAR, 1, .Edit, "Clear matte", "Quitar máscara", "Takes the matte away. Save applies it.", "Quita la máscara. Guardar lo aplica.")
+    guide_add(mut o, "matte.invert", MT_INVERT, 1, .Edit, "Keep outside", "Conservar el exterior", "Removes the inside of the matte instead.", "Elimina el interior de la máscara.")
+    guide_add(mut o, "matte.add", MT_ADD, MATTE_MAX.to_i64(), .Edit, "Add a point after point {n}", "Añadir un punto tras el {n}", "Adds a point halfway to the next one.", "Añade un punto a medio camino del siguiente.")
+    guide_add(mut o, "matte.drop", MT_DROP, MATTE_MAX.to_i64(), .Edit, "Remove point {n}", "Quitar el punto {n}", "Removes this point from the matte.", "Quita este punto de la máscara.")
+}
+
+priv fn guide_title_entries(mut o: Vec<GuideEntry>) {
+    let rows = TK_FIELDS.to_i64()
+    guide_add(mut o, "title.back", TK_TITLES_BACK, 1, .Open, "Previous titles", "Títulos anteriores", "Shows the page of titles before.", "Muestra la página de títulos anterior.")
+    guide_add(mut o, "title.next", TK_TITLES_NEXT, 1, .Open, "Next titles", "Títulos siguientes", "Shows the next page of titles.", "Muestra la página de títulos siguiente.")
+    guide_add(mut o, "field.back", TK_FIELDS_BACK, 1, .Open, "Previous title fields", "Campos anteriores", "Shows the fields before.", "Muestra los campos anteriores.")
+    guide_add(mut o, "field.next", TK_FIELDS_NEXT, 1, .Open, "Next title fields", "Campos siguientes", "Shows the next fields.", "Muestra los campos siguientes.")
+    guide_add(mut o, "title.save", TK_SAVE, 1, .Edit, "Save title fields", "Guardar campos del título", "Saves the changed fields. A title on air changes at once.", "Guarda los campos cambiados. Un título al aire cambia al instante.")
+    guide_add(mut o, "title.take", TK_TAKE, 1, .Take, "Take title", "Sacar título al aire", "Puts this title on air, together with its unsaved fields.", "Saca este título al aire con sus campos sin guardar.")
+    guide_add(mut o, "title.off", TK_OFF, 1, .Take, "Take title off air", "Quitar título del aire", "Takes this title off its overlay.", "Quita este título de su superposición.")
+    guide_add(mut o, "title.discard", TK_DISCARD, 1, .Open, "Discard unsaved title text", "Descartar texto sin guardar", "Drops all unsaved text of this title.", "Descarta todo el texto sin guardar de este título.")
+    guide_add(mut o, "title.row", TK_ROW, TK_ROWS.to_i64(), .Open, "Title line {n}", "Línea de título {n}", "Opens this title.", "Abre este título.")
+    guide_add(mut o, "field.reload", TK_RELOAD, rows, .Open, "Reload field {n}", "Recargar campo {n}", "Drops your text and shows the saved value.", "Descarta tu texto y muestra el valor guardado.")
+    guide_add(mut o, "field.keep", TK_KEEP, rows, .Edit, "Keep my field {n}", "Conservar mi campo {n}", "Keeps your text over another operator's. Then save.", "Conserva tu texto frente al de otro operador. Luego guarda.")
+    guide_add(mut o, "field.less", TK_LESS, rows, .Edit, "Field {n}: one less", "Campo {n}: uno menos", "Counts down by one. Save or Take sends it.", "Resta uno. Guardar o Al aire lo envía.")
+    guide_add(mut o, "field.more", TK_MORE, rows, .Edit, "Field {n}: one more", "Campo {n}: uno más", "Counts up by one. Save or Take sends it.", "Suma uno. Guardar o Al aire lo envía.")
+    guide_add(mut o, "title.preview", NP_PREVIEW, 1, .Open, "Show or hide draft preview", "Mostrar u ocultar borrador", "Shows this title with its unsaved text, off air.", "Muestra este título con el texto sin guardar, fuera del aire.")
+}
+
+priv fn guide_mixer_entries(mut o: Vec<GuideEntry>) {
+    let rows = MD_ROWS.to_i64()
+    guide_add(mut o, "audio.back", MD_BACK, 1, .Open, "Previous channels", "Canales anteriores", "Shows the channels before.", "Muestra los canales anteriores.")
+    guide_add(mut o, "audio.next", MD_NEXT, 1, .Open, "Next channels", "Canales siguientes", "Shows the next channels.", "Muestra los canales siguientes.")
+    guide_add(mut o, "audio.clear", MD_CLEAR, 1, .Audio, "Clear solo", "Quitar solos", "Turns off the solo of every input, on all pages.", "Quita el solo de todas las entradas, en todas las páginas.")
+    guide_add(mut o, "audio.set", MD_SET, 1, .Audio, "Apply channel settings", "Aplicar ajustes del canal", "Sends the settings below to the live mix.", "Envía los ajustes de abajo a la mezcla en directo.")
+    guide_add(mut o, "audio.reload", MD_RELOAD, 1, .Open, "Reload channel settings", "Recargar ajustes del canal", "Drops what you typed.", "Descarta lo que escribiste.")
+    guide_add(mut o, "audio.keep", MD_KEEP, 1, .Audio, "Keep my channel settings", "Conservar mis ajustes del canal", "Keeps your values over another operator's. Then set.", "Conserva tus valores frente a los de otro operador. Luego aplica.")
+    guide_add(mut o, "audio.mute.chosen", MD_MUTE_CHOSEN, 1, .Audio, "Mute or unmute channel", "Silenciar o activar canal", "Mutes the chosen channel, or lets it sound again.", "Silencia el canal elegido o lo vuelve a activar.")
+    guide_add(mut o, "audio.solo.chosen", MD_SOLO_CHOSEN, 1, .Audio, "Solo channel", "Solo del canal", "Solos the chosen channel. In place, this changes Program.", "Pone en solo el canal elegido. En modo directo cambia Programa.")
+    guide_add(mut o, "audio.louder", MD_LOUDER, 1, .Audio, "Channel louder by 1 dB", "Subir canal 1 dB", "Raises the chosen fader at once.", "Sube el fader elegido al instante.")
+    guide_add(mut o, "audio.softer", MD_SOFTER, 1, .Audio, "Channel softer by 1 dB", "Bajar canal 1 dB", "Lowers the chosen fader at once.", "Baja el fader elegido al instante.")
+    guide_add(mut o, "audio.row", MD_ROW, rows + 1, .Open, "Channel line {n}", "Línea de canal {n}", "Opens the settings of this channel. The last line is Master.", "Abre los ajustes de este canal. La última línea es el Máster.")
+    guide_add(mut o, "audio.fader", MD_FADER, rows + 1, .Audio, "Fader {n}", "Fader {n}", "Acts at once. Drag, or use the arrow keys.", "Actúa al instante. Arrastra o usa las flechas.")
+    guide_add(mut o, "audio.mute", MD_MUTE, rows + 1, .Audio, "Mute {n}", "Silenciar {n}", "Silences this channel at once.", "Silencia este canal al instante.")
+    guide_add(mut o, "audio.solo", MD_SOLO, rows, .Audio, "Solo {n}", "Solo {n}", "Solos this input. In place, this changes Program.", "Pone en solo esta entrada. En modo directo cambia Programa.")
+}
+
+priv fn guide_cue_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "cue.go", CB_GO, 1, .Take, "GO", "GO: lanzar", "Fires the cue on standby. Steps still waiting are dropped.", "Lanza el cue en espera. Descarta los pasos pendientes.")
+    guide_add(mut o, "cue.arm", CB_ARM, 1, .Take, "Arm cue", "Armar cue", "Fires the cue on standby after the time on the right.", "Lanza el cue en espera tras el tiempo indicado a la derecha.")
+    guide_add(mut o, "cue.standby", CB_STANDBY, 1, .Take, "Put chosen cue on standby", "Poner en espera el cue elegido", "Makes the chosen cue the next one. Nothing fires.", "Deja el cue elegido como siguiente. No lanza nada.")
+    guide_add(mut o, "cue.back", CB_BACK, 1, .Take, "Standby back", "Retroceder la espera", "Moves standby to the cue before.", "Pone en espera el cue anterior.")
+    guide_add(mut o, "cue.skip", CB_SKIP, 1, .Take, "Skip standby cue", "Saltar el cue en espera", "Moves standby on without firing.", "Avanza la espera sin lanzar.")
+    guide_add(mut o, "cue.stop", CB_STOP, 1, .Take, "Stop cue list", "Detener lista de cues", "Press twice. Drops waiting steps, the armed cue and held timers.", "Pulsa dos veces. Descarta pasos pendientes, el cue armado y los temporizadores retenidos.")
+    guide_add(mut o, "cue.reset", CB_RESET, 1, .Take, "Reset cue list", "Reiniciar lista de cues", "Press twice. Starts the list over.", "Pulsa dos veces. Vuelve al inicio de la lista.")
+    guide_add(mut o, "cue.confirm", CB_CONFIRM, 1, .Take, "Confirm held timers", "Confirmar temporizadores retenidos", "Runs the timers held since a restart. Their steps can go on air.", "Reanuda los temporizadores retenidos tras un reinicio. Sus pasos pueden salir al aire.")
+    guide_add(mut o, "cue.previous", CB_PREVIOUS, 1, .Open, "Previous cues", "Cues anteriores", "Shows the cues before.", "Muestra los cues anteriores.")
+    guide_add(mut o, "cue.next", CB_NEXT, 1, .Open, "Next cues", "Cues siguientes", "Shows the next cues.", "Muestra los cues siguientes.")
+    guide_add(mut o, "cue.row", CB_ROW, CB_ROWS.to_i64(), .Open, "Cue line {n}", "Línea de cue {n}", "Chooses this cue. Nothing fires.", "Elige este cue. No lanza nada.")
+}
+
+/// Every action of the window. Tags do not overlap.
+priv fn guide_actions() -> Vec<GuideEntry> {
+    let out: Vec<GuideEntry> = []
+    guide_window_entries(mut out)
+    guide_mix_entries(mut out)
+    guide_playlist_entries(mut out)
+    guide_input_entries(mut out)
+    guide_keymap_entries(mut out)
+    guide_designer_entries(mut out)
+    guide_title_entries(mut out)
+    guide_mixer_entries(mut out)
+    guide_cue_entries(mut out)
+    guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
+        "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
+    guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
+    guide_add(mut out, "guide.next", GUIDE_NEXT, 1, .Open, "Explain next control", "Explicar el siguiente control", "Goes through every control, also those that are off. Presses nothing.",
+        "Recorre todos los controles, también los desactivados. No pulsa nada.")
+    guide_add(mut out, "guide.back", GUIDE_BACK, 1, .Open, "Explain previous control", "Explicar el control anterior", "Goes back through the controls. Presses nothing.", "Vuelve atrás por los controles. No pulsa nada.")
+    out
+}
+
+priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
+    let en = page_titles()[page_index(page)].clone()
+    freemix.ui.guide_text(en, match page {
+        .Controls => "Grabación y emisión", .Routing => "Rutas y pantallas", .Mixes => "Mezclas secundarias", .Stingers => "Cortinillas",
+        .Playlist => "Lista de reproducción", .Inputs => "Entradas", .Shortcuts => "Atajos", .Designer => "Diseño de capas", .Titles => "Títulos",
+        .Mixer => "Mezclador de audio", .Cues => "Cues",
+    })
+}

@@ -1,0 +1,159 @@
+namespace freemix_studio_main
+
+// Short labels for buttons, captions and menus of fixed words. The names in
+// `guidance_catalog` are longer: they are read alone, away from the control.
+// Each label must fit the control that was sized for its English twin.
+
+/// The Spanish label, or "" when there is none. "#" stands for a number.
+priv fn guide_short(english: str) -> str {
+    match english {
+        // Buttons
+        "Apply" => "Aplicar", "Revert" => "Revertir", "Undo Show Edit" => "Deshacer edición", "Redo Show Edit" => "Rehacer edición",
+        "Start" => "Iniciar", "Stop" => "Detener", "Confirm Stop" => "Confirma parar", "Pause" => "Pausar", "Resume" => "Seguir",
+        "Save" => "Guardar", "Reload" => "Recargar", "Clear" => "Quitar", "Remove" => "Eliminar", "Confirm" => "Confirma", "Keep mine" => "Conservar",
+        "Keep" => "El mío", "Discard" => "Descartar", "Previous" => "Anterior", "Next" => "Siguiente", "Rename" => "Nombrar", "Replace" => "Reemplazar",
+        "Save Route" => "Guardar ruta", "Save Display" => "Guardar", "Save Mix" => "Guardar mezcla", "Save Slot" => "Guardar hueco", "Retry Preload" => "Reintentar",
+        "Set Preview" => "A Previo", "Cut To" => "Corte a", "Auto" => "Auto", "Auto To" => "Auto a", "Fade to Black" => "Fundir a negro",
+        "Return to Live" => "Volver al directo", "Start T-bar" => "Iniciar palanca", "Commit" => "Confirmar", "Cancel" => "Cancelar", "On" => "Poner", "Off" => "Quitar",
+        "Fire Stinger" => "Lanzar cortinilla", "Fire Stinger #" => "Lanzar cortinilla #",
+        "Jump to selection" => "Ir a la selección", "Move up" => "Subir", "Move down" => "Bajar", "Set loop" => "Fijar repetición", "Save entry" => "Guardar entrada",
+        "Add entry" => "Añadir entrada", "Set category" => "Categorizar", "Set color" => "Dar color", "Close" => "Cerrar", "Reopen" => "Reabrir",
+        "Up" => "Subir", "Down" => "Bajar", "Add category" => "Crear categoría", "Add input" => "Añadir", "Duplicate" => "Duplicar", "Import files" => "Importar",
+        "Page Back" => "Anteriores", "Page Forward" => "Siguientes", "New Shortcut" => "Atajo nuevo", "Record Key" => "Capturar", "Press a Key…" => "Pulsa tecla…",
+        "Clear Key" => "Sin tecla", "Clear OSC" => "Sin OSC", "Add Step" => "Añadir paso", "Remove Last Step" => "Quitar último paso", "Fire Now" => "Ejecutar",
+        "Canvas keys: on" => "Teclas lienzo: sí", "Canvas keys: off" => "Teclas lienzo: no", "Forward" => "Adelante", "Backward" => "Atrás", "Hide" => "Ocultar",
+        "Show" => "Mostrar", "Copy" => "Copia", "Add layer" => "Añadir", "Center" => "Centrar", "Full frame" => "Cuadro lleno", "Rectangle" => "Rectángulo",
+        "Clear matte" => "Sin máscara", "Take" => "Al aire", "Save and take" => "Guardar y sacar", "Show preview" => "Ver borrador", "Hide preview" => "Sin borrador",
+        "Clear Solo" => "Quitar solos", "Set" => "Aplicar", "GO" => "GO", "Standby chosen" => "Poner en espera", "Back" => "Atrás", "Skip" => "Saltar", "Arm" => "Armar",
+        "Confirm timers" => "Seguir tiempos", "Reset" => "Reiniciar", "Stop: again" => "Detener: repite", "Reset: again" => "Reiniciar: repite",
+        // Boxes
+        "Let browsers on this network watch" => "Permitir ver desde esta red", "Remove the current PIN" => "Quitar el PIN actual", "From selection" => "Desde selección",
+        "Enabled" => "Activo", "Follow movie end" => "Seguir el fin del vídeo", "Preload media" => "Precargar clip", "Precompose" => "Precomponer",
+        "Keep outside" => "Exterior", "Mute" => "Mudo", "Solo" => "Solo", "Main" => "Principal",
+        // Captions
+        "LiveLAN" => "LiveLAN", "Address" => "Dirección", "Source" => "Fuente", "Viewer limit" => "Espectadores", "New PIN" => "PIN nuevo", "Recorders" => "Grabadores",
+        "Streams" => "Emisiones", "Recorder #" => "Grabador #", "Stream #" => "Emisión #", "Logical outputs" => "Salidas lógicas", "Grid cells" => "Celdas", "Audio" => "Audio",
+        "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits" =>
+            "Rejilla: program,preview,input:2,mix:3,output:1    •    Canales: 1,3    •    Recargar descarta",
+        "Fullscreen displays" => "Pantalla completa", "Mode" => "Modo",
+        "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts." =>
+            "Lo guardado necesita permiso de presentación. Lo indicado al iniciar dura hasta reiniciar.",
+        "frames" => "fotog.", "Overlay targets" => "Superponer en", "Saved mix settings" => "Ajustes guardados de la mezcla", "Name" => "Nombre", "Program" => "Programa",
+        "Preview" => "Previo",
+        "Saving a new bus assignment changes the live picture. Cuts and fades leave saved buses intact." =>
+            "Guardar otra asignación cambia la imagen en directo. Los cortes y fundidos no la cambian.",
+        "Each upstream mix adds one frame of delay. Use Routing & Displays to send a mix to an output." =>
+            "Cada mezcla previa añade un fotograma de retardo. Envíala a una salida en Rutas y pantallas.",
+        "Stinger slots" => "Cortinillas", "Readiness comes from the live daemon" => "El estado viene del servidor en directo", "Cut frame" => "Corte en",
+        "If missing" => "Si falta", "Take on selected mixes" => "Pasar en las mezclas marcadas", "Duration in frames" => "Duración (fotog.)",
+        "Studio requires a ready clip and idle Preview buses. Automation uses the saved fallback." =>
+            "Hace falta un clip listo y Previos libres. La automatización usa la alternativa guardada.",
+        "Entry settings" => "Ajustes de la entrada", "Entry ID" => "ID de entrada", "Input" => "Entrada", "Duration (frames)" => "Duración (fotogramas)",
+        "Playlist edits are saved immediately. Undo Show Edit applies to other project settings." =>
+            "La lista se guarda al instante. Deshacer edición afecta a otros ajustes del proyecto.",
+        "Categories" => "Categorías", "Add, duplicate or replace a source" => "Añadir, duplicar o reemplazar una fuente", "ID" => "ID",
+        "Frames a second" => "Fotog. por seg.", "Frames each" => "Fotog. c/u", "taking" => "dura", "Seed" => "Sem.",
+        "Key" => "Tecla", "OSC name" => "OSC", "Action" => "Acción", "Cue list" => "Lista", "Cue" => "Cue", "Script" => "Guion",
+        "Selected input" => "Entrada elegida", "in" => "en", "seconds" => "seg.", "Feather px" => "Difuso px",
+        // Menus of fixed words
+        "Fit" => "Ajustar", "Fill" => "Rellenar", "Stretch" => "Estirar", "1:1" => "1:1", "HDR off" => "Sin HDR", "HDR auto" => "HDR auto",
+        "All overlays" => "Todas", "Clean feed" => "Señal limpia", "Routed" => "Según la ruta", "Channels" => "Canales",
+        "Cut" => "Corte", "Fade" => "Fundido", "Alpha fade" => "Fundido alfa", "Wipe" => "Cortina", "Vertical wipe" => "Cortina vertical", "Slide" => "Deslizar",
+        "Vertical slide" => "Deslizar vertical", "Zoom" => "Zoom", "Fly" => "Vuelo", "Fly and rotate" => "Vuelo y giro", "Cube" => "Cubo", "Cube zoom" => "Cubo con zoom",
+        "Cross zoom" => "Zoom cruzado", "Merge" => "Fusión", "Stinger #" => "Cortinilla #",
+        "Mute clip" => "Silenciar clip", "Mix with Program" => "Sumar a Programa", "Clip only" => "Solo el clip", "Keep Program" => "Mantener Programa",
+        "Play once" => "Una vez", "Loop all" => "Repetir todo", "Repeat one" => "Repetir una", "Start now" => "Ahora", "After frames" => "Tras fotogramas", "At frame" => "En fotograma",
+        "Preview and Program" => "Previo y Programa", "Output only" => "Solo salida", "Mix #" => "Mezcla #", "Key #" => "Canal #", "Slot #" => "Hueco #", "Display #" => "Pantalla #",
+        "Color bars" => "Barras de color", "Solid color" => "Color liso", "Movie or audio" => "Vídeo o audio", "Still image" => "Imagen fija", "Capture device" => "Captura",
+        "System audio" => "Audio del sistema", "Network stream" => "Emisión de red", "Replay deck" => "Repetición", "Image sequence" => "Secuencia",
+        "Slideshow: folder" => "Pase: carpeta", "Slideshow: images" => "Pase: imágenes", "Program feed" => "Señal de Programa", "Preview feed" => "Señal de Previo",
+        "Fit inside" => "Ajustar dentro", "Fill and crop" => "Llenar y cortar", "Original size" => "Tamaño original", "Gaps: hold image" => "Si falta: repetir",
+        "Gaps: skip" => "Si falta: saltar", "Gaps: do not load" => "Si falta: no cargar", "End: repeat" => "Fin: repetir", "End: hold last" => "Fin: mantener", "End: clear" => "Fin: vaciar",
+        "Repeat" => "Repetir", "In order" => "En orden", "Shuffle" => "Al azar", "No motion" => "Sin movimiento", "Zoom in" => "Acercar", "Zoom out" => "Alejar",
+        "Zoom in, then out" => "Acercar y alejar", "Pan" => "Barrido",
+        "Cut to Preview" => "Corte al Previo", "Take input" => "Sacar entrada", "Fade to input" => "Fundir a entrada", "Overlay on" => "Superponer", "Title text" => "Texto de título",
+        "Play media" => "Reproducir", "Pause media" => "Pausar clip", "Restart media" => "Reiniciar clip", "Seek media" => "Buscar en clip", "Run script" => "Ejecutar guion",
+        "Position" => "Posición", "Appearance" => "Aspecto", "Crop and Mask" => "Recorte y máscara", "Garbage Matte" => "Máscara manual", "Effects" => "Efectos",
+        "Add Layer" => "Añadir capa", "Snapping" => "Ajuste a guías",
+        "Inputs" => "Entradas", "Buses" => "Buses", "Aux masters" => "Másteres aux", "Level and pan" => "Nivel y panorama", "Aux sends" => "Envíos aux", "Processing" => "Procesado",
+        "All titles" => "Todos", "On air" => "Al aire", "Off air" => "Fuera del aire", "Unsaved" => "Sin guardar",
+        _ => "",
+    }
+}
+
+priv fn guide_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// A fixed text of the window in another language. A text without a
+/// translation stays in English.
+priv fn guide_label(english: str, language: freemix.ui.GuideLanguage) -> str {
+    if language == .En { return english.clone() }
+    let whole = guide_short(english)
+    if !whole.is_empty() { return whole }
+    if (try std.text.rfind(english, " ")) is .Ok(at) {
+        let number = english[at + 1..english.len()].clone()
+        if guide_digits(number) {
+            let pattern = guide_short("${english[0..at].clone()} #")
+            if !pattern.is_empty() { return pattern.replace("#", number) }
+        }
+    }
+    english.clone()
+}
+
+/// The same for a caption, which may carry both languages already.
+priv fn guide_label_text(text: str) -> freemix.ui.GuideText {
+    if freemix.ui.guide_split(text) is .Some(both) { return both }
+    freemix.ui.guide_text(text, guide_label(text, .Es))
+}
+
+/// The name of a setting on the Layers and Mixer pages.
+priv fn guide_slot_text(name: str) -> freemix.ui.GuideText { guide_say(name) }
+
+// ---- Buttons -------------------------------------------------------------
+
+/// First tag, how many, and the English title, for each button and box that
+/// has words. A page that changes a title while it runs does so after this.
+priv fn guide_buttons() -> Vec<(i64, i64, str)> {
+    let rows = MD_ROWS.to_i64()
+    let fields = TK_FIELDS.to_i64()
+    [(TAG_APPLY, 1i64, "Apply"), (TAG_REVERT, 1, "Revert"), (TAG_UNDO, 1, "Undo Show Edit"), (TAG_REDO, 1, "Redo Show Edit"),
+        (SAVE_ROUTE, 1, "Save Route"), (CLEAR_ROUTE, 1, "Clear"), (LOAD_ROUTE, 1, "Reload"), (SAVE_SCREEN, 1, "Save Display"), (CLEAR_SCREEN, 1, "Clear"), (LOAD_SCREEN, 1, "Reload"),
+        (SAVE_MIX, 1, "Save Mix"), (CLEAR_MIX, 1, "Clear"), (LOAD_MIX, 1, "Reload"), (MIX_PREVIEW, 1, "Set Preview"), (MIX_CUT, 1, "Cut"), (MIX_AUTO, 1, "Auto"),
+        (MIX_BLACK, 1, "Fade to Black"), (MIX_LIVE, 1, "Return to Live"), (MIX_START, 1, "Start T-bar"), (MIX_COMMIT, 1, "Commit"), (MIX_CANCEL, 1, "Cancel"),
+        (MIX_ON, 1, "On"), (MIX_OFF, 1, "Off"), (SAVE_STINGER, 1, "Save Slot"), (CLEAR_STINGER, 1, "Clear"), (LOAD_STINGER, 1, "Reload"), (FIRE_STINGER, 1, "Fire Stinger"),
+        (PL_START, 1, "Start"), (PL_PAUSE, 1, "Pause"), (PL_PREVIOUS, 1, "Previous"), (PL_NEXT, 1, "Next"), (PL_JUMP, 1, "Jump to selection"), (PL_STOP, 1, "Stop"),
+        (PL_SAVE, 1, "Save entry"), (PL_UP, 1, "Move up"), (PL_DOWN, 1, "Move down"), (PL_REMOVE, 1, "Remove"), (PL_LOOP, 1, "Set loop"), (PL_RELOAD, 1, "Reload"),
+        (IN_PREVIOUS, 1, "Previous"), (IN_NEXT, 1, "Next"), (IN_RENAME, 1, "Rename"), (IN_CATEGORY, 1, "Set category"), (IN_COLOR, 1, "Set color"), (IN_PAUSE, 1, "Pause"),
+        (IN_CLOSE, 1, "Close"), (IN_UP, 1, "Up"), (IN_DOWN, 1, "Down"), (IN_REMOVE, 1, "Remove"), (IN_RELOAD, 1, "Reload"), (IN_GROUP_SAVE, 1, "Add category"),
+        (IN_GROUP_REMOVE, 1, "Remove"), (IN_ADD, 1, "Add input"), (IN_DUPLICATE, 1, "Duplicate"), (IN_REPLACE, 1, "Replace"), (IN_IMPORT, 1, "Import files"),
+        (KM_SAVE, 1, "Save"), (KM_RELOAD, 1, "Reload"), (KM_REMOVE, 1, "Remove"), (KM_FIRE, 1, "Fire Now"), (KM_NEW, 1, "New Shortcut"), (KM_BACK, 1, "Page Back"),
+        (KM_MORE, 1, "Page Forward"), (KM_RECORD, 1, "Record Key"), (KM_CLEAR_KEY, 1, "Clear Key"), (KM_CLEAR_OSC, 1, "Clear OSC"), (KM_ADD, 1, "Add Step"), (KM_DROP, 1, "Remove Last Step"),
+        (DS_FLATTEN, 1, "Precompose"), (DS_ZOOM_FIT, 1, "Fit"), (DS_FORWARD, 1, "Forward"), (DS_BACKWARD, 1, "Backward"), (DS_SHOW, 1, "Hide"), (DS_COPY, 1, "Copy"),
+        (DS_REMOVE, 1, "Remove"), (DS_APPLY, 1, "Save"), (DS_RELOAD, 1, "Reload"), (DS_KEEP, 1, "Keep mine"), (DS_CENTER, 1, "Center"), (DS_FULL, 1, "Full frame"),
+        (MT_SAVE, 1, "Save"), (MT_RELOAD, 1, "Reload"), (MT_KEEP, 1, "Keep mine"), (MT_RECTANGLE, 1, "Rectangle"), (MT_CLEAR, 1, "Clear matte"), (MT_INVERT, 1, "Keep outside"),
+        (TK_TITLES_BACK, 1, "Previous"), (TK_TITLES_NEXT, 1, "Next"), (TK_FIELDS_BACK, 1, "Previous"), (TK_FIELDS_NEXT, 1, "Next"), (TK_SAVE, 1, "Save"), (TK_OFF, 1, "Off air"),
+        (TK_DISCARD, 1, "Discard"), (TK_RELOAD, fields, "Reload"), (TK_KEEP, fields, "Keep"),
+        (MD_BACK, 1, "Previous"), (MD_NEXT, 1, "Next"), (MD_CLEAR, 1, "Clear Solo"), (MD_SET, 1, "Set"), (MD_RELOAD, 1, "Reload"), (MD_KEEP, 1, "Keep mine"),
+        (MD_MUTE, rows + 1, "Mute"), (MD_SOLO, rows, "Solo"),
+        (CB_GO, 1, "GO"), (CB_ARM, 1, "Arm"), (CB_STANDBY, 1, "Standby chosen"), (CB_BACK, 1, "Back"), (CB_SKIP, 1, "Skip"), (CB_STOP, 1, "Stop"), (CB_RESET, 1, "Reset"),
+        (CB_CONFIRM, 1, "Confirm timers"), (CB_PREVIOUS, 1, "Previous"), (CB_NEXT, 1, "Next")].to_vec()
+}
+
+/// The title of a button, or "" when its page writes it or it has no words.
+priv fn guide_button_title(rows: [(i64, i64, str)], tag: i64, language: freemix.ui.GuideLanguage) -> str {
+    if language == .Es {
+        // The usual word is too wide here, or means something else.
+        if tag == TK_OFF { return "Quitar" }
+        if tag == DS_ZOOM_FIT { return "Ver" }
+    }
+    for row in rows { if tag >= row.0 && tag < row.0 + row.1 { return guide_label(row.2, language) } }
+    ""
+}
+
+/// The settings pages of a layer. There "Key" is the color key, not a keyboard's.
+priv fn guide_section_title(section: DesignerSection, language: freemix.ui.GuideLanguage) -> str {
+    if language == .Es && section == .Key { return "Croma" }
+    guide_label(designer_section_title(section), language)
+}

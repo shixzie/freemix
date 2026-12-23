@@ -1,0 +1,159 @@
+namespace freemix_studio_main
+
+// Text fields, menus and boxes have no tag. Each page lists its own here, and
+// `guidance_kit` pairs the lists with the controls in the same order.
+
+priv const GUIDE_WINDOW_FIELDS: [str; 1] = ["pages"]
+priv const GUIDE_LAN_FIELDS: [str; 5] = ["lan.enable", "lan.source", "lan.viewers", "lan.pin", "lan.clear"]
+priv const GUIDE_ROUTE_FIELDS: [str; 7] = ["route.slot", "route.output", "route.source", "route.cells", "route.audio", "route.overlays", "route.channels"]
+priv const GUIDE_SCREEN_FIELDS: [str; 6] = ["screen.slot", "screen.display", "screen.source", "screen.mode", "screen.scaling", "screen.hdr"]
+priv const GUIDE_MIX_FIELDS: [str; 11] = ["mix.bank", "mix.source", "mix.style", "mix.frames", "key.channel", "key.source", "key.frames",
+    "mix.name", "mix.mode", "mix.first", "mix.second"]
+priv const GUIDE_STINGER_FIELDS: [str; 7] = ["stinger.slot", "stinger.media", "stinger.preload", "stinger.cut", "stinger.sound", "stinger.missing", "stinger.frames"]
+priv const GUIDE_PLAYLIST_FIELDS: [str; 12] = ["list.when", "list.offset", "list.from", "list.entry", "list.mode", "list.id", "list.input", "list.length",
+    "list.enabled", "list.effect", "list.fade", "list.follow"]
+priv const GUIDE_INPUT_FIELDS: [str; 12] = ["input.filter", "input.choice", "input.name", "input.group", "input.label", "input.groups", "input.group.name",
+    "input.kind", "input.source", "input.new.name", "input.new.id", "input.files"]
+priv const GUIDE_IMAGE_FIELDS: [str; 11] = ["image.fit", "image.rate", "image.gaps", "image.end", "image.hold", "image.change", "image.over", "image.order",
+    "image.seed", "image.repeat", "image.motion"]
+priv const GUIDE_KEYMAP_FIELDS: [str; 14] = ["keys.name", "keys.enabled", "keys.key", "keys.scope", "keys.osc", "keys.mode", "keys.kind", "keys.target",
+    "keys.number", "keys.text", "keys.list", "keys.cue.kind", "keys.cue", "keys.script"]
+
+priv fn guide_field(mut out: Vec<GuideEntry>, id: str, need: GuideNeed, en: str, es: str, does: str, hace: str) { guide_add(mut out, id, 0, 0, need, en, es, does, hace) }
+
+priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "pages", .Open, "Outputs page", "Página de salidas", "Shows another control page.", "Muestra otro panel de control.")
+    guide_field(mut o, "lan.enable", .Edit, "Let browsers on this network watch", "Permitir ver desde esta red", "Serves the chosen picture to browsers. Apply saves it.", "Sirve la imagen elegida a navegadores. Aplicar lo guarda.")
+    guide_field(mut o, "lan.source", .Edit, "LiveLAN source", "Fuente de LiveLAN", "The picture that viewers get.", "La imagen que reciben los espectadores.")
+    guide_field(mut o, "lan.viewers", .Edit, "LiveLAN viewer limit", "Límite de espectadores", "How many browsers can watch together, 1 to 32.", "Cuántos navegadores pueden ver a la vez, de 1 a 32.")
+    guide_field(mut o, "lan.pin", .Edit, "New LiveLAN PIN", "PIN nuevo de LiveLAN", "4 to 12 digits. Leave it empty to keep the current PIN.", "De 4 a 12 cifras. Déjalo vacío para conservar el PIN actual.")
+    guide_field(mut o, "lan.clear", .Edit, "Remove the current PIN", "Quitar el PIN actual", "Lets anyone on this network watch once applied.", "Al aplicar, cualquiera en esta red podrá ver.")
+    guide_field(mut o, "route.slot", .Open, "Logical slot", "Ruta lógica", "Loads a saved route.", "Carga una ruta guardada.")
+    guide_field(mut o, "route.output", .Edit, "Project output", "Salida del proyecto", "Destination for recorders and displays.", "Destino de grabadores y pantallas.")
+    guide_field(mut o, "route.source", .Edit, "Picture source", "Fuente de imagen", "Video for this output.", "Vídeo de esta salida.")
+    guide_field(mut o, "route.cells", .Edit, "Grid cells in order", "Celdas de la cuadrícula", "Up to 16, such as program,preview,input:2,mix:3,output:1.", "Hasta 16, como program,preview,input:2,mix:3,output:1.")
+    guide_field(mut o, "route.audio", .Edit, "Audio map", "Mapa de audio", "Master, the sound of the picture, or a project bus.", "Máster, el sonido de la imagen o un bus del proyecto.")
+    guide_field(mut o, "route.overlays", .Edit, "Overlays", "Superposiciones", "Which overlays this output shows.", "Qué superposiciones muestra esta salida.")
+    guide_field(mut o, "route.channels", .Edit, "Overlay channels", "Canales de superposición", "Channels 1 to 8, such as 1,3.", "Canales del 1 al 8, como 1,3.")
+    guide_field(mut o, "screen.slot", .Open, "Display slot", "Pantalla asignada", "Chooses a fullscreen assignment.", "Elige una asignación de pantalla completa.")
+    guide_field(mut o, "screen.display", .Edit, "Physical display", "Pantalla física", "Follows the display by ID, then by its unique name.", "Sigue la pantalla por ID y después por su nombre único.")
+    guide_field(mut o, "screen.source", .Edit, "Fullscreen source", "Fuente a pantalla completa", "The signal to send to this display.", "La señal que se envía a esta pantalla.")
+    guide_field(mut o, "screen.mode", .Edit, "Display mode", "Modo de pantalla", "If the exact mode is missing, the current one stays.", "Si falta el modo exacto, se mantiene el actual.")
+    guide_field(mut o, "screen.scaling", .Edit, "Display scaling", "Escalado", "Fit, crop to fill, stretch, or use actual pixels.", "Ajustar, rellenar, estirar o usar píxeles reales.")
+    guide_field(mut o, "screen.hdr", .Edit, "HDR preference", "Preferencia de HDR", "Auto reports what the display can do. The picture is SDR.", "Auto informa de lo que admite la pantalla. La imagen es SDR.")
+}
+
+priv fn guide_mix_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "mix.bank", .Open, "Secondary mix", "Mezcla secundaria", "Selects the live mix and loads its saved buses.", "Selecciona la mezcla y carga sus buses guardados.")
+    guide_field(mut o, "mix.source", .Preview, "Live source", "Fuente en directo", "For Preview, or to take directly on an output-only mix.", "Para el Previo, o para pasar directamente en una mezcla de solo salida.")
+    guide_field(mut o, "mix.style", .Take, "Transition", "Transición", "Effect of Auto and the T-bar.", "Efecto de la transición automática y de la palanca.")
+    guide_field(mut o, "mix.frames", .Take, "Transition frames", "Fotogramas de transición", "1 to 3600, also for black.", "De 1 a 3600, también para el negro.")
+    guide_field(mut o, "mix.target", .Take, "Apply to mix {n}", "Aplicar a la mezcla {n}", "Every checked mix changes together. 1 is Main.", "Todas las mezclas marcadas cambian a la vez. 1 es la principal.")
+    guide_field(mut o, "key.channel", .Take, "Overlay channel", "Canal de superposición", "The key that On and Off act on.", "La superposición que activan On y Off.")
+    guide_field(mut o, "key.source", .Take, "Key source", "Fuente de superposición", "An input or an upstream mix.", "Una entrada u otra mezcla.")
+    guide_field(mut o, "key.frames", .Take, "Overlay frames", "Fotogramas de superposición", "0 for a cut, up to 3600 for a fade.", "0 para corte, hasta 3600 para fundido.")
+    guide_field(mut o, "mix.name", .Edit, "Mix name", "Nombre de la mezcla", "Up to 128 bytes; an accented letter takes two.", "Hasta 128 bytes; una letra con tilde ocupa dos.")
+    guide_field(mut o, "mix.mode", .Edit, "Bus mode", "Modo del bus", "With a Preview bus, or output only.", "Con bus de Previo, o solo salida.")
+    guide_field(mut o, "mix.first", .Edit, "Saved Program", "Programa guardado", "The source that Program starts with.", "La fuente inicial de Programa.")
+    guide_field(mut o, "mix.second", .Edit, "Saved Preview", "Previo guardado", "The source that Preview starts with.", "La fuente inicial del Previo.")
+    guide_field(mut o, "stinger.slot", .Open, "Stinger slot", "Hueco de cortinilla", "Loads this slot to edit and fire.", "Carga este hueco para editarlo y lanzarlo.")
+    guide_field(mut o, "stinger.media", .Edit, "Stinger media input", "Entrada de la cortinilla", "A movie, still, title or generator.", "Un vídeo, imagen, título o generador.")
+    guide_field(mut o, "stinger.preload", .Edit, "Preload media", "Precargar", "Readies the clip before it is fired. Studio requires it.", "Prepara el clip antes de lanzarlo. Studio lo exige.")
+    guide_field(mut o, "stinger.cut", .Edit, "Cut frame", "Fotograma de corte", "Swaps the picture at this frame, counted from zero.", "Cambia la imagen en este fotograma, contando desde cero.")
+    guide_field(mut o, "stinger.sound", .Edit, "Stinger audio", "Audio de la cortinilla", "What is heard during the take.", "Qué se oye durante el pase.")
+    guide_field(mut o, "stinger.missing", .Edit, "Missing media policy", "Si falta el clip", "What automation and API takes do without the clip.", "Qué hacen la automatización y la API sin el clip.")
+    guide_field(mut o, "stinger.frames", .Take, "Stinger duration", "Duración de la cortinilla", "1 to 3600 frames, and past the cut frame.", "De 1 a 3600 fotogramas, más allá del corte.")
+}
+
+priv fn guide_list_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "list.when", .Take, "Playlist start time", "Hora de inicio", "Now, after a delay, or at a show frame.", "Ahora, tras una demora o en un fotograma del show.")
+    guide_field(mut o, "list.offset", .Take, "Start frame or delay", "Fotograma de inicio o demora", "Counted in show frames.", "Se cuenta en fotogramas del show.")
+    guide_field(mut o, "list.from", .Take, "From selection", "Desde la selección", "Starts at the selected entry, not the first enabled one.", "Empieza en la entrada elegida, no en la primera activada.")
+    guide_field(mut o, "list.entry", .Open, "Selected playlist entry", "Entrada elegida de la lista", "The entry to edit, jump to or start from.", "La entrada que editar, a la que saltar o desde la que empezar.")
+    guide_field(mut o, "list.mode", .Edit, "Playlist loop", "Repetición de la lista", "Once, the whole list, or the current entry.", "Una vez, toda la lista o la entrada actual.")
+    guide_field(mut o, "list.id", .Edit, "Entry ID", "ID de la entrada", "A positive number that no other entry has.", "Un número positivo que no use otra entrada.")
+    guide_field(mut o, "list.input", .Edit, "Playlist input", "Fuente de la entrada", "The show input that this entry takes to Program.", "La entrada del proyecto que pasa a Programa.")
+    guide_field(mut o, "list.length", .Edit, "Duration in frames", "Duración en fotogramas", "How long the entry stays, unless it follows its movie.", "Cuánto dura, salvo que siga al vídeo.")
+    guide_field(mut o, "list.enabled", .Edit, "Enabled", "Activada", "Entries that are off are skipped.", "Las entradas desactivadas se saltan.")
+    guide_field(mut o, "list.effect", .Edit, "Playlist transition", "Transición de la lista", "How this entry comes on air.", "Cómo sale al aire esta entrada.")
+    guide_field(mut o, "list.fade", .Edit, "Playlist transition frames", "Fotogramas de la transición", "1 to 3600, and no longer than the entry.", "De 1 a 3600, sin superar la entrada.")
+    guide_field(mut o, "list.follow", .Edit, "Follow movie end", "Seguir el final del vídeo", "Cues the movie again and goes on when it ends.", "Reinicia el vídeo y avanza cuando termina.")
+}
+
+priv fn guide_input_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "input.filter", .Open, "Show category", "Mostrar categoría", "Lists the inputs of one category only.", "Lista solo las entradas de una categoría.")
+    guide_field(mut o, "input.choice", .Open, "Selected input", "Entrada elegida", "The input to edit.", "La entrada que se edita.")
+    guide_field(mut o, "input.name", .Edit, "Input name", "Nombre de la entrada", "Shown to every operator. Rename saves it.", "Visible para todos. Renombrar lo guarda.")
+    guide_field(mut o, "input.group", .Edit, "Input category", "Categoría de la entrada", "Set category saves it.", "Fijar categoría la guarda.")
+    guide_field(mut o, "input.label", .Edit, "Input color", "Color de la entrada", "A label in the lists. Set color saves it.", "Una etiqueta en las listas. Fijar color la guarda.")
+    guide_field(mut o, "input.groups", .Edit, "Category to edit", "Categoría que se edita", "Choose one to rename, or a new one.", "Elige una para renombrarla, o una nueva.")
+    guide_field(mut o, "input.group.name", .Edit, "Category name", "Nombre de la categoría", "Up to 48 bytes, once in this show.", "Hasta 48 bytes, único en este proyecto.")
+    guide_field(mut o, "input.kind", .Edit, "Source type", "Tipo de fuente", "What the source field below describes.", "Qué describe el campo de fuente de abajo.")
+    guide_field(mut o, "input.source", .Edit, "Source value", "Valor de la fuente", "File, folder, device key, stream address, color or tone.", "Archivo, carpeta, dispositivo, dirección, color o tono.")
+    guide_field(mut o, "input.new.name", .Edit, "New input name", "Nombre de la entrada nueva", "Required to add. Optional for a duplicate.", "Obligatorio al añadir. Opcional al duplicar.")
+    guide_field(mut o, "input.new.id", .Edit, "New input ID", "ID de la entrada nueva", "Capture and network permissions use this ID.", "Los permisos de captura y red usan este ID.")
+    guide_field(mut o, "input.files", .Edit, "Files to import", "Archivos que se importan", "One show file per line. Add a name after \" | \".", "Un archivo del proyecto por línea. Añade un nombre tras \" | \".")
+    guide_field(mut o, "image.fit", .Edit, "Image fit", "Ajuste de imagen", "How each image fills the picture.", "Cómo llena el cuadro cada imagen.")
+    guide_field(mut o, "image.rate", .Edit, "Sequence frame rate", "Velocidad de la secuencia", "1 to 1000 a second, such as 25, 29.97 or 30000/1001.", "De 1 a 1000 por segundo, como 25, 29.97 o 30000/1001.")
+    guide_field(mut o, "image.gaps", .Edit, "Missing numbers", "Números que faltan", "What to do when an image number is missing.", "Qué hacer si falta un número de imagen.")
+    guide_field(mut o, "image.end", .Edit, "At the end", "Al terminar", "What follows the last image.", "Qué sigue a la última imagen.")
+    guide_field(mut o, "image.hold", .Edit, "Frames for each image", "Fotogramas por imagen", "1 to 1000000 output frames.", "De 1 a 1000000 fotogramas de salida.")
+    guide_field(mut o, "image.change", .Edit, "Slide transition", "Transición entre imágenes", "How one image gives way to the next.", "Cómo da paso una imagen a la siguiente.")
+    guide_field(mut o, "image.over", .Edit, "Slide transition frames", "Fotogramas entre imágenes", "0 to 3600 output frames.", "De 0 a 3600 fotogramas de salida.")
+    guide_field(mut o, "image.order", .Edit, "Image order", "Orden de las imágenes", "As listed or named, or shuffled.", "Según la lista o el nombre, o al azar.")
+    guide_field(mut o, "image.seed", .Edit, "Shuffle seed", "Semilla del azar", "Optional. The same number gives the same order.", "Opcional. El mismo número da el mismo orden.")
+    guide_field(mut o, "image.repeat", .Edit, "Repeat slideshow", "Repetir la presentación", "Starts over after the last image, or holds it.", "Vuelve a empezar o mantiene la última imagen.")
+    guide_field(mut o, "image.motion", .Edit, "Image motion", "Movimiento de la imagen", "Slow movement while an image is shown.", "Movimiento lento mientras se ve una imagen.")
+}
+
+priv fn guide_keymap_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "keys.name", .Edit, "Shortcut name", "Nombre del atajo", "Shown to every operator.", "Visible para todos los operadores.")
+    guide_field(mut o, "keys.enabled", .Edit, "Shortcut enabled", "Atajo activado", "A shortcut that is off answers to nothing.", "Un atajo desactivado no responde a nada.")
+    guide_field(mut o, "keys.key", .Edit, "Shortcut key", "Tecla del atajo", "Such as F9 or Cmd+Shift+K. Empty for none.", "Como F9 o Cmd+Shift+K. Vacío para ninguna.")
+    guide_field(mut o, "keys.scope", .Edit, "Where the key works", "Dónde funciona la tecla", "Everywhere, or on one page only.", "En todas partes o solo en una página.")
+    guide_field(mut o, "keys.osc", .Edit, "OSC name", "Nombre OSC", "Answers /freemix/user/NAME. Empty for none.", "Responde a /freemix/user/NOMBRE. Vacío para ninguno.")
+    guide_field(mut o, "keys.mode", .Edit, "Shortcut action", "Acción del atajo", "Keeps the hidden saved action, or replaces all of it.", "Conserva la acción guardada oculta o la reemplaza entera.")
+    guide_field(mut o, "keys.kind", .Edit, "Step", "Paso", "What this step does.", "Qué hace este paso.")
+    guide_field(mut o, "keys.target", .Edit, "Step input", "Entrada del paso", "The input this step acts on.", "La entrada sobre la que actúa el paso.")
+    guide_field(mut o, "keys.number", .Edit, "Step number", "Número del paso", "Frames, channel, field, frame or script, as the step needs.", "Fotogramas, canal, campo, fotograma o guion, según el paso.")
+    guide_field(mut o, "keys.text", .Edit, "Step title text", "Texto de título del paso", "Text this step writes. It is not shown again once saved.", "Texto que escribe el paso. No se vuelve a mostrar al guardar.")
+    guide_field(mut o, "keys.list", .Edit, "Cue list number", "Número de la lista de cues", "The cue list this shortcut runs.", "La lista de cues que controla este atajo.")
+    guide_field(mut o, "keys.cue.kind", .Edit, "Cue operation", "Operación de cue", "What the cue list does.", "Qué hace la lista de cues.")
+    guide_field(mut o, "keys.cue", .Edit, "Cue number", "Número de cue", "Empty for the next cue.", "Vacío para el siguiente cue.")
+    guide_field(mut o, "keys.script", .Edit, "Script number", "Número de guion", "The script this shortcut runs.", "El guion que ejecuta este atajo.")
+}
+
+priv fn guide_desk_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "layer.scene", .Open, "Scene", "Escena", "The scene to design.", "La escena que se diseña.")
+    guide_field(mut o, "layer.section", .Open, "Layer settings", "Ajustes de la capa", "Chooses the settings shown below.", "Elige los ajustes que se ven abajo.")
+    guide_field(mut o, "matte.x", .Edit, "Point {n} X percent", "Punto {n}, X en porcentaje", "0 is the left edge, 100 the right.", "0 es el borde izquierdo, 100 el derecho.")
+    guide_field(mut o, "matte.y", .Edit, "Point {n} Y percent", "Punto {n}, Y en porcentaje", "0 is the top edge, 100 the bottom.", "0 es el borde superior, 100 el inferior.")
+    guide_field(mut o, "matte.feather", .Edit, "Matte feather in pixels", "Difuminado en píxeles", "0 to 64. The small picture does not show it.", "De 0 a 64. La imagen pequeña no lo muestra.")
+    guide_field(mut o, "title.filter", .Open, "Show titles", "Mostrar títulos", "Lists all titles or only some.", "Lista todos los títulos o solo algunos.")
+    guide_field(mut o, "title.channel", .Open, "Title overlay channel", "Canal del título", "The channel that Take uses.", "El canal que usa Al aire.")
+    guide_field(mut o, "title.field", .Open, "Title field {n}", "Campo {n} del título", "Type a new value. Save or Take sends it.", "Escribe un valor nuevo. Guardar o Al aire lo envía.")
+    guide_field(mut o, "audio.bank", .Open, "Show channels", "Mostrar canales", "Inputs, project buses or aux masters.", "Entradas, buses del proyecto o auxiliares.")
+    guide_field(mut o, "audio.section", .Open, "Channel settings", "Ajustes del canal", "Chooses the settings shown below.", "Elige los ajustes que se ven abajo.")
+    guide_field(mut o, "cue.list", .Open, "Cue list", "Lista de cues", "The cue list to run.", "La lista de cues que se controla.")
+    guide_field(mut o, "cue.input", .Open, "Input for cues that use the selected one", "Entrada para los cues que usan la elegida", "GO and Arm send it when the cue needs it.", "GO y Armar la envían si el cue la necesita.")
+    guide_field(mut o, "cue.wait", .Open, "Seconds until the armed cue fires", "Segundos hasta lanzar el cue armado", "0.001 to 86400.", "De 0.001 a 86400.")
+}
+
+/// Every control without a tag, except the layer and channel settings.
+priv fn guide_fields() -> Vec<GuideEntry> {
+    let out: Vec<GuideEntry> = []
+    guide_output_fields(mut out)
+    guide_mix_fields(mut out)
+    guide_list_fields(mut out)
+    guide_input_fields(mut out)
+    guide_keymap_fields(mut out)
+    guide_desk_fields(mut out)
+    out
+}
+
+/// A layer or channel setting explains itself: the name is a phrase and the
+/// help carries both languages.
+priv fn guide_slot(id: str, need: GuideNeed, name: str, help: str) -> GuideEntry {
+    let what = freemix.ui.guide_split(help) ?? freemix.ui.guide_text("Layers snap to this while you drag.", "Las capas se ajustan a esto al arrastrar.")
+    GuideEntry { id: id.clone(), first: 0, count: 0, need, name: freemix.ui.guide_text(name, guide_say(name).es), what }
+}

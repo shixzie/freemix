@@ -1,0 +1,53 @@
+namespace freemix.ui
+
+test "operator guidance: tags choose a shipped language and its number style" {
+    assert guide_locale_from_tag("es_MX.UTF-8") == .Some(GuideLocale { language: .Es, comma: false })
+    assert guide_locale_from_tag("es-ES") == .Some(guide_locale(.Es)) && guide_locale_from_tag("es") == .Some(guide_locale(.Es))
+    assert guide_locale_from_tag("en_US.UTF-8") == .Some(guide_locale(.En))
+    assert guide_locale_from_tag("en-XB") == .Some(GuideLocale { direction: .RightToLeft })
+    for tag in ["", "C", "POSIX", "ar", "fr_FR", "est"] { assert guide_locale_from_tag(tag) is .None }
+}
+
+test "operator guidance: numbers and dates follow the locale without losing digits" {
+    let en = guide_locale(.En)
+    let es = guide_locale(.Es)
+    assert en.whole(1234) == "1,234" && es.whole(1234) == "1234" && es.whole(12345) == "12.345"
+    assert en.whole(std.i64.MIN) == "-9,223,372,036,854,775,808" && en.whole(0) == "0" && en.whole(-999) == "-999"
+    assert en.decimal(-5, 2) == "-0.05" && es.decimal(1234567, 2) == "12.345,67"
+    assert en.percent(1250) == "12.5%" && es.percent(1250) == "12,5\u{A0}%" && es.decibels(-6000) == "-6,0\u{A0}dB"
+    let mexico = guide_locale_from_tag("es-MX") ?? es
+    assert mexico.decimal(1234567, 2) == "12,345.67"
+    assert en.date(2026, 12, 3) == .Some("December 3, 2026") && es.date(2026, 12, 3) == .Some("3 de diciembre de 2026")
+    assert en.date(2028, 2, 29).is_some() && en.date(2026, 2, 29).is_none() && en.date(2026, 0, 1).is_none() && en.date(2026, 13, 1).is_none()
+    assert en.time(0, 5, true) == .Some("12:05\u{A0}AM") && es.time(15, 30, true) == .Some("3:30\u{A0}p.\u{A0}m.")
+    assert es.time(7, 5, false) == .Some("07:05") && en.time(24, 0, false).is_none()
+}
+
+test "operator guidance: foreign names cannot reorder a sentence and boxes mirror" {
+    let en = guide_locale(.En)
+    let mirrored = GuideLocale { direction: .RightToLeft }
+    for name in ["שלום", "كاميرا", "Cam ي"] { assert guide_has_rtl(name) && en.isolate(name) == "\u{2068}${name}\u{2069}" }
+    for name in ["Cámara", "字", "– “x” 🎥", ""] { assert !guide_has_rtl(name) && en.isolate(name) == name }
+    assert en.isolate("a\u{202E}b\u{2069}") == "ab" && mirrored.isolate("12") == "\u{2068}12\u{2069}"
+    assert mirrored.place(20.0, 100.0, 680.0) == 560.0 && en.place(20.0, 100.0, 680.0) == 20.0
+}
+
+test "operator guidance: patterns fill once and read back what they spelled" {
+    let en = guide_locale(.En)
+    assert en.fill("{a} and {b}", [("a", "{b}"), ("b", "2")]) == "{b} and 2" && en.fill("{a} {c}", [("a", "1")]) == "1 {c}"
+    assert guide_match("Mix {n} needs {x}.", "Mix 12 needs a bus.") == .Some([("n", "12"), ("x", "a bus")].to_vec())
+    assert guide_match("Ready.", "Ready.") == .Some([]) && guide_match("Ready.", "Ready. Go").is_none()
+    assert guide_match("Mix {n} needs {x}.", "Mix  needs").is_none() && guide_match("A {n}", "A ").is_none()
+    assert guide_split("Up 1/2. / Sube.") == .Some(guide_text("Up 1/2.", "Sube.")) && guide_split("One / ").is_none()
+    assert guide_split("A / B: gone. / Ya no está.") == .Some(guide_text("A / B: gone.", "Ya no está."))
+}
+
+test "operator guidance: any filled pattern matches itself" (seed: u64, mut t: std.Tape) {
+    let en = guide_locale(.En)
+    for _ in 0..64 {
+        let n = "${t.uint_span(0, 100_000)}"
+        let m = "${t.uint_span(0, 100_000)}"
+        let values = [("n", n.clone()), ("m", m.clone())].to_vec()
+        assert guide_match("Grid {n}: mix {m} is missing", en.fill("Grid {n}: mix {m} is missing", values)) == .Some(values.clone())
+    }
+}

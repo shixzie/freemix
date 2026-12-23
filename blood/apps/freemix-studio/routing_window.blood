@@ -12,7 +12,10 @@ priv const LOAD_SCREEN: i64 = 55
 priv struct Picker<T> {
     view: Ref
     values: Vec<T> = []
+    // In English, whatever the menu shows.
     titles: Vec<str> = []
+    // Only for lists of fixed words. Names in the show are never translated.
+    lang: freemix.ui.GuideLanguage = .En
 }
 
 priv fn picker<T>(root: Ref, title: str, hint: str, x: f64, top: f64, w: f64) -> Picker<T> needs { OutputKit } {
@@ -49,7 +52,7 @@ priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs
     m.values.clear()
     m.titles.clear()
     for row in items {
-        OutputKit.add_choice(m.view, words(row.1))
+        OutputKit.add_choice(m.view, words(guide_label(row.1, m.lang)))
         m.values.push(row.0.clone())
         m.titles.push(row.1.clone())
     }
@@ -66,6 +69,7 @@ priv struct EditButtons {
     reload_next: bool = true
     sent_at: Option<u64> = .None
     revision: u64 = 0
+    lang: freemix.ui.GuideLanguage = .En
 }
 
 priv fn edit_buttons(root: Ref, picks: Ref, what: str, save: i64, top: f64) -> EditButtons needs { OutputKit } {
@@ -93,7 +97,7 @@ priv fn paint_edit(mut b: EditButtons, view: freemix.studio_admin.OutputView, no
     OutputKit.enable(b.save, editable && !stale && changed && issue.is_empty())
     OutputKit.enable(b.clear, editable && !stale && saved)
     OutputKit.enable(b.reload, view.online && !view.busy)
-    OutputKit.title(b.clear, words(if armed { "Confirm" } else { "Clear" }))
+    OutputKit.title(b.clear, words(guide_label(if armed { "Confirm" } else { "Clear" }, b.lang)))
 }
 
 priv fn reset_edit(mut b: EditButtons, revision: u64) {
@@ -118,6 +122,7 @@ priv struct RoutePanel {
     root: Ref
     routes: RouteEditor
     screens: DisplayEditor
+    faces: Vec<Face>
 }
 
 priv struct RouteEditor {
@@ -143,13 +148,15 @@ priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f6
     view
 }
 
-priv fn caption_at(root: Ref, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+priv fn caption_at(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
     let line = text_line(root, x, top, w)
     put(mut line, title)
+    faces.push(Face { view: line.view, text: guide_label_text(title) })
 }
 
 priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit } {
-    heading(root, 66.0, "Logical outputs")
+    let faces: Vec<Face> = []
+    heading(root, mut faces, 66.0, "Logical outputs")
     let summaries: Vec<TextLine> = []
     for i in 0..4 { summaries.push(text_line(root, 20.0, 88.0 + i.to_f64() * 19.0, 640.0)) }
     let slot = pop_up(root, "Logical slot", spot(17.0, 170.0, 110.0, 26.0))
@@ -158,10 +165,10 @@ priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit
     let destination = picker<u64>(root, "Project output", "Destination for recorders and displays. / Destino de grabación y pantallas.",
         130.0, 170.0, 260.0)
     let source = picker<str>(root, "Picture source", "Video for this output. / Vídeo de esta salida.", 393.0, 170.0, 270.0)
-    caption_at(root, 20.0, 203.0, 98.0, "Grid cells")
+    caption_at(root, mut faces, 20.0, 203.0, 98.0, "Grid cells")
     let cells = route_field(root, "Grid cells in order",
         "Up to 16: program,preview,input:2,mix:3,output:1. / Hasta 16 celdas separadas por comas.", 132.0, 201.0, 527.0)
-    caption_at(root, 20.0, 236.0, 100.0, "Audio")
+    caption_at(root, mut faces, 20.0, 236.0, 100.0, "Audio")
     let audio = picker<str>(root, "Audio map", "Master, follow video or a project bus. / Máster, seguir vídeo o bus.",
         130.0, 232.0, 260.0)
     let overlays = picker<str>(root, "Overlays", "Choose which overlays to take. / Elegir las superposiciones.",
@@ -169,12 +176,13 @@ priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit
     fill_picker(mut overlays, [("all", "All overlays"), ("clean", "Clean feed"), ("routed", "Routed"),
         ("channels", "Channels")].to_vec())
     let channels = route_field(root, "Overlay channels", "Channels 1–8, e.g. 1,3. / Canales 1–8, p. ej. 1,3.", 564.0, 234.0, 95.0)
-    caption_at(root, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
+    caption_at(root, mut faces, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
     let routes = RouteEditor {
         summaries, slot, destination, source, audio, overlays, channels, cells,
         edit: edit_buttons(root, picks, "Route", SAVE_ROUTE, 286.0),
     }
-    RoutePanel { root, routes, screens: build_display_editor(root, picks) }
+    let screens = build_display_editor(root, picks, mut faces)
+    RoutePanel { root, routes, screens, faces }
 }
 
 priv fn route_number(e: RouteEditor) -> u8 needs { OutputKit } {

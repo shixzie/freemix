@@ -15,7 +15,8 @@ priv struct NativePanes {
 
 // The draft's picture on the Titles page. While it is on, it covers where the
 // title list says what is on air; the line of the open title still says it.
-priv struct NativePreview { cover: Ref, picture: Ref, text: TextLine, button: Ref, on: bool = false, drawn: Option<u64> = .None, good: bool = false }
+priv struct NativePreview { cover: Ref, picture: Ref, text: TextLine, button: Ref, on: bool = false, drawn: Option<u64> = .None, good: bool = false,
+    lang: freemix.ui.GuideLanguage = .En }
 
 /// Call after the Titles page is built, so that it lies above its list.
 priv fn build_native_preview(root: Ref, picks: Ref) -> NativePreview needs { OutputKit } {
@@ -40,7 +41,7 @@ priv fn paint_native_preview(mut p: NativePreview, n: NativeState) needs { Outpu
     if p.on != n.preview {
         p.on = n.preview
         for view in [p.cover, p.text.view] { OutputKit.hide(view, !p.on) }
-        OutputKit.title(p.button, words(if p.on { "Hide preview" } else { "Show preview" }))
+        OutputKit.title(p.button, words(guide_label(if p.on { "Hide preview" } else { "Show preview" }, p.lang)))
     }
     let shown = native_shown(n)
     if p.drawn != shown {

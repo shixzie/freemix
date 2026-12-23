@@ -50,6 +50,8 @@ priv struct InputPage {
     group_base: str = ""
     group_conflict: bool = false
     auto_id: str = ""
+    faces: Vec<Face>
+    lang: freemix.ui.GuideLanguage = .En
     sent: Option<InputSent> = .None
     confirm: u64 = 0
     // What the next press would confirm.
@@ -66,6 +68,7 @@ priv fn input_field(root: Ref, name: str, help: str, x: f64, top: f64, w: f64, h
 }
 
 priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit } {
+    let faces: Vec<Face> = []
     let made: Vec<(i64, Ref)> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let filter = picker<InputFilter>(root, "Show category", "Show only one category. / Mostrar solo una categoría.", 16.0, 88.0, 185.0)
@@ -88,16 +91,16 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     made.push((IN_COLOR, push_button(root, picks, "Set color", IN_COLOR, spot(124.0, 324.0, 90.0, 28.0))))
     made.push((IN_PAUSE, push_button(root, picks, "Pause", IN_PAUSE, spot(214.0, 324.0, 82.0, 28.0))))
     made.push((IN_CLOSE, push_button(root, picks, "Close", IN_CLOSE, spot(294.0, 324.0, 82.0, 28.0))))
-    made.push((IN_UP, push_button(root, picks, "Up", IN_UP, spot(374.0, 324.0, 56.0, 28.0))))
-    made.push((IN_DOWN, push_button(root, picks, "Down", IN_DOWN, spot(428.0, 324.0, 68.0, 28.0))))
+    made.push((IN_UP, push_button(root, picks, "Up", IN_UP, spot(374.0, 324.0, 60.0, 28.0))))
+    made.push((IN_DOWN, push_button(root, picks, "Down", IN_DOWN, spot(432.0, 324.0, 64.0, 28.0))))
     made.push((IN_REMOVE, push_button(root, picks, "Remove", IN_REMOVE, spot(494.0, 324.0, 88.0, 28.0))))
     made.push((IN_RELOAD, push_button(root, picks, "Reload", IN_RELOAD, spot(580.0, 324.0, 84.0, 28.0))))
-    heading(root, 362.0, "Categories")
+    heading(root, mut faces, 362.0, "Categories")
     let group = picker<u64>(root, "Category to edit", "Create or rename a category. / Crear o renombrar una categoría.", 16.0, 383.0, 200.0)
     let group_name = input_field(root, "Category name", "Up to 48 bytes, unique in this show. / Nombre único.", 222.0, 385.0, 210.0)
     made.push((IN_GROUP_SAVE, push_button(root, picks, "Add category", IN_GROUP_SAVE, spot(436.0, 382.0, 128.0, 28.0))))
     made.push((IN_GROUP_REMOVE, push_button(root, picks, "Remove", IN_GROUP_REMOVE, spot(564.0, 382.0, 100.0, 28.0))))
-    heading(root, 420.0, "Add, duplicate or replace a source")
+    heading(root, mut faces, 420.0, "Add, duplicate or replace a source")
     let kind = picker<str>(root, "Source type", "Type of the new source. / Tipo de fuente.", 16.0, 441.0, 176.0)
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
         ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck"),
@@ -106,7 +109,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let source = input_field(root, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(root, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
-    caption_at(root, 236.0, 476.0, 22.0, "ID")
+    caption_at(root, mut faces, 236.0, 476.0, 22.0, "ID")
     let new_id = input_field(root, "New input ID", "Capture and network permissions use this ID. / Los permisos usan este ID.", 258.0, 474.0, 88.0)
     made.push((IN_ADD, push_button(root, picks, "Add input", IN_ADD, spot(349.0, 471.0, 98.0, 28.0))))
     made.push((IN_DUPLICATE, push_button(root, picks, "Duplicate", IN_DUPLICATE, spot(446.0, 471.0, 98.0, 28.0))))
@@ -114,7 +117,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let files = input_field(root, "Files to import", "One show file per line. Add a name after \" | \". Option-Return starts a line. / Un archivo por línea.",
         20.0, 506.0, 523.0, 54.0)
     made.push((IN_IMPORT, push_button(root, picks, "Import files", IN_IMPORT, spot(543.0, 518.0, 121.0, 28.0))))
-    let images = build_image_panel(root)
+    let images = build_image_panel(root, mut faces)
     let feedback = text_line(root, 20.0, 567.0, 640.0)
     let hint = text_line(root, 20.0, 590.0, 640.0)
     let hints = ["Select the previous input shown.", "Select the next input shown.", "Save the name.", "Save the category.", "Save the color.",
@@ -130,7 +133,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let replace = buttons[(IN_REPLACE - IN_FIRST).to_u64()]
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
-    InputPage { root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
+    InputPage { faces, root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
         new_name, new_id, files, images, buttons, feedback, hint }
 }
 
@@ -425,12 +428,12 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
     if row is .Some(input) {
         let kind = if input.movie { "   ·   Movie" } else { "" }
         tool_line(mut p.detail, "Input ${p.loaded}${kind}   ·   ${input_state_text(view, input)}")
-        OutputKit.title(p.buttons[(IN_PAUSE - IN_FIRST).to_u64()], words(if input.lifecycle.paused { "Resume" } else { "Pause" }))
-        OutputKit.title(p.buttons[(IN_CLOSE - IN_FIRST).to_u64()], words(if input.lifecycle.closed { "Reopen" } else { "Close" }))
+        OutputKit.title(p.buttons[(IN_PAUSE - IN_FIRST).to_u64()], words(guide_label(if input.lifecycle.paused { "Resume" } else { "Pause" }, p.lang)))
+        OutputKit.title(p.buttons[(IN_CLOSE - IN_FIRST).to_u64()], words(guide_label(if input.lifecycle.closed { "Reopen" } else { "Close" }, p.lang)))
     } else { tool_line(mut p.detail, if view.catalogue.is_empty() { "This show has no inputs" } else { "No input selected" }) }
-    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }))
-    OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(if replacing { "Confirm" } else { "Replace" }))
-    OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(if form.group == 0 { "Add category" } else { "Rename" }))
+    OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }, p.lang)))
+    OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(guide_label(if replacing { "Confirm" } else { "Replace" }, p.lang)))
+    OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(guide_label(if form.group == 0 { "Add category" } else { "Rename" }, p.lang)))
     let locked = view.locked_inputs.contains(p.loaded)
     for item in [p.name, p.category.view, p.color.view] { OutputKit.enable(item, edit && !locked && row.is_some()) }
     for item in [p.group.view, p.group_name, p.kind.view, p.new_name, p.new_id, p.files] { OutputKit.enable(item, edit) }

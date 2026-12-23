@@ -113,7 +113,7 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
     admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8 needs { std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
-        return match (try run_outputs_window(target, opts.outputs_snapshot, opts.page)) {
+        return match (try run_outputs_window(target, opts.outputs_snapshot, guidance_start(opts.language), opts.page)) {
             .Ok(()) => 0u8,
             .Err(error) => {
                 std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")

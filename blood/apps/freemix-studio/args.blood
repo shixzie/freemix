@@ -67,6 +67,8 @@ pub struct StudioCliOptions {
     pub outputs: bool = false,
     pub outputs_snapshot: Option<str> = .None,
     pub page: OutputPage = OutputPage.Controls,
+    /// Language of the Outputs window. Without one, the environment decides.
+    pub language: Option<freemix.ui.GuideLocale> = .None,
     /// The Multiview window, over the same control session.
     pub multiview: bool = false,
     pub multiview_snapshot: Option<str> = .None,
@@ -272,6 +274,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let outputs = false
     let outputs_snapshot: Option<str> = .None
     let page = OutputPage.Controls
+    let language: Option<freemix.ui.GuideLocale> = .None
     let multiview = false
     let multiview_snapshot: Option<str> = .None
     let replay = false
@@ -361,6 +364,13 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             page = output_page(arg)
             outputs = true
             at += 1
+        } else if arg == "--lang" {
+            if at + 1 >= args.len() || args[at + 1].starts_with("--") { fail StudioUsageError { message: "missing value for --lang" } }
+            if language.is_some() { fail StudioUsageError { message: "option --lang was provided more than once" } }
+            let parsed = freemix.ui.guide_locale_from_tag(args[at + 1])
+            if parsed.is_none() { fail StudioUsageError { message: "unknown language `${args[at + 1]}`: expected en or es, such as es-MX" } }
+            language = parsed
+            at += 2
         } else if arg == "--multiview" {
             multiview = true
             at += 1
@@ -430,6 +440,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
         fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
+    if language.is_some() && !outputs && outputs_snapshot is .None {
+        fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
+    }
     if project is .Some(path) {
         if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
             fail StudioUsageError { message: "--project starts its own daemon and cannot be combined with --demo, --url, --token, --control or --admin-control" }
@@ -459,7 +472,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, page, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, page, language, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -493,6 +506,9 @@ pub fn help_text() -> str {
     out.push("                     FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or\n")
     out.push("                     FREEMIX_VIEWER_TOKEN, in that order\n")
     out.push("  --outputs          Open the macOS Outputs window\n")
+    out.push("  --lang <en|es>     Language of the Outputs window, such as es-MX. Without it,\n")
+    out.push("                     FREEMIX_STUDIO_LANG, LC_ALL, LC_MESSAGES or LANG decides. The\n")
+    out.push("                     window's Help menu changes it while running\n")
     out.push("  --routing          Open Outputs on the logical routes and fullscreen displays page\n")
     out.push("  --mixes            Switch secondary mixes, ride a T-bar and key group overlays\n")
     out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")

@@ -32,11 +32,14 @@ priv struct KeymapPage {
     titles: Vec<str>
     menus: Vec<MenuRow>
     form: KeymapForm = KeymapForm {}
+    faces: Vec<Face>
+    lang: freemix.ui.GuideLanguage = .En
 }
 
 /// `extra` adds menu keys that `keymap_menus` does not know.
 priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> KeymapPage needs { OutputKit } {
     let made: Vec<(i64, Ref, str)> = []
+    let faces: Vec<Face> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let lines: Vec<KeymapLine> = []
     for i in 0..KM_ROWS {
@@ -50,19 +53,19 @@ priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> Keyma
     let range = text_line(root, 248.0, 244.0, 270.0)
     made.push((KM_NEW, push_button(root, picks, "New Shortcut", KM_NEW, spot(530.0, 239.0, 134.0, 28.0)), "New Shortcut"))
     let detail = text_line(root, 20.0, 276.0, 640.0, true)
-    caption(root, 302.0, "Name")
+    caption(root, mut faces, 302.0, "Name")
     let name = input_field(root, "Shortcut name", "Shown to every operator. / Visible para todos.", 90.0, 300.0, 330.0)
     let enabled = check_box(root, picks, "Enabled", spot(436.0, 300.0, 100.0, 22.0))
-    caption(root, 332.0, "Key")
+    caption(root, mut faces, 332.0, "Key")
     let key = input_field(root, "Shortcut key", "For example F9 or Cmd+Shift+K. Empty for none. / Vacío para ninguna.", 90.0, 330.0, 150.0)
     made.push((KM_RECORD, push_button(root, picks, "Record Key", KM_RECORD, spot(243.0, 327.0, 112.0, 28.0)), "Record Key"))
     made.push((KM_CLEAR_KEY, push_button(root, picks, "Clear Key", KM_CLEAR_KEY, spot(355.0, 327.0, 94.0, 28.0)), "Clear Key"))
     let scope = picker<str>(root, "Where the key works", "Page or panel where this key fires. / Dónde funciona la tecla.", 450.0, 328.0, 212.0)
-    caption(root, 362.0, "OSC name")
+    caption(root, mut faces, 362.0, "OSC name")
     let osc = input_field(root, "OSC name", "Answers /freemix/user/NAME. Empty for none. / Vacío para ninguno.", 90.0, 360.0, 150.0)
     made.push((KM_CLEAR_OSC, push_button(root, picks, "Clear OSC", KM_CLEAR_OSC, spot(243.0, 357.0, 112.0, 28.0)), "Clear OSC"))
     let clash = text_line(root, 362.0, 362.0, 298.0)
-    heading(root, 394.0, "Action")
+    heading(root, mut faces, 394.0, "Action")
     let mode = picker<ActionMode>(root, "Shortcut action", "Keep the hidden saved action, or replace all of it. / Conservar o reemplazar.", 87.0, 390.0, 210.0)
     let kind = picker<StepKind>(root, "Step", "What this step does. / Qué hace este paso.", 16.0, 420.0, 150.0)
     fill_picker(mut kind, [(StepKind.Cut, "Cut to Preview"), (.Take, "Take input"), (.Fade, "Fade to input"), (.Overlay, "Overlay on"),
@@ -75,13 +78,13 @@ priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> Keyma
     made.push((KM_ADD, push_button(root, picks, "Add Step", KM_ADD, spot(371.0, 449.0, 110.0, 28.0)), "Add Step"))
     made.push((KM_DROP, push_button(root, picks, "Remove Last Step", KM_DROP, spot(481.0, 449.0, 150.0, 28.0)), "Remove Last Step"))
     let steps = text_line(root, 20.0, 482.0, 640.0)
-    caption_at(root, 20.0, 512.0, 60.0, "Cue list")
+    caption_at(root, mut faces, 20.0, 512.0, 60.0, "Cue list")
     let list = input_field(root, "Cue list number", "Number of the cue list. / Número de la lista.", 80.0, 510.0, 60.0)
     let cue_kind = picker<CueKind>(root, "Cue operation", "What the cue list does. / Qué hace la lista.", 146.0, 508.0, 100.0)
     fill_picker(mut cue_kind, [(CueKind.Go, "GO"), (.Stop, "Stop"), (.Back, "Back"), (.Skip, "Skip"), (.Reset, "Reset")].to_vec())
-    caption_at(root, 254.0, 512.0, 34.0, "Cue")
+    caption_at(root, mut faces, 254.0, 512.0, 34.0, "Cue")
     let cue = input_field(root, "Cue number", "Empty for the next cue. / Vacío para la siguiente.", 288.0, 510.0, 60.0)
-    caption_at(root, 372.0, 512.0, 46.0, "Script")
+    caption_at(root, mut faces, 372.0, 512.0, 46.0, "Script")
     let script = input_field(root, "Script number", "Number of the script. / Número del guion.", 418.0, 510.0, 80.0)
     made.push((KM_SAVE, push_button(root, picks, "Save", KM_SAVE, spot(15.0, 548.0, 110.0, 28.0)), "Save"))
     made.push((KM_RELOAD, push_button(root, picks, "Reload", KM_RELOAD, spot(125.0, 548.0, 100.0, 28.0)), "Reload"))
@@ -95,7 +98,7 @@ priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> Keyma
     }
     let menus = keymap_menus()
     for row in extra { menus.push(row.clone()) }
-    let page = KeymapPage { root, summary, lines, range, detail, name, enabled, key, scope, osc, clash, mode, kind, target, number, text,
+    let page = KeymapPage { faces, root, summary, lines, range, detail, name, enabled, key, scope, osc, clash, mode, kind, target, number, text,
         number_help, steps, list, cue_kind, cue, script, hint, buttons, titles, menus }
     // The controls are read before they are painted, so start them empty.
     write_keymap(mut page, KeymapSource {})
@@ -161,7 +164,8 @@ priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
     put_field(p.script, a.script)
 }
 
-priv fn retitle(mut p: KeymapPage, tag: i64, title: str) needs { OutputKit } {
+priv fn retitle(mut p: KeymapPage, tag: i64, english: str) needs { OutputKit } {
+    let title = guide_label(english, p.lang)
     let i = (tag - KM_FIRST).to_u64()
     if p.titles[i] == title { return }
     p.titles[i] = title.clone()

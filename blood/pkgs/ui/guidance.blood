@@ -1,0 +1,264 @@
+namespace freemix.ui
+
+// Languages, number and date spelling, and text direction for operator
+// guidance. A direction is separate from a language, so that a right-to-left
+// layout can be tried before a right-to-left catalog ships.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuideLanguage { En, Es }
+
+@derive(Copy, Eq, Show)
+pub enum GuideDirection { LeftToRight, RightToLeft }
+
+pub const GUIDE_LANGUAGES: [GuideLanguage; 2] = [.En, .Es]
+
+/// One message in every shipped language.
+@derive(Eq, Show)
+pub struct GuideText { pub en: str, pub es: str }
+
+pub fn guide_text(en: str, es: str) -> GuideText { GuideText { en: en.clone(), es: es.clone() } }
+
+pub fn GuideText.pick(t: GuideText, language: GuideLanguage) -> str {
+    match language { .En => t.en.clone(), .Es => t.es.clone() }
+}
+
+/// A language's own name, for a menu that is readable in any language.
+pub fn guide_language_name(language: GuideLanguage) -> str {
+    match language { .En => "English", .Es => "Español" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GuideLocale {
+    pub language: GuideLanguage = .En
+    pub direction: GuideDirection = .LeftToRight
+    /// Decimal comma and grouping point, as in Spain and South America.
+    pub comma: bool = false
+}
+
+pub fn guide_locale(language: GuideLanguage) -> GuideLocale {
+    GuideLocale { language, comma: language == .Es }
+}
+
+/// Reads `es`, `es-MX` or `es_MX.UTF-8`. `en-XB` is the usual test locale:
+/// English words laid out from right to left. None: no catalog for this tag.
+pub fn guide_locale_from_tag(tag: str) -> Option<GuideLocale> {
+    let end = tag.len()
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if b == '.' || b == '@' {
+            end = i
+            break
+        }
+    }
+    let plain = tag[0..end].clone().replace("_", "-")
+    let parts = plain.trim().split("-")
+    if parts.is_empty() { return .None }
+    let area = if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" }
+    match parts[0].clone() {
+        "en" | "EN" => .Some(GuideLocale { direction: if area == "XB" { .RightToLeft } else { .LeftToRight } }),
+        "es" | "ES" => {
+            // Mexico, Central America, the Caribbean and the United States
+            // write a decimal point.
+            let point = match area { "MX" | "US" | "PR" | "GT" | "HN" | "NI" | "PA" | "PE" | "SV" | "DO" | "419" => true, _ => false }
+            .Some(GuideLocale { language: .Es, comma: !point })
+        },
+        _ => .None,
+    }
+}
+
+// ---- Numbers -------------------------------------------------------------
+
+/// `value` in units of 10^-places, with every place written.
+pub fn GuideLocale.decimal(l: GuideLocale, value: i64, places: u64) -> str {
+    // Works on digits, so the smallest value needs no positive twin.
+    let digits = "${value}"
+    let below = digits.starts_with("-")
+    if below { digits = digits[1..digits.len()].clone() }
+    while digits.len() <= places { digits = "0${digits}" }
+    let whole = digits[0..digits.len() - places].clone()
+    let out = if below { "-" } else { "" }
+    // Spanish leaves four digits together.
+    let grouped = whole.len() > (if l.language == .Es { 4u64 } else { 3u64 })
+    for i in 0..whole.len() {
+        if grouped && i > 0 && (whole.len() - i) % 3 == 0 { out.push(if l.comma { "." } else { "," }) }
+        out.push(whole[i..i + 1].clone())
+    }
+    if places > 0 {
+        out.push(if l.comma { "," } else { "." })
+        out.push(digits[digits.len() - places..digits.len()].clone())
+    }
+    out
+}
+
+pub fn GuideLocale.whole(l: GuideLocale, value: i64) -> str { l.decimal(value, 0) }
+
+/// 1250 basis points are 12.5 percent.
+pub fn GuideLocale.percent(l: GuideLocale, basis_points: i64) -> str {
+    let tenths = l.decimal(basis_points / 10, 1)
+    if l.language == .Es { "${tenths}\u{A0}%" } else { "${tenths}%" }
+}
+
+/// Millidecibels, to a tenth.
+pub fn GuideLocale.decibels(l: GuideLocale, millis: i64) -> str { "${l.decimal(millis / 100, 1)}\u{A0}dB" }
+
+// ---- Dates ---------------------------------------------------------------
+
+priv fn guide_month(language: GuideLanguage, month: u8) -> str {
+    let en = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let es = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    let i = (month - 1).to_u64()
+    match language { .En => en[i].clone(), .Es => es[i].clone() }
+}
+
+/// None for a day that no calendar has.
+pub fn GuideLocale.date(l: GuideLocale, year: u32, month: u8, day: u8) -> Option<str> {
+    if month < 1 || month > 12 { return .None }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last: u8 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if day < 1 || day > last { return .None }
+    let name = guide_month(l.language, month)
+    .Some(match l.language { .En => "${name} ${day}, ${year}", .Es => "${day} de ${name} de ${year}" })
+}
+
+/// A time of day. `twelve` is the console's hour cycle.
+pub fn GuideLocale.time(l: GuideLocale, hour: u8, minute: u8, twelve: bool) -> Option<str> {
+    if hour > 23 || minute > 59 { return .None }
+    let tail = if minute < 10 { "0${minute}" } else { "${minute}" }
+    if !twelve { return .Some("${if hour < 10 { "0" } else { "" }}${hour}:${tail}") }
+    let shown = if hour % 12 == 0 { 12u8 } else { hour % 12 }
+    let half = match l.language {
+        .En => if hour < 12 { "AM" } else { "PM" },
+        .Es => if hour < 12 { "a.\u{A0}m." } else { "p.\u{A0}m." },
+    }
+    .Some("${shown}:${tail}\u{A0}${half}")
+}
+
+// ---- Direction -----------------------------------------------------------
+
+/// Whether the text has a letter of a right-to-left script.
+pub fn guide_has_rtl(text: str) -> bool {
+    for i in 0..text.len() {
+        let a = text.byte(i)
+        // Hebrew, Arabic, Syriac, Thaana and N'Ko.
+        if a >= 0xD7 && a <= 0xDF { return true }
+        if i + 1 >= text.len() { return false }
+        let b = text.byte(i + 1)
+        if a == 0xD6 && b >= 0x90 { return true }
+        if a == 0xE0 && b >= 0xA0 && b <= 0xA3 { return true }
+        if i + 2 >= text.len() { continue }
+        let c = text.byte(i + 2)
+        // Presentation forms, up to FEFC.
+        if a == 0xEF && ((b == 0xAC && c >= 0x9D) || (b >= 0xAD && b <= 0xB7) || (b == 0xB9 && c >= 0xB0) || b == 0xBA ||
+            (b == 0xBB && c <= 0xBC)) { return true }
+        // Historic scripts, Adlam and Arabic mathematics.
+        if a == 0xF0 && ((b == 0x90 && c >= 0xA0) || (b == 0x9E && c >= 0xA0)) { return true }
+    }
+    false
+}
+
+/// Text without characters that would turn the sentence around it.
+pub fn guide_plain(text: str) -> str {
+    let out = text.clone()
+    for mark in ["\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        if out.contains(mark) { out = out.replace(mark, "") }
+    }
+    out
+}
+
+/// A name or value to put in a sentence. It gets a direction of its own when
+/// it could otherwise reorder the words next to it.
+pub fn GuideLocale.isolate(l: GuideLocale, value: str) -> str {
+    let plain = guide_plain(value)
+    if l.direction == .RightToLeft || guide_has_rtl(plain) { "\u{2068}${plain}\u{2069}" } else { plain }
+}
+
+/// Where a box of width `w` goes in a container of width `whole`.
+pub fn GuideLocale.place(l: GuideLocale, x: f64, w: f64, whole: f64) -> f64 {
+    if l.direction == .RightToLeft { whole - x - w } else { x }
+}
+
+// ---- Patterns ------------------------------------------------------------
+
+/// Replaces each `{name}`. A value is never read for further names.
+pub fn GuideLocale.fill(l: GuideLocale, pattern: str, values: [(str, str)]) -> str {
+    let out = ""
+    let at = 0u64
+    while at < pattern.len() {
+        let open = std.text.find_from(pattern, "{", at) ?? pattern.len()
+        out.push(pattern[at..open].clone())
+        if open == pattern.len() { break }
+        let close = std.text.find_from(pattern, "}", open) ?? pattern.len()
+        if close == pattern.len() {
+            out.push(pattern[open..close].clone())
+            break
+        }
+        let name = pattern[open + 1..close].clone()
+        let found = false
+        for row in values {
+            if !found && row.0 == name {
+                out.push(l.isolate(row.1))
+                found = true
+            }
+        }
+        // A missing value stays visible.
+        if !found { out.push(pattern[open..close + 1].clone()) }
+        at = close + 1
+    }
+    out
+}
+
+/// The names in a pattern, in order of appearance.
+pub fn guide_names(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < pattern.len() {
+        let .Ok(open) = (try std.text.find_from(pattern, "{", at)) else { return out }
+        let .Ok(close) = (try std.text.find_from(pattern, "}", open)) else { return out }
+        out.push(pattern[open + 1..close].clone())
+        at = close + 1
+    }
+    out
+}
+
+/// The values with which `pattern` spells `text`, or None. Each value ends at
+/// the first place where the words after it appear; the last one runs on.
+pub fn guide_match(pattern: str, text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let at = 0u64
+    let seen = 0u64
+    loop {
+        let open = std.text.find_from(pattern, "{", at) ?? pattern.len()
+        let words = pattern[at..open].clone()
+        if out.is_empty() {
+            if !text.starts_with(words) { return .None }
+            seen = words.len()
+        }
+        if open == pattern.len() { return if seen == text.len() { .Some(out) } else { .None } }
+        let .Ok(close) = (try std.text.find_from(pattern, "}", open)) else { return .None }
+        let name = pattern[open + 1..close].clone()
+        at = close + 1
+        let next = std.text.find_from(pattern, "{", at) ?? pattern.len()
+        let after = pattern[at..next].clone()
+        let end = if next == pattern.len() {
+            if !text.ends_with(after) || text.len() < seen + after.len() { return .None }
+            text.len() - after.len()
+        } else {
+            let .Ok(stop) = (try std.text.find_from(text, after, seen)) else { return .None }
+            stop
+        }
+        if end == seen { return .None }
+        out.push((name, text[seen..end].clone()))
+        seen = end + after.len()
+        if next == pattern.len() { return .Some(out) }
+        at = next
+    }
+}
+
+/// Reads "English. / Español.", the form of hints that carry both. The last
+/// slash divides them, because a name before it may have one too.
+pub fn guide_split(text: str) -> Option<GuideText> {
+    let .Ok(at) = (try std.text.rfind(text, " / ")) else { return .None }
+    let en = text[0..at].clone()
+    let es = text[at + 3..text.len()].clone()
+    if en.trim().is_empty() || es.trim().is_empty() { .None } else { .Some(GuideText { en, es }) }
+}

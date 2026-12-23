@@ -101,7 +101,7 @@ priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.Output
     OutputKit.enable(page.offset, run && idle && picked(page.when) != 0)
     OutputKit.enable(page.from, run && idle)
     OutputKit.enable(page.selection.view, ready)
-    OutputKit.title(page.buttons[1], words(if p.state is .Paused { .. } { "Resume" } else { "Pause" }))
+    OutputKit.title(page.buttons[1], words(guide_label(if p.state is .Paused { .. } { "Resume" } else { "Pause" }, page.lang)))
     for i in 0..6 {
         let tag = PL_START + i.to_i64()
         let guarded = tag == PL_JUMP || (tag == PL_START && from)
@@ -124,8 +124,8 @@ priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.Output
     let valid = draft.is_some() && !duplicate && (!follows || can_follow)
     let reorder = edit && !dirty && !loop_dirty && saved.is_some()
     if now >= page.confirm || !reorder { page.confirm = 0 }
-    OutputKit.title(page.buttons[6], words(if chosen == 0 { "Add entry" } else { "Save entry" }))
-    OutputKit.title(page.buttons[9], words(if page.confirm > 0 { "Confirm" } else { "Remove" }))
+    OutputKit.title(page.buttons[6], words(guide_label(if chosen == 0 { "Add entry" } else { "Save entry" }, page.lang)))
+    OutputKit.title(page.buttons[9], words(guide_label(if page.confirm > 0 { "Confirm" } else { "Remove" }, page.lang)))
     OutputKit.enable(page.buttons[6], edit && valid && (dirty || chosen == 0))
     OutputKit.enable(page.buttons[7], reorder && (saved ?? 0) > 0)
     OutputKit.enable(page.buttons[8], reorder && (saved ?? 0) + 1 < p.entries.len())

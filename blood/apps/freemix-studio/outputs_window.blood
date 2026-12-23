@@ -14,7 +14,11 @@ priv const TAG_UNDO: i64 = 3
 priv const TAG_REDO: i64 = 4
 priv const TAG_QUIT: i64 = 5
 priv const TAG_MINIMIZE: i64 = 6
-priv const TAG_PAGE: i64 = 60
+// One for each page, in menu order, with room for later pages.
+priv const TAG_PAGE: i64 = 3001
+priv const TAG_PAGE_LAST: i64 = 3039
+// Tags that belong to one page each: Keyframes, Guests and Replay Quad.
+priv const PAGE_TAG_RANGES: [(i64, i64); 3] = [(1201, 1249), (1301, 1399), (1401, 1499)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_STREAM: i64 = 20
 // A stop must be pressed again within this time.
@@ -25,7 +29,10 @@ pub enum OutputsError { Unsupported, MainThreadRequired, WindowUnavailable, Chec
 
 priv struct TextLine { priv view: Ref, priv text: str }
 
-priv struct RunRow { priv name: TextLine, priv state: TextLine, priv button: Ref, priv title: str = "" }
+/// A fixed text of the window, kept so that it can change language.
+priv struct Face { view: Ref, text: freemix.ui.GuideText, button: bool = false }
+
+priv struct RunRow { priv name: TextLine, priv state: TextLine, priv button: Ref, priv title: str = "", priv lang: freemix.ui.GuideLanguage = .En }
 
 priv struct Board {
     priv win: Ref
@@ -67,6 +74,8 @@ priv struct Board {
     priv titles: Vec<str> = []
     priv armed: i64 = 0
     priv armed_until: u64 = 0
+    priv faces: Vec<Face>
+    priv lang: freemix.ui.GuideLanguage = .En
 }
 
 priv fn words(value: str) -> Ref needs { OutputKit } {
@@ -99,14 +108,16 @@ priv fn put(mut line: TextLine, text: str) needs { OutputKit } {
     OutputKit.set_text(line.view, words(text))
 }
 
-priv fn heading(root: Ref, top: f64, text: str) needs { OutputKit } {
+priv fn heading(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit } {
     let line = text_line(root, 20.0, top, 300.0, true)
     put(mut line, text)
+    faces.push(Face { view: line.view, text: guide_label_text(text) })
 }
 
-priv fn caption(root: Ref, top: f64, text: str) needs { OutputKit } {
+priv fn caption(root: Ref, mut faces: Vec<Face>, top: f64, text: str) needs { OutputKit } {
     let line = text_line(root, 20.0, top, 120.0)
     put(mut line, text)
+    faces.push(Face { view: line.view, text: guide_label_text(text) })
 }
 
 priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> Ref needs { OutputKit } {
@@ -162,6 +173,7 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     OutputKit.fill(backdrop.view, true)
     OutputKit.spoken(backdrop.view, false)
     let root = board_page(parent)
+    let faces: Vec<Face> = []
     let panel = build_route_panel(board_page(parent), picks)
     OutputKit.hide(panel.root, true)
     let mixes = build_mix_page(board_page(parent), picks)
@@ -183,18 +195,18 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     for title in page_titles() { OutputKit.add_choice(pages, words(title)) }
     OutputKit.tip(pages, words("Show another control page. / Ver otro panel de control."))
     let link = text_line(parent, 20.0, 38.0, 640.0)
-    heading(root, 72.0, "LiveLAN")
+    heading(root, mut faces, 72.0, "LiveLAN")
     let lan = text_line(root, 140.0, 72.0, 520.0)
-    caption(root, 98.0, "Address")
+    caption(root, mut faces, 98.0, "Address")
     let address = text_line(root, 140.0, 98.0, 520.0)
     OutputKit.selectable(address.view, true)
     let enable = check_box(root, picks, "Let browsers on this network watch", spot(138.0, 122.0, 400.0, 22.0))
-    caption(root, 154.0, "Source")
+    caption(root, mut faces, 154.0, "Source")
     let source = pop_up(root, "LiveLAN source", spot(138.0, 150.0, 300.0, 26.0))
-    caption(root, 186.0, "Viewer limit")
+    caption(root, mut faces, 186.0, "Viewer limit")
     let viewers = pop_up(root, "LiveLAN viewer limit", spot(138.0, 182.0, 90.0, 26.0))
     for i in 1..=32 { OutputKit.add_choice(viewers, words("${i}")) }
-    caption(root, 218.0, "New PIN")
+    caption(root, mut faces, 218.0, "New PIN")
     let pin = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.secure_class()), spot(141.0, 216.0, 150.0, 22.0)))
     OutputKit.speak(pin, words("New LiveLAN PIN, 4 to 12 digits"))
     OutputKit.add(root, pin)
@@ -202,10 +214,10 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     let hint = text_line(root, 140.0, 244.0, 520.0)
     let apply = push_button(root, picks, "Apply", TAG_APPLY, spot(134.0, 268.0, 110.0, 28.0))
     let revert = push_button(root, picks, "Revert", TAG_REVERT, spot(246.0, 268.0, 110.0, 28.0))
-    heading(root, 314.0, "Recorders")
+    heading(root, mut faces, 314.0, "Recorders")
     let recorders: Vec<RunRow> = []
     for i in 0..2 { recorders.push(run_row(root, picks, TAG_RECORD + i.to_i64(), 336.0 + 28.0 * i.to_f64())) }
-    heading(root, 404.0, "Streams")
+    heading(root, mut faces, 404.0, "Streams")
     let streams: Vec<RunRow> = []
     for i in 0..STREAM_ROWS { streams.push(run_row(root, picks, TAG_STREAM + i.to_i64(), 426.0 + 28.0 * i.to_f64())) }
     let more = text_line(root, 20.0, 598.0, 640.0)
@@ -213,7 +225,7 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     let redo = push_button(parent, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
     let note = text_line(parent, 20.0, 654.0, 640.0)
     Board { win, picks, header, link, lan, address, enable, source, viewers, pin, clear, hint, apply, revert,
-        recorders, streams, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster, natives }
+        recorders, streams, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster, natives, faces }
 }
 
 priv fn set_page(mut b: Board, page: WindowPage) needs { OutputKit } {
@@ -249,55 +261,59 @@ priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: O
     OutputKit.release(entry)
 }
 
-priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
+priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { OutputKit } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
     let command = 0x100000u64
     let natives = native_menus()
     let names = ["FreeMix Studio", "Edit", "Inputs", "T-Bar"].to_vec()
     for row in natives { names.push(row.0.clone()) }
     names.push("Outputs")
+    names.push("Help")
     for name in names {
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
-        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(guide_menu_title(locale, name, 0)), select_name("addObject:"), words(""))
+        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(guide_menu_title(locale, name, 0))))
         OutputKit.submenu(holder, menu)
         OutputKit.add_item(bar, holder)
         OutputKit.release(holder)
         match name {
             "FreeMix Studio" => {
-                item(menu, "Minimize", "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
-                item(menu, "Quit FreeMix Studio", "addObject:", "q", command, .Some(picks), TAG_QUIT)
+                item(menu, guide_menu_title(locale, "Minimize", TAG_MINIMIZE), "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
+                item(menu, guide_menu_title(locale, "Quit FreeMix Studio", TAG_QUIT), "addObject:", "q", command, .Some(picks), TAG_QUIT)
             }
             "Edit" => {
-                item(menu, "Undo Show Edit", "addObject:", "z", command, .Some(picks), TAG_UNDO)
-                item(menu, "Redo Show Edit", "addObject:", "z", command | 0x20000, .Some(picks), TAG_REDO)
+                item(menu, guide_menu_title(locale, "Undo Show Edit", TAG_UNDO), "addObject:", "z", command, .Some(picks), TAG_UNDO)
+                item(menu, guide_menu_title(locale, "Redo Show Edit", TAG_REDO), "addObject:", "z", command | 0x20000, .Some(picks), TAG_REDO)
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
-                item(menu, "Copy", "copy:", "c", command, .None, 0)
-                item(menu, "Paste", "paste:", "v", command, .None, 0)
-                item(menu, "Select All", "selectAll:", "a", command, .None, 0)
+                item(menu, guide_menu_title(locale, "Copy", 0), "copy:", "c", command, .None, 0)
+                item(menu, guide_menu_title(locale, "Paste", 0), "paste:", "v", command, .None, 0)
+                item(menu, guide_menu_title(locale, "Select All", 0), "selectAll:", "a", command, .None, 0)
             }
             "Inputs" => {
-                for row in input_menu() { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+                for row in input_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
             }
             "T-Bar" => {
-                for row in bar_menu() { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+                for row in bar_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
             }
             "Outputs" => {
                 let titles = page_titles()
                 for i in 0..titles.len() {
                     let (key, flags) = page_key(i)
-                    item(menu, titles[i], "addObject:", key, flags, .Some(picks), TAG_PAGE + i.to_i64())
+                    item(menu, guide_menu_title(locale, titles[i], TAG_PAGE + i.to_i64()), "addObject:", key, flags, .Some(picks), TAG_PAGE + i.to_i64())
                 }
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
-                item(menu, "Apply LiveLAN Settings", "addObject:", "s", command, .Some(picks), TAG_APPLY)
-                item(menu, "Revert LiveLAN Settings", "addObject:", "r", command, .Some(picks), TAG_REVERT)
+                item(menu, guide_menu_title(locale, "Apply LiveLAN Settings", TAG_APPLY), "addObject:", "s", command, .Some(picks), TAG_APPLY)
+                item(menu, guide_menu_title(locale, "Revert LiveLAN Settings", TAG_REVERT), "addObject:", "r", command, .Some(picks), TAG_REVERT)
                 for i in 0..2 {
-                    item(menu, "Start or Stop Recorder ${i + 1}", "addObject:", "${i + 1}", command, .Some(picks), TAG_RECORD + i.to_i64())
+                    item(menu, guide_menu_title(locale, "Start or Stop Recorder ${i + 1}", TAG_RECORD + i.to_i64()), "addObject:", "${i + 1}", command, .Some(picks), TAG_RECORD + i.to_i64())
                 }
+            }
+            "Help" => {
+                for row in guidance_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
             }
             _ => {
                 for group in natives {
                     if group.0 != name { continue }
-                    for row in group.1 { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+                    for row in group.1 { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
                 }
             }
         }
@@ -368,7 +384,7 @@ priv fn paint_row(mut row: RunRow, shown: bool, name: str, state: str, running: 
     if !shown { return }
     put(mut row.name, name)
     put(mut row.state, state)
-    let title = if !running { "Start" } else if armed { "Confirm Stop" } else { "Stop" }
+    let title = guide_label(if !running { "Start" } else if armed { "Confirm Stop" } else { "Stop" }, row.lang)
     let spoken = "${title} ${name}"
     if row.title != spoken {
         row.title = spoken.clone()
@@ -459,7 +475,7 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
         if some {
             let row = view.recorders[i]
             let state = if view.online { recorder_text(row) } else { "Unknown while offline" }
-            paint_row(mut b.recorders[i], true, "Recorder ${row.slot}", state, row.desired, b.armed == tag, blocked)
+            paint_row(mut b.recorders[i], true, guide_label("Recorder ${row.slot}", b.lang), state, row.desired, b.armed == tag, blocked)
         } else {
             paint_row(mut b.recorders[i], false, "", "", false, false, true)
         }
@@ -469,7 +485,7 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
         let tag = TAG_STREAM + i.to_i64()
         if some {
             let row = view.streams[i]
-            let name = if row.name.len() > 0 { row.name.clone() } else { "Stream ${row.target}" }
+            let name = if row.name.len() > 0 { row.name.clone() } else { guide_label("Stream ${row.target}", b.lang) }
             let state = if view.online { stream_text(row) } else { "Unknown while offline" }
             paint_row(mut b.streams[i], true, name, state, row.desired, b.armed == tag, blocked)
         } else {
@@ -495,7 +511,9 @@ priv fn toggled(mut b: Board, tag: i64, running: bool, now: u64) -> Option<bool>
 }
 
 // `natives` are the tags pressed on the native pages, for `native_press`.
-priv struct BoardInput { priv actions: Vec<freemix.studio_admin.OutputAction> = [], priv quit: bool = false, priv natives: Vec<i64> = [] }
+// `guides` are those of the Help menu, for `guidance_press`.
+priv struct BoardInput { priv actions: Vec<freemix.studio_admin.OutputAction> = [], priv quit: bool = false, priv natives: Vec<i64> = [],
+    priv guides: Vec<i64> = [] }
 
 priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit } {
     let out = BoardInput {}
@@ -507,8 +525,12 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
     for tag in tags {
         if tag == TAG_QUIT { out.quit = true }
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
-        if tag >= TAG_PAGE && tag < TAG_PAGE + page_titles().len().to_i64() {
-            set_page(mut b, page_at((tag - TAG_PAGE).to_u64()))
+        if tag_page(tag) is .Some(chosen) {
+            set_page(mut b, chosen)
+            continue
+        }
+        if guide_tag(tag) {
+            out.guides.push(tag)
             continue
         }
         if native_tag_page(tag) is .Some(owner) {
@@ -735,7 +757,7 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
     OutputKit.save(data, words(path), true)
 }
 
-priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
+priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
     views: std.sync.Channel<BoardFrame>) -> freemix.studio_admin.OutputView needs { OutputKit, KeyKit, freemix.desktop.AppKit, std.sys.Clock } {
     let frame = BoardFrame {}
     let routing = false
@@ -790,6 +812,9 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         for tag in input.natives {
             if native_press(mut panes, mut native, frame.view, b.roster.loaded, b.win, tag, now) is .Some(action) { input.actions.push(action) }
         }
+        for tag in input.guides {
+            if guidance_press(mut guide, mut b, mut panes, tag) && !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+        }
         for action in fired { input.actions.push(action.clone()) }
         // The pointer never waits for the worker. What does not fit is
         // replaced by the next position or offered again.
@@ -820,6 +845,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         sync_bar(mut b.mixes.hand, view)
         paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
+        paint_guidance(mut guide, b, panes, native, view, now)
         native_flush(mut native, b.page, jobs)
         OutputKit.update(app)
         if offscreen {
@@ -840,7 +866,8 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
-pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>, page: OutputPage = OutputPage.Controls)
+pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>, locale: freemix.ui.GuideLocale,
+    page: OutputPage = OutputPage.Controls)
     needs { OutputKit, KeyKit, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
@@ -862,9 +889,11 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         defer OutputKit.release(b.win)
         let panes = build_native_panes(b)?
         let native = new_native_state()?
+        let guide = build_guidance(mut b, mut panes, locale)
+        if offscreen && guide.unpaired > 0 { fail OutputsError.CheckFailed }
         set_page(mut b, window_page(page))
         if !offscreen {
-            OutputKit.main_menu(app, build_menus(b.picks))
+            OutputKit.main_menu(app, build_menus(b.picks, locale))
             OutputKit.center(b.win)
             OutputKit.show(b.win, .None)
             OutputKit.activate(app, true)
@@ -874,7 +903,7 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         let saved = true
         let last = scope {
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
-            let view = drive_board(mut b, mut panes, mut native, app, offscreen, jobs, views)
+            let view = drive_board(mut b, mut panes, mut native, mut guide, app, offscreen, jobs, views)
             if picture is .Some(path) { saved = capture_window(b.win, path) }
             OutputKit.close(b.win)
             jobs.close()
