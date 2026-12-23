@@ -12,6 +12,10 @@ pub service ProductionHost default ProductionHost.Unavailable {
     fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse>
     fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
         -> Option<freemix.protocol.MicDeskMessage>
+    fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
+        -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>>
+    fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult>
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -24,6 +28,10 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> { .None }
     fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
         -> Option<freemix.protocol.MicDeskMessage> { .None }
+    fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
+        -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> { .None }
+    fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> { .None }
 }
 
 priv fn dispatch_mics(mut core: ServerCore, index: u64, session: u64,

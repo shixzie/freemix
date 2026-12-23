@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+test "presentation routing: only a native launch can grant a deck and private files stay separate" {
+    let opts = opt_strings(["serve", "show.freemix", "--port", "8180",
+        "--presentation", "11=/private/speakers.pptx", "--presentation-page=11=asset://page.png",
+        "--presentation-hold", "11=120", "--presentation-replace=11=on"])
+    assert opt_error(opts).contains("--native-media")
+    opts.push("--native-media")
+    let launch = opt_serve(opts)?
+    assert launch.decks.len() == 1 && launch.decks[0].input == 11 && launch.decks[0].replace
+    assert launch.decks[0].hold_frames == .Some(120) && launch.decks[0].pages[0] == "asset://page.png"
+    assert !describe_runtime_options(launch).contains("speakers")
+    opts.push("--input-triggers=/private/speakers.pptx")
+    assert opt_error(opts).contains("separate") && !opt_error(opts).contains("speakers")
+}
+
+test "presentation routing: page turns and durable edits share keys across retries and sessions" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, DetachedWorkers, freemix.live_replay.ReplayDesk.Off,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MediaDriver.Generated } {
+        let p = timed_project([.Slideshow { config:
+            deck_settings(["asset://pics/a.png", "asset://pics/b.png", "asset://pics/c.png"]) }])?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let live = new_media()
+        live.images = mount_timed(freemix.engine.authority_show_view(core.engine), p, 1)?
+        let id = p.inputs[0].id
+        let op = page_caller(.Operator)
+        let retry = freemix.ingress.CallerContext { session_id: 10, ..op }
+        let step = page_step("advance", .Next, id.value)
+        let edit = bun_command("edit", "taken", .Inputs { operation: .Close { input: freemix.protocol.WireInputId { value: p.inputs[1].id.value }, closed: true } })
+        let staff = freemix.ingress.CallerContext { role: .Admin, ..op }
+        provide { DaemonControlLayer(core, move live) } {
+            assert refused_as(freemix.ingress.Authority.submit(page_caller(.Viewer), step)?, .PermissionDenied)
+            assert freemix.ingress.Authority.submit(op, step)? is .Accepted { revision: 0, .. }
+            step.id = "late"
+            step.deadline_ms = .Some(1)
+            assert freemix.server.ProductionHost.command_receipt(retry, step) is .Some(.Accepted { id: "late", .. })
+            step.payload = .PageNavigate { input: freemix.protocol.WireInputId { value: id.value }, navigation: .Last }
+            assert refused_as(freemix.ingress.Authority.submit(retry, step)?, .Conflict)
+            assert freemix.ingress.Authority.submit(staff, edit)? is .Accepted { revision: 1, .. }
+            step.idempotency_key = "taken"
+            assert refused_as(freemix.ingress.Authority.submit(op, step)?, .Conflict)
+            edit.idempotency_key = "advance"
+            assert refused_as(freemix.ingress.Authority.submit(staff, edit)?, .Conflict)
+            assert DaemonMaintenance.revision() == 1
+        }
+    }
+}

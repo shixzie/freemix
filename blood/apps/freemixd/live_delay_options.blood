@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+@derive(Copy, Eq)
+priv struct LiveDelayGrant { input: u64, window: u64, hold: u64 = 0 }
+
+/// Launch settings of the live delays. Never persisted; the clip path must not
+/// appear in an error or a status.
+@derive(Eq)
+priv struct LiveDelayLaunch {
+    grants: Vec<LiveDelayGrant> = []
+    mib: Option<u64> = .None
+    underrun: Option<freemix.playback.LiveDelayUnderrun> = .None
+    clips: Option<str> = .None
+}
+
+priv const LIVE_DELAY_MIB: u64 = 1024
+priv const LIVE_DELAY_MOST_MIB: u64 = freemix.playback.MAX_LIVE_DELAY_BYTES / 1_048_576
+priv const LIVE_DELAY_HELP: str = "  --live-delay ID=FRAMES[+HOLD]  keep this input's last FRAMES in memory, so its video delay moves\n                                picture and sound together and it can freeze, rewind and loop\n                                (repeat up to 8; needs --native-media). HOLD more frames can be\n                                kept for a loop and a clip together.\n  --live-delay-mib N            memory all live delays may take (default 1024)\n  --live-delay-underrun hold|black\n                                what is shown while a longer delay fills (default hold)\n  --live-delay-clips FILE.mp4   save clips here, then as FILE-002.mp4 and so on\n"
+
+priv fn live_delay_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn is_live_delay_option(name: str) -> bool {
+    name == "--live-delay" || name == "--live-delay-mib" || name == "--live-delay-underrun" || name == "--live-delay-clips"
+}
+
+/// One `is_live_delay_option` with its value. The value is never repeated in an error.
+priv fn live_delay_option(mut launch: LiveDelayLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    match name {
+        "--live-delay-mib" => {
+            let n = std.num.parse_u64(value) ?? 0
+            if launch.mib.is_some() || n == 0 || n > LIVE_DELAY_MOST_MIB { fail live_delay_refuse("${name} takes 1 to ${LIVE_DELAY_MOST_MIB}, once") }
+            launch.mib = .Some(n)
+        },
+        "--live-delay-underrun" => {
+            if launch.underrun.is_some() || (value != "hold" && value != "black") { fail live_delay_refuse("${name} takes hold or black, once") }
+            launch.underrun = .Some(if value == "hold" { .Hold } else { .Black })
+        },
+        "--live-delay-clips" => {
+            if launch.clips.is_some() || !value.starts_with("/") || !value.ends_with(".mp4") || freemix.persistence.path_leaf(value).len() < 5 {
+                fail live_delay_refuse("${name} needs one absolute .mp4 path")
+            }
+            for part in std.text.split(freemix.persistence.path_parent(value), "/") {
+                if std.text.ascii_lower_str(part).ends_with(".freemix") { fail live_delay_refuse("${name} must stay outside projects") }
+            }
+            launch.clips = .Some(value.clone())
+        },
+        _ => {
+            let at = std.text.find(value, "=") ?? 0
+            let id = std.num.parse_u64(value[0..at]) ?? 0
+            let rest = value[std.num.min<u64>(at + 1, value.len())..].clone()
+            let parts = std.text.split(rest, "+")
+            let window = std.num.parse_u64(parts[0]) ?? 0
+            let hold: u64 = 0
+            if parts.len() == 2 { hold = std.num.parse_u64(parts[1]) catch { _ => fail live_delay_refuse("--live-delay needs ID=FRAMES[+HOLD]") } }
+            if id == 0 || id > std.u32.MAX.to_u64() || window < 2 || parts.len() > 2 { fail live_delay_refuse("--live-delay needs ID=FRAMES[+HOLD]") }
+            if (launch.grants.any { g => g.input == id }) { fail live_delay_refuse("input ${id} already has a live delay") }
+            if launch.grants.len() >= freemix.protocol.MAX_LIVE_DELAY_LANES { fail live_delay_refuse("--live-delay accepts up to ${freemix.protocol.MAX_LIVE_DELAY_LANES} inputs") }
+            launch.grants.push(LiveDelayGrant { input: id, window, hold })
+        },
+    }
+}
+
+/// After every option is known.
+priv fn check_live_delay_launch(launch: LiveDelayLaunch, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if launch.grants.is_empty() {
+        if launch.mib.is_some() || launch.underrun.is_some() || launch.clips.is_some() { fail live_delay_refuse("live delay options need --live-delay") }
+        return
+    }
+    if !native { fail live_delay_refuse("--live-delay requires --native-media") }
+    if launch.clips.is_some() && !(launch.grants.any { g => g.hold > 0 }) {
+        fail live_delay_refuse("--live-delay-clips needs a --live-delay with +HOLD frames")
+    }
+}

@@ -1,0 +1,540 @@
+namespace freemix.playback
+
+// Pictures are 2x2 and carry their tick number; samples carry their position.
+// Both are exact, so any seam, drift or stale buffer shows.
+
+priv fn ld_spec(window: u64, hold: u64, rate: freemix.types.FrameRate, channels: u64) -> LiveDelaySpec {
+    LiveDelaySpec { width: 2, height: 2, rate, channels, window, hold, max_bytes: 1_073_741_824 }
+}
+
+priv fn ld_picture(n: u64) -> freemix.types.RawVideo {
+    let data = Vec.zeroed_u8(16)
+    for i in 0..4 {
+        data[i * 4] = (n % 256).to_u8()
+        data[i * 4 + 1] = (n / 256 % 256).to_u8()
+        data[i * 4 + 3] = 255
+    }
+    freemix.types.RawVideo { data: move data, pts_ns: n.to_i64(), duration_ns: 1, format: freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 2, height: 2 }, rate: freemix.types.FPS_30, pixel: .Rgba8,
+        scan: .Progressive, color: freemix.types.BT709_LIMITED } }
+}
+
+/// Channel `c` of sample `s`: exact in f32 up to 2^20 samples of 16 channels.
+priv fn ld_level(s: u64, c: u64) -> f32 { (s * 16 + c + 1).to_f32() }
+
+/// A mixer's cadence from any phase.
+priv struct LdMixer { rate: freemix.types.FrameRate, rest: u64, at: u64 = 0 }
+
+priv fn ld_next(mut m: LdMixer) -> u64 {
+    let step = 48_000 * m.rate.den + m.rest
+    m.rest = step % m.rate.num
+    step / m.rate.num
+}
+
+priv fn ld_sound(from: u64, frames: u64, channels: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * channels)
+    for s in from..from + frames { for c in 0..channels { out.push(ld_level(s, c)) } }
+    move out
+}
+
+priv fn ld_step(mut r: LiveDelayRing, mut m: LdMixer, tick: u64, channels: u64) -> LiveDelayOutput {
+    let frames = ld_next(mut m)
+    let sound = ld_sound(m.at, frames, channels)
+    m.at += frames
+    r.step(LiveDelayInput { picture: .Some(ld_picture(tick)), channels }, sound, frames)
+}
+
+priv fn ld_first(out: LiveDelayOutput) -> u64 { ((out.samples[0] - 1.0) / 16.0).to_u64() }
+
+priv fn ld_quiet(out: LiveDelayOutput) -> bool { out.samples.all { x => x == 0.0 } }
+
+/// Consecutive samples in every channel.
+priv fn ld_unbroken(out: LiveDelayOutput) -> bool {
+    let first = ld_first(out)
+    for f in 0..out.samples.len() / out.channels {
+        for c in 0..out.channels { if out.samples[f * out.channels + c] != ld_level(first + f, c) { return false } }
+    }
+    true
+}
+
+/// Every reference is one of the known holders', and nothing exceeds the estimate.
+priv fn ld_sound_books(r: LiveDelayRing) -> bool {
+    let refs: Vec<u64> = Vec.filled(r.cells.len(), 0u64)
+    for cell in r.slots { refs[cell] += 1 }
+    for cell in r.loop_cells { refs[cell] += 1 }
+    if r.shown is .Some(cell) { refs[cell] += 1 }
+    if r.clip is .Some(c) { for i in c.info.taken..c.cells.len() { refs[c.cells[i]] += 1 } }
+    let images: Vec<u64> = Vec.filled(r.pictures.len(), 0u64)
+    let free: u64 = 0
+    for i in 0..r.cells.len() {
+        if refs[i] != r.cells[i].refs { return false }
+        if refs[i] == 0 { free += 1 }
+        if refs[i] > 0 && r.cells[i].picture is .Some(p) { images[p] += 1 }
+    }
+    for p in 0..r.pictures.len() {
+        if images[p] != r.pictures[p].refs || r.pictures[p].image.is_some() != (images[p] > 0) { return false }
+    }
+    free == r.free_cells.len() && r.cells.len() <= r.capacity.cells && r.pictures.len() <= r.capacity.cells &&
+        r.status().bytes <= r.capacity.total_bytes
+}
+
+test "live delay: the estimate is exact, checked and says what would fit" {
+    let hd = LiveDelaySpec { width: 1920, height: 1080, rate: freemix.types.FPS_2997, channels: 16, window: 300, hold: 60, max_bytes: 4_294_967_296 }
+    let c = hd.estimate()?
+    // 1602 samples is the longest tick at 29.97.
+    assert c.picture_bytes == 8_294_400 && c.sound_bytes == 1602 * 16 * 4 && c.cells == 361
+    let cell = c.picture_bytes + c.sound_bytes + 512
+    assert c.total_bytes == 361 * cell + c.picture_bytes + 2 * c.sound_bytes && c.fits() && c.window_ms == 10_010
+    let most = LiveDelaySpec { window: c.largest_window, ..hd }
+    assert most.estimate()?.fits()
+    let over = LiveDelaySpec { window: c.largest_window + 1, ..hd }
+    assert !over.estimate()?.fits()
+    assert (try LiveDelayRing.new(over)) is .Err(.Memory { needed, limit }) && needed == over.estimate()?.total_bytes && limit == hd.max_bytes
+    let poor = LiveDelaySpec { max_bytes: 1_000_000, ..hd }
+    assert poor.estimate()?.largest_window == 0
+    let huge = std.u64.MAX
+    for bad in [LiveDelaySpec { width: huge, ..hd }, LiveDelaySpec { height: 0, ..hd }, LiveDelaySpec { channels: 17, ..hd },
+        LiveDelaySpec { channels: 0, ..hd }, LiveDelaySpec { rate: freemix.types.FrameRate { num: 30, den: 0 }, ..hd },
+        LiveDelaySpec { rate: freemix.types.FrameRate { num: huge, den: 1 }, ..hd }] {
+        assert (try bad.estimate()) is .Err(.Format)
+    }
+    for bad in [LiveDelaySpec { window: huge, ..hd }, LiveDelaySpec { window: 1, ..hd }, LiveDelaySpec { hold: huge, ..hd },
+        LiveDelaySpec { max_bytes: huge, ..hd }] {
+        assert (try bad.estimate()) is .Err(.Window)
+    }
+}
+
+test "live delay: picture and sound leave together and stay together at a fractional rate" {
+    let r = LiveDelayRing.new(ld_spec(8, 0, freemix.types.FPS_2997, 16))?
+    r.set_delay(5)?
+    // An odd starting phase: the ring must follow the mixer's own counts.
+    let m = LdMixer { rate: freemix.types.FPS_2997, rest: 17_001 }
+    let starts: Vec<u64> = []
+    let expected: u64 = 0
+    for tick in 0..600 {
+        starts.push(m.at)
+        let out = ld_step(mut r, mut m, tick, 16)
+        if tick < 5 {
+            assert out.picture is .Black && out.frame.is_none() && !out.underrun && ld_quiet(out) && r.status().filling
+            continue
+        }
+        assert out.frame == .Some(tick - 5) && out.picture is .New && ld_unbroken(out) && out.cut == (tick == 5)
+        let into = ld_picture(0)
+        assert r.copy_picture(mut into) && into.pts_ns == (tick - 5).to_i64()
+        let first = ld_first(out)
+        if tick > 5 { assert first == expected }
+        expected = first + out.samples.len() / 16
+        assert first <= starts[tick - 5] + 1 && first + 1 >= starts[tick - 5]
+    }
+    let s = r.status()
+    assert s.realigned == 0 && s.underruns == 0 && s.refused == 0 && s.behind == 5 && s.edge == 600 && s.oldest == 592
+    assert ld_sound_books(r)
+}
+
+test "live delay: the longest delay loses no sample to rounding" {
+    let rate = freemix.types.FPS_2997
+    let r = LiveDelayRing.new(ld_spec(2, 0, rate, 1))?
+    r.set_delay(1)?
+    // A long first block puts the sound up to one sample before its picture.
+    let m = LdMixer { rate, rest: 17_001 }
+    let next: u64 = 0
+    let low: i64 = 0
+    for tick in 0..100 {
+        // The frame before the one on air has always just left the window.
+        let out = ld_step(mut r, mut m, tick, 1)
+        if tick == 0 { continue }
+        assert ld_first(out) == next && ld_unbroken(out)
+        next += out.samples.len()
+        low = std.num.min<i64>(low, r.status().skew)
+    }
+    assert low == -1
+}
+
+test "live delay: no delay passes the tick straight through" {
+    let r = LiveDelayRing.new(ld_spec(2, 0, freemix.types.FPS_5994, 2))?
+    let m = LdMixer { rate: freemix.types.FPS_5994, rest: 59_999 }
+    for tick in 0..50 {
+        let at = m.at
+        let out = ld_step(mut r, mut m, tick, 2)
+        assert out.frame == .Some(tick) && ld_first(out) == at && ld_unbroken(out)
+    }
+    assert (try r.set_delay(2)) is .Err(.Window) && r.status().delay == 0
+}
+
+test "live delay: a longer delay holds or blacks the picture until it has filled" {
+    for policy in [LiveDelayUnderrun.Hold, .Black] {
+        let spec = ld_spec(10, 0, freemix.types.FPS_25, 2)
+        spec.underrun = policy
+        let r = LiveDelayRing.new(spec)?
+        let m = LdMixer { rate: freemix.types.FPS_25, rest: 0 }
+        r.set_delay(1)?
+        for tick in 0..3 { let _ = ld_step(mut r, mut m, tick, 2) }
+        r.set_delay(6)?
+        for tick in 3..7 {
+            let out = ld_step(mut r, mut m, tick, 2)
+            if tick < 6 {
+                assert out.underrun && ld_quiet(out) && out.frame == .Some(1)
+                assert if policy == .Hold { out.picture is .Same } else { out.picture is .Black }
+            } else {
+                // The first frame again, picture and sound from their common start.
+                assert !out.underrun && out.cut && out.frame == .Some(0) && out.picture is .New && ld_first(out) == 0
+            }
+        }
+        assert r.status().underruns == 3
+        // Shorter works at once.
+        r.set_delay(0)?
+        let out = ld_step(mut r, mut m, 7, 2)
+        assert out.frame == .Some(7) && ld_first(out) == 7 * 1920 && out.cut
+    }
+}
+
+test "live delay: freeze outlives the window, then play goes on from what is left and live returns" {
+    let r = LiveDelayRing.new(ld_spec(6, 0, freemix.types.FPS_25, 2))?
+    let m = LdMixer { rate: freemix.types.FPS_25, rest: 0 }
+    assert (try r.freeze()) is .Err(.Empty) && (try r.play()) is .Err(.Empty)
+    r.set_delay(2)?
+    for tick in 0..5 { let _ = ld_step(mut r, mut m, tick, 2) }
+    r.freeze()?
+    for tick in 5..25 {
+        let out = ld_step(mut r, mut m, tick, 2)
+        assert out.frame == .Some(2) && out.picture is .Same && ld_quiet(out) && !out.underrun
+        assert ld_sound_books(r)
+    }
+    let kept = ld_picture(0)
+    assert r.copy_picture(mut kept) && kept.pts_ns == 2
+    // Scrubbing shows another still.
+    r.seek(1, 22)?
+    let out = ld_step(mut r, mut m, 25, 2)
+    assert out.frame == .Some(22) && out.picture is .New && ld_quiet(out)
+    assert ld_step(mut r, mut m, 26, 2).picture is .Same
+    r.play()?
+    let out = ld_step(mut r, mut m, 27, 2)
+    assert out.frame == .Some(23) && out.cut && ld_first(out) == 23 * 1920
+    r.freeze()?
+    for tick in 28..40 { let _ = ld_step(mut r, mut m, tick, 2) }
+    r.play()?
+    // Frame 24 is long gone; the oldest of 35..41 takes its place.
+    let out = ld_step(mut r, mut m, 40, 2)
+    assert out.frame == .Some(35) && ld_first(out) == 35 * 1920 && r.status().skipped == 11
+    let out = ld_step(mut r, mut m, 41, 2)
+    assert out.frame == .Some(36) && !out.cut && r.status().behind == 5
+    r.go_live()
+    assert ld_step(mut r, mut m, 42, 2).frame == .Some(40)
+}
+
+test "live delay: a loop repeats its own frames in step after the window has moved on" {
+    let rate = freemix.types.FPS_2997
+    let r = LiveDelayRing.new(ld_spec(6, 5, rate, 6))?
+    let m = LdMixer { rate, rest: 0 }
+    let starts: Vec<u64> = []
+    for tick in 0..8 {
+        starts.push(m.at)
+        let _ = ld_step(mut r, mut m, tick, 6)
+    }
+    starts.push(m.at)
+    assert (try r.set_loop(2, LiveDelayRange { first: 3, end: 5 })) is .Err(.Stale)
+    assert (try r.set_loop(1, LiveDelayRange { first: 1, end: 5 })) is .Err(.OutOfHistory)
+    assert (try r.set_loop(1, LiveDelayRange { first: 5, end: 9 })) is .Err(.OutOfHistory)
+    assert (try r.set_loop(1, LiveDelayRange { first: 5, end: 5 })) is .Err(.OutOfHistory)
+    assert (try r.set_loop(1, LiveDelayRange { first: 2, end: 8 })) is .Err(.HoldFull { free: 5 })
+    r.set_loop(1, LiveDelayRange { first: 3, end: 7 })?
+    for i in 0..400 {
+        let out = ld_step(mut r, mut m, 8 + i, 6)
+        let frame = 3 + i % 4
+        assert out.frame == .Some(frame) && out.cut == (i % 4 == 0)
+        let first = ld_first(out)
+        // Every pass starts on the exact sample, so passes cannot drift apart.
+        if i % 4 == 0 { assert first == starts[3] }
+        assert first <= starts[frame] + 1 && first + 1 >= starts[frame]
+        for f in 0..out.samples.len() / 6 {
+            // Only rounding at the very end may repeat the loop's last sample.
+            let s = std.num.min<u64>(first + f, starts[7] - 1)
+            for c in 0..6 { assert out.samples[f * 6 + c] == ld_level(s, c) }
+        }
+    }
+    assert ld_sound_books(r) && r.status().realigned == 0 && r.status().hold_free == 1
+    r.go_live()
+    assert ld_step(mut r, mut m, 408, 6).frame == .Some(408) && r.status().hold_free == 5 && ld_sound_books(r)
+}
+
+test "live delay: a replaced source leaves nothing behind and old frame numbers are refused" {
+    let r = LiveDelayRing.new(ld_spec(5, 4, freemix.types.FPS_25, 2))?
+    let m = LdMixer { rate: freemix.types.FPS_25, rest: 0 }
+    r.set_delay(3)?
+    for tick in 0..9 { let _ = ld_step(mut r, mut m, tick, 2) }
+    r.set_loop(1, LiveDelayRange { first: 5, end: 7 })?
+    let _ = ld_step(mut r, mut m, 9, 2)
+    r.reset()
+    let s = r.status()
+    assert s.generation == 2 && s.edge == 0 && s.on_air.is_none() && s.bytes < r.capacity.sound_bytes * 11 && s.mode == .Live && s.delay == 3
+    assert (try r.seek(1, 6)) is .Err(.Stale) && (try r.freeze()) is .Err(.Empty) && !r.copy_picture(mut ld_picture(0))
+    for p in r.pictures { assert p.image.is_none() }
+    // Black, not the last picture of the old source, until the delay has filled again.
+    for tick in 0..3 {
+        let out = ld_step(mut r, mut m, 100 + tick, 2)
+        assert out.picture is .Black && ld_quiet(out) && !out.underrun
+    }
+    assert ld_step(mut r, mut m, 103, 2).frame == .Some(0)
+    let into = ld_picture(0)
+    assert r.copy_picture(mut into) && into.pts_ns == 100 && ld_sound_books(r)
+}
+
+test "live delay: lost, repeated and misfit input keeps the timeline whole" {
+    let r = LiveDelayRing.new(ld_spec(6, 0, freemix.types.FPS_25, 4))?
+    let _ = r.step(LiveDelayInput { picture: .Some(ld_picture(0)), channels: 4, layout: .Some(.Quad) }, ld_sound(0 * 1920, 1920, 4), 1920)
+    let out = r.step(LiveDelayInput {}, [], 1920)
+    assert out.picture is .Same && out.frame == .Some(1) && out.channels == 4 && ld_quiet(out) && out.layout.is_none()
+    let out = r.step(LiveDelayInput { lost: true, channels: 4, layout: .Some(.Quad) }, ld_sound(2 * 1920, 1920, 4), 1920)
+    assert out.picture is .Black && out.layout == .Some(.Quad) && ld_first(out) == 2 * 1920
+    // Too many channels, a short block, a wrong format and an impossible tick length.
+    let odd = ld_picture(3)
+    odd.format.pixel = .Bgra8
+    let out = r.step(LiveDelayInput { picture: .Some(move odd), channels: 6 }, ld_sound(3 * 1920, 1920, 6), 1920)
+    assert out.picture is .Black && ld_quiet(out)
+    let _ = r.step(LiveDelayInput { picture: .Some(ld_picture(4)), channels: 4 }, ld_sound(4 * 1920, 1920, 2), 1920)
+    let out = r.step(LiveDelayInput { picture: .Some(ld_picture(5)), channels: 4 }, ld_sound(5 * 1920, 1920, 4), 1700)
+    assert out.frame == .Some(5) && out.samples.is_empty()
+    assert r.status().refused == 4 && r.status().edge == 6 && ld_sound_books(r)
+    // A narrower map keeps the delayed channels under their own numbers.
+    let narrow = LiveDelayRing.new(ld_spec(6, 0, freemix.types.FPS_25, 16))?
+    narrow.set_delay(1)?
+    let _ = narrow.step(LiveDelayInput { channels: 16 }, ld_sound(0 * 1920, 1920, 16), 1920)
+    let out = narrow.step(LiveDelayInput { channels: 2 }, ld_sound(1 * 1920, 1920, 2), 1920)
+    assert out.channels == 2 && ld_first(out) == 0 && ld_unbroken(out)
+    let _ = narrow.step(LiveDelayInput { channels: 6 }, ld_sound(2 * 1920, 1920, 6), 1920)
+    let out = narrow.step(LiveDelayInput { channels: 6 }, ld_sound(3 * 1920, 1920, 6), 1920)
+    assert out.channels == 6 && ld_first(out) == 2 * 1920
+}
+
+test "live delay: a warmed ring keeps its buffers and copies one picture a tick" {
+    let r = LiveDelayRing.new(ld_spec(4, 0, freemix.types.FPS_25, 16))?
+    let sound = ld_sound(0, 1920, 16)
+    let into = ld_picture(0)
+    r.set_delay(2)?
+    for tick in 0..12 { let _ = r.step(LiveDelayInput { picture: .Some(ld_picture(tick)), channels: 16 }, sound, 1920) }
+    let cells = r.cells.len()
+    let held = r.status().bytes
+    for tick in 12..40 {
+        // A decoder that hands over far more than one picture is cut to size.
+        let big = Vec.with_capacity_u8(65_536)
+        big.push_bytes(ld_picture(tick).data)
+        let image = ld_picture(tick)
+        image.data = move big
+        let _ = r.step(LiveDelayInput { picture: .Some(move image), channels: 16 }, sound, 1920)
+        assert r.copy_picture(mut into)
+        assert r.cells.len() == cells && r.status().bytes <= held + 64
+    }
+    assert ld_sound_books(r)
+}
+
+@derive(Copy, Eq, Show)
+priv struct LdTaken { ticket: u64, pixel: u64, first: f32, last: f32, values: u64, samples: u64 }
+
+priv service LdStore {
+    fn taken() -> Vec<LdTaken>
+    fn calls() -> (u64, u64, u64)
+}
+
+priv struct LdSeen { taken: Vec<LdTaken> = [], begun: u64 = 0, finished: u64 = 0, abandoned: u64 = 0, offers: u64 = 0 }
+
+priv fn ld_seen() -> std.sync.Mutex<LdSeen> { std.sync.Mutex.new(LdSeen {}) }
+
+/// Remembers a digest of each frame. Every third offer finds it full.
+priv layer LdClips(room: u64, saves: bool): LiveClips, LdStore {
+    let state: std.sync.Mutex<LdSeen> = ld_seen()
+    fn taken() -> Vec<LdTaken> { state.with { s => s.taken.clone() } }
+    fn calls() -> (u64, u64, u64) { state.with { s => (s.begun, s.finished, s.abandoned) } }
+    fn enabled() -> bool { true }
+    fn begin(ticket: u64, format: LiveClipFormat) -> bool {
+        state.with { mut s => s.begun += 1 }
+        format.width == 2 && format.frames > 0
+    }
+    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer {
+        let pixel: u64 = if picture.len() == 0 { 9999 } else { picture[0].to_u64() + picture[1].to_u64() * 256 }
+        let n = sound.len()
+        let row = LdTaken { ticket, pixel, first: if n > 0 { sound[0] } else { 0.0 }, last: if n > 0 { sound[n - 1] } else { 0.0 }, values: n, samples }
+        state.with { mut s =>
+            s.offers += 1
+            if s.offers % 3 == 0 { LiveClipAnswer.Full }
+            else if s.taken.len() >= room { LiveClipAnswer.Failed }
+            else {
+                s.taken.push(row)
+                LiveClipAnswer.Taken
+            }
+        }
+    }
+    fn finish(ticket: u64) { state.with { mut s => s.finished += 1 } }
+    fn poll(ticket: u64) -> LiveClipState {
+        let done = state.with { s => s.finished > 0 }
+        if !done { .Working } else if saves { .Saved } else { .Failed }
+    }
+    fn abandon(ticket: u64) { state.with { mut s => s.abandoned += 1 } }
+}
+
+test "live delay: a pinned clip reaches its consumer whole while the show and a new source run on" {
+    provide { LdClips(100, true) } {
+        let r = LiveDelayRing.new(ld_spec(6, 5, freemix.types.FPS_2997, 2))?
+        let m = LdMixer { rate: freemix.types.FPS_2997, rest: 0 }
+        let starts: Vec<u64> = []
+        for tick in 0..8 {
+            starts.push(m.at)
+            let _ = ld_step(mut r, mut m, tick, 2)
+        }
+        r.set_loop(1, LiveDelayRange { first: 4, end: 5 })?
+        assert (try r.pin_clip(1, LiveDelayRange { first: 3, end: 8 })) is .Err(.HoldFull { free: 4 })
+        let clip = r.pin_clip(1, LiveDelayRange { first: 3, end: 7 })?
+        assert (try r.pin_clip(1, LiveDelayRange { first: 7, end: 8 })) is .Err(.ClipBusy)
+        let job = LiveClipExport.new(77, clip)
+        for tick in 8..12 {
+            let _ = ld_step(mut r, mut m, tick, 2)
+            let state = job.advance(mut r, 1)
+            assert state == .Working && ld_sound_books(r)
+        }
+        assert r.clip() is .Some(c) && c.taken == 3
+        r.reset()
+        for tick in 0..20 { let _ = ld_step(mut r, mut m, 500 + tick, 2) }
+        assert job.advance(mut r, 4) == .Saved && job.advance(mut r, 4) == .Saved
+        assert r.clip().is_none() && r.status().hold_free == 5 && ld_sound_books(r)
+        let got = LdStore.taken()
+        assert got.len() == 4 && LdStore.calls() == (1, 1, 0)
+        for i in 0..4 {
+            assert got[i].ticket == 77 && got[i].pixel == 3 + i && got[i].samples * 2 == got[i].values
+            assert got[i].first == ld_level(starts[3 + i], 0) && got[i].last == ld_level(starts[4 + i] - 1, 1)
+        }
+    }
+}
+
+priv fn ld_six() -> LiveDelayRing fails { LiveDelayError } {
+    let r = LiveDelayRing.new(ld_spec(6, 6, freemix.types.FPS_25, 2))?
+    for tick in 0..6 {
+        let picture: Option<freemix.types.RawVideo> = if tick == 2 { .None } else { .Some(ld_picture(tick)) }
+        let _ = r.step(LiveDelayInput { picture: move picture, lost: tick == 2 }, [], 1920)
+    }
+    move r
+}
+
+test "live delay: a refused, failed or cancelled export gives its memory back" {
+    let r = ld_six()?
+    let all = LiveDelayRange { first: 0, end: 6 }
+    provide { LiveClips.Off } {
+        let off = LiveClipExport.new(1, r.pin_clip(1, all)?)
+        assert off.advance(mut r, 9) == .Failed && r.clip().is_none()
+    }
+    provide { LdClips(3, true) } {
+        let job = LiveClipExport.new(2, r.pin_clip(1, all)?)
+        while job.advance(mut r, 2) == .Working {}
+        assert r.clip().is_none() && LdStore.calls() == (1, 0, 1) && ld_sound_books(r)
+        // Black and silent frames keep their place and length.
+        let got = LdStore.taken()
+        assert got.len() == 3 && got[2].pixel == 9999 && got[2].values == 0 && got[2].samples == 1920
+        let job = LiveClipExport.new(3, r.pin_clip(1, all)?)
+        assert job.cancel(mut r) == .Failed && r.clip().is_none() && LdStore.calls().2 == 1
+    }
+    provide { LdClips(9, false) } {
+        let job = LiveClipExport.new(4, r.pin_clip(1, all)?)
+        for _ in 0..9 { let _ = job.advance(mut r, 2) }
+        assert job.advance(mut r, 2) == .Failed && r.status().hold_free == 6
+    }
+}
+
+/// Plays the ring by the rules alone, from complete recordings.
+priv struct LdModel { mode: LiveDelayMode, delay: u64, cue: u64, on: Option<u64>, base: u64 }
+
+/// False at the first broken rule.
+priv fn ld_trial(mut t: std.Tape) -> bool fails { LiveDelayError } {
+    let rates = [freemix.types.FPS_2997, freemix.types.FPS_5994, freemix.types.FPS_25, freemix.types.FPS_2398]
+    let rate = rates[t.pick(4)]
+    let window = t.uint_span(2, 9)
+    let hold = t.uint_span(0, 7)
+    let channels = t.uint_span(1, 16)
+    let r = LiveDelayRing.new(ld_spec(window, hold, rate, channels))?
+    let m = LdMixer { rate, rest: t.uint_span(0, rate.num - 1) }
+    let model = LdModel { mode: .Live, delay: 0, cue: 0, on: .None, base: 0 }
+    let starts: Vec<u64> = []
+    let tick: u64 = 0
+    let heard: Option<u64> = .None
+    for _ in 0..60 {
+        let edge = starts.len()
+        let first = t.uint_span(0, edge + 1)
+        let range = LiveDelayRange { first, end: first + t.uint_span(0, 5) }
+        let inside = range.first < range.end && range.end <= edge && range.first >= edge.saturating_sub(window)
+        match t.pick(12) {
+            0 => {
+                let d = t.uint_span(0, window)
+                if !((try r.set_delay(d)).is_ok() == (d < window)) { return false }
+                if d < window { model.delay = d }
+            },
+            1 => {
+                r.go_live()
+                model.mode = .Live
+            },
+            2 => {
+                if !((try r.freeze()).is_ok() == model.on.is_some()) { return false }
+                if model.on.is_some() { model.mode = .Frozen }
+            },
+            3 => {
+                if !((try r.play()).is_ok() == model.on.is_some()) { return false }
+                if model.on is .Some(at) && !(model.mode is .Live | .Play) {
+                    model.mode = .Play
+                    model.cue = at + 1
+                }
+            },
+            4 => {
+                let ok = first < edge && first >= edge.saturating_sub(window)
+                if !((try r.seek(r.generation(), first)).is_ok() == ok) { return false }
+                if ok && model.mode == .Frozen { model.on = .Some(first) }
+                else if ok {
+                    model.mode = .Play
+                    model.cue = first
+                }
+            },
+            5 => if (try r.set_loop(r.generation(), range)).is_ok() {
+                if !(inside && range.end - range.first <= hold) { return false }
+                model.mode = .Loop { first: range.first, end: range.end }
+                model.cue = range.first
+            },
+            6 => if (try r.pin_clip(r.generation(), range)).is_ok() && (!inside || range.end - range.first > hold) { return false },
+            7 => { let _ = try r.take_clip_frame() },
+            8 => if r.clip() is .Some(c) { r.release_clip(c.id)? },
+            9 => if t.pick(4) == 0 {
+                r.reset()
+                starts.clear()
+                model = LdModel { mode: .Live, delay: model.delay, cue: 0, on: .None, base: tick }
+                heard = .None
+            },
+            _ => {},
+        }
+        if !(ld_sound_books(r)) { return false }
+        starts.push(m.at)
+        let out = ld_step(mut r, mut m, tick, channels)
+        tick += 1
+        let edge = starts.len()
+        let want: Option<u64> = match model.mode {
+            .Live => if edge > model.delay { .Some(edge - 1 - model.delay) } else { .None },
+            .Frozen => .None,
+            .Play => .Some(std.num.max<u64>(model.cue, edge.saturating_sub(window))),
+            .Loop { first, end } => .Some(if model.cue >= end { first } else { model.cue }),
+        }
+        if want is .Some(frame) {
+            model.cue = frame + 1
+            model.on = want
+            if !(out.frame == want && !out.underrun) { return false }
+            let into = ld_picture(0)
+            if !(r.copy_picture(mut into) && into.pts_ns == (model.base + frame).to_i64()) { return false }
+            let at = ld_first(out)
+            if !(at <= starts[frame] + 1 && at + 1 >= starts[frame]) { return false }
+            if out.cut && at != starts[frame] { return false }
+            if !out.cut && heard != .Some(at) { return false }
+            heard = .Some(at + out.samples.len() / channels)
+        } else {
+            if !(out.frame == model.on && ld_quiet(out) && out.underrun == (model.on.is_some() && model.mode != .Frozen)) { return false }
+            heard = .None
+        }
+        if !(ld_sound_books(r) && r.status().realigned == 0) { return false }
+    }
+    true
+}
+
+test "live delay: any order of commands keeps sync, memory and history" {
+    verify.property(.{ seed: 22, trials: 300 }) { mut t => (try ld_trial(mut t)) == .Ok(true) }
+}

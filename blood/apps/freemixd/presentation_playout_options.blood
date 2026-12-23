@@ -1,0 +1,76 @@
+namespace freemixd_main
+
+/// Launch grants for decks. They hold host paths, so there is no Show and none reaches an error.
+@derive(Eq)
+priv struct DeckLaunch {
+    input: u64
+    file: str
+    /// One bundle picture per page, in order; "" keeps the deck's own.
+    pages: Vec<str> = []
+    /// None: the operator turns the pages.
+    hold_frames: Option<u32> = .None
+    hidden: bool = false
+    replace: bool = false
+}
+
+priv const MAX_DECKS: u64 = 8
+
+priv const PRESENTATION_HELP: str = "  --presentation ID=FILE         play this absolute .pptx, .odp or .pdf as slideshow input ID\n                                (repeat up to 8; requires --native-media). Slides that are one\n                                full picture play as they are; other slides need a page picture.\n  --presentation-page ID=ASSET   the asset:// picture of the next page, or `-` for the slide's\n                                own. Name all shown slides, or all slides with the hidden ones.\n  --presentation-hold ID=FRAMES  turn pages by themselves (default: the operator does)\n  --presentation-hidden ID=on    also play hidden slides\n  --presentation-replace ID=on   give an existing input to the deck, dropping its edits\n"
+
+priv fn is_presentation_option(name: str) -> bool {
+    name == "--presentation" || name == "--presentation-page" || name == "--presentation-hold" ||
+        name == "--presentation-hidden" || name == "--presentation-replace"
+}
+
+priv fn deck_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
+    fail freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// One `is_presentation_option` with its value. A deck comes before its other options.
+priv fn presentation_option(mut decks: Vec<DeckLaunch>, name: str, value: str)
+    fails { freemix.daemon_arguments.ArgError } {
+    let at = std.text.find(value, "=") ?? 0
+    if at == 0 || at + 1 == value.len() { deck_refuse("${name} needs INPUT=VALUE")? }
+    let id = std.num.parse_u64(value[0..at]) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() { deck_refuse("${name} needs an input number")? }
+    let rest = value[at + 1..].clone()
+    if name == "--presentation" {
+        if decks.len() >= MAX_DECKS || (decks.any { d => d.input == id }) {
+            deck_refuse("--presentation accepts up to ${MAX_DECKS} different inputs")?
+        }
+        let kind = freemix.model.ascii_lowercase(freemix.model.extension_of(rest))
+        if !rest.starts_with("/") || rest.len() > freemix.model.MAX_INPUT_SOURCE_BYTES ||
+            !freemix.persistence.is_safe_relative(rest[1..]) || (kind != "pptx" && kind != "odp" && kind != "pdf") {
+            deck_refuse("--presentation needs an absolute .pptx, .odp or .pdf path")?
+        }
+        decks.push(DeckLaunch { input: id, file: rest })
+        return
+    }
+    for deck in mut decks {
+        if deck.input != id { continue }
+        if name == "--presentation-page" {
+            if rest != "-" && (!freemix.model.validate_asset_uri(rest, 1024) || !freemix.model.is_image_file_name(rest)) {
+                deck_refuse("--presentation-page needs an asset:// picture or `-`")?
+            }
+            // Hidden slides count here, so this is above what one show may play.
+            if deck.pages.len() >= 256 { deck_refuse("--presentation-page accepts up to 256 pages")? }
+            deck.pages.push(if rest == "-" { "" } else { rest })
+        } else if name == "--presentation-hold" {
+            let frames = std.num.parse_u32(rest) ?? 0
+            if deck.hold_frames.is_some() || frames == 0 || frames > 1_000_000 {
+                deck_refuse("--presentation-hold takes 1 to 1000000 frames, once")?
+            }
+            deck.hold_frames = .Some(frames)
+        } else {
+            if rest != "on" { deck_refuse("${name} takes ID=on")? }
+            if name == "--presentation-hidden" { deck.hidden = true } else { deck.replace = true }
+        }
+        return
+    }
+    deck_refuse("${name} ${id} needs an earlier --presentation ${id}=FILE")?
+}
+
+/// After every option is known.
+priv fn check_presentation_launch(decks: Vec<DeckLaunch>, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if !decks.is_empty() && !native { deck_refuse("--presentation requires --native-media")? }
+}

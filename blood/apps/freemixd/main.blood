@@ -319,6 +319,22 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
             return 1u8
         },
     }
+    // Resolve and save deck sources before any trigger, camera or network
+    // grant binds to an input generation. They do not fire live triggers.
+    if !options.decks.is_empty() {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let mounted = mount_decks(mut core, options.decks, ready.root, std.sys.Clock.now() / 1_000_000) catch {
+                fault => {
+                    std.sys.Stdio.eprintln("freemixd: presentation: ${fault.message}")
+                    if fault.uncertain { std.sys.Stdio.eprintln("freemixd: recover the journal before retrying this presentation") }
+                    return 1
+                }
+            }
+            for deck in mounted {
+                std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${deck.pages.len()} pages, ${deck.remarks.len()} notices (${std.text.show(deck.mount)})")
+            }
+        }
+    }
     if options.input_triggers is .Some(file) {
         load_input_triggers(mut core, file, ready.root) catch {
             fault => {
@@ -400,7 +416,8 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
             return 1
         }
     }
-    let initial = prepare_media(mut core, options, delivery, relay) catch {
+    let delay_run = if options.delays.grants.is_empty() { 0 } else { new_desk_run() ?? 0 }
+    let initial = prepare_media(mut core, options, delivery, relay, delay_run) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
             return 1u8
@@ -410,9 +427,10 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
     initial.iso.run = iso_run
     initial.ptz_granted = !options.ptz.is_empty()
     initial.replay = move session
+    let clips = initial.delay_movie.take()
     if DataFeeds.enabled() { bind_feed_titles(core) }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live,
-        TitlePreviewQueue.Live, freemix.ptz.PtzDesk.Live(ptz) } {
+        TitlePreviewQueue.Live, freemix.ptz.PtzDesk.Live(ptz), LiveClipMovies(clips) } {
         if options.mic_automix.is_some() && (try freemix.control.apply_mic_launch(mut core, wanted_mics)) != .Ok(true) {
             close_relay(mut initial.relay)
             std.sys.Stdio.eprintln("freemixd: could not commit the microphone groups")

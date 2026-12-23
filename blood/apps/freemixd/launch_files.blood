@@ -1,0 +1,28 @@
+namespace freemixd_main
+
+/// Keep private configuration separate from anything that can become a
+/// project asset, or be sent to a browser. Each reader also checks the file
+/// and its identity when opening it.
+priv fn private_launch_files(options: DaemonRuntimeOptions) -> Vec<str> {
+    let paths: Vec<str> = []
+    for path in [options.relay_file.clone(), options.data_feeds.clone(), options.input_triggers.clone()] {
+        if path is .Some(file) { paths.push(file.clone()) }
+    }
+    paths
+}
+
+priv fn host_media_files(options: DaemonRuntimeOptions) -> Vec<str> {
+    let files = options.import_files.clone()
+    for deck in options.decks { files.push(deck.file.clone()) }
+    files
+}
+
+priv fn check_launch_files(options: DaemonRuntimeOptions) fails { freemix.daemon_arguments.ArgError } {
+    let used = host_media_files(options)
+    for file in move private_launch_files(options) {
+        if used.contains(file) || !valid_data_feeds_path(file) {
+            fail freemix.daemon_arguments.ArgError { message: "private launch options need separate absolute files outside projects" }
+        }
+        used.push(move file)
+    }
+}

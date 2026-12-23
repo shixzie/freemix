@@ -1,0 +1,260 @@
+namespace freemix.presentations
+
+// Turns a deck and the page pictures an operator names into an ordinary slideshow input (IN-014).
+// The result is `freemix.model.SlideshowConfig`, so order, timing, fit and motion stay editable
+// with the commands every slideshow has. Nothing here touches a file.
+
+/// Pages of one slideshow that names each picture, a limit of the saved project.
+pub const MAX_LISTED_PAGES: u64 = 64
+/// Pages of one deck whose pictures all come from the deck. They play as a folder.
+pub const MAX_FOLDER_PAGES: u64 = 1024
+/// All asset names and captions of a listed slideshow, another limit of the saved project.
+pub const MAX_LISTED_BYTES: u64 = 4096
+/// Some four and a half hours at 60 fps: long enough that only the operator turns the page.
+pub const OPERATOR_HOLD_FRAMES: u32 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum MissingPage {
+    /// The deck does not load.
+    Refuse
+    /// The others play without it.
+    Skip
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlayoutSettings {
+    /// Output frames per page. None leaves every page up until the operator moves on.
+    pub hold_frames: Option<u32> = .None
+    pub transition: freemix.model.SlideTransitionStyle = freemix.model.SlideTransitionStyle.Cut
+    pub transition_frames: u32 = 0
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    pub repeat: bool = false
+    pub include_hidden: bool = false
+    pub missing: MissingPage = MissingPage.Refuse
+    /// Lets the small preview an office suite saves stand in for the first slide.
+    pub preview_cover: bool = false
+}
+
+/// Never carries a path, a URI or text from the deck. `source` counts slides from zero in file
+/// order, hidden ones included; `page` counts what plays.
+@derive(Copy, Eq, Show)
+pub enum PlayoutNote {
+    HiddenSkipped { source: u64 }
+    HiddenShown { source: u64 }
+    /// Left out because it has no picture.
+    PageSkipped { source: u64, gap: PictureGap }
+    /// The deck's own picture may have transparency, which the slide's background would have filled.
+    Transparent { source: u64 }
+    /// Only the office suite's small preview was available.
+    PreviewOnly { source: u64, width: u64, height: u64 }
+    /// Two pages name the same picture, often a slip in the list.
+    RepeatedPicture { page: u64, first: u64 }
+    /// Titles were cut to fit the project's limit.
+    CaptionsShortened
+}
+
+@derive(Eq, Show)
+pub enum PlayoutError {
+    Document { error: DocumentError }
+    /// Explicit pages must match the shown slides, or all slides.
+    PageCount { named: u64, shown: u64, total: u64 }
+    /// Not an `asset://` picture.
+    InvalidAsset { page: u64 }
+    AssetMissing { page: u64 }
+    /// A link, a folder or a special file.
+    AssetUnsafe { page: u64 }
+    AssetTooLarge { page: u64 }
+    NoPicture { source: u64, gap: PictureGap }
+    NothingToShow
+    TooManyPages { count: u64, maximum: u64 }
+    NamesTooLong
+    InvalidSettings
+    /// Not a normalized absolute path to a regular, nonempty file.
+    InvalidDeck
+    DeckTooLarge
+    DeckUnavailable
+    /// The file is not the one that was granted.
+    DeckChanged
+    UnsafeBundle
+    InsufficientSpace { needed: u64 }
+    /// Something else already has a page's name in the bundle. It is untouched.
+    Collision
+    Storage
+}
+
+pub fn PictureGap.message(gap: PictureGap) -> str {
+    match gap {
+        .NotRendered => "PDF pages are not rendered; name a picture for each page"
+        .NoPicture => "the slide has no picture"
+        .Layered => "the slide shows more than one picture"
+        .Altered => "the slide crops, turns, stretches or recolours its picture"
+        .Partial => "the picture does not cover the slide"
+        .Linked => "the picture is linked, not embedded"
+        .Missing => "the picture is not in the package"
+        .Unsupported => "the picture is neither PNG nor JPEG"
+        .TooLarge => "the picture is too large"
+        .Damaged => "the picture is damaged"
+    }
+}
+
+pub fn PlayoutNote.message(note: PlayoutNote) -> str {
+    match note {
+        .HiddenSkipped { source } => "slide ${source + 1} is hidden and does not play"
+        .HiddenShown { source } => "slide ${source + 1} is hidden in the deck and plays"
+        .PageSkipped { source, gap } => "slide ${source + 1} is left out: ${gap.message()}"
+        .Transparent { source } => "the picture of slide ${source + 1} may be transparent; the slide's background is not drawn"
+        .PreviewOnly { source, width, height } => "slide ${source + 1} plays from a ${width}x${height} preview"
+        .RepeatedPicture { page, first } => "pages ${first + 1} and ${page + 1} show the same picture"
+        .CaptionsShortened => "page captions were shortened"
+    }
+}
+
+pub fn PlayoutError.message(e: PlayoutError) -> str {
+    match e {
+        // Package errors can quote names from the file.
+        .Document { error: .Malformed { .. } } => "the document is damaged"
+        .Document { error } => error.message()
+        .PageCount { named, shown, total } => "${named} page pictures for ${shown} shown slides (${total} in the deck)"
+        .InvalidAsset { page } => "page ${page + 1} is not an asset:// picture"
+        .AssetMissing { page } => "the picture of page ${page + 1} is not in the project"
+        .AssetUnsafe { page } => "the picture of page ${page + 1} is a link or not a file"
+        .AssetTooLarge { page } => "the picture of page ${page + 1} is empty or too large"
+        .NoPicture { source, gap } => "slide ${source + 1} needs a page picture: ${gap.message()}"
+        .NothingToShow => "no slide is left to show"
+        .TooManyPages { count, maximum } => "${count} pages; at most ${maximum} play"
+        .NamesTooLong => "the page picture names are too long together"
+        .InvalidSettings => "invalid page timing"
+        .InvalidDeck => "the deck must be an absolute path to a .pptx, .odp or .pdf file"
+        .DeckTooLarge => "the deck is too large"
+        .DeckUnavailable => "the deck cannot be read"
+        .DeckChanged => "the deck changed after it was granted"
+        .UnsafeBundle => "the project's assets folder is missing or unsafe"
+        .InsufficientSpace { needed } => "importing the pages needs ${needed} more bytes than the free-space reserve allows"
+        .Collision => "a different file already has a page's name"
+        .Storage => "the pages could not be written"
+    }
+}
+
+/// Where a page's picture comes from.
+@derive(Eq, Show)
+pub enum PageSource {
+    Asset { uri: str }
+    /// The slide's own picture.
+    Deck
+    Preview
+}
+
+@derive(Eq, Show)
+pub struct PlannedPage {
+    pub source: u64
+    pub title: str
+    pub notes: str
+    pub from: PageSource
+}
+
+@derive(Eq, Show)
+pub struct PlayoutPlan {
+    pub pages: Vec<PlannedPage>
+    pub remarks: Vec<PlayoutNote>
+}
+
+/// The picture named for each slide of the file, or "" where none is.
+priv fn assign_assets(deck: DeckPages, assets: Vec<str>) -> Vec<str> fails { PlayoutError } {
+    let total = deck.pages.len()
+    let shown = deck.shown()
+    for i in 0..assets.len() {
+        if assets[i].is_empty() { continue }
+        if !freemix.model.validate_asset_uri(assets[i], 1024) || !freemix.model.is_image_file_name(assets[i]) {
+            fail PlayoutError.InvalidAsset { page: i }
+        }
+    }
+    if !assets.is_empty() && assets.len() != shown && assets.len() != total {
+        fail PlayoutError.PageCount { named: assets.len(), shown, total }
+    }
+    let out: Vec<str> = []
+    let next: u64 = 0
+    for page in deck.pages {
+        if assets.is_empty() || (page.hidden && assets.len() != total) {
+            out.push("")
+            continue
+        }
+        out.push(assets[next].clone())
+        next += 1
+    }
+    out
+}
+
+/// Chooses a picture for every slide to play, in deck order. `assets` is empty, or names one
+/// picture per shown slide, or one per slide with the hidden ones; "" keeps the deck's own.
+pub fn plan_playout(deck: DeckPages, assets: Vec<str>, settings: PlayoutSettings) -> PlayoutPlan fails { PlayoutError } {
+    let named = assign_assets(deck, assets)?
+    let plan = PlayoutPlan { pages: [], remarks: [] }
+    let seen: Map<str, u64> = Map.new()
+    let listed = false
+    for i in 0..deck.pages.len() {
+        let page = deck.pages[i]
+        let source = page.source
+        if page.hidden && !settings.include_hidden {
+            plan.remarks.push(.HiddenSkipped { source })
+            continue
+        }
+        let from: PageSource = .Deck
+        if !named[i].is_empty() {
+            from = .Asset { uri: named[i].clone() }
+            listed = true
+            if seen.lookup(named[i]) is .Some(first) { plan.remarks.push(.RepeatedPicture { page: plan.pages.len(), first }) }
+            else { seen.insert(named[i].clone(), plan.pages.len()) }
+        } else if page.picture is .Some(picture) {
+            if !picture.opaque { plan.remarks.push(.Transparent { source }) }
+        } else if i == 0 && settings.preview_cover && deck.cover is .Some(cover) {
+            from = .Preview
+            plan.remarks.push(.PreviewOnly { source, width: cover.width, height: cover.height })
+        } else {
+            let gap = page.gap ?? .Missing
+            if settings.missing == .Refuse { fail PlayoutError.NoPicture { source, gap } }
+            plan.remarks.push(.PageSkipped { source, gap })
+            continue
+        }
+        if page.hidden { plan.remarks.push(.HiddenShown { source }) }
+        plan.pages.push(PlannedPage { source, title: page.title.clone(), notes: page.notes.clone(), from })
+    }
+    if plan.pages.is_empty() { fail PlayoutError.NothingToShow }
+    let maximum = if listed { MAX_LISTED_PAGES } else { MAX_FOLDER_PAGES }
+    if plan.pages.len() > maximum { fail PlayoutError.TooManyPages { count: plan.pages.len(), maximum } }
+    plan
+}
+
+/// Titles cut evenly so that names and captions fit the project together.
+priv fn page_items(uris: Vec<str>, titles: Vec<str>, mut shortened: bool) -> Vec<freemix.model.SlideshowItem>
+    fails { PlayoutError } {
+    let names: u64 = 0
+    for uri in uris { names += uri.len() }
+    if names > MAX_LISTED_BYTES { fail PlayoutError.NamesTooLong }
+    let share = std.num.min<u64>((MAX_LISTED_BYTES - names) / uris.len(), 256)
+    let items: Vec<freemix.model.SlideshowItem> = []
+    for i in 0..uris.len() {
+        let whole = bounded_paged_text(titles[i], MAX_SLIDE_TITLE_BYTES, false)
+        let caption = bounded_paged_text(whole, share, false)
+        if caption != whole { shortened = true }
+        items.push(freemix.model.SlideshowItem { asset_uri: uris[i].clone(), caption })
+    }
+    items
+}
+
+/// The slideshow of `uris` in order. More than a list may hold needs `folder`, which must hold
+/// exactly those pictures under names that sort in page order.
+pub fn playout_config(uris: Vec<str>, titles: Vec<str>, folder: Option<str>, settings: PlayoutSettings,
+    mut shortened: bool) -> freemix.model.SlideshowConfig fails { PlayoutError } {
+    if uris.is_empty() { fail PlayoutError.NothingToShow }
+    if uris.len() != titles.len() { fail PlayoutError.PageCount { named: uris.len(), shown: titles.len(), total: titles.len() } }
+    let source: freemix.model.SlideshowSource = .Folder { folder: (folder ?? "").clone() }
+    if uris.len() <= MAX_LISTED_PAGES { source = .List { items: page_items(uris, titles, mut shortened)? } }
+    else if folder.is_none() { fail PlayoutError.TooManyPages { count: uris.len(), maximum: MAX_LISTED_PAGES } }
+    let config = freemix.model.SlideshowConfig {
+        source: move source, slide_frames: settings.hold_frames ?? OPERATOR_HOLD_FRAMES
+        transition: settings.transition, transition_frames: settings.transition_frames, fit: settings.fit
+        random_order: false, loop_list: settings.repeat
+    }
+    config.validate() catch { _ => fail PlayoutError.InvalidSettings }
+    config
+}

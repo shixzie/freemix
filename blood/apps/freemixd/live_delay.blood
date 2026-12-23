@@ -1,0 +1,348 @@
+namespace freemixd_main
+
+// Synchronized live delay between acquisition and everything that uses it.
+// Per media tick, in this order: `begin_live_delays`, the readers,
+// `finish_live_delays`. In between, a frame slot holds only what a reader has
+// just delivered. Afterwards slots and blocks both hold the delayed moment, so
+// mixing, aliases, replay and outputs cannot take one without the other.
+
+/// Marks a frame slot this file filled. No reader stamps a picture with it.
+priv const LIVE_DELAY_PTS: i64 = -4_611_686_018_427_387_904
+/// Clip frames handed over per service call. Each may copy a whole picture.
+priv const LIVE_DELAY_CLIP_FRAMES: u64 = 2
+
+priv struct LiveDelayRow {
+    input: freemix.types.InputId
+    ring: freemix.playback.LiveDelayRing
+    /// The source it records. A replacement starts an empty history.
+    owner: Option<u64> = .None
+    retired: bool = false
+    /// That source has delivered something.
+    started: bool = false
+    /// The picture on air, while acquisition uses its slot; then its buffer.
+    parked: Option<freemix.types.RawVideo> = .None
+    black: bool = false
+    wanted: u64 = 0
+    underrun: bool = false
+    paused: bool = false
+    job: Option<freemix.playback.LiveClipExport> = .None
+    clip: freemix.protocol.LiveDelayClipState = freemix.protocol.LiveDelayClipState.None
+    clip_taken: u64 = 0
+    clip_frames: u64 = 0
+}
+
+priv struct LiveDelayDesk {
+    rows: Vec<LiveDelayRow> = []
+    limit_bytes: u64 = 0
+    /// Set at startup from fresh randomness; at 0 every order is refused.
+    run: u64 = 0
+    clips: bool = false
+    next_ticket: u64 = 1
+    closed: bool = false
+}
+
+/// Only inputs whose pictures or sound arrive through a reader.
+priv fn live_delay_fits(kind: freemix.model.InputKind) -> bool {
+    kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } | .Media { .. }
+}
+
+/// Call after `validate_grants`. Checks inputs, sizes and the memory of all
+/// lanes together, and allocates no pictures. `run` is fresh and not 0.
+priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, run: u64) -> LiveDelayDesk fails { MediaError } {
+    if launch.grants.is_empty() { return LiveDelayDesk {} }
+    if run == 0 { fail MediaError { message: "cannot establish a live delay run identity" } }
+    let canvas = native_canvas(p)?
+    let limit = (launch.mib ?? LIVE_DELAY_MIB) * 1_048_576
+    let desk = LiveDelayDesk { limit_bytes: limit, run, clips: launch.clips.is_some() }
+    let left = limit
+    for grant in launch.grants {
+        let id = freemix.types.InputId { value: grant.input }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown live delay input") }
+        if !live_delay_fits(row.kind) { fail input_error(id, "a live delay needs a camera, capture, network or media input") }
+        // Discrete channel maps can widen a source at any time.
+        let spec = freemix.playback.LiveDelaySpec {
+            width: canvas.width, height: canvas.height, rate: canvas.rate, channels: freemix.playback.MAX_LIVE_DELAY_CHANNELS,
+            window: grant.window, hold: grant.hold, max_bytes: left, underrun: launch.underrun ?? .Hold,
+        }
+        let need = spec.estimate() catch { _ => fail input_error(id, "the live delay is too long") }
+        if !need.fits() {
+            let mib = (need.total_bytes + 1_048_575) / 1_048_576
+            fail input_error(id, "the live delay needs ${mib} MiB and ${left / 1_048_576} MiB are left; ${need.largest_window} frames would fit")
+        }
+        let ring = freemix.playback.LiveDelayRing.new(spec) catch { _ => fail input_error(id, "the live delay does not fit") }
+        left -= need.total_bytes
+        desk.rows.push(LiveDelayRow { input: id, ring: move ring })
+    }
+    move desk
+}
+
+/// Whether the input's delay is applied here.
+priv fn live_delay_owns(desk: LiveDelayDesk, input: freemix.types.InputId) -> bool { desk.rows.any { r => r.input == input } }
+
+/// The show as every reader must see it: owned inputs deliver at once and
+/// through an engine freeze, both of which are applied here instead. None
+/// without lanes, when readers get the show itself. The copy holds no pictures.
+priv fn live_delay_show(desk: LiveDelayDesk, show: freemix.engine.ShowState) -> Option<freemix.engine.ShowState> {
+    if desk.rows.is_empty() { return .None }
+    let direct = show.clone()
+    for row in desk.rows {
+        if row.retired { continue }
+        if direct.input_index(row.input) is .Some(i) {
+            direct.inputs[i].video_delay_frames = 0
+            direct.inputs[i].frozen = false
+        }
+    }
+    .Some(move direct)
+}
+
+/// Inputs whose reader has lost its source and is set to show that. Readers
+/// outside `feeds` that clear their picture on a loss can be added.
+priv fn live_delay_losses(feeds: [Feed]) -> Vec<freemix.types.InputId> {
+    let lost: Vec<freemix.types.InputId> = []
+    for f in feeds { if f.video && f.loss_slate && f.status.fault.is_some() { lost.push(f.id) } }
+    move lost
+}
+
+priv fn take_slot(mut frames: Vec<freemix.render.SourceFrame>, input: freemix.types.InputId, ours: bool)
+    -> Option<freemix.types.RawVideo> {
+    for i in 0..frames.len() {
+        if frames[i].input != input.value || (frames[i].frame.pts_ns == LIVE_DELAY_PTS) != ours { continue }
+        if frames.try_remove(i) is .Some(slot) { return .Some(slot.frame) }
+    }
+    .None
+}
+
+/// Before any reader runs. A replaced or closed source loses its history and
+/// its picture here, before the new one can deliver.
+priv fn begin_live_delays(mut desk: LiveDelayDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) {
+    for row in mut desk.rows {
+        if row.retired { continue }
+        let owner: Option<u64> = .None
+        if show.input_index(row.input) is .Some(i) && !show.inputs[i].lifecycle.closed { owner = .Some(show.inputs[i].generation) }
+        let shown = take_slot(mut frames, row.input, true)
+        if owner != row.owner {
+            if row.owner.is_some() { row.ring.reset() }
+            row.owner = owner
+            row.started = false
+            row.underrun = false
+            row.black = false
+            row.parked = .None
+            continue
+        }
+        if shown.is_some() { row.parked = move shown }
+        else if row.started {
+            // Something else cleared the slot.
+            row.parked = .None
+            row.black = false
+            row.ring.forget_picture()
+        }
+    }
+}
+
+priv fn live_delay_black(format: freemix.types.VideoFormat) -> freemix.types.RawVideo { camera_pixel(format, 0x000000FF) }
+
+priv fn air_picture(mut row: LiveDelayRow, picture: freemix.playback.LiveDelayPicture, format: freemix.types.VideoFormat) {
+    match picture {
+        .Same if row.parked.is_some() => (),
+        .New => {
+            let into = row.parked.take() ?? live_delay_black(format)
+            if row.ring.copy_picture(mut into) {
+                row.parked = .Some(move into)
+                row.black = false
+            }
+        },
+        _ => if !row.black || row.parked.is_none() {
+            row.parked = .Some(live_delay_black(format))
+            row.black = true
+        },
+    }
+}
+
+/// After the last reader and `drop_refused_sound`, before replay and mixing.
+/// `samples` is the count the readers were read with. `show` is the real one.
+priv fn finish_live_delays(
+    mut desk: LiveDelayDesk, show: freemix.engine.ShowState, format: freemix.types.VideoFormat, lost: [freemix.types.InputId],
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>, samples: u64,
+) {
+    for row in mut desk.rows {
+        if row.retired { continue }
+        let .Some(i) = show.input_index(row.input) else { continue }
+        if row.owner != .Some(show.inputs[i].generation) { continue }
+        row.wanted = show.inputs[i].video_delay_frames.to_u64()
+        let _ = try row.ring.set_delay(std.num.min<u64>(row.wanted, row.ring.spec().window - 1))
+        let fresh = take_slot(mut frames, row.input, false)
+        let block: Option<freemix.live_audio.SourceBlock> = .None
+        for k in 0..blocks.len() {
+            if blocks[k].input == row.input {
+                block = blocks.try_remove(k)
+                break
+            }
+        }
+        row.paused = !freemix.live_video.acquisition_needed(show, row.input)
+        if row.paused {
+            // Neither recorded nor played: the history waits with the input.
+            // One that never ran shows its first picture only when undelayed.
+            if row.started && row.parked.is_some() {
+                if row.parked.take() is .Some(held) { put_picture(mut frames, row.input.value, move held) }
+            } else if !row.started && row.wanted == 0 && fresh.take() is .Some(first) {
+                put_picture(mut frames, row.input.value, move first)
+            }
+            continue
+        }
+        if !row.started && fresh.is_none() && block.is_none() { continue }
+        row.started = true
+        let input = freemix.playback.LiveDelayInput { picture: move fresh, lost: lost.any { id => id == row.input } }
+        let none: Vec<f32> = []
+        let out = if block is .Some(b) {
+            input.channels = b.channels
+            input.layout = b.layout
+            row.ring.step(move input, b.samples, samples)
+        } else { row.ring.step(move input, none, samples) }
+        row.underrun = out.underrun
+        if out.channels > 0 && !out.samples.is_empty() {
+            blocks.push(freemix.live_audio.SourceBlock { input: row.input, channels: out.channels, layout: out.layout, samples: out.samples.clone() })
+        }
+        // An engine freeze holds the delayed picture; its sound goes on.
+        if row.parked.is_some() && freezes_slot(show, show.inputs[i]) { row.ring.forget_picture() }
+        else { air_picture(mut row, out.picture, format) }
+        if row.parked.take() is .Some(shown) {
+            shown.pts_ns = LIVE_DELAY_PTS
+            put_picture(mut frames, row.input.value, move shown)
+        }
+    }
+}
+
+/// On every I/O turn, between ticks as well. Never waits.
+priv fn service_live_delays(mut desk: LiveDelayDesk) needs { freemix.playback.LiveClips } {
+    for row in mut desk.rows {
+        let .Some(job) = row.job.take() else { continue }
+        let state = job.advance(mut row.ring, LIVE_DELAY_CLIP_FRAMES)
+        row.clip_taken = if row.ring.clip() is .Some(c) { c.taken } else if state == .Failed { row.clip_taken } else { row.clip_frames }
+        match state {
+            .Working => row.job = .Some(move job),
+            .Saved => row.clip = .Saved,
+            .Failed => row.clip = .Failed,
+        }
+    }
+}
+
+/// When draining. False if a clip had to be cut short.
+priv fn close_live_delays(mut desk: LiveDelayDesk) -> bool needs { freemix.playback.LiveClips } {
+    desk.closed = true
+    let whole = true
+    for row in mut desk.rows {
+        if row.job.take() is .Some(job) {
+            let _ = job.cancel(mut row.ring)
+            row.clip = .Failed
+            whole = false
+        }
+        row.ring.reset()
+    }
+    whole
+}
+
+priv fn live_delay_fault(e: freemix.playback.LiveDelayError) -> freemix.protocol.LiveDelayFault {
+    match e {
+        .Stale => .Stale, .OutOfHistory => .OutOfHistory, .HoldFull { .. } => .HoldFull, .ClipBusy => .ClipBusy,
+        .NoClip => .NoClip, .Empty => .Empty, .Format | .Window | .Memory { .. } => .Invalid,
+    }
+}
+
+priv fn order_live_delay(mut row: LiveDelayRow, order: freemix.protocol.LiveDelayOrder, ticket: u64)
+    needs { freemix.playback.LiveClips } fails { freemix.playback.LiveDelayError } {
+    let generation = row.ring.generation()
+    match order {
+        .Live => row.ring.go_live(),
+        .Freeze => row.ring.freeze()?,
+        .Play => row.ring.play()?,
+        .Seek { frame } => row.ring.seek(generation, frame)?,
+        .Loop { first, end } => row.ring.set_loop(generation, freemix.playback.LiveDelayRange { first, end })?,
+        .Save { first, end } => {
+            let clip = row.ring.pin_clip(generation, freemix.playback.LiveDelayRange { first, end })?
+            row.job = .Some(freemix.playback.LiveClipExport.new(ticket, clip))
+            row.clip = .Saving
+            row.clip_taken = 0
+            row.clip_frames = clip.frames
+        },
+        .Cancel => {
+            let .Some(job) = row.job.take() else { fail freemix.playback.LiveDelayError.NoClip }
+            let _ = job.cancel(mut row.ring)
+            row.clip = .Failed
+        },
+    }
+}
+
+/// Check permissions on this run and the exact clip before reserving a
+/// journal entry. A missing consumer or old ticket must not spend a key.
+priv fn delay_preflight(desk: LiveDelayDesk, cmd: freemix.protocol.LiveDelayCommand)
+    -> Option<freemix.protocol.LiveDelayFault> needs { freemix.playback.LiveClips } {
+    if (try cmd.validate()).is_err() { return .Some(.Invalid) }
+    if desk.rows.is_empty() { return .Some(.NotGranted) }
+    if cmd.run != desk.run { return .Some(.Stale) }
+    if desk.closed { return .Some(.Closing) }
+    if cmd.order is .Save { .. } {
+        if !desk.clips || !freemix.playback.LiveClips.enabled() { return .Some(.NoConsumer) }
+        // The consumer takes one clip at a time.
+        if (desk.rows.any { r => r.job.is_some() }) { return .Some(.ClipBusy) }
+    }
+    for row in desk.rows {
+        if row.input.value != cmd.input.value { continue }
+        if cmd.order == .Cancel {
+            let .Some(job) = row.job else { return .Some(.NoClip) }
+            if cmd.clip_ticket != .Some(job.ticket()) { return .Some(.Stale) }
+        } else if row.retired || row.ring.generation() != cmd.generation { return .Some(.Stale) }
+        if cmd.order is .Save { first, end } {
+            let status = row.ring.status()
+            if first < status.oldest || end > status.edge { return .Some(.OutOfHistory) }
+            if end - first > status.hold_free { return .Some(.HoldFull) }
+        }
+        return .None
+    }
+    .Some(.NotGranted)
+}
+
+/// Carries out one order, or says why not and changes nothing. The caller has
+/// already authorized it and holds the media lock.
+priv fn apply_live_delay(mut desk: LiveDelayDesk, cmd: freemix.protocol.LiveDelayCommand)
+    -> Option<freemix.protocol.LiveDelayFault> needs { freemix.playback.LiveClips } {
+    if delay_preflight(desk, cmd) is .Some(fault) { return .Some(fault) }
+    for row in mut desk.rows {
+        if row.input.value != cmd.input.value { continue }
+        if (try order_live_delay(mut row, cmd.order, desk.next_ticket)) is .Err(e) { return .Some(live_delay_fault(e)) }
+        if cmd.order is .Save { .. } { desk.next_ticket += 1 }
+        return .None
+    }
+    .Some(.NotGranted)
+}
+
+priv fn live_delay_lane(row: LiveDelayRow) -> freemix.protocol.LiveDelayLane {
+    let s = row.ring.status()
+    let spec = row.ring.spec()
+    let capacity = row.ring.capacity()
+    let state: freemix.protocol.LiveDelayState = if row.retired { .Revoked } else if !row.started { .Waiting } else if row.paused { .Paused }
+        else if s.filling { .Filling } else if row.underrun { .Underrun }
+        else { match s.mode { .Live => .Live, .Play => .Playing, .Frozen => .Frozen, .Loop { .. } => .Looping } }
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    if s.mode is .Loop { first: from, end } {
+        first = .Some(from)
+        last = .Some(end)
+    }
+    freemix.protocol.LiveDelayLane {
+        input: freemix.protocol.WireInputId { value: row.input.value }, generation: s.generation, state, wanted: row.wanted,
+        delay: s.delay, oldest: s.oldest, edge: s.edge, on_air: s.on_air, behind: s.behind, behind_ms: s.behind_ms,
+        loop_first: first, loop_end: last, clip: row.clip, clip_ticket: if row.job is .Some(job) { .Some(job.ticket()) } else { .None },
+        clip_taken: row.clip_taken, clip_frames: row.clip_frames,
+        window: spec.window, window_ms: capacity.window_ms, hold: spec.hold, hold_free: s.hold_free,
+        reserved_bytes: capacity.total_bytes, used_bytes: s.bytes, underruns: s.underruns, repeats: s.repeats, silent: s.silent,
+        refused: s.refused, skipped: s.skipped,
+    }
+}
+
+priv fn live_delay_status(desk: LiveDelayDesk, server: freemix.protocol.ServerIdentity, revision: u64, request: str)
+    -> freemix.protocol.LiveDelayStatusMessage {
+    freemix.protocol.LiveDelayStatusMessage {
+        request_id: request.clone(), server: server.clone(), revision, run: desk.run, limit_bytes: desk.limit_bytes,
+        lanes: desk.rows.map { row => live_delay_lane(row) },
+    }
+}

@@ -144,7 +144,7 @@ pub layer MediaDriver.Generated: MediaDriver {
 }
 
 priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions, delivery: Delivery = Delivery {},
-    relay: Option<RelayLaunch> = .None) -> MediaState
+    relay: Option<RelayLaunch> = .None, delay_run: u64 = 0) -> MediaState
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays, freemix.capture_node.RelayLink,
         OmtPeers, SrtFeeds, std.sys.Clock,
         std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
@@ -175,6 +175,9 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt)?
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
+    live.delays = prepare_live_delays(project, options.delays, delay_run)?
+    bind_delay_sources(mut live.delays, prepared)?
+    live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
     live.srt = prepare_srt(options.srt, prepared, project, options.native, std.sys.Clock.now() / 1_000_000)?
     live.srt_started = !live.srt.feeds.is_empty()
     live.omt = prepare_omt(options.omt, prepared, project, options.native)?
@@ -426,6 +429,35 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
         reconcile_sting_images(mut live.sting_images, mut live.stingers, mut live.video, live.images, show)
     }
     stinger_changes(live, show, project, mut delivered)
+    retire_delays(mut live.delays, show, mut live.frames)
+    begin_live_delays(mut live.delays, show, mut live.frames)
+    // Readers must not delay a second time or freeze the incoming history.
+    if live_delay_show(live.delays, show) is .Some(direct) {
+        read_sources(mut live, direct, project, now_ms, samples, mut blocks, mut delivered)
+    } else {
+        read_sources(mut live, show, project, now_ms, samples, mut blocks, mut delivered)
+    }
+    // Neither a malformed reader nor a recalled block with the wrong channel
+    // layout is allowed through to replay or ISO.
+    if live.audio.is_none() { blocks.clear() } else { drop_refused_sound(mut live, mut blocks) }
+    if !live.delays.rows.is_empty() {
+        let lost = delay_losses(live)
+        finish_live_delays(mut live.delays, show, project.settings.video, lost, mut live.frames, mut blocks, samples)
+        if live.audio.is_none() { blocks.clear() } else { drop_refused_sound(mut live, mut blocks) }
+    }
+    if live.replay.take() is .Some(session) {
+        if live.audio is .Some(mixer) {
+            session.frame(show, project, mut live.video, mixer, mut live.frames, mut blocks, now_ms)
+        }
+        live.replay = .Some(move session)
+        drop_refused_sound(mut live, mut blocks)
+    }
+    (samples, move blocks, move delivered)
+}
+
+priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    now_ms: u64, samples: u64, mut blocks: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<MediaStep>)
+    needs { freemix.live_source.Sources, freemix.process.Processes, OmtPeers, SrtFeeds, std.sys.Fs } {
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
     helper_tick(mut live.cameras, show, project.settings.video, mut live.frames, mut blocks, samples, now_ms)
     if !live.browser.feeds.is_empty() {
@@ -445,17 +477,6 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
             }
         }
     }
-    // A malformed reader loses only its own sound. Neither replay nor ISO
-    // should see samples the mixer would reject.
-    if live.audio.is_none() { blocks.clear() } else { drop_refused_sound(mut live, mut blocks) }
-    if live.replay.take() is .Some(session) {
-        if live.audio is .Some(mixer) {
-            session.frame(show, project, mut live.video, mixer, mut live.frames, mut blocks, now_ms)
-        }
-        live.replay = .Some(move session)
-        drop_refused_sound(mut live, mut blocks)
-    }
-    (samples, move blocks, move delivered)
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
@@ -468,7 +489,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
-    freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures,
+    freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
     OmtPeers, SrtFeeds, freemix.discovery.Responder,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
@@ -476,6 +497,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
         // Before the roster can admit a new source under a recorded ID.
         revoke_iso(mut live.iso, show)
+        retire_delays(mut live.delays, show, mut live.frames)
         retire_relays(mut live.relay, show, mut live.frames)
         retire_network(mut live, show)
         retire_browser(mut live.browser, show, mut live.frames)
@@ -546,6 +568,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             withdraw_publications(mut live.delivery)
             close_timed_images(mut live.images)
             let ok = live.meters.error is .None
+            if !close_live_delays(mut live.delays) { ok = false }
             close_relay(mut live.relay)
             omt_withdraw(mut live.omt)
             close_omt(mut live.omt)
@@ -579,6 +602,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             freemix.live_source.Sources.poll(2)
             pump_stingers(mut live.stingers, mut live.video, live.feeds)
         }
+        if live.delays.clips { service_live_delays(mut live.delays) }
         let ok = service_outputs(mut live, false)
         if has_listeners(live.delivery) {
             let now = std.sys.Clock.now() / 1_000_000

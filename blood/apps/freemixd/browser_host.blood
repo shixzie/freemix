@@ -16,6 +16,7 @@ priv struct BrowserFeed {
     url: str
     queue: PictureDelay = PictureDelay {}
     delay_fault: bool = false
+    cleared: bool = false
 }
 
 /// One launch's browser inputs. Keep it in `MediaState` and end it with `close_browser`.
@@ -65,10 +66,9 @@ priv fn check_browser_options(options: DaemonRuntimeOptions, launch: freemix.bro
     let .Some(native) = options.native else {
         fail freemix.daemon_arguments.ArgError { message: "browser inputs require --native-media" }
     }
-    let files = options.import_files.clone()
-    for path in [options.relay_file.clone(), options.data_feeds.clone(), options.input_triggers.clone(), launch.helper()] {
-        if path is .Some(file) { files.push(file.clone()) }
-    }
+    let files = host_media_files(options)
+    for file in move private_launch_files(options) { files.push(move file) }
+    if launch.helper() is .Some(path) { files.push(path.clone()) }
     let inputs = launch.inputs()
     for input in inputs {
         if !native.network_inputs.contains(input) {
@@ -213,6 +213,7 @@ priv fn browser_feed_tick(
     let needed = freemix.live_video.acquisition_needed(show, id)
     host.update(id.value, needed, on_air, now_ms)?
     let block = host.pull(id.value, samples)?
+    feed.cleared = block.clear && block.image.is_none()
     if !needed {
         // A paused row keeps its picture, like every other source.
         feed.queue.pending.clear()

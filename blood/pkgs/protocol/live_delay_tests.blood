@@ -1,0 +1,43 @@
+namespace freemix.protocol
+
+priv fn ldw_lane() -> LiveDelayLane {
+    LiveDelayLane { input: WireInputId { value: 3 }, generation: 2, state: .Looping, wanted: 90, delay: 59, oldest: 40, edge: 100,
+        on_air: .Some(50), behind: 49, behind_ms: 1633, loop_first: .Some(45), loop_end: .Some(60), clip: .Saving, clip_taken: 2,
+        clip_frames: 9, clip_ticket: .Some(8), window: 60, window_ms: 2000, hold: 30, hold_free: 8, reserved_bytes: 900, used_bytes: 800, underruns: 0,
+        repeats: 1, silent: 2, refused: 0, skipped: 0 }
+}
+
+test "live delay: commands round-trip and refuse what no source can mean" {
+    let orders: [LiveDelayOrder; 7] = [.Live, .Freeze, .Play, .Seek { frame: 0 }, .Loop { first: 1, end: 9 }, .Save { first: 0, end: 1 }, .Cancel]
+    for order in orders {
+        let req = LiveDelayRequest { request_id: "a", idempotency_key: "k", deadline_ms: .Some(5),
+            command: LiveDelayCommand { run: 7, input: WireInputId { value: 3 }, generation: 1, order,
+                clip_ticket: if order == .Cancel { .Some(8) } else { .None } } }
+        req.validate()?
+        assert std.json.decode<LiveDelayRequest>(std.json.encode(req))? == req
+    }
+    let good = LiveDelayCommand { run: 7, input: WireInputId { value: 3 }, generation: 1, order: .Live }
+    for bad in [LiveDelayCommand { run: 0, ..good }, LiveDelayCommand { generation: 0, ..good }, LiveDelayCommand { input: WireInputId { value: 0 }, ..good },
+        LiveDelayCommand { order: .Cancel, ..good }, LiveDelayCommand { clip_ticket: .Some(9), ..good },
+        LiveDelayCommand { order: .Loop { first: 4, end: 4 }, ..good }, LiveDelayCommand { order: .Save { first: 5, end: 4 }, ..good }] {
+        assert (try bad.validate()).is_err()
+    }
+}
+
+test "live delay: a status carries capacity and refuses impossible lanes" {
+    let s = LiveDelayStatusMessage { request_id: "s", revision: 4, run: 7, limit_bytes: 1000, lanes: [ldw_lane()],
+        server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+    s.validate()?
+    assert std.json.decode<LiveDelayStatusMessage>(std.json.encode(s))? == s
+    for bad in [LiveDelayLane { edge: 101, ..ldw_lane() }, LiveDelayLane { delay: 60, ..ldw_lane() }, LiveDelayLane { hold_free: 31, ..ldw_lane() },
+        LiveDelayLane { clip_ticket: .None, ..ldw_lane() }, LiveDelayLane { clip: .Saved, ..ldw_lane() },
+        LiveDelayLane { clip_taken: 10, ..ldw_lane() }, LiveDelayLane { loop_end: .None, ..ldw_lane() }, LiveDelayLane { generation: 0, ..ldw_lane() }] {
+        s.lanes = [bad]
+        assert (try s.validate()).is_err()
+    }
+    s.lanes = [ldw_lane(), ldw_lane()]
+    assert (try s.validate()).is_err()
+    for f in [LiveDelayFault.Invalid, .NotGranted, .Stale, .Empty, .OutOfHistory, .HoldFull, .ClipBusy, .NoClip, .NoConsumer, .Closing] {
+        assert !f.message().is_empty() && !f.message().contains("/")
+    }
+}

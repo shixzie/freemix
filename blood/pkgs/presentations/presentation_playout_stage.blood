@@ -1,0 +1,244 @@
+namespace freemix.presentations
+
+// The file side of playout, one granted deck in, page pictures inside the project
+// bundle out. Pictures land in a folder named after their content, so loading the same deck
+// again finds them, and an edited deck never replaces pictures a saved show still uses.
+
+pub const MAX_DECK_BYTES: u64 = 128 * 1024 * 1024
+/// Uncompressed bytes read from one deck, its pictures included.
+pub const MAX_DECK_CONTENT_BYTES: u64 = 256 * 1024 * 1024
+/// The live reader refuses larger encoded pictures.
+pub const MAX_PAGE_ASSET_BYTES: u64 = 67_108_864
+priv const DECKS_DIRECTORY: str = "decks"
+
+/// Permission to read one exact file. No Show or Json: the path must not reach a log or client.
+pub struct DeckGrant {
+    priv path: str
+    priv stat: std.sys.Stat
+    priv format: DocumentFormat
+}
+
+priv struct StagedFile { path: str, id: Option<std.sys.FileId> }
+
+/// A deck ready to become an input. No Show or Json: it holds host paths.
+pub struct StagedPresentation {
+    pub config: freemix.model.SlideshowConfig
+    /// What plays, in order: the page's slide in the deck, title and presenter notes.
+    pub pages: Vec<PlannedPage>
+    pub remarks: Vec<PlayoutNote>
+    /// Only what this call made, in order.
+    priv created: Vec<StagedFile>
+}
+
+/// Remembers which file `path` names. A final link is refused; links above it are resolved once.
+pub fn grant_deck(path: str) -> DeckGrant needs { std.sys.Fs } fails { PlayoutError } {
+    if !path.starts_with("/") || path.len() > 1024 || !freemix.persistence.is_safe_relative(path[1..].clone()) {
+        fail PlayoutError.InvalidDeck
+    }
+    let .Some(format) = DocumentFormat.from_file_name(path) else { fail PlayoutError.InvalidDeck }
+    if format == .Keynote { fail PlayoutError.Document { error: .Unsupported { format } } }
+    let folder = std.sys.Fs.resolve(freemix.persistence.path_parent(path)) catch { _ => fail PlayoutError.DeckUnavailable }
+    let resolved = std.path.join(folder, freemix.persistence.path_leaf(path))
+    let stat = std.sys.Fs.lstat(resolved) catch { _ => fail PlayoutError.DeckUnavailable }
+    if stat.kind != .File || stat.file_id().is_none() || stat.len == 0 { fail PlayoutError.InvalidDeck }
+    if stat.len > MAX_DECK_BYTES { fail PlayoutError.DeckTooLarge }
+    DeckGrant { path: resolved, stat, format }
+}
+
+/// The whole file, or nothing if it is not, or stops being, the granted one.
+priv fn read_deck(grant: DeckGrant) -> std.bytes.Bytes needs { std.sys.Fs } fails { PlayoutError } {
+    let named = std.sys.Fs.lstat(grant.path) catch { _ => fail PlayoutError.DeckUnavailable }
+    if named != grant.stat { fail PlayoutError.DeckChanged }
+    let fd = std.sys.Fs.open(grant.path, .ReadNonBlockNoFollow) catch { _ => fail PlayoutError.DeckUnavailable }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(grant.stat) { fail PlayoutError.DeckChanged }
+    let bytes = std.bytes.Bytes.with_capacity(grant.stat.len)
+    let count = std.sys.Fs.read_at(fd, 0, grant.stat.len, mut bytes) catch { _ => fail PlayoutError.DeckUnavailable }
+    if count != grant.stat.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(grant.stat) { fail PlayoutError.DeckChanged }
+    move bytes
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.kind == .Dir } else { false }
+}
+
+/// Every folder down to the picture must be a real one, and the picture a regular file.
+priv fn check_page_asset(root: str, uri: str, page: u64) needs { std.sys.Fs } fails { PlayoutError } {
+    let path = std.path.join(root, freemix.persistence.ASSETS_DIRECTORY)
+    let key: str = uri["asset://".len()..].clone()
+    for part in key.split("/") {
+        let st = std.sys.Fs.lstat(path) catch { _ => fail PlayoutError.AssetMissing { page } }
+        if st.kind != .Dir { fail PlayoutError.AssetUnsafe { page } }
+        path = std.path.join(path, part)
+    }
+    let st = std.sys.Fs.lstat(path) catch { _ => fail PlayoutError.AssetMissing { page } }
+    if st.kind != .File { fail PlayoutError.AssetUnsafe { page } }
+    if st.len == 0 || st.len > MAX_PAGE_ASSET_BYTES { fail PlayoutError.AssetTooLarge { page } }
+}
+
+/// A folder of ours, made when absent. A link is never followed.
+priv fn own_folder(path: str, mut created: Vec<StagedFile>) needs { std.sys.Fs } fails { PlayoutError } {
+    if (try std.sys.Fs.lstat(path)) is .Err(e) {
+        if e.kind != .NotFound { fail PlayoutError.Storage }
+        std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail PlayoutError.Storage }
+        let st = std.sys.Fs.lstat(path) catch { _ => fail PlayoutError.Storage }
+        created.push(StagedFile { path: path.clone(), id: st.file_id() })
+    }
+    if !is_folder(path) { fail PlayoutError.UnsafeBundle }
+}
+
+priv fn holds(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    if st.kind != .File || st.len != bytes.len() { return false }
+    let .Ok(found) = (try std.sys.Fs.read_regular_bounded_nofollow(path, bytes.len())) else { return false }
+    found.view_of() == bytes
+}
+
+/// Writes beside the final name and links it there, which cannot replace another file.
+priv fn put_page(folder: str, leaf: str, bytes: [u8], mut created: Vec<StagedFile>) needs { std.sys.Fs } fails { PlayoutError } {
+    let path = std.path.join(folder, leaf)
+    if (try std.sys.Fs.lstat(path)).is_ok() {
+        if holds(path, bytes) { return }
+        fail PlayoutError.Collision
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("page")
+    let part = std.path.join(folder, ".${leaf}-${pid}-${nonce}.part")
+    let from = std.path.OsPath.from_str(part)
+    let fd = std.sys.Fs.open_mode_os(from, .ReadWriteCreateNew, 0o600) catch { _ => fail PlayoutError.Storage }
+    let written = try {
+        let count = std.sys.Fs.write_at(fd, 0, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        count
+    }
+    let id: Option<std.sys.FileId> = if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { st.file_id() } else { .None }
+    std.sys.Fs.close_quiet(move fd)
+    let linked = written == .Ok(bytes.len()) && (try std.sys.Fs.link_os(from, std.path.OsPath.from_str(path))).is_ok()
+    if linked { created.push(StagedFile { path: path.clone(), id }) }
+    let cleared = (try std.sys.Fs.remove_os(from)).is_ok()
+    if !linked || !cleared || !holds(path, bytes) { fail PlayoutError.Storage }
+}
+
+priv fn page_leaf(source: u64, extension: str) -> str { "${pad_num(source + 1, 4)}.${extension}" }
+
+/// The deck's own picture for a planned page.
+priv fn deck_picture(deck: DeckPages, page: PlannedPage) -> Option<PagePicture> {
+    match page.from {
+        .Asset { .. } => .None,
+        .Deck => deck.pages[page.source].picture.clone(),
+        .Preview => deck.cover.clone(),
+    }
+}
+
+/// Names the folder after every picture and its page, so two selections never share one.
+priv fn deck_folder(deck: DeckPages, plan: PlayoutPlan) -> str {
+    let text: str = "freemix.deck.1"
+    for page in plan.pages {
+        if deck_picture(deck, page) is .Some(picture) {
+            text.push("\n${page.source}:${freemix.persistence.asset_digest(picture.bytes.view_of())}")
+        }
+    }
+    let digest = freemix.persistence.sha256_text(text)
+    "${DECKS_DIRECTORY}/${digest[0..16]}"
+}
+
+/// Whether the folder shows nothing but these pages. Hidden names are not played.
+priv fn holds_only(folder: str, leaves: Vec<str>) -> bool needs { std.sys.Fs } {
+    let .Ok(entries) = (try std.sys.Fs.list(folder)) else { return false }
+    for entry in entries { if !entry.name.starts_with(".") && !leaves.contains(entry.name) { return false } }
+    true
+}
+
+priv fn write_pages(root: str, key: str, deck: DeckPages, plan: PlayoutPlan, budget: freemix.persistence.ImportBudget,
+    mut created: Vec<StagedFile>) -> Vec<str> needs { std.sys.Fs } fails { PlayoutError } {
+    let assets = std.path.join(root, freemix.persistence.ASSETS_DIRECTORY)
+    let folder = std.path.join(assets, key)
+    let uris: Vec<str> = []
+    let leaves: Vec<str> = []
+    let needed: u64 = 0
+    for page in plan.pages {
+        if page.from is .Asset { uri } {
+            uris.push(uri.clone())
+            continue
+        }
+        let .Some(picture) = deck_picture(deck, page) else { fail PlayoutError.NoPicture { source: page.source, gap: .Missing } }
+        let leaf = page_leaf(page.source, picture.extension)
+        if (try std.sys.Fs.lstat(std.path.join(folder, leaf))).is_err() { needed += picture.bytes.len() }
+        uris.push("asset://${key}/${leaf}")
+        leaves.push(leaf)
+    }
+    if leaves.is_empty() { return uris }
+    if !budget.allows(needed) && needed > 0 { fail PlayoutError.InsufficientSpace { needed } }
+    for path in [assets.clone(), std.path.join(assets, DECKS_DIRECTORY), folder.clone()] { own_folder(path, mut created)? }
+    for page in plan.pages {
+        if deck_picture(deck, page) is .Some(picture) {
+            put_page(folder, page_leaf(page.source, picture.extension), picture.bytes.view_of(), mut created)?
+        }
+    }
+    if !holds_only(folder, leaves) { fail PlayoutError.Collision }
+    for path in [folder.clone(), std.path.join(assets, DECKS_DIRECTORY), assets.clone()] {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) catch { _ => fail PlayoutError.Storage }
+    }
+    uris
+}
+
+/// Newest first, and only while the name is still what we made. A folder in use stays.
+priv fn remove_created(created: Vec<StagedFile>) -> bool needs { std.sys.Fs } {
+    let clean = true
+    let i = created.len()
+    while i > 0 {
+        i -= 1
+        let item = created[i]
+        match (try std.sys.Fs.lstat(item.path)) {
+            .Err(e) => if e.kind != .NotFound { clean = false },
+            .Ok(st) => if item.id.is_none() || st.file_id() != item.id ||
+                (try std.sys.Fs.remove_os(std.path.OsPath.from_str(item.path))).is_err() { clean = false },
+        }
+    }
+    clean
+}
+
+/// Reads the granted deck, checks the named assets and puts the deck's own pictures into the
+/// bundle at `root`. Blocking: call it before serving or on a worker. The caller holds the
+/// project's writer lock. A failure removes what it wrote.
+pub fn stage_presentation(root: str, grant: DeckGrant, assets: Vec<str>, settings: PlayoutSettings,
+    budget: freemix.persistence.ImportBudget) -> StagedPresentation needs { std.sys.Fs } fails { PlayoutError } {
+    if !freemix.persistence.is_bundle_root(root) || !is_folder(root) { fail PlayoutError.UnsafeBundle }
+    let bytes = read_deck(grant)?
+    let deck = read_deck_pages(grant.format, bytes.view_of(), MAX_PAGED_PAGES, MAX_DECK_CONTENT_BYTES) catch {
+        error => fail PlayoutError.Document { error }
+    }
+    let plan = plan_playout(deck, assets, settings)?
+    for i in 0..plan.pages.len() {
+        if plan.pages[i].from is .Asset { uri } { check_page_asset(root, uri, i)? }
+    }
+    let key = deck_folder(deck, plan)
+    let whole = !(plan.pages.any { page => page.from is .Asset { .. } })
+    let created: Vec<StagedFile> = []
+    let shortened = false
+    let result = try {
+        let uris = write_pages(root, key, deck, plan, budget, mut created)?
+        let folder: Option<str> = if whole { .Some("asset://${key}") } else { .None }
+        playout_config(uris, plan.pages.map { page => page.title.clone() }, folder, settings, mut shortened)?
+    }
+    match move result {
+        .Ok(config) => {
+            let remarks = plan.remarks.clone()
+            if shortened { remarks.push(.CaptionsShortened) }
+            StagedPresentation { config, pages: plan.pages.clone(), remarks, created }
+        },
+        .Err(error) => {
+            let _ = remove_created(created)
+            fail error
+        },
+    }
+}
+
+/// Call when the project refused the input. Never after an uncertain journal append: an unused
+/// picture is harmless, a saved name without one is not. False means something may remain.
+pub fn StagedPresentation.discard(staged: StagedPresentation) -> bool needs { std.sys.Fs } { remove_created(staged.created) }
+
+/// Presenter notes of a page as it plays.
+pub fn StagedPresentation.notes(staged: StagedPresentation, page: u64) -> Option<str> {
+    if page >= staged.pages.len() || staged.pages[page].notes.is_empty() { return .None }
+    .Some(staged.pages[page].notes.clone())
+}

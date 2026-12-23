@@ -1,0 +1,122 @@
+namespace freemix.routing
+
+// Live delay control for the CLI and the console. Operators count back from
+// the live edge; binding turns that into the frames of the status they saw.
+
+pub const LIVE_DELAY_USAGE: str = "live-delay [status] | live-delay INPUT live|freeze|play|cancel | live-delay INPUT seek BACK | live-delay INPUT loop|save BACK LENGTH"
+
+@derive(Copy, Eq, Show)
+pub enum LiveDelayAct {
+    Live
+    Freeze
+    Play
+    Cancel
+    /// Frames before the newest; 0 is the newest.
+    Seek { back: u64 }
+    /// `length` frames starting `back` frames before the newest.
+    Loop { back: u64, length: u64 }
+    Save { back: u64, length: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveDelayAction {
+    Help
+    Status
+    Act { input: u64, act: LiveDelayAct }
+}
+
+/// The least role. The daemon checks the permission itself.
+pub fn LiveDelayAction.role(a: LiveDelayAction) -> freemix.protocol.Role { if a is .Act { .. } { .Operator } else { .Viewer } }
+
+pub fn live_delay_help() -> str {
+    "  ${LIVE_DELAY_USAGE}\n    BACK and LENGTH are frames. Only inputs launched with --live-delay keep a history.\n"
+}
+
+/// Whether `parse_live_delay` takes this line.
+pub fn is_live_delay(words: [str]) -> bool { !words.is_empty() && words[0] == "live-delay" }
+
+priv fn live_delay_back(text: str) -> u64 fails { Usage } {
+    std.num.parse_u64(text) catch { _ => fail problem("BACK must be a number of frames") }
+}
+
+/// Errors repeat no argument.
+pub fn parse_live_delay(words: [str]) -> LiveDelayAction fails { Usage } {
+    let count = words.len()
+    if !is_live_delay(words) || count > 5 { fail problem(LIVE_DELAY_USAGE) }
+    if count == 1 || (count == 2 && words[1] == "status") { return .Status }
+    if count == 2 && words[1] == "help" { return .Help }
+    if count < 3 { fail problem(LIVE_DELAY_USAGE) }
+    let input = positive(words[1], "input")?
+    let act: LiveDelayAct = match words[2] {
+        "live" if count == 3 => .Live,
+        "freeze" if count == 3 => .Freeze,
+        "play" if count == 3 => .Play,
+        "cancel" if count == 3 => .Cancel,
+        "seek" if count == 4 => .Seek { back: live_delay_back(words[3])? },
+        "loop" if count == 5 => .Loop { back: live_delay_back(words[3])?, length: positive(words[4], "LENGTH")? },
+        "save" if count == 5 => .Save { back: live_delay_back(words[3])?, length: positive(words[4], "LENGTH")? },
+        _ => fail problem(LIVE_DELAY_USAGE),
+    }
+    .Act { input, act }
+}
+
+priv fn live_delay_span(lane: freemix.protocol.LiveDelayLane, back: u64, length: u64)
+    -> Result<(u64, u64), freemix.protocol.LiveDelayFault> {
+    if back >= lane.edge - lane.oldest || length > back + 1 { return .Err(.OutOfHistory) }
+    let first = lane.edge - 1 - back
+    .Ok((first, first + length))
+}
+
+/// Binds an order to the source and frames of a status just read. After a
+/// lost answer resend the result with its key instead of binding again.
+pub fn bind_live_delay(status: freemix.protocol.LiveDelayStatusMessage, input: u64, act: LiveDelayAct)
+    -> Result<freemix.protocol.LiveDelayCommand, freemix.protocol.LiveDelayFault> {
+    for lane in status.lanes {
+        if lane.input.value != input { continue }
+        let order: freemix.protocol.LiveDelayOrder = match act {
+            .Live => .Live,
+            .Freeze => .Freeze,
+            .Play => .Play,
+            .Cancel => .Cancel,
+            .Seek { back } => match live_delay_span(lane, back, 1) {
+                .Ok(span) => .Seek { frame: span.0 },
+                .Err(why) => return .Err(why),
+            },
+            .Loop { back, length } => match live_delay_span(lane, back, length) {
+                .Ok(span) => .Loop { first: span.0, end: span.1 },
+                .Err(why) => return .Err(why),
+            },
+            .Save { back, length } => match live_delay_span(lane, back, length) {
+                .Ok(span) => .Save { first: span.0, end: span.1 },
+                .Err(why) => return .Err(why),
+            },
+        }
+        if order == .Cancel && lane.clip_ticket.is_none() { return .Err(.NoClip) }
+        return .Ok(freemix.protocol.LiveDelayCommand { run: status.run, input: lane.input, generation: lane.generation, order,
+            clip_ticket: if order == .Cancel { lane.clip_ticket } else { .None } })
+    }
+    .Err(.NotGranted)
+}
+
+priv fn live_delay_mib(bytes: u64) -> u64 { (bytes + 1_048_575) / 1_048_576 }
+
+/// The whole answer to `live-delay status`.
+pub fn live_delay_text(status: freemix.protocol.LiveDelayStatusMessage) -> str {
+    if status.lanes.is_empty() { return "No input was granted a live delay at launch\n" }
+    let total: u64 = 0
+    for lane in status.lanes { total += lane.reserved_bytes }
+    let out = "Live delay memory ${live_delay_mib(total)} of ${live_delay_mib(status.limit_bytes)} MiB\n"
+    for lane in status.lanes {
+        out.push("  input ${lane.input.value} ${lane.state.token()} delay=${lane.delay}")
+        if lane.wanted != lane.delay { out.push(" wanted=${lane.wanted}") }
+        out.push(" behind=${lane.behind} (${lane.behind_ms} ms) recorded=${lane.edge - lane.oldest}/${lane.window} (${lane.window_ms} ms)")
+        out.push(" hold=${lane.hold - lane.hold_free}/${lane.hold} memory=${live_delay_mib(lane.used_bytes)}/${live_delay_mib(lane.reserved_bytes)}MiB")
+        if lane.loop_first is .Some(first) && lane.loop_end is .Some(end) { out.push(" loop=${end - first}") }
+        if lane.clip != .None { out.push(" clip=${lane.clip.token()}:${lane.clip_taken}/${lane.clip_frames}") }
+        if lane.underruns > 0 { out.push(" underruns=${lane.underruns}") }
+        if lane.skipped > 0 { out.push(" skipped=${lane.skipped}") }
+        if lane.refused > 0 { out.push(" refused=${lane.refused}") }
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,44 @@
+namespace freemix.server
+
+priv layer SessionDelays: ProductionHost needs { ProductionHost } {
+    fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
+        -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> {
+        .Some(.Ok(freemix.protocol.LiveDelayStatusMessage { request_id: request.request_id.clone(),
+            server: test_server_identity(), revision: 20, run: 0, limit_bytes: 0, lanes: [] }))
+    }
+    fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        assert !caller.web && caller.role is .Admin | .Operator
+        .Some(.Accepted { id: request.request_id.clone(), revision: 4, scheduled_frame: .None })
+    }
+    ..
+}
+
+test "delay routing: only native operators control; all roles can read without advancing the event stream" {
+    let ask = freemix.protocol.encode_client_line(.LiveDelayStatusRequest(freemix.protocol.LiveDelayStatusRequest { request_id: "status" }))?
+    let change = freemix.protocol.encode_client_line(.LiveDelayRequest(freemix.protocol.LiveDelayRequest {
+        request_id: "move", idempotency_key: "key", deadline_ms: .Some(1),
+        command: freemix.protocol.LiveDelayCommand { run: 1, input: freemix.protocol.WireInputId { value: 3 }, generation: 2, order: .Freeze } }))?
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { SessionDelays } {
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Operator, .Admin, .Audio, .Viewer, .Graphics, .Replay] {
+                    let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    assert dispatch_managed_line(mut core, id, ask, 1).outcome == .Handled
+                    let .LiveDelayStatus(answer) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+                    assert answer.revision == 20 && core.sessions[0].current_revision == 7
+                    let allowed = !web && (role is .Admin | .Operator)
+                    assert dispatch_managed_line(mut core, id, change, 2).authority_invoked == allowed
+                    let result = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                    if allowed { assert result is .Accepted { id: "move", .. } }
+                    else { assert result is .Rejected { id: "move", code: "forbidden", .. } }
+                    assert dispatch_managed_line(mut core, id, change, 2).outcome is .RateLimited { .. }
+                    assert core.sessions[0].current_revision == 7
+                }
+            }
+        }
+    }
+}

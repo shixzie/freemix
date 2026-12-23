@@ -409,6 +409,8 @@ pub fn dispatch_managed_line(
         .MicDeskRequest(request) => dispatch_mics(mut core, index, session_id, request, now_ms),
         .IsoDeskRequest(request) => dispatch_iso_status(mut core, index, session_id, request, now_ms),
         .IsoControlRequest(request) => dispatch_iso_control(mut core, index, session_id, request, now_ms),
+        .LiveDelayRequest(request) => dispatch_delay_control(mut core, index, session_id, request, now_ms),
+        .LiveDelayStatusRequest(request) => dispatch_delay_status(mut core, index, session_id, request, now_ms),
         .PtzDeskRequest(request) => dispatch_ptz_read(mut core, index, session_id, request, now_ms),
         .PtzControlRequest(request) => dispatch_ptz_control(mut core, index, session_id, request, now_ms),
         .TitlePreviewRequest(request) => dispatch_title_preview(mut core, index, session_id, request, now_ms),

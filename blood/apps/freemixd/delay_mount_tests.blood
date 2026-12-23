@@ -1,0 +1,87 @@
+namespace freemixd_main
+
+test "delay routing: explicit launch, protected clip destinations and no address in a status" {
+    let words = opt_strings(["serve", "show.freemix", "--port", "8130", "--live-delay=1=5+2", "--live-delay-mib=10",
+        "--live-delay-underrun", "black", "--live-delay-clips=/iso/WIDE-009.mp4"])
+    assert opt_error(words).contains("--native-media")
+    words.push("--native-media")
+    let options = opt_serve(words)?
+    assert options.delays.grants.len() == 1 && options.delays.underrun == .Some(.Black)
+    assert !describe_runtime_options(options).contains("WIDE")
+    let p = iso_project()?
+    let c = iso_config(p)
+    let live = new_media()
+    live.iso.plans = plan_iso(p, c, iso_two(p), [], IsoReserved {})?
+    let reserved = reserved_outputs(live, IsoReserved {})
+    let .Some(spec) = live_clip_spec(p, c, options.delays)? else { assert false; return }
+    assert (try kf_clear_of(spec, reserved)).is_err()
+    assert spec.recording is .Some(plan) && plan.minimum_free == SPACE_FLOOR
+    assert encoder_count(live) == 2
+    delay_movie_queue(live, mut spec)?
+    assert spec.queue_frames >= 2
+    assert (try prepare_live_delays(p, options.delays, 0)).is_err()
+}
+
+test "delay routing: a catalogue change retires history and cannot arm its replacement" {
+    provide { freemix.playback.LiveClips.Off } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        live.delays = prepare_live_delays(p, ldd_launch(p, 6, 2), 72)?
+        bind_delay_sources(mut live.delays, show)?
+        let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(4))
+        let order = ldd_order(live.delays, .Freeze)
+        assert live.frames.len() == 1
+        show.inputs[0].generation += 1
+        retire_delays(mut live.delays, show, mut live.frames)
+        let lane = live_delay_lane(live.delays.rows[0])
+        assert live.frames.is_empty() && lane.state == .Revoked && lane.edge == 0
+        assert apply_live_delay(mut live.delays, order) == .Some(.Stale)
+        assert apply_live_delay(mut live.delays, ldd_order(live.delays, .Live)) == .Some(.Stale)
+        show.inputs[0].generation -= 1
+        show.inputs[0].video_delay_frames = 4
+        let .Some(direct) = live_delay_show(live.delays, show) else { assert false; return }
+        assert direct.inputs[0].video_delay_frames == 4
+        let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(9))
+        assert live_delay_lane(live.delays.rows[0]).edge == 0 && live.frames[0].frame.data[0] == 10
+    }
+}
+
+test "delay routing: the authority delivers late answers without repeating a freeze or clip" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, IsoCalls(false, 1000) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("delay.freemix"), p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let live = test_roster(p)?
+        let launch = ldd_launch(p, 6, 3)
+        launch.clips = .Some("/granted/clip.mp4")
+        live.delays = prepare_live_delays(p, launch, 72)?
+        bind_delay_sources(mut live.delays, show)?
+        for n in 0..6 { let _ = ldd_tick(mut live.delays, mut live.frames, mut show, p, .Some(n)) }
+        let op = freemix.ingress.CallerContext { role: .Operator, principal_id: 1, session_id: 8 }
+        let req = freemix.protocol.LiveDelayRequest { request_id: "hold", idempotency_key: "k", deadline_ms: .Some(5),
+            command: ldd_order(live.delays, .Freeze) }
+        let save = freemix.protocol.LiveDelayRequest { request_id: "export", idempotency_key: "s", deadline_ms: .Some(5),
+            command: ldd_order(live.delays, .Save { first: 2, end: 5 }) }
+        let ask = freemix.protocol.LiveDelayStatusRequest { request_id: "position" }
+        provide { TitlePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?), DaemonControlLayer(core, move live) } {
+            let web = freemix.ingress.CallerContext { web: true, ..op }
+            assert freemix.server.ProductionHost.delay_control(web, req, 3) is .Some(.Rejected { code: "forbidden", .. })
+            assert freemix.server.ProductionHost.delay_control(op, req, 3) is .Some(.Accepted { id: "hold", .. })
+            assert freemix.server.ProductionHost.delay_control(op, save, 4) is .Some(.Accepted { id: "export", .. })
+            req.request_id = "retry"
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Accepted { id: "retry", .. })
+            assert freemix.server.ProductionHost.delay_control(op, save, 10) is .Some(.Accepted { .. })
+            req.command.order = .Play
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Rejected { code: "conflict", .. })
+            req.idempotency_key = "new"
+            assert freemix.server.ProductionHost.delay_control(op, req, 10) is .Some(.Rejected { code: "deadline_exceeded", .. })
+            let .Some(.Ok(status)) = freemix.server.ProductionHost.delay_desk(web, ask) else { assert false; return }
+            status.validate()?
+            assert status.revision == 0 && status.lanes[0].state == .Frozen && status.lanes[0].clip_ticket == .Some(1)
+            assert !std.json.encode(status).contains("granted")
+        }
+    }
+}

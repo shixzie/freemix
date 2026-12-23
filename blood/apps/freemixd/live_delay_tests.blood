@@ -1,0 +1,346 @@
+namespace freemixd_main
+
+priv fn ldd_launch(p: freemix.model.Project, window: u64, hold: u64) -> LiveDelayLaunch {
+    LiveDelayLaunch { grants: [LiveDelayGrant { input: p.inputs[0].id.value, window, hold }] }
+}
+
+priv fn ldd_flag(mut launch: LiveDelayLaunch, name: str, value: str) -> bool {
+    match (try live_delay_option(mut launch, name, value)) {
+        .Ok(_) => true,
+        .Err(e) => e.message.contains("SECRET"),
+    }
+}
+
+/// Every value of tick `n` is `n + 1`, on two channels.
+priv fn ldd_block(id: freemix.types.InputId, n: u64) -> freemix.live_audio.SourceBlock {
+    freemix.live_audio.SourceBlock { input: id, samples: Vec.filled(3200, (n + 1).to_f32()) }
+}
+
+/// One tick of the first input as its reader would deliver it.
+priv fn ldd_tick(mut desk: LiveDelayDesk, mut frames: Vec<freemix.render.SourceFrame>, mut show: freemix.engine.ShowState,
+    p: freemix.model.Project, n: Option<u64>) -> Vec<freemix.live_audio.SourceBlock> {
+    let id = p.inputs[0].id
+    show.current_frame += 1
+    begin_live_delays(mut desk, show, mut frames)
+    let blocks = [ldd_block(p.inputs[1].id, 900)].to_vec()
+    if n is .Some(k) {
+        put_picture(mut frames, id.value, iso_picture(16, (k + 1).to_u8()))
+        blocks.push(ldd_block(id, k))
+    }
+    finish_live_delays(mut desk, show, p.settings.video, [], mut frames, mut blocks, 1600)
+    move blocks
+}
+
+/// The tick on air by picture and by sound; 0 is black or silent, None absent.
+priv fn ldd_air(frames: [freemix.render.SourceFrame], blocks: [freemix.live_audio.SourceBlock], id: freemix.types.InputId)
+    -> (Option<u64>, Option<u64>) {
+    let seen: Option<u64> = .None
+    let heard: Option<u64> = .None
+    for f in frames { if f.input == id.value { seen = .Some(f.frame.data[0].to_u64()) } }
+    for b in blocks { if b.input == id { heard = .Some(b.samples[0].to_u64()) } }
+    (seen, heard)
+}
+
+/// `ldd_tick`, and what is then on air for the first input.
+priv fn ldd_go(mut desk: LiveDelayDesk, mut frames: Vec<freemix.render.SourceFrame>, mut show: freemix.engine.ShowState,
+    p: freemix.model.Project, n: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let blocks = ldd_tick(mut desk, mut frames, mut show, p, n)
+    ldd_air(frames, blocks, p.inputs[0].id)
+}
+
+priv fn ldd_order(desk: LiveDelayDesk, order: freemix.protocol.LiveDelayOrder) -> freemix.protocol.LiveDelayCommand {
+    let ticket = if desk.rows[0].job is .Some(job) { job.ticket() } else { 1 }
+    freemix.protocol.LiveDelayCommand { run: desk.run, input: freemix.protocol.WireInputId { value: desk.rows[0].input.value },
+        generation: desk.rows[0].ring.generation(), order, clip_ticket: if order == .Cancel { .Some(ticket) } else { .None } }
+}
+
+test "live delay: launch options are strict and never repeat a value" {
+    let l = LiveDelayLaunch {}
+    assert ldd_flag(mut l, "--live-delay", "3=300+90") && ldd_flag(mut l, "--live-delay", "4=60")
+    assert l.grants == [LiveDelayGrant { input: 3, window: 300, hold: 90 }, LiveDelayGrant { input: 4, window: 60 }].to_vec()
+    check_live_delay_launch(l, true)?
+    assert (try check_live_delay_launch(l, false)).is_err()
+    for bad in ["3=10", "SECRET", "=5", "5=", "5=1", "5=SECRET", "5=9+SECRET", "5=9+", "5=9+1+1", "0=9", "4294967296=9"] {
+        assert !ldd_flag(mut l, "--live-delay", bad)
+    }
+    assert !ldd_flag(mut l, "--live-delay-mib", "0") && !ldd_flag(mut l, "--live-delay-mib", "65537")
+    assert ldd_flag(mut l, "--live-delay-mib", "65536") && !ldd_flag(mut l, "--live-delay-mib", "5")
+    assert !ldd_flag(mut l, "--live-delay-underrun", "SECRET") && ldd_flag(mut l, "--live-delay-underrun", "black")
+    for bad in ["SECRET.mp4", "/SECRET.mkv", "/a/SHOW.freemix/SECRET.mp4", "/.mp4"] { assert !ldd_flag(mut l, "--live-delay-clips", bad) }
+    assert ldd_flag(mut l, "--live-delay-clips", "/clips/save.mp4")
+    check_live_delay_launch(l, true)?
+    l.grants = [LiveDelayGrant { input: 4, window: 60 }]
+    assert (try check_live_delay_launch(l, true)).is_err()
+    l.grants = []
+    assert (try check_live_delay_launch(l, true)).is_err()
+    check_live_delay_launch(LiveDelayLaunch {}, false)?
+    assert is_live_delay_option("--live-delay-mib") && !is_live_delay_option("--live-delays")
+}
+
+test "live delay: the lanes share one memory limit and only readers may have one" {
+    let p = iso_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    let two = LiveDelayLaunch { grants: [LiveDelayGrant { input: p.inputs[0].id.value, window: 60, hold: 3 },
+        LiveDelayGrant { input: p.inputs[1].id.value, window: 60 }] }
+    let desk = prepare_live_delays(p, two, 5)?
+    assert desk.rows.len() == 2 && live_delay_owns(desk, p.inputs[1].id) && !live_delay_owns(desk, p.inputs[2].id)
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let s = live_delay_status(desk, server, 0, "s")
+    s.validate()?
+    assert s.lanes[0].reserved_bytes + s.lanes[1].reserved_bytes <= s.limit_bytes && s.lanes[0].used_bytes == 0
+    assert s.lanes[0].window_ms == 2000 && s.lanes[0].state == .Waiting
+    // The first lane fits by itself; the second is told what is left for it.
+    two.mib = .Some(600)
+    let .Err(e) = (try prepare_live_delays(p, two, 5)) else { assert false; return }
+    assert e.message.contains("MiB are left") && e.message.contains("frames would fit")
+    two.grants = [LiveDelayGrant { input: p.inputs[0].id.value, window: 40_000 }]
+    assert (try prepare_live_delays(p, two, 5)).is_err()
+    p.inputs[0].kind = .Color
+    assert (try prepare_live_delays(p, ldd_launch(p, 10, 0), 5)).is_err()
+    assert (try prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: 9999, window: 9 }] }, 5)).is_err()
+    assert prepare_live_delays(p, LiveDelayLaunch {}, 5)?.rows.is_empty()
+}
+
+test "live delay: the project's delay moves picture and sound together and leaves other inputs alone" {
+    let p = iso_project()?
+    let id = p.inputs[0].id
+    let show = freemix.engine.from_project(p)?
+    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5)?
+    let frames: Vec<freemix.render.SourceFrame> = []
+    // Nothing is shown or counted before the source has started.
+    assert ldd_go(mut desk, mut frames, mut show, p, .None) == (.None, .None)
+    show = with_input(show, .SetInputVideoDelay { input: id, frames: 3 })
+    for n in 0..20 {
+        let blocks = ldd_tick(mut desk, mut frames, mut show, p, .Some(n))
+        let want: Option<u64> = .Some(if n < 3 { 0 } else { n - 2 })
+        let air = ldd_air(frames, blocks, id)
+        assert air.0 == want && air.1 == want && blocks.len() == 2 && frames.len() == 1
+        assert ldd_air(frames, blocks, p.inputs[1].id) == (.None, .Some(901))
+    }
+    // Undoing the edit takes effect at once; a longer one than granted is clamped and says so.
+    show = with_input(show, .Undo { expected_edit: .None })
+    let blocks = ldd_tick(mut desk, mut frames, mut show, p, .Some(20))
+    assert ldd_air(frames, blocks, id) == (.Some(21), .Some(21))
+    show = with_input(show, .SetInputVideoDelay { input: id, frames: 600 })
+    let blocks = ldd_tick(mut desk, mut frames, mut show, p, .Some(21))
+    assert ldd_air(frames, blocks, id) == (.Some(13), .Some(13))
+    let lane = live_delay_lane(desk.rows[0])
+    assert lane.wanted == 600 && lane.delay == 9 && lane.behind == 9 && lane.state == .Live
+    // A tick without a delivery repeats the picture later, in silence.
+    show = with_input(show, .SetInputVideoDelay { input: id, frames: 1 })
+    let _ = ldd_tick(mut desk, mut frames, mut show, p, .None)
+    let blocks = ldd_tick(mut desk, mut frames, mut show, p, .Some(23))
+    assert ldd_air(frames, blocks, id) == (.Some(22), .Some(0))
+}
+
+test "live delay: pausing, freezing, losing and replacing the source on air" {
+    let p = iso_project()?
+    let id = p.inputs[0].id
+    let show = freemix.engine.from_project(p)?
+    let desk = prepare_live_delays(p, ldd_launch(p, 10, 0), 5)?
+    let frames: Vec<freemix.render.SourceFrame> = []
+    show = with_input(show, .SetInputVideoDelay { input: id, frames: 2 })
+    for n in 0..6 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
+    show = with_input(show, .SetInputLifecycle { edit: .SetPaused { input: id, paused: true } })
+    for n in 50..55 {
+        // A paused reader may still hand over its next picture.
+        let blocks = ldd_tick(mut desk, mut frames, mut show, p, .Some(n))
+        assert ldd_air(frames, blocks, id) == (.Some(4), .None) && live_delay_lane(desk.rows[0]).state == .Paused
+    }
+    show = with_input(show, .SetInputLifecycle { edit: .SetPaused { input: id, paused: false } })
+    assert ldd_go(mut desk, mut frames, mut show, p, .Some(6)) == (.Some(5), .Some(5))
+    // The engine's freeze keeps the delayed picture, not the live one, and releases it in sync.
+    show = with_input(show, .FreezeInput { input: id, frozen: true })
+    for n in 7..10 { assert ldd_go(mut desk, mut frames, mut show, p, .Some(n)) == (.Some(5), .Some(n - 1)) }
+    show = with_input(show, .FreezeInput { input: id, frozen: false })
+    assert ldd_go(mut desk, mut frames, mut show, p, .Some(10)) == (.Some(9), .Some(9))
+    // A loss slate is delayed like everything else.
+    let feeds: Vec<Feed> = []
+    feeds.push(Feed { id, handle: 1, video: true, paused: false, status: FeedStatus { input: id.value, kind: "network", fault: .Some("lost") } })
+    let lost = live_delay_losses(feeds)
+    assert lost == [id].to_vec() && live_delay_show(LiveDelayDesk {}, show).is_none()
+    for want in [10u64, 11, 0] {
+        show.current_frame += 1
+        begin_live_delays(mut desk, show, mut frames)
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        finish_live_delays(mut desk, show, p.settings.video, lost, mut frames, mut blocks, 1600)
+        assert ldd_air(frames, blocks, id) == (.Some(want), .Some(want))
+    }
+    let old = desk.rows[0].ring.generation()
+    for i in 0..show.inputs.len() { if show.inputs[i].id == id { show.inputs[i].generation += 1000 } }
+    // Not a single old picture or sample survives, although the ID is the same.
+    for n in 0..2 { assert ldd_go(mut desk, mut frames, mut show, p, .Some(100 + n)) == (.Some(0), .Some(0)) }
+    assert ldd_go(mut desk, mut frames, mut show, p, .Some(102)) == (.Some(101), .Some(101))
+    assert desk.rows[0].ring.generation() == old + 1
+    for i in 0..show.inputs.len() { if show.inputs[i].id == id { show.inputs[i].lifecycle.closed = true } }
+    let _ = ldd_tick(mut desk, mut frames, mut show, p, .None)
+    assert frames.is_empty() && live_delay_lane(desk.rows[0]).state == .Waiting && live_delay_lane(desk.rows[0]).edge == 0
+}
+
+test "live delay: a six-channel movie is delayed where its reader delivers it" {
+    provide { ReelHost, freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Off } {
+    provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        reel_map(mut show, 0, 6, 4, 5)?
+        reel_movie(mut live, mut show, p, freemix.model.MediaPlaybackSettings {})?
+        let id = show.inputs[0].id
+        p.inputs[0].kind = .Media { asset_uri: "asset://6.mkv", playback: freemix.model.MediaPlaybackSettings {} }
+        show.inputs[0].source = .Media { asset_uri: "asset://6.mkv" }
+        live.delays = prepare_live_delays(p, LiveDelayLaunch { grants: [LiveDelayGrant { input: id.value, window: 6 }] }, 5)?
+        bind_delay_sources(mut live.delays, show)?
+        show = with_input(show, .SetInputVideoDelay { input: id, frames: 3 })
+        for tick in 0..9 {
+            show.current_frame += 1
+            assert prepare_sound(mut live, show, p).is_none()
+            for i in 0..60 {
+                if i % 2 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                freemix.live_source.Sources.poll(0)
+            }
+            let .Some(direct) = live_delay_show(live.delays, show) else { assert false; return }
+            assert direct.inputs[0].video_delay_frames == 0 && direct.inputs[1] == show.inputs[1]
+            let (count, blocks, _) = gather_sources(mut live, show, p, tick * 33)
+            assert count == REEL_TICK && live.feeds[0].queue.pending.is_empty()
+            assert live.frames.len() == 1 && blocks.len() == 1 && blocks[0].channels == 6
+            let red = live.frames[0].frame.data[0].to_u64()
+            if tick < 3 {
+                assert red == 0 && (blocks[0].samples.all { x => x == 0.0 })
+                continue
+            }
+            // The reel's pictures count from 1.
+            assert red == tick - 2 && blocks[0].layout == .Some(.FiveOne)
+            for f in [0u64, 799, 1599] {
+                for c in 0..6 { assert blocks[0].samples[f * 6 + c] == reel_level(c, (tick - 3) * REEL_TICK + f) }
+            }
+            if live.audio is .Some(mixer) {
+                let heard = mixer.source_samples(show, id, blocks)?
+                assert heard[0] == reel_level(4, (tick - 3) * REEL_TICK) && heard[1] == reel_level(5, (tick - 3) * REEL_TICK)
+            }
+        }
+        close_feed(mut live.feeds[0])
+    } }
+}
+
+test "live delay: orders freeze, rewind and loop the source they name, and no other" {
+    provide { freemix.playback.LiveClips.Off } {
+        let p = iso_project()?
+        let id = p.inputs[0].id
+        let show = freemix.engine.from_project(p)?
+        let desk = prepare_live_delays(p, ldd_launch(p, 10, 4), 5)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        assert apply_live_delay(mut desk, ldd_order(desk, .Freeze)) == .Some(.Empty)
+        for n in 0..8 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
+        let cmd = ldd_order(desk, .Loop { first: 2, end: 4 })
+        for bad in [freemix.protocol.LiveDelayCommand { run: 4, ..cmd }, freemix.protocol.LiveDelayCommand { generation: 9, ..cmd }] {
+            assert apply_live_delay(mut desk, bad) == .Some(.Stale)
+        }
+        assert apply_live_delay(mut desk, freemix.protocol.LiveDelayCommand { input: freemix.protocol.WireInputId { value: 777 }, ..cmd }) == .Some(.NotGranted)
+        assert apply_live_delay(mut desk, ldd_order(desk, .Loop { first: 0, end: 5 })) == .Some(.HoldFull)
+        assert apply_live_delay(mut desk, ldd_order(desk, .Seek { frame: 8 })) == .Some(.OutOfHistory)
+        assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 0, end: 2 })) == .Some(.NoConsumer)
+        assert apply_live_delay(mut desk, ldd_order(desk, .Cancel)) == .Some(.NoClip)
+        assert apply_live_delay(mut desk, cmd) is .None
+        for n in 8..30 {
+            let want: Option<u64> = .Some(3 + n % 2)
+            assert ldd_go(mut desk, mut frames, mut show, p, .Some(n)) == (want, want)
+        }
+        let lane = live_delay_lane(desk.rows[0])
+        assert lane.state == .Looping && lane.loop_first == .Some(2) && lane.hold_free == 2
+        assert apply_live_delay(mut desk, ldd_order(desk, .Freeze)) is .None
+        assert ldd_go(mut desk, mut frames, mut show, p, .Some(30)) == (.Some(4), .Some(0))
+        assert apply_live_delay(mut desk, ldd_order(desk, .Seek { frame: 25 })) is .None
+        assert ldd_go(mut desk, mut frames, mut show, p, .Some(31)) == (.Some(26), .Some(0))
+        assert apply_live_delay(mut desk, ldd_order(desk, .Play)) is .None
+        assert ldd_go(mut desk, mut frames, mut show, p, .Some(32)) == (.Some(27), .Some(27))
+        assert live_delay_lane(desk.rows[0]).behind == 6 && live_delay_lane(desk.rows[0]).state == .Playing
+        assert apply_live_delay(mut desk, ldd_order(desk, .Live)) is .None
+        assert ldd_go(mut desk, mut frames, mut show, p, .Some(33)) == (.Some(34), .Some(34))
+        assert close_live_delays(mut desk) && apply_live_delay(mut desk, ldd_order(desk, .Live)) == .Some(.Closing)
+        assert apply_live_delay(mut LiveDelayDesk {}, cmd) == .Some(.NotGranted)
+    }
+}
+
+/// The first `taken` names already exist.
+priv layer LddNames(taken: u64): freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
+    let tries: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let n = tries.with { mut t =>
+            t += 1
+            t
+        }
+        if n <= taken { fail freemix.live_sink.SinkError.Exists { path: "/private/x" } }
+        // The next free name, numbered as recordings are.
+        if !(spec.target is .File { path, .. } && path == "/clips/save-003.mp4") && n == 3 { fail freemix.live_sink.SinkError.TooManySinks }
+        freemix.live_sink.Sinks.open(spec)?
+    }
+    ..
+}
+
+test "live delay: a clip is saved past existing names while the source is replaced" {
+    provide { IsoCalls(false, 1000) } { provide { LddNames(2) } {
+        let p = iso_project()?
+        let id = p.inputs[0].id
+        let show = freemix.engine.from_project(p)?
+        let launch = ldd_launch(p, 10, 6)
+        launch.clips = .Some("/clips/save.mp4")
+        let desk = prepare_live_delays(p, launch, 5)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        provide { LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?) } {
+            for n in 0..10 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 1, end: 7 })) is .None
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 7, end: 8 })) == .Some(.ClipBusy)
+            service_live_delays(mut desk)
+            assert live_delay_lane(desk.rows[0]).clip == .Saving && live_delay_lane(desk.rows[0]).clip_taken == 2
+            for i in 0..show.inputs.len() { if show.inputs[i].id == id { show.inputs[i].generation += 1000 } }
+            for n in 100..120 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
+            for _ in 0..4 { service_live_delays(mut desk) }
+            let lane = live_delay_lane(desk.rows[0])
+            assert lane.clip == .Saved && lane.clip_taken == 6 && lane.clip_frames == 6 && lane.hold_free == 6
+            let handle = freemix.live_sink.SinkHandle { id: 1 }
+            let s = freemix.live_sink.Sinks.status(handle)?
+            assert s.accepted_frames == 6 && s.accepted_samples == 6 * 1600
+            // The last frame pushed is tick 6 of the old source, picture and sound.
+            assert freemix.live_sink.Sinks.reap(handle)?.outputs[0].starts_with("7 7")
+            // A second clip, given up and then cut short by the shutdown.
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 12, end: 18 })) is .None
+            service_live_delays(mut desk)
+            let old_cancel = ldd_order(desk, .Cancel)
+            assert apply_live_delay(mut desk, old_cancel) is .None
+            assert live_delay_lane(desk.rows[0]).clip == .Failed && live_delay_lane(desk.rows[0]).hold_free == 6
+            assert freemix.live_sink.Sinks.status(freemix.live_sink.SinkHandle { id: 2 })?.phase == .Failed { reason: .Aborted }
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 12, end: 18 })) is .None
+            assert apply_live_delay(mut desk, old_cancel) == .Some(.Stale)
+            assert live_delay_lane(desk.rows[0]).clip == .Saving
+            service_live_delays(mut desk)
+            assert !close_live_delays(mut desk) && live_delay_lane(desk.rows[0]).clip == .Failed
+        }
+    } }
+}
+
+test "live delay: an encoder that is full or gone never drops a frame in silence" {
+    provide { IsoCalls(false, 3) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let launch = ldd_launch(p, 10, 6)
+        launch.clips = .Some("/clips/save.mp4")
+        let desk = prepare_live_delays(p, launch, 5)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        provide { LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?) } {
+            for n in 0..10 { let _ = ldd_tick(mut desk, mut frames, mut show, p, .Some(n)) }
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 0, end: 6 })) is .None
+            for _ in 0..9 { service_live_delays(mut desk) }
+            assert live_delay_lane(desk.rows[0]).clip == .Saving && live_delay_lane(desk.rows[0]).clip_taken == 3
+            freemix.live_sink.Sinks.abort(freemix.live_sink.SinkHandle { id: 1 })?
+            service_live_delays(mut desk)
+            assert live_delay_lane(desk.rows[0]).clip == .Failed && live_delay_lane(desk.rows[0]).hold_free == 6
+        }
+    }
+    let out: Vec<f32> = []
+    clip_stereo(mut out, [0.25f32, 0.5], 2)
+    assert out == [0.25f32, 0.25, 0.5, 0.5].to_vec()
+    clip_stereo(mut out, [0.25f32, 0.5, 1.0, 0.75, 0.125, 1.0], 2)
+    assert out == [0.25f32, 0.5, 0.75, 0.125].to_vec()
+    clip_stereo(mut out, [], 2)
+    assert out == [0.0f32, 0.0, 0.0, 0.0].to_vec()
+}

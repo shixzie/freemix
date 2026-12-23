@@ -1,0 +1,260 @@
+namespace freemix.control
+
+priv fn ldc_req(id: str, key: str, order: freemix.protocol.LiveDelayOrder) -> freemix.protocol.LiveDelayRequest {
+    let clip_ticket: Option<u64> = if order is .Cancel { .Some(1) } else { .None }
+    freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: key.clone(), deadline_ms: .None,
+        command: freemix.protocol.LiveDelayCommand { run: 9, input: freemix.protocol.WireInputId { value: 2 }, generation: 1, order, clip_ticket } }
+}
+
+/// Check, reserve and finish at once, as the daemon does.
+priv fn ldc_go(mut core: ControlCore, mut kept: LiveDelayReceipts, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.LiveDelayRequest, fault: Option<freemix.protocol.LiveDelayFault> = .None)
+    -> (bool, freemix.protocol.CommandResult) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let ticket = match check_live_delay_action(core, kept, caller, req, 1) {
+        .Ok(value) => value,
+        .Err(answer) => return (false, answer),
+    }
+    let permit = match reserve_live_delay_action(mut core, mut kept, caller, ticket, 1) {
+        .Ok(value) => value,
+        .Err(answer) => return (false, answer),
+    }
+    (true, finish_live_delay_action(mut core, mut kept, permit, fault, 1))
+}
+
+/// Allows everybody until told otherwise.
+priv service LdcSwitch { fn deny() }
+
+priv layer LdcGate: freemix.auth.AuthGate, LdcSwitch {
+    let denied: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn deny() { denied.with { mut d => d = true } }
+    fn authenticate(token: str) -> freemix.auth.Principal fails { freemix.auth.AuthError } {
+        fail freemix.auth.AuthError.InvalidToken
+    }
+    fn authorize(p: freemix.auth.Principal, action: freemix.auth.Action) -> () fails { freemix.auth.AuthError } {
+        if (denied.with { d => d }) { fail freemix.auth.AuthError.InvalidToken }
+    }
+}
+
+test "delay receipts: only desktop operators and admins may act, and every viewer may read" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("ldc-roles.freemix"), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = LiveDelayReceipts.new(9)
+        let orders: [freemix.protocol.LiveDelayOrder; 7] = [.Live, .Freeze, .Play, .Seek { frame: 1 }, .Loop { first: 1, end: 2 },
+            .Save { first: 1, end: 2 }, .Cancel]
+        let op = pc_caller(.Operator)
+        let web = freemix.ingress.CallerContext { web: true, ..op }
+        for order in orders {
+            let req = ldc_req("a", "k", order)
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+                assert check_live_delay_action(core, kept, pc_caller(role), req, 1) is .Err(.Rejected { code: "forbidden", .. })
+            }
+            for caller in [web, freemix.ingress.CallerContext { web: true, ..pc_caller(.Admin) },
+                freemix.ingress.CallerContext { principal_id: 0, ..op }, freemix.ingress.CallerContext { session_id: 0, ..op }] {
+                assert check_live_delay_action(core, kept, caller, req, 1) is .Err(.Rejected { code: "forbidden", .. })
+            }
+            for role in [freemix.protocol.Role.Operator, .Admin] {
+                assert check_live_delay_action(core, kept, pc_caller(role), req, 1).is_ok()
+            }
+        }
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            assert authorize_live_delay_status(core, pc_caller(role), "s").is_ok()
+        }
+        assert authorize_live_delay_status(core, web, "s").is_ok()
+        assert authorize_live_delay_status(core, freemix.ingress.CallerContext { principal_id: 0, ..op }, "s").is_err()
+        assert kept.len() == 0 && core.journal_sequence == 0
+    }
+}
+
+test "delay receipts: the gate is asked again before acting and before repeating an answer" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } { provide { LdcGate } {
+        let core = ControlCore.from_project(pc_config("ldc-gate.freemix"), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = LiveDelayReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let done = ldc_req("a", "done", .Freeze)
+        assert ldc_go(mut core, mut kept, op, done).0
+        // Even a gate that allows everything cannot let a viewer in.
+        assert check_live_delay_action(core, kept, pc_caller(.Viewer), done, 1) is .Err(.Rejected { code: "forbidden", .. })
+        let .Ok(ticket) = check_live_delay_action(core, kept, op, ldc_req("b", "save", .Save { first: 1, end: 2 }), 1) else { assert false; return }
+        // A ticket belongs to the principal that was checked.
+        let other = freemix.ingress.CallerContext { principal_id: 99, ..op }
+        assert reserve_live_delay_action(mut core, mut kept, other, ticket, 1) is .Err(.Rejected { code: "forbidden", .. })
+        LdcSwitch.deny()
+        assert reserve_live_delay_action(mut core, mut kept, op, ticket, 1) is .Err(.Rejected { code: "forbidden", .. })
+        assert check_live_delay_action(core, kept, op, done, 1) is .Err(.Rejected { code: "forbidden", .. })
+        assert read_live_delay_receipt(core, kept, op, done).is_none()
+        assert authorize_live_delay_status(core, op, "s").is_err()
+        assert core.journal_sequence == 0 && kept.len() == 1
+    } }
+}
+
+test "delay receipts: a clip reservation outlives a crash, and its late answer survives a new run" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "ldc.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = LiveDelayReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let req = ldc_req("one", "private-key", .Save { first: 3, end: 8 })
+        let late = req.clone()
+        late.deadline_ms = .Some(1)
+        assert check_live_delay_action(core, kept, op, late, 2) is .Err(.Rejected { code: "deadline_exceeded", .. })
+        // A refusal before the reservation leaves the key usable.
+        let .Ok(early) = check_live_delay_action(core, kept, op, req, 2) else { assert false; return }
+        assert refuse_live_delay_action(core, early, .ClipBusy) is .Rejected { code: "conflict", retryable: true, .. }
+        assert core.journal_sequence == 0 && read_live_delay_receipt(core, kept, op, req).is_none()
+        let .Ok(ticket) = check_live_delay_action(core, kept, op, late, 1) else { assert false; return }
+        let .Ok(permit) = reserve_live_delay_action(mut core, mut kept, op, ticket, 1) else { assert false; return }
+        // One ticket cannot act twice.
+        assert reserve_live_delay_action(mut core, mut kept, op, ticket, 1) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert !std.sys.Fs.read_text(freemix.persistence.journal_path(root))?.contains("private-key")
+        assert read_live_delay_receipt(core, kept, op, req) is .Some(.Rejected { code: "unavailable", retryable: false, .. })
+        let crashed = recover_control_core(cfg, root)?
+        assert check_live_delay_action(crashed, LiveDelayReceipts.new(10), op, req, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        // The deadline has passed; the outcome is recorded and told all the same.
+        let result = finish_live_delay_action(mut core, mut kept, permit, .None, 50)
+        assert result is .Accepted { id: "one", revision: 0, scheduled_frame: .None }
+        assert finish_live_delay_action(mut core, mut kept, permit, .Some(.Stale), 51) == result
+        late.request_id = "again"
+        assert check_live_delay_action(core, kept, op, late, 52) is .Err(.Accepted { id: "again", .. })
+        let _ = save_control_project(mut core)?
+        let back = recover_control_core(cfg, root)?
+        assert back.revision() == 0 && back.events_page(0, 10).batches.is_empty()
+        let next = LiveDelayReceipts.new(10)
+        let again = ldc_req("two", "private-key", .Save { first: 3, end: 8 })
+        assert check_live_delay_action(back, next, op, again, 60) is .Err(.Accepted { id: "two", .. })
+        assert read_live_delay_receipt(back, next, op, again) is .Some(.Accepted { id: "two", .. })
+        assert read_live_delay_receipt(back, next, pc_caller(.Viewer), again).is_none()
+        // Any change of payload is another request under a used key.
+        for order in [freemix.protocol.LiveDelayOrder.Save { first: 3, end: 9 }, .Cancel, .Freeze] {
+            assert check_live_delay_action(back, next, op, ldc_req("three", "private-key", order), 61)
+                is .Err(.Rejected { id: "three", code: "conflict", retryable: false, .. })
+        }
+        let moved = again.clone()
+        moved.command.generation = 2
+        assert check_live_delay_action(back, next, op, moved, 61) is .Err(.Rejected { code: "conflict", .. })
+        // A new key cannot bring the old run back.
+        assert check_live_delay_action(back, next, op, ldc_req("four", "k4", .Cancel), 61) is .Err(.Rejected { code: "conflict", message, .. })
+            && message == freemix.protocol.LiveDelayFault.Stale.message()
+        // Another operator's identical key is another request, and a refusal is final.
+        let second = freemix.ingress.CallerContext { principal_id: 99, ..op }
+        let cancel = ldc_req("five", "private-key", .Cancel)
+        cancel.command.run = 10
+        let (acted, refused) = ldc_go(mut back, mut next, second, cancel, .Some(.NoClip))
+        assert acted && refused is .Rejected { code: "conflict", retryable: false, .. }
+        let last = recover_control_core(cfg, root)?
+        assert check_live_delay_action(last, LiveDelayReceipts.new(11), second, cancel, 70) is .Err(saved) && saved == refused
+    }
+}
+
+test "delay receipts: without a journal no clip is started, and a lost outcome is never repeated" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "ldc-lost.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(1, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = LiveDelayReceipts.new(9)
+        let op = pc_caller(.Admin)
+        let req = ldc_req("save", "k", .Save { first: 0, end: 4 })
+        let .Ok(ticket) = check_live_delay_action(core, kept, op, req, 1) else { assert false; return }
+        provide { NoReplayWrites } {
+            assert reserve_live_delay_action(mut core, mut kept, op, ticket, 1) is .Err(.Rejected { code: "unavailable", retryable: true, .. })
+            // Moving the picture needs no disk.
+            assert ldc_go(mut core, mut kept, op, ldc_req("f", "f", .Freeze)).1 is .Accepted { .. }
+        }
+        assert core.journal_sequence == 0
+        let .Ok(permit) = reserve_live_delay_action(mut core, mut kept, op, ticket, 2) else { assert false; return }
+        // A permit from before a change of project or run settles nothing.
+        let server = core.server.clone()
+        core.server.state_epoch += 1
+        assert finish_live_delay_action(mut core, mut kept, permit, .None, 3) is .Rejected { code: "unavailable", retryable: false, .. }
+        core.server = move server
+        let moved = LiveDelayReceipts.new(10)
+        assert finish_live_delay_action(mut core, mut moved, permit, .None, 3) is .Rejected { code: "unavailable", .. }
+        assert core.journal_sequence == 1
+        provide { NoReplayWrites } {
+            assert finish_live_delay_action(mut core, mut kept, permit, .None, 3) is .Rejected { code: "unavailable", retryable: false, .. }
+        }
+        let back = recover_control_core(cfg, root)?
+        assert check_live_delay_action(back, LiveDelayReceipts.new(10), op, req, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert back.revision() == 0
+    }
+}
+
+test "delay receipts: a transport order acts once per key, source and run without touching the journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("ldc-move.freemix"), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = LiveDelayReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let seek = ldc_req("a", "k", .Seek { frame: 5 })
+        let .Ok(ticket) = check_live_delay_action(core, kept, op, seek, 1) else { assert false; return }
+        let .Ok(permit) = reserve_live_delay_action(mut core, mut kept, op, ticket, 1) else { assert false; return }
+        assert check_live_delay_action(core, kept, op, seek, 1) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert reserve_live_delay_action(mut core, mut kept, op, ticket, 1).is_err()
+        let first = finish_live_delay_action(mut core, mut kept, permit, .None, 1)
+        assert first is .Accepted { id: "a", .. } && finish_live_delay_action(mut core, mut kept, permit, .Some(.Stale), 1) == first
+        // The same session or a new one, even past the deadline.
+        seek.request_id = "b"
+        seek.deadline_ms = .Some(2)
+        let again = freemix.ingress.CallerContext { session_id: 77, ..op }
+        assert check_live_delay_action(core, kept, again, seek, 99) is .Err(.Accepted { id: "b", .. })
+        assert read_live_delay_receipt(core, kept, again, seek) is .Some(.Accepted { id: "b", .. })
+        for order in [freemix.protocol.LiveDelayOrder.Seek { frame: 6 }, .Live, .Save { first: 0, end: 5 }] {
+            assert !ldc_go(mut core, mut kept, op, ldc_req("c", "k", order)).0
+            assert check_live_delay_action(core, kept, op, ldc_req("c", "k", order), 1) is .Err(.Rejected { code: "conflict", .. })
+        }
+        let replaced = ldc_req("d", "k", .Seek { frame: 5 })
+        replaced.command.generation = 2
+        assert check_live_delay_action(core, kept, op, replaced, 1) is .Err(.Rejected { code: "conflict", .. })
+        // Another principal's key is its own; a refusal by the desk is final.
+        let second = freemix.ingress.CallerContext { principal_id: 99, ..op }
+        let (acted, refused) = ldc_go(mut core, mut kept, second, replaced, .Some(.OutOfHistory))
+        assert acted && refused is .Rejected { code: "conflict", retryable: false, .. }
+        assert ldc_go(mut core, mut kept, second, replaced) == (false, refused)
+        // Another run, or a daemon without delays, never acts.
+        let new = LiveDelayReceipts.new(10)
+        assert ldc_go(mut core, mut new, op, seek).1 is .Rejected { code: "deadline_exceeded", .. } || !ldc_go(mut core, mut new, op, seek).0
+        let none = LiveDelayReceipts.new(0)
+        assert ldc_go(mut core, mut none, op, ldc_req("e", "e", .Live)).1 is .Rejected { code: "unavailable", .. }
+        assert core.journal_sequence == 0 && core.revision() == 0 && kept.len() == 2 && new.len() == 0 && none.len() == 0
+    }
+}
+
+test "delay receipts: the table is bounded and one principal cannot push out another's" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("ldc-many.freemix"), pc_new_project()?)?
+        let kept = LiveDelayReceipts.new(9)
+        let quiet = pc_caller(.Operator)
+        let mine = ldc_req("mine", "mine", .Freeze)
+        assert ldc_go(mut core, mut kept, quiet, mine).0
+        let loud = freemix.ingress.CallerContext { principal_id: 50, ..quiet }
+        for n in 0..70 { assert ldc_go(mut core, mut kept, loud, ldc_req("r", "k${n}", .Live)).0 }
+        assert kept.len() == 1 + MAX_LIVE_DELAY_PRINCIPAL_RECEIPTS
+        assert read_live_delay_receipt(core, kept, loud, ldc_req("r", "k5", .Live)).is_none()
+        assert read_live_delay_receipt(core, kept, loud, ldc_req("r", "k6", .Live)).is_some()
+        // Receipts of a source since replaced go first, whatever their age.
+        let newer = ldc_req("n", "new", .Live)
+        newer.command.generation = 2
+        let old = ldc_req("o", "old", .Live)
+        assert ldc_go(mut core, mut kept, loud, newer).0 && ldc_go(mut core, mut kept, loud, old).0
+        for n in 0..62 {
+            let req = ldc_req("r", "g${n}", .Live)
+            req.command.generation = 2
+            assert ldc_go(mut core, mut kept, loud, req).0
+        }
+        assert read_live_delay_receipt(core, kept, loud, newer).is_some() && read_live_delay_receipt(core, kept, loud, old).is_some()
+        let last = ldc_req("r", "last", .Live)
+        last.command.generation = 2
+        assert ldc_go(mut core, mut kept, loud, last).0
+        assert read_live_delay_receipt(core, kept, loud, newer).is_some() && read_live_delay_receipt(core, kept, loud, old).is_none()
+        for p in 0..5 {
+            let caller = freemix.ingress.CallerContext { principal_id: 60 + p, ..quiet }
+            for n in 0..50 { assert ldc_go(mut core, mut kept, caller, ldc_req("r", "k${n}", .Play)).0 }
+        }
+        assert kept.len() == MAX_LIVE_DELAY_RECEIPTS
+        assert read_live_delay_receipt(core, kept, quiet, mine) is .Some(.Accepted { id: "mine", .. })
+    }
+}

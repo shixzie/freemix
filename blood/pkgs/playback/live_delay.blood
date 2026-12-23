@@ -1,0 +1,153 @@
+namespace freemix.playback
+
+// Synchronized live delay (IN-022): the settings of one input's picture and
+// sound history, and what that history costs, before any of it is allocated.
+
+pub const LIVE_DELAY_SAMPLE_RATE: u64 = 48_000
+/// Ten minutes at 60 fps, for the window and the hold together.
+pub const MAX_LIVE_DELAY_FRAMES: u64 = 36_000
+pub const MAX_LIVE_DELAY_CHANNELS: u64 = 16
+pub const MAX_LIVE_DELAY_BYTES: u64 = 68_719_476_736
+/// Bookkeeping charged for each cell, well above what it takes.
+priv const LIVE_CELL_OVERHEAD: u64 = 512
+
+/// What is on air while the asked-for moment is not recorded, after the delay grew.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayUnderrun { Hold, Black }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelaySpec {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    pub channels: u64 = 2
+    /// Frames always kept behind the live edge. The longest delay is one less.
+    pub window: u64
+    /// Further frames a loop and a pinned clip may keep between them once they
+    /// have left the window. Zero allows neither.
+    pub hold: u64 = 0
+    pub max_bytes: u64
+    pub underrun: LiveDelayUnderrun = LiveDelayUnderrun.Hold
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayError {
+    Format
+    Window
+    Memory { needed: u64, limit: u64 }
+    /// The source was replaced since the caller looked.
+    Stale
+    OutOfHistory
+    /// The loop and the clip together exceed the hold.
+    HoldFull { free: u64 }
+    ClipBusy
+    NoClip
+    Empty
+}
+
+/// The worst case. Buffers appear as history fills and are then reused.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayCapacity {
+    pub picture_bytes: u64
+    pub sound_bytes: u64
+    /// Window, hold and the picture on air.
+    pub cells: u64
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub window_ms: u64
+    /// The longest window that fits `max_bytes` with this hold; 0 if none does.
+    pub largest_window: u64
+}
+
+pub fn LiveDelayCapacity.fits(c: LiveDelayCapacity) -> bool { c.total_bytes <= c.max_bytes }
+
+/// Most sample frames one video frame can have.
+priv fn live_samples(rate: freemix.types.FrameRate) -> u64 {
+    (LIVE_DELAY_SAMPLE_RATE * rate.den + rate.num - 1) / rate.num
+}
+
+/// Fails for settings no amount of memory could serve; otherwise answers even
+/// when the result does not fit, so an operator can see by how much. The bounds
+/// checked first keep every product below 2^53.
+pub fn LiveDelaySpec.estimate(s: LiveDelaySpec) -> LiveDelayCapacity fails { LiveDelayError } {
+    let r = s.rate
+    if s.width == 0 || s.height == 0 || s.width > 8192 || s.height > 8192 || s.channels == 0 ||
+        s.channels > MAX_LIVE_DELAY_CHANNELS || r.den == 0 || r.den > 100_000 || r.num < r.den || r.num > r.den * 240 {
+        fail LiveDelayError.Format
+    }
+    if s.window < 2 || s.window > MAX_LIVE_DELAY_FRAMES || s.hold > MAX_LIVE_DELAY_FRAMES - s.window || s.max_bytes > MAX_LIVE_DELAY_BYTES {
+        fail LiveDelayError.Window
+    }
+    let picture = s.width * s.height * 4
+    let sound = live_samples(r) * s.channels * 4
+    let cell = picture + sound + LIVE_CELL_OVERHEAD
+    // One picture and block on their way to the mixers, and a block to a clip's consumer.
+    let fixed = (s.hold + 1) * cell + picture + 2 * sound
+    let room = s.max_bytes.saturating_sub(fixed) / cell
+    LiveDelayCapacity {
+        picture_bytes: picture, sound_bytes: sound, cells: s.window + s.hold + 1, total_bytes: fixed + s.window * cell,
+        max_bytes: s.max_bytes, window_ms: s.window * 1000 * r.den / r.num,
+        largest_window: if room < 2 { 0 } else { std.num.min<u64>(room, MAX_LIVE_DELAY_FRAMES - s.hold) },
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayMode {
+    /// `delay` frames behind the live edge.
+    Live
+    /// Real time from wherever a seek or freeze left off.
+    Play
+    Frozen
+    Loop { first: u64, end: u64 }
+}
+
+/// A loop or clip names frames by number, counted from 0 since the source began.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayRange { pub first: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayClip {
+    pub id: u64
+    /// Of the source it was taken from, which may be gone by now.
+    pub generation: u64
+    pub first: u64
+    pub frames: u64
+    /// Frames the consumer has taken and that no longer hold memory.
+    pub taken: u64
+    pub channels: u64
+}
+
+/// Since the source began, unless noted. Frame numbers belong to `generation`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayStatus {
+    pub generation: u64
+    pub mode: LiveDelayMode
+    pub delay: u64
+    /// The recorded history is `oldest..edge`; both are 0 when it is empty.
+    pub oldest: u64
+    pub edge: u64
+    pub on_air: Option<u64>
+    /// How far the picture on air is behind the edge.
+    pub behind: u64
+    pub behind_ms: u64
+    /// The delay is still filling and nothing has been on air yet.
+    pub filling: bool
+    pub clip: Option<LiveDelayClip>
+    /// Hold frames neither the loop nor the clip has claimed.
+    pub hold_free: u64
+    /// Memory now held by pictures and sound.
+    pub bytes: u64
+    /// Ticks on air without the frame that was asked for.
+    pub underruns: u64
+    /// Ticks the source gave no new picture, or no sound.
+    pub repeats: u64
+    pub silent: u64
+    /// Pictures and sound that did not fit the settings.
+    pub refused: u64
+    /// Frames passed over because playback fell out of the window.
+    pub skipped: u64
+    /// Times the sound was realigned to the picture in mid-play.
+    pub realigned: u64
+    /// Sound position on air relative to its picture's first sample; -1, 0 or 1.
+    pub skew: i64
+}

@@ -1,0 +1,267 @@
+namespace freemix.control
+
+// Who may move a live delay, and what a repeated request is told.
+//
+// Saving a clip, or giving one up, changes files outside the project. Those
+// two orders use the durable reservation of the replay and ISO actions: append
+// it, act, append the outcome. The others only move this run's picture, so
+// their receipts are kept in memory, in a table the daemon holds beside the
+// core. No order moves the project revision.
+
+pub const MAX_LIVE_DELAY_RECEIPTS: u64 = 256
+/// One principal can only push out its own receipts before the table is full.
+pub const MAX_LIVE_DELAY_PRINCIPAL_RECEIPTS: u64 = 64
+
+/// `result` carries the fingerprint in place of the request ID.
+priv struct LiveDelayReceipt {
+    digest: str
+    principal: u64
+    input: u64
+    generation: u64
+    done: bool
+    result: freemix.protocol.CommandResult
+}
+
+/// The recent transport orders of one daemon run. Never saved: after a restart
+/// the run differs, and every order for the old one is stale.
+pub struct LiveDelayReceipts {
+    priv run: u64
+    priv rows: Vec<LiveDelayReceipt> = []
+}
+
+/// `run` is the one the desk was prepared with; 0 means no delay was granted.
+pub fn LiveDelayReceipts.new(run: u64) -> LiveDelayReceipts { LiveDelayReceipts { run } }
+
+pub fn LiveDelayReceipts.len(r: LiveDelayReceipts) -> u64 { r.rows.len() }
+
+priv struct LiveDelayHold {
+    permit: ReplayPermit
+    principal: u64
+    run: u64
+    input: u64
+    generation: u64
+    durable: bool
+}
+
+/// A request that may go ahead. Nothing has been kept for it yet.
+pub struct LiveDelayTicket { priv hold: LiveDelayHold }
+
+/// A request whose reservation is kept. Only this may touch the live delay.
+pub struct LiveDelayPermit { priv hold: LiveDelayHold }
+
+priv fn copy_hold(h: LiveDelayHold) -> LiveDelayHold {
+    let p = h.permit
+    LiveDelayHold {
+        permit: ReplayPermit { id: p.id.clone(), fingerprint: p.fingerprint.clone(), digest: p.digest.clone(),
+            operation: p.operation.clone(), server: p.server.clone() },
+        principal: h.principal, run: h.run, input: h.input, generation: h.generation, durable: h.durable,
+    }
+}
+
+priv fn live_delay_hold(core: ControlCore, caller: freemix.ingress.CallerContext, req: freemix.protocol.LiveDelayRequest)
+    -> LiveDelayHold {
+    let cmd = req.command
+    LiveDelayHold {
+        permit: ReplayPermit {
+            id: req.request_id.clone(),
+            fingerprint: "peer-${freemix.persistence.sha256_text("live-delay:${std.json.encode(cmd)}")}",
+            digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
+            operation: "live_delay_${cmd.order.token()}", server: core.server.clone(),
+        },
+        principal: caller.principal_id, run: cmd.run, input: cmd.input.value, generation: cmd.generation,
+        durable: cmd.order is .Save { .. } | .Cancel,
+    }
+}
+
+priv fn live_delay_unknown(core: ControlCore, id: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "unavailable", "live delay outcome unknown; read the status before another command",
+        core.revision(), false, .Some(.Unavailable))
+}
+
+priv fn live_delay_refusal(core: ControlCore, id: str, fault: freemix.protocol.LiveDelayFault, retryable: bool)
+    -> freemix.protocol.CommandResult {
+    simple_rejected(id, fault.code().token(), fault.message(), core.revision(), retryable, .Some(fault.code()))
+}
+
+priv fn live_delay_denied(core: ControlCore, id: str, message: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "forbidden", message, core.revision(), false, .Some(.PermissionDenied))
+}
+
+/// The gate decides, and cannot widen this past desktop operators and admins.
+priv fn authorize_live_delay(core: ControlCore, caller: freemix.ingress.CallerContext, id: str)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 {
+        return .Some(live_delay_denied(core, id, "caller identity is invalid"))
+    }
+    if caller.web { return .Some(live_delay_denied(core, id, "live delays cannot be changed from the web")) }
+    if !(caller.role is .Operator | .Admin) {
+        return .Some(live_delay_denied(core, id, "caller role is not authorized for this command"))
+    }
+    if authorize_action(caller, .Record) is .Err(refusal) { return .Some(refused_result(id, refusal, core.revision())) }
+    .None
+}
+
+/// Whether this session may read the live delay status. Web sessions may.
+pub fn authorize_live_delay_status(core: ControlCore, caller: freemix.ingress.CallerContext, request: str)
+    -> Result<(), freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 {
+        return .Err(live_delay_denied(core, request, "caller identity is invalid"))
+    }
+    if authorize_action(caller, .ViewStatus) is .Err(refusal) {
+        return .Err(refused_result(request, refusal, core.revision()))
+    }
+    .Ok(())
+}
+
+/// Both places are searched for every order, so a key used for a freeze
+/// cannot save a clip, nor the other way round.
+priv fn live_delay_decision(core: ControlCore, receipts: LiveDelayReceipts, permit: ReplayPermit)
+    -> Option<freemix.protocol.CommandResult> {
+    if replay_decision(core, "live-delay result ${permit.digest}", permit) is .Some(result) { return .Some(result) }
+    if replay_decision(core, "live-delay pending ${permit.digest}", permit) is .Some(result) { return .Some(result) }
+    for row in receipts.rows {
+        if row.digest == permit.digest {
+            return .Some(peer_reply(permit.id, permit.fingerprint, row.result, core.revision()))
+        }
+    }
+    .None
+}
+
+/// The answer to a late retry, or None if none is kept or may be shown.
+/// Changes nothing and needs neither the journal nor the media lock.
+pub fn read_live_delay_receipt(
+    core: ControlCore, receipts: LiveDelayReceipts, caller: freemix.ingress.CallerContext, req: freemix.protocol.LiveDelayRequest,
+) -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if (try req.validate()).is_err() || authorize_live_delay(core, caller, req.request_id).is_some() { return .None }
+    let hold = live_delay_hold(core, caller, req)
+    live_delay_decision(core, receipts, hold.permit)
+}
+
+/// Needs the permission also to repeat an earlier answer. `Err` is the answer
+/// to send: a refusal, or what this request was told before.
+pub fn check_live_delay_action(
+    core: ControlCore, receipts: LiveDelayReceipts, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.LiveDelayRequest, now_ms: u64,
+) -> Result<LiveDelayTicket, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if (try req.validate()).is_err() { return .Err(live_delay_refusal(core, req.request_id, .Invalid, false)) }
+    if authorize_live_delay(core, caller, req.request_id) is .Some(refusal) { return .Err(refusal) }
+    let hold = live_delay_hold(core, caller, req)
+    if live_delay_decision(core, receipts, hold.permit) is .Some(result) { return .Err(result) }
+    if req.deadline_ms is .Some(deadline) && now_ms > deadline {
+        return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
+            core.revision(), true, .Some(.DeadlineExceeded)))
+    }
+    if receipts.run == 0 { return .Err(live_delay_refusal(core, req.request_id, .NotGranted, false)) }
+    // Its receipt, if there was one, went with the run it names.
+    if hold.run != receipts.run { return .Err(live_delay_refusal(core, req.request_id, .Stale, false)) }
+    .Ok(LiveDelayTicket { hold: move hold })
+}
+
+/// The answer when the desk refuses before anything is reserved. It is not
+/// kept, so the same key may be tried again.
+pub fn refuse_live_delay_action(core: ControlCore, ticket: LiveDelayTicket, fault: freemix.protocol.LiveDelayFault)
+    -> freemix.protocol.CommandResult { live_delay_refusal(core, ticket.hold.permit.id, fault, fault.retryable()) }
+
+/// A receipt that can go: first one of a source since replaced, whose orders
+/// the desk refuses anyway, then the oldest. None if `principal` has none.
+priv fn spare_receipt(rows: [LiveDelayReceipt], principal: u64) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].principal != principal { continue }
+        if oldest.is_none() { oldest = .Some(i) }
+        for other in rows {
+            if other.input == rows[i].input && other.generation > rows[i].generation && other.result is .Accepted { .. } {
+                return .Some(i)
+            }
+        }
+    }
+    oldest
+}
+
+priv fn busiest_principal(rows: [LiveDelayReceipt]) -> u64 {
+    let most: u64 = 0
+    let found: u64 = 0
+    for row in rows {
+        let n: u64 = 0
+        for other in rows { if other.principal == row.principal { n += 1 } }
+        if n > most {
+            most = n
+            found = row.principal
+        }
+    }
+    found
+}
+
+priv fn keep_receipt(mut receipts: LiveDelayReceipts, move row: LiveDelayReceipt) {
+    let own: u64 = 0
+    for other in receipts.rows { if other.principal == row.principal { own += 1 } }
+    let from: Option<u64> = if own >= MAX_LIVE_DELAY_PRINCIPAL_RECEIPTS { .Some(row.principal) }
+        else if receipts.rows.len() >= MAX_LIVE_DELAY_RECEIPTS { .Some(busiest_principal(receipts.rows)) } else { .None }
+    if from is .Some(principal) {
+        let spare = spare_receipt(receipts.rows, principal)
+        if spare is .Some(i) { let _ = receipts.rows.try_remove(i) }
+    }
+    receipts.rows.push(move row)
+}
+
+/// Keep exclusive access to the core and the receipts from
+/// `check_live_delay_action` until `finish_live_delay_action`. Checks the
+/// permission again. Until it is finished, a retry is told "unknown".
+pub fn reserve_live_delay_action(
+    mut core: ControlCore, mut receipts: LiveDelayReceipts, caller: freemix.ingress.CallerContext, ticket: LiveDelayTicket, now_ms: u64,
+) -> Result<LiveDelayPermit, freemix.protocol.CommandResult>
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let hold = copy_hold(ticket.hold)
+    let id = hold.permit.id.clone()
+    if authorize_live_delay(core, caller, id) is .Some(refusal) { return .Err(refusal) }
+    if caller.principal_id != hold.principal { return .Err(live_delay_denied(core, id, "caller identity has changed")) }
+    if core.server != hold.permit.server || receipts.run != hold.run { return .Err(live_delay_unknown(core, id)) }
+    if live_delay_decision(core, receipts, hold.permit) is .Some(result) { return .Err(result) }
+    if hold.durable {
+        let unknown = live_delay_unknown(core, id)
+        let held = "live-delay pending ${hold.permit.digest}"
+        if !write_decision(mut core, hold.permit, held, .Some(unknown), now_ms) {
+            return .Err(simple_rejected(id, "unavailable", "cannot reserve the live delay action in the project journal",
+                core.revision(), true, .Some(.Unavailable)))
+        }
+    } else {
+        keep_receipt(mut receipts, LiveDelayReceipt {
+            digest: hold.permit.digest.clone(), principal: hold.principal, input: hold.input, generation: hold.generation,
+            done: false, result: live_delay_unknown(core, hold.permit.fingerprint),
+        })
+    }
+    .Ok(LiveDelayPermit { hold: move hold })
+}
+
+/// Keeps what the desk answered. If a clip's outcome cannot be written the
+/// reservation stands, and the answer is "unknown" now and on every retry.
+/// Finishing twice repeats the first answer.
+pub fn finish_live_delay_action(
+    mut core: ControlCore, mut receipts: LiveDelayReceipts, reserved: LiveDelayPermit,
+    fault: Option<freemix.protocol.LiveDelayFault>, now_ms: u64,
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
+    let hold = reserved.hold
+    let permit = hold.permit
+    if core.server != permit.server || receipts.run != hold.run { return live_delay_unknown(core, permit.id) }
+    if hold.durable {
+        let key = "live-delay result ${permit.digest}"
+        if replay_decision(core, key, permit) is .Some(result) { return result }
+        let refusal: Option<freemix.protocol.CommandResult> = .None
+        if fault is .Some(why) { refusal = .Some(live_delay_refusal(core, permit.id, why, false)) }
+        if !write_decision(mut core, permit, key, refusal, now_ms) { return live_delay_unknown(core, permit.id) }
+        return replay_decision(core, key, permit) ?? live_delay_unknown(core, permit.id)
+    }
+    let revision = core.revision()
+    let result: freemix.protocol.CommandResult = if fault is .Some(why) {
+        live_delay_refusal(core, permit.fingerprint, why, false)
+    } else { .Accepted { id: permit.fingerprint.clone(), revision, scheduled_frame: .None } }
+    for row in mut receipts.rows {
+        if row.digest != permit.digest { continue }
+        if !row.done {
+            row.done = true
+            row.result = move result
+        }
+        return peer_reply(permit.id, permit.fingerprint, row.result, revision)
+    }
+    live_delay_unknown(core, permit.id)
+}

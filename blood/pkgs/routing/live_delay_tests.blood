@@ -1,0 +1,52 @@
+namespace freemix.routing
+
+priv fn ldr_status() -> freemix.protocol.LiveDelayStatusMessage {
+    let lane = freemix.protocol.LiveDelayLane { input: freemix.protocol.WireInputId { value: 3 }, generation: 2, state: .Live,
+        wanted: 90, delay: 59, oldest: 40, edge: 100, on_air: .Some(40), behind: 59, behind_ms: 1966, loop_first: .None, loop_end: .None,
+        clip: .Saving, clip_ticket: .Some(42), clip_taken: 2, clip_frames: 9, window: 60, window_ms: 2000, hold: 30, hold_free: 21, reserved_bytes: 3_000_000,
+        used_bytes: 1_048_576, underruns: 4, repeats: 0, silent: 0, refused: 0, skipped: 0 }
+    freemix.protocol.LiveDelayStatusMessage { request_id: "s", revision: 4, run: 7, limit_bytes: 4_194_304, lanes: [lane],
+        server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+}
+
+test "live delay: the grammar counts back from live and names no file" {
+    let good: Vec<(str, LiveDelayAction)> = [("live-delay", .Status), ("live-delay status", .Status), ("live-delay help", .Help),
+        ("live-delay 3 live", .Act { input: 3, act: .Live }), ("live-delay 3 freeze", .Act { input: 3, act: .Freeze }),
+        ("live-delay 3 play", .Act { input: 3, act: .Play }), ("live-delay 3 cancel", .Act { input: 3, act: .Cancel }),
+        ("live-delay 3 seek 0", .Act { input: 3, act: .Seek { back: 0 } }),
+        ("live-delay 3 loop 50 25", .Act { input: 3, act: .Loop { back: 50, length: 25 } }),
+        ("live-delay 3 save 50 51", .Act { input: 3, act: .Save { back: 50, length: 51 } })]
+    for row in good {
+        assert parse_live_delay(std.text.split_whitespace(row.0))? == row.1
+        assert (row.1.role() == .Operator) == (row.1 is .Act { .. })
+    }
+    for bad in ["live-delays", "live-delay SECRET", "live-delay 0 live", "live-delay 3", "live-delay 3 SECRET", "live-delay 3 live 1",
+        "live-delay 3 seek", "live-delay 3 seek SECRET", "live-delay 3 seek -1", "live-delay 3 loop 5", "live-delay 3 loop 5 0",
+        "live-delay 3 save 5 SECRET", "live-delay 3 save 5 5 SECRET"] {
+        let .Err(e) = (try parse_live_delay(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+}
+
+test "live delay: orders are bound to the source and frames that were seen" {
+    let s = ldr_status()
+    assert bind_live_delay(s, 4, .Live) == .Err(.NotGranted)
+    assert bind_live_delay(s, 3, .Cancel) is .Ok(c) && c.clip_ticket == .Some(42)
+    assert bind_live_delay(s, 3, .Seek { back: 0 }) is .Ok(c) && c.order == .Seek { frame: 99 } && c.run == 7 && c.generation == 2
+    assert bind_live_delay(s, 3, .Seek { back: 59 }) is .Ok(c) && c.order == .Seek { frame: 40 }
+    assert bind_live_delay(s, 3, .Seek { back: 60 }) == .Err(.OutOfHistory)
+    assert bind_live_delay(s, 3, .Loop { back: 9, length: 10 }) is .Ok(c) && c.order == .Loop { first: 90, end: 100 }
+    assert bind_live_delay(s, 3, .Save { back: 9, length: 4 }) is .Ok(c) && c.order == .Save { first: 90, end: 94 }
+    assert bind_live_delay(s, 3, .Loop { back: 9, length: 11 }) == .Err(.OutOfHistory)
+    assert bind_live_delay(s, 3, .Save { back: std.u64.MAX, length: 1 }) == .Err(.OutOfHistory)
+}
+
+test "live delay: the text shows capacity, clamping and trouble" {
+    let text = live_delay_text(ldr_status())
+    for part in ["memory 3 of 4 MiB", "input 3 live delay=59 wanted=90", "recorded=60/60 (2000 ms)", "hold=9/30", "clip=saving:2/9", "underruns=4"] {
+        assert text.contains(part)
+    }
+    let none = ldr_status()
+    none.lanes = []
+    assert live_delay_text(none).starts_with("No input")
+}

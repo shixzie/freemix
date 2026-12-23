@@ -48,6 +48,8 @@ pub struct DaemonRuntimeOptions {
     input_triggers: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
+    delays: LiveDelayLaunch = LiveDelayLaunch {}
+    decks: Vec<DeckLaunch> = []
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
     mic_automix: Option<MicLaunch> = .None
@@ -97,6 +99,8 @@ priv struct Credentials {
     data_feeds: Option<str> = .None
     input_triggers: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
+    delays: LiveDelayLaunch = LiveDelayLaunch {}
+    decks: Vec<DeckLaunch> = []
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
@@ -133,7 +137,8 @@ priv fn extract_extra_tokens(
         }
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
             name != "--data-feeds" && name != "--input-triggers" && !is_iso_option(name) && !is_headphone_option(name) &&
-            !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) {
+            !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
+            !is_live_delay_option(name) && !is_presentation_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -153,6 +158,14 @@ priv fn extract_extra_tokens(
         }
         if is_iso_option(name) {
             iso_option(mut secrets.iso, name, value)?
+            continue
+        }
+        if is_live_delay_option(name) {
+            live_delay_option(mut secrets.delays, name, value)?
+            continue
+        }
+        if is_presentation_option(name) {
+            presentation_option(mut secrets.decks, name, value)?
             continue
         }
         if is_key_fill_option(name) {
@@ -223,6 +236,8 @@ pub fn daemon_help_text() -> str {
     out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
     out.push(ISO_HELP)
+    out.push(LIVE_DELAY_HELP)
+    out.push(PRESENTATION_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
     out.push(VIRTUAL_DEVICE_HELP)
@@ -518,6 +533,8 @@ priv fn resolve_options_with_tokens(
             }
             check_iso_launch(secrets.iso, options.native)?
             options.iso = move secrets.iso
+            check_live_delay_launch(secrets.delays, options.native.is_some())?
+            options.delays = move secrets.delays
             check_key_fill_launch(secrets.key_fill, options.native)?
             options.key_fill = move secrets.key_fill
             options.linear_video = secrets.linear_video
@@ -533,6 +550,9 @@ priv fn resolve_options_with_tokens(
                 }
             }
             options.relay_file = move relay
+            check_presentation_launch(secrets.decks, options.native.is_some())?
+            options.decks = move secrets.decks
+            check_launch_files(options)?
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {
                     fail freemix.daemon_arguments.ArgError { message: "OMT and SRT need --native-media" }

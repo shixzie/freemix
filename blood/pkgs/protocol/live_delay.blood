@@ -1,0 +1,198 @@
+namespace freemix.protocol
+
+// Transient control of the live delays granted when the daemon was launched.
+// How long a delay is belongs to the project and changes with
+// `SetInputVideoDelay`. No message here can name a file, and none is saved.
+
+pub const MAX_LIVE_DELAY_LANES: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayOrder {
+    /// Back to the configured delay.
+    Live
+    Freeze
+    /// Go on in real time from the picture on air.
+    Play
+    /// `frame..end` and `frame` count from 0 since the source began.
+    Seek { frame: u64 }
+    Loop { first: u64, end: u64 }
+    Save { first: u64, end: u64 }
+    /// Gives up the clip being saved.
+    Cancel
+}
+
+pub fn LiveDelayOrder.token(o: LiveDelayOrder) -> str {
+    match o {
+        .Live => "live", .Freeze => "freeze", .Play => "play", .Seek { .. } => "seek", .Loop { .. } => "loop",
+        .Save { .. } => "save", .Cancel => "cancel",
+    }
+}
+
+/// `run` changes with every daemon start and `generation` with every source,
+/// so an order that arrives late never moves another source.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayCommand {
+    pub run: u64
+    pub input: WireInputId
+    pub generation: u64
+    pub order: LiveDelayOrder
+    /// Cancellation is tied to the export seen by the operator. A delayed
+    /// cancel must never stop a later save of the same source.
+    pub clip_ticket: Option<u64> = .None
+}
+
+/// Why an order did nothing. Each has one fixed text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayFault {
+    Invalid
+    NotGranted
+    Stale
+    /// Nothing has been on air yet.
+    Empty
+    OutOfHistory
+    HoldFull
+    ClipBusy
+    NoClip
+    NoConsumer
+    Closing
+}
+
+pub fn LiveDelayFault.code(f: LiveDelayFault) -> RefusalCode {
+    match f {
+        .Invalid => .InvalidCommand,
+        .NotGranted | .NoConsumer | .Closing | .Empty => .Unavailable,
+        .Stale | .OutOfHistory | .ClipBusy | .NoClip => .Conflict,
+        .HoldFull => .ResourceExhausted,
+    }
+}
+
+pub fn LiveDelayFault.message(f: LiveDelayFault) -> str {
+    match f {
+        .Invalid => "the live delay command is invalid",
+        .NotGranted => "this input was granted no live delay at launch",
+        .Stale => "the source has changed; read the status again",
+        .Empty => "the live delay has shown nothing yet",
+        .OutOfHistory => "those frames are no longer, or not yet, recorded",
+        .HoldFull => "the loop and the clip need more frames than were reserved at launch",
+        .ClipBusy => "a clip is still being saved",
+        .NoClip => "no clip is being saved",
+        .NoConsumer => "the daemon was launched without a place for clips",
+        .Closing => "the daemon is shutting down",
+    }
+}
+
+/// Whether the same order may succeed a little later.
+pub fn LiveDelayFault.retryable(f: LiveDelayFault) -> bool { f is .ClipBusy | .Empty }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayState { Waiting, Filling, Live, Playing, Frozen, Looping, Underrun, Paused, Revoked }
+
+pub fn LiveDelayState.token(s: LiveDelayState) -> str {
+    match s {
+        .Waiting => "waiting", .Filling => "filling", .Live => "live", .Playing => "playing", .Frozen => "frozen",
+        .Looping => "looping", .Underrun => "underrun", .Paused => "paused", .Revoked => "revoked",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LiveDelayClipState { None, Saving, Saved, Failed }
+
+pub fn LiveDelayClipState.token(s: LiveDelayClipState) -> str {
+    match s { .None => "none", .Saving => "saving", .Saved => "saved", .Failed => "failed" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveDelayLane {
+    pub input: WireInputId
+    pub generation: u64
+    pub state: LiveDelayState
+    /// Frames asked for by the project and those in use. They differ when the
+    /// project wants more than the window granted at launch.
+    pub wanted: u64
+    pub delay: u64
+    /// Recorded frames are `oldest..edge`.
+    pub oldest: u64
+    pub edge: u64
+    pub on_air: Option<u64>
+    pub behind: u64
+    pub behind_ms: u64
+    pub loop_first: Option<u64>
+    pub loop_end: Option<u64>
+    pub clip: LiveDelayClipState
+    pub clip_ticket: Option<u64> = .None
+    pub clip_taken: u64
+    pub clip_frames: u64
+    /// Capacity: what was granted, and what it costs at most and now.
+    pub window: u64
+    pub window_ms: u64
+    pub hold: u64
+    pub hold_free: u64
+    pub reserved_bytes: u64
+    pub used_bytes: u64
+    pub underruns: u64
+    pub repeats: u64
+    pub silent: u64
+    pub refused: u64
+    pub skipped: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveDelayStatusMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub run: u64
+    /// Memory all lanes together may take.
+    pub limit_bytes: u64
+    pub lanes: Vec<LiveDelayLane>
+}
+
+/// A new key is a new request; resend the same one after a lost answer.
+@derive(Eq, Show, std.Json)
+pub struct LiveDelayRequest {
+    pub request_id: str
+    pub idempotency_key: str
+    pub deadline_ms: Option<u64>
+    pub command: LiveDelayCommand
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveDelayStatusRequest { pub request_id: str }
+
+priv fn bad_live_delay(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid live delay" } }
+
+pub fn LiveDelayCommand.validate(cmd: LiveDelayCommand) fails { WireError } {
+    if cmd.run == 0 { fail bad_live_delay("run") }
+    if cmd.input.value == 0 { fail bad_live_delay("input") }
+    if cmd.generation == 0 { fail bad_live_delay("generation") }
+    if (cmd.order == .Cancel) != cmd.clip_ticket.is_some() || cmd.clip_ticket == .Some(0) {
+        fail bad_live_delay("clip_ticket")
+    }
+    match cmd.order {
+        .Loop { first, end } | .Save { first, end } => if first >= end { fail bad_live_delay("range") },
+        _ => (),
+    }
+}
+
+pub fn LiveDelayRequest.validate(req: LiveDelayRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    validate_request_id(req.idempotency_key)?
+    req.command.validate()?
+}
+
+pub fn LiveDelayStatusRequest.validate(req: LiveDelayStatusRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+pub fn LiveDelayStatusMessage.validate(s: LiveDelayStatusMessage) fails { WireError } {
+    validate_request_id(s.request_id)?
+    if s.lanes.len() > MAX_LIVE_DELAY_LANES || (s.run == 0 && !s.lanes.is_empty()) { fail bad_live_delay("lanes") }
+    for i in 0..s.lanes.len() {
+        let lane = s.lanes[i]
+        if lane.input.value == 0 || lane.generation == 0 { fail bad_live_delay("input") }
+        if (lane.clip == .Saving) != lane.clip_ticket.is_some() || lane.clip_ticket == .Some(0) {
+            fail bad_live_delay("clip_ticket")
+        }
+        if lane.oldest > lane.edge || lane.edge - lane.oldest > lane.window || lane.delay >= lane.window || lane.hold_free > lane.hold ||
+            lane.clip_taken > lane.clip_frames || lane.loop_first.is_some() != lane.loop_end.is_some() { fail bad_live_delay("frames") }
+        for j in 0..i { if s.lanes[j].input == lane.input { fail bad_live_delay("input") } }
+    }
+}

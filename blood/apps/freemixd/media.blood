@@ -57,6 +57,7 @@ pub struct MediaState {
     inactive_inputs: Vec<FeedStatus> = []
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}
+    pages: PageDesk = PageDesk {}
     stingers: StingerPool = StingerPool {}
     sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}
@@ -68,6 +69,8 @@ pub struct MediaState {
     srt: SrtDesk = SrtDesk {}
     srt_started: bool = false
     browser: BrowserDesk = BrowserDesk {}
+    delays: LiveDelayDesk = LiveDelayDesk {}
+    delay_movie: Option<freemix.live_sink.SinkSpec> = .None
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0

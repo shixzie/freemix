@@ -50,8 +50,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, DataFeeds, freemix.ptz.PtzDesk } {
+        TitlePreviewQueue, DataFeeds, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
+    let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
 
@@ -162,7 +163,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         -> Option<freemix.protocol.CommandResult> {
         if command.payload is .Inputs { operation } && operation.requests_import() &&
             caller.principal_id != ADMIN_PRINCIPAL_ID { return .None }
-        state.with { core => freemix.control.read_peer_receipt(core, caller, command) }
+        state.with { core =>
+            if peer_page(media, core, caller, command, true) is .Some(answer) { return .Some(answer) }
+            freemix.control.read_peer_receipt(core, caller, command)
+        }
     }
 
     fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
@@ -173,6 +177,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn control_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> {
         state.with { mut core => .Some(iso_submit(media, mut core, caller, request, now_ms)) }
+    }
+
+    fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
+        -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> {
+        state.with { core => .Some(read_delays(media, core, caller, request)) }
+    }
+
+    fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        state.with { mut core => .Some(submit_delay(media, mut core, delay_answers, caller, request, now_ms)) }
     }
 
     fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)

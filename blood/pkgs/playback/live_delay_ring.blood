@@ -1,0 +1,535 @@
+namespace freemix.playback
+
+// The history of one input. A cell is one tick: a picture and exactly the
+// samples the mixer took for that tick, so both have the same boundary however
+// the rate divides 48 kHz. Cells are counted references. The window, a loop, a
+// clip and the picture on air share them, and none of these copies a picture.
+
+priv struct LivePicture {
+    refs: u64 = 0
+    image: Option<freemix.types.RawVideo> = .None
+}
+
+priv struct LiveCell {
+    refs: u64 = 0
+    frame: u64 = 0
+    /// None is black: the source had lost its picture.
+    picture: Option<u64> = .None
+    /// First sample, counted without gaps since the source began.
+    start: u64 = 0
+    count: u64 = 0
+    /// Zero for silence. `samples` may then hold an older tick's.
+    channels: u64 = 0
+    layout: Option<freemix.types.ChannelLayout> = .None
+    samples: Vec<f32> = []
+}
+
+priv struct LiveClipCells {
+    info: LiveDelayClip
+    cells: Vec<u64>
+}
+
+pub struct LiveDelayRing {
+    spec: LiveDelaySpec
+    capacity: LiveDelayCapacity
+    generation: u64 = 1
+    cells: Vec<LiveCell> = []
+    pictures: Vec<LivePicture> = []
+    free_cells: Vec<u64> = []
+    free_pictures: Vec<u64> = []
+    /// Cell of frame `n` at `n % window`.
+    slots: Vec<u64> = []
+    edge: u64 = 0
+    samples: u64 = 0
+    /// Channels of the newest sound; 0 until there has been any.
+    width: u64 = 0
+    delay: u64 = 0
+    mode: LiveDelayMode = LiveDelayMode.Live
+    /// Where Play and Loop go next.
+    cue: u64 = 0
+    /// The cell on air and its frame.
+    shown: Option<u64> = .None
+    at: u64 = 0
+    /// The picture the caller has already copied. Always the one on air, or None.
+    given: Option<u64> = .None
+    /// The sample after the last one played, while the sound is unbroken.
+    heard: Option<u64> = .None
+    loop_cells: Vec<u64> = []
+    clip: Option<LiveClipCells> = .None
+    next_clip: u64 = 1
+    counts: LiveDelayCounts = LiveDelayCounts {}
+}
+
+@derive(Copy)
+priv struct LiveDelayCounts {
+    underruns: u64 = 0
+    repeats: u64 = 0
+    silent: u64 = 0
+    refused: u64 = 0
+    skipped: u64 = 0
+    realigned: u64 = 0
+    skew: i64 = 0
+}
+
+/// One tick of the source. `samples` is interleaved, for exactly the tick's sample frames.
+pub struct LiveDelayInput {
+    pub picture: Option<freemix.types.RawVideo> = .None
+    /// The source has no picture, rather than no new one: record black.
+    pub lost: bool = false
+    /// Zero without sound.
+    pub channels: u64 = 0
+    pub layout: Option<freemix.types.ChannelLayout> = .None
+}
+
+pub enum LiveDelayPicture {
+    /// As on the tick before.
+    Same
+    /// Fetch it with `copy_picture`.
+    New
+    Black
+}
+
+pub struct LiveDelayOutput {
+    pub picture: LiveDelayPicture
+    pub frame: Option<u64>
+    /// Zero until the source has had sound; then its newest width, silent if need be.
+    pub channels: u64
+    pub layout: Option<freemix.types.ChannelLayout>
+    pub samples: Vec<f32>
+    /// The first sample does not follow the one played before.
+    pub cut: bool
+    pub underrun: bool
+}
+
+pub fn LiveDelayRing.new(spec: LiveDelaySpec) -> LiveDelayRing fails { LiveDelayError } {
+    let capacity = spec.estimate()?
+    if !capacity.fits() { fail LiveDelayError.Memory { needed: capacity.total_bytes, limit: capacity.max_bytes } }
+    LiveDelayRing { spec, capacity }
+}
+
+pub fn LiveDelayRing.spec(r: LiveDelayRing) -> LiveDelaySpec { r.spec }
+pub fn LiveDelayRing.capacity(r: LiveDelayRing) -> LiveDelayCapacity { r.capacity }
+pub fn LiveDelayRing.generation(r: LiveDelayRing) -> u64 { r.generation }
+
+priv fn LiveDelayRing.oldest(r: LiveDelayRing) -> u64 { r.edge.saturating_sub(r.spec.window) }
+
+priv fn release_live(mut r: LiveDelayRing, cell: u64) {
+    r.cells[cell].refs -= 1
+    if r.cells[cell].refs > 0 { return }
+    r.free_cells.push(cell)
+    if r.cells[cell].picture is .Some(p) {
+        r.cells[cell].picture = .None
+        r.pictures[p].refs -= 1
+        if r.pictures[p].refs == 0 {
+            r.pictures[p].image = .None
+            r.free_pictures.push(p)
+        }
+    }
+}
+
+priv fn put_on_air(mut r: LiveDelayRing, cell: u64) {
+    r.cells[cell].refs += 1
+    if r.shown is .Some(old) { release_live(mut r, old) }
+    r.shown = .Some(cell)
+    r.at = r.cells[cell].frame
+}
+
+priv fn drop_loop(mut r: LiveDelayRing) {
+    let held = std.mem.take(mut r.loop_cells)
+    for cell in held { release_live(mut r, cell) }
+}
+
+/// The window first, then the loop's own cells.
+priv fn live_cell(r: LiveDelayRing, frame: u64) -> Option<u64> {
+    if frame < r.edge && frame >= r.oldest() { return .Some(r.slots[frame % r.spec.window]) }
+    if r.mode is .Loop { first, end } && frame >= first && frame < end { return .Some(r.loop_cells[frame - first]) }
+    .None
+}
+
+/// Forgets a replaced source: its history, loop and picture on air. Nothing of
+/// it can be shown again. A pinned clip stays, since it was already asked for.
+pub fn LiveDelayRing.reset(mut r: LiveDelayRing) {
+    drop_loop(mut r)
+    for frame in r.oldest()..r.edge {
+        let cell = r.slots[frame % r.spec.window]
+        release_live(mut r, cell)
+    }
+    if r.shown.take() is .Some(cell) { release_live(mut r, cell) }
+    r.slots.clear()
+    r.generation += 1
+    r.edge = 0
+    r.samples = 0
+    r.width = 0
+    r.mode = .Live
+    r.cue = 0
+    r.at = 0
+    r.given = .None
+    r.heard = .None
+    r.counts = LiveDelayCounts {}
+}
+
+/// Works at any time, also while frozen or looping. Too long a delay changes nothing.
+pub fn LiveDelayRing.set_delay(mut r: LiveDelayRing, frames: u64) fails { LiveDelayError } {
+    if frames >= r.spec.window { fail LiveDelayError.Window }
+    r.delay = frames
+}
+
+pub fn LiveDelayRing.go_live(mut r: LiveDelayRing) {
+    r.mode = .Live
+    drop_loop(mut r)
+}
+
+/// Holds the picture on air, in silence, for as long as it takes. Recording goes on.
+pub fn LiveDelayRing.freeze(mut r: LiveDelayRing) fails { LiveDelayError } {
+    if r.shown is .None { fail LiveDelayError.Empty }
+    r.mode = .Frozen
+    drop_loop(mut r)
+}
+
+/// From the frame after the one on air, or from the oldest if that has gone.
+pub fn LiveDelayRing.play(mut r: LiveDelayRing) fails { LiveDelayError } {
+    if r.shown is .None { fail LiveDelayError.Empty }
+    if r.mode == .Live || r.mode == .Play { return }
+    r.cue = r.at + 1
+    r.mode = .Play
+    drop_loop(mut r)
+}
+
+priv fn check_live(r: LiveDelayRing, generation: u64, first: u64, end: u64) fails { LiveDelayError } {
+    if generation != r.generation { fail LiveDelayError.Stale }
+    if first >= end || first < r.oldest() || end > r.edge { fail LiveDelayError.OutOfHistory }
+}
+
+/// Plays on from `frame`, or shows it as a still while frozen.
+pub fn LiveDelayRing.seek(mut r: LiveDelayRing, generation: u64, frame: u64) fails { LiveDelayError } {
+    if frame == std.u64.MAX { fail LiveDelayError.OutOfHistory }
+    check_live(r, generation, frame, frame + 1)?
+    r.cue = frame
+    if r.mode == .Frozen {
+        let cell = r.slots[frame % r.spec.window]
+        put_on_air(mut r, cell)
+        r.given = .None
+        r.heard = .None
+        return
+    }
+    r.mode = .Play
+    drop_loop(mut r)
+}
+
+priv fn hold_free(r: LiveDelayRing) -> u64 {
+    let used = r.loop_cells.len()
+    if r.clip is .Some(c) { used += c.cells.len() - c.info.taken }
+    r.spec.hold - used
+}
+
+priv fn pin_live(mut r: LiveDelayRing, range: LiveDelayRange) -> Vec<u64> {
+    let held: Vec<u64> = Vec.with_capacity(range.end - range.first)
+    for frame in range.first..range.end {
+        let cell = r.slots[frame % r.spec.window]
+        r.cells[cell].refs += 1
+        held.push(cell)
+    }
+    move held
+}
+
+/// Repeats these recorded frames until another command. A refusal keeps the present loop.
+pub fn LiveDelayRing.set_loop(mut r: LiveDelayRing, generation: u64, range: LiveDelayRange) fails { LiveDelayError } {
+    check_live(r, generation, range.first, range.end)?
+    let free = hold_free(r) + r.loop_cells.len()
+    if range.end - range.first > free { fail LiveDelayError.HoldFull { free } }
+    drop_loop(mut r)
+    r.loop_cells = pin_live(mut r, range)
+    r.mode = .Loop { first: range.first, end: range.end }
+    r.cue = range.first
+}
+
+/// Keeps these recorded frames for a consumer, whatever happens to the window. One at a time.
+pub fn LiveDelayRing.pin_clip(mut r: LiveDelayRing, generation: u64, range: LiveDelayRange) -> LiveDelayClip fails { LiveDelayError } {
+    if r.clip.is_some() { fail LiveDelayError.ClipBusy }
+    check_live(r, generation, range.first, range.end)?
+    let free = hold_free(r)
+    let frames = range.end - range.first
+    if frames > free { fail LiveDelayError.HoldFull { free } }
+    let held = pin_live(mut r, range)
+    let channels: u64 = 0
+    for cell in held { channels = std.num.max<u64>(channels, r.cells[cell].channels) }
+    let info = LiveDelayClip { id: r.next_clip, generation, first: range.first, frames, taken: 0, channels }
+    r.next_clip += 1
+    r.clip = .Some(LiveClipCells { info, cells: move held })
+    info
+}
+
+pub fn LiveDelayRing.clip(r: LiveDelayRing) -> Option<LiveDelayClip> {
+    if r.clip is .Some(c) { .Some(c.info) } else { .None }
+}
+
+/// Also ends one that is not finished.
+pub fn LiveDelayRing.release_clip(mut r: LiveDelayRing, id: u64) fails { LiveDelayError } {
+    if !(r.clip is .Some(c) && c.info.id == id) { fail LiveDelayError.NoClip }
+    if r.clip.take() is .Some(c) {
+        for i in c.info.taken..c.cells.len() {
+            let cell = c.cells[i]
+            release_live(mut r, cell)
+        }
+    }
+}
+
+/// The clip's next frame is with its consumer; its memory can be used again.
+pub fn LiveDelayRing.take_clip_frame(mut r: LiveDelayRing) fails { LiveDelayError } {
+    let .Some(c) = r.clip.take() else { fail LiveDelayError.NoClip }
+    let left = c.info.taken < c.info.frames
+    if left {
+        let cell = c.cells[c.info.taken]
+        c.info.taken += 1
+        release_live(mut r, cell)
+    }
+    r.clip = .Some(move c)
+    if !left { fail LiveDelayError.Empty }
+}
+
+priv fn next_clip_cell(r: LiveDelayRing) -> Option<u64> {
+    if r.clip is .Some(c) && c.info.taken < c.info.frames { .Some(c.cells[c.info.taken]) } else { .None }
+}
+
+/// The sound of the clip's next frame in the clip's channel count, reusing
+/// `into`. Consecutive frames join without a seam. Empty for a clip without sound.
+priv fn copy_clip_sound(r: LiveDelayRing, mut into: Vec<f32>) {
+    into.clear()
+    let .Some(clip) = r.clip() else { return }
+    let .Some(cell) = next_clip_cell(r) else { return }
+    if clip.channels == 0 { return }
+    let c = r.cells[cell]
+    for f in 0..c.count {
+        for k in 0..clip.channels { into.push(if k < c.channels { c.samples[f * c.channels + k] } else { 0.0 }) }
+    }
+}
+
+/// Copies the picture on air, reusing the buffer of `into`. False if it is black.
+pub fn LiveDelayRing.copy_picture(r: LiveDelayRing, mut into: freemix.types.RawVideo) -> bool {
+    let .Some(cell) = r.shown else { return false }
+    let .Some(p) = r.cells[cell].picture else { return false }
+    let .Some(image) = r.pictures[p].image else { return false }
+    into.data.clear()
+    into.data.push_bytes(image.data)
+    into.format = image.format
+    into.pts_ns = image.pts_ns
+    into.duration_ns = image.duration_ns
+    into.keyframe = image.keyframe
+    true
+}
+
+/// The caller no longer has the last picture: the next step answers `New` again.
+pub fn LiveDelayRing.forget_picture(mut r: LiveDelayRing) { r.given = .None }
+
+priv fn give_picture(mut r: LiveDelayRing, black: bool) -> LiveDelayPicture {
+    let picture: Option<u64> = .None
+    if !black && r.shown is .Some(cell) { picture = r.cells[cell].picture }
+    if picture.is_none() {
+        r.given = .None
+        return .Black
+    }
+    if r.given == picture { return .Same }
+    r.given = picture
+    .New
+}
+
+/// A smaller picture than the canvas is kept as it is; diagnostic cameras send one pixel.
+priv fn accepts_picture(r: LiveDelayRing, image: freemix.types.RawVideo) -> bool {
+    let d = image.format.dims
+    image.format.pixel == .Rgba8 && d.width > 0 && d.height > 0 && d.width <= r.spec.width && d.height <= r.spec.height &&
+        image.data.len() == d.width * d.height * 4
+}
+
+/// `frames` is within a sample of the tick's exact length.
+priv fn accepts_samples(r: LiveDelayRing, frames: u64) -> bool {
+    let most = live_samples(r.spec.rate)
+    frames == most || frames == LIVE_DELAY_SAMPLE_RATE * r.spec.rate.den / r.spec.rate.num
+}
+
+priv fn free_live_cell(mut r: LiveDelayRing) -> u64 {
+    if r.free_cells.try_pop() is .Some(cell) { return cell }
+    r.cells.push(LiveCell {})
+    r.cells.len() - 1
+}
+
+priv fn store_picture(mut r: LiveDelayRing, move image: freemix.types.RawVideo) -> u64 {
+    // A decoder's buffer is taken over, unless it holds more than was budgeted.
+    if image.data.cap() > r.capacity.picture_bytes {
+        let exact = Vec.with_capacity_u8(image.data.len())
+        exact.push_bytes(image.data)
+        image.data = move exact
+    }
+    if r.free_pictures.try_pop() is .Some(p) {
+        r.pictures[p] = LivePicture { image: .Some(move image) }
+        return p
+    }
+    r.pictures.push(LivePicture { image: .Some(move image) })
+    r.pictures.len() - 1
+}
+
+priv fn record_live(mut r: LiveDelayRing, move input: LiveDelayInput, sound: [f32], frames: u64) {
+    let window = r.spec.window
+    let slot = r.edge % window
+    if r.edge >= window {
+        let old = r.slots[slot]
+        release_live(mut r, old)
+    }
+    let picture: Option<u64> = .None
+    let fresh = input.picture.take()
+    if fresh is .Some(image) && !accepts_picture(r, image) {
+        r.counts.refused += 1
+        fresh = .None
+    }
+    if fresh.take() is .Some(image) {
+        picture = .Some(store_picture(mut r, move image))
+    } else if !input.lost {
+        r.counts.repeats += 1
+        // The window is at least 2, so the frame before is still there.
+        if r.edge > 0 { picture = r.cells[r.slots[(r.edge - 1) % window]].picture }
+    }
+    if picture is .Some(p) { r.pictures[p].refs += 1 }
+    let cell = free_live_cell(mut r)
+    let channels = input.channels
+    if channels > 0 && (channels > r.spec.channels || sound.len() != frames * channels) {
+        r.counts.refused += 1
+        channels = 0
+    }
+    if channels == 0 { r.counts.silent += 1 } else {
+        r.width = channels
+        let samples = std.mem.take(mut r.cells[cell].samples)
+        samples.clear()
+        samples.reserve(live_samples(r.spec.rate) * r.spec.channels)
+        for x in sound { samples.push(x) }
+        r.cells[cell].samples = move samples
+    }
+    r.cells[cell].refs = 1
+    r.cells[cell].frame = r.edge
+    r.cells[cell].picture = picture
+    r.cells[cell].start = r.samples
+    r.cells[cell].count = frames
+    r.cells[cell].channels = channels
+    r.cells[cell].layout = if channels == 0 { .None } else { input.layout }
+    if slot < r.slots.len() { r.slots[slot] = cell } else { r.slots.push(cell) }
+    r.edge += 1
+    r.samples += frames
+}
+
+/// `frames` sample frames from `sample`, which is at most one before `frame`.
+/// Call it before `frame` goes on air: the frame before may have just left the
+/// window, and then only the picture on air still holds its last sample. Past
+/// the end of a loop, which rounding can ask for, its last sample repeats.
+priv fn read_live(r: LiveDelayRing, frame: u64, sample: u64, frames: u64, mut out: Vec<f32>) {
+    let width = r.width
+    let k = frame
+    if live_cell(r, frame) is .Some(c) && sample < r.cells[c].start { k = frame - 1 }
+    let at = sample
+    let done: u64 = 0
+    while done < frames {
+        if r.mode is .Loop { end, .. } && k >= end { break }
+        let .Some(i) = (if k < frame { r.shown } else { live_cell(r, k) }) else { break }
+        let c = r.cells[i]
+        let from = at - c.start
+        if from >= c.count { k += 1; continue }
+        let n = std.num.min<u64>(frames - done, c.count - from)
+        if c.channels == width {
+            for j in 0..n * width { out[done * width + j] = c.samples[from * width + j] }
+        } else {
+            // Channel numbers mean the same at every width.
+            for f in 0..n {
+                for ch in 0..std.num.min<u64>(width, c.channels) { out[(done + f) * width + ch] = c.samples[(from + f) * c.channels + ch] }
+            }
+        }
+        done += n
+        at += n
+        k += 1
+    }
+    if done == 0 { return }
+    for f in done..frames { for ch in 0..width { out[f * width + ch] = out[(done - 1) * width + ch] } }
+}
+
+/// The frame to play now, if it is there. Moves the cue.
+priv fn choose_live(mut r: LiveDelayRing) -> Option<u64> {
+    match r.mode {
+        .Live => if r.edge > r.delay { .Some(r.edge - 1 - r.delay) } else { .None },
+        .Frozen => .None,
+        .Play => {
+            let want = r.cue
+            if want < r.oldest() {
+                r.counts.skipped += r.oldest() - want
+                want = r.oldest()
+            }
+            r.cue = want + 1
+            .Some(want)
+        },
+        .Loop { first, end } => {
+            let want = if r.cue >= end { first } else { r.cue }
+            r.cue = want + 1
+            .Some(want)
+        },
+    }
+}
+
+/// One show tick: records it and plays one. `frames` is the mixer's sample
+/// count for it. Never fails: what does not fit is counted and left out.
+/// Do not call it for a tick in which the input itself is paused.
+pub fn LiveDelayRing.step(mut r: LiveDelayRing, move input: LiveDelayInput, sound: [f32], frames: u64) -> LiveDelayOutput {
+    let fits = accepts_samples(r, frames)
+    if !fits { r.counts.refused += 1 }
+    // Keep the timeline whole even when the sound cannot be used.
+    if !fits { input.channels = 0 }
+    record_live(mut r, move input, sound, if fits { frames } else { live_samples(r.spec.rate) })
+    let out = LiveDelayOutput { picture: .Same, frame: .None, channels: 0, layout: .None, samples: [], cut: false, underrun: false }
+    if fits && r.width > 0 {
+        out.channels = r.width
+        out.samples = Vec.filled(frames * r.width, 0.0f32)
+    }
+    let had = r.shown.is_some()
+    let before = r.at
+    let want = choose_live(mut r)
+    let cell: Option<u64> = .None
+    if want is .Some(frame) { cell = live_cell(r, frame) }
+    if want is .Some(frame) && cell is .Some(c) {
+        let start = r.cells[c].start
+        let at = start
+        out.cut = true
+        if had && frame == before + 1 && r.heard is .Some(next) {
+            // The mixer's rounding and the recorded tick's may differ by one sample.
+            if next <= start + 1 && next + 1 >= start {
+                at = next
+                out.cut = false
+            } else { r.counts.realigned += 1 }
+        }
+        r.counts.skew = at.to_i64() - start.to_i64()
+        if out.channels > 0 {
+            read_live(r, frame, at, frames, mut out.samples)
+            if r.cells[c].channels == out.channels { out.layout = r.cells[c].layout }
+        }
+        r.heard = .Some(at + frames)
+        put_on_air(mut r, c)
+        out.frame = .Some(frame)
+        out.picture = give_picture(mut r, false)
+        return move out
+    }
+    r.heard = .None
+    r.counts.skew = 0
+    out.underrun = had && r.mode != .Frozen
+    if out.underrun { r.counts.underruns += 1 }
+    if had { out.frame = .Some(r.at) }
+    out.picture = give_picture(mut r, out.underrun && r.spec.underrun == .Black)
+    move out
+}
+
+pub fn LiveDelayRing.status(r: LiveDelayRing) -> LiveDelayStatus {
+    let behind = if r.shown.is_some() { r.edge.saturating_sub(r.at + 1) } else { 0 }
+    let bytes: u64 = 0
+    for p in r.pictures { if p.image is .Some(image) { bytes += image.data.cap() } }
+    for c in r.cells { bytes += c.samples.cap() * 4 }
+    let n = r.counts
+    LiveDelayStatus {
+        generation: r.generation, mode: r.mode, delay: r.delay, oldest: r.oldest(), edge: r.edge,
+        on_air: if r.shown.is_some() { .Some(r.at) } else { .None }, behind,
+        behind_ms: behind * 1000 * r.spec.rate.den / r.spec.rate.num, filling: r.edge > 0 && r.shown.is_none(),
+        clip: r.clip(), hold_free: hold_free(r), bytes, underruns: n.underruns, repeats: n.repeats, silent: n.silent,
+        refused: n.refused, skipped: n.skipped, realigned: n.realigned, skew: n.skew,
+    }
+}

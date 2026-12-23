@@ -1,0 +1,125 @@
+namespace freemixd_main
+
+/// A launch grant follows a single acquisition. Closing or replacing an
+/// input ends both control and capture even if an undo restores the same URL.
+priv fn bind_delay_sources(mut desk: LiveDelayDesk, show: freemix.engine.ShowState) fails { MediaError } {
+    for row in mut desk.rows {
+        let .Some(i) = show.input_index(row.input) else { fail input_error(row.input, "unknown live delay input") }
+        if show.inputs[i].lifecycle.closed { fail input_error(row.input, "open the input before granting a live delay") }
+        row.owner = .Some(show.inputs[i].generation)
+    }
+}
+
+priv fn retire_delays(mut desk: LiveDelayDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) {
+    for row in mut desk.rows {
+        if row.retired { continue }
+        let .Some(generation) = row.owner else { continue }
+        if owns_input(show, InputTicket { input: row.input, generation }) { continue }
+        let _ = take_slot(mut frames, row.input, true)
+        row.parked = .None
+        row.retired = true
+        row.started = false
+        row.owner = .None
+        row.ring.reset()
+    }
+}
+
+/// Providers with a loss slate deliver black themselves. Those which
+/// withdraw a slot instead must record the withdrawal in the same history.
+priv fn delay_losses(live: MediaState) -> Vec<freemix.types.InputId> {
+    let lost = live_delay_losses(live.feeds)
+    for f in live.omt.feeds { if f.state == "recovering" { lost.push(f.id) } }
+    for f in live.srt.feeds { if f.health.state != "connected" { lost.push(f.id) } }
+    for f in live.browser.feeds { if f.cleared { lost.push(f.id) } }
+    move lost
+}
+
+/// Reserve names for every take and failover part. Keep the same collision
+/// policy for clip exports and other recorders, including case folding.
+priv fn reserve_sink(mut reserved: IsoReserved, spec: freemix.live_sink.SinkSpec) {
+    match spec.target {
+        .File { path, .. } => {
+            reserved.places.push(iso_place(path))
+            if spec.recording is .Some(plan) && plan.fallback is .Some(dir) {
+                reserved.places.push(iso_place(std.path.join(dir, freemix.persistence.path_leaf(path))))
+            }
+        },
+        .Hls { dir, .. } | .Cmaf { dir } => reserved.closed.push(dir.clone()),
+        _ => (),
+    }
+}
+
+priv fn reserved_outputs(live: MediaState, move reserved: IsoReserved) -> IsoReserved {
+    for lane in live.iso.plans { reserve_sink(mut reserved, lane.spec) }
+    if live.key_fill.plan is .Some(pair) {
+        reserve_sink(mut reserved, pair.fill)
+        reserve_sink(mut reserved, pair.key)
+    }
+    if live.delay_movie is .Some(movie) { reserve_sink(mut reserved, movie) }
+    move reserved
+}
+
+priv fn encoder_count(live: MediaState) -> u64 {
+    let n = iso_other_sinks(live.destinations) + live.iso.plans.len()
+    if live.key_fill.plan.is_some() { n += 2 }
+    if live.delay_movie.is_some() { n += 1 }
+    n
+}
+
+priv fn delay_movie_queue(live: MediaState, mut spec: freemix.live_sink.SinkSpec) fails { MediaError } {
+    if encoder_count(live) >= freemix.live_sink.SINK_MAX {
+        fail MediaError { message: "live delay clips: encoder capacity exhausted" }
+    }
+    let used = iso_other_bytes(live.destinations)
+    for lane in live.iso.plans { used += lane.spec.width * lane.spec.height * 4 * lane.spec.queue_frames }
+    if live.key_fill.plan is .Some(pair) { used += pair.fill.width * pair.fill.height * 8 * pair.fill.queue_frames }
+    let left = freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used)
+    spec.queue_frames = std.num.min<u64>(spec.queue_frames, left / (spec.width * spec.height * 4))
+    if spec.queue_frames < 2 { fail MediaError { message: "live delay clips: encoder queue budget exceeded" } }
+}
+
+priv fn prepare_delay_movie(live: MediaState, p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+    launch: LiveDelayLaunch, cwd: str) -> Option<freemix.live_sink.SinkSpec>
+    needs { std.sys.Fs, freemix.live_sink.Sinks } fails { MediaError } {
+    let .Some(path) = launch.clips else { return .None }
+    let approved = launch.clone()
+    approved.clips = .Some(iso_real_path(path, cwd)?)
+    let .Some(spec) = live_clip_spec(p, config, approved)? else { return .None }
+    let places = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
+    let reserved = reserved_outputs(live, move places)
+    kf_clear_of(spec, reserved) catch { _ => fail MediaError { message: "live delay clips: another output or project owns this location" } }
+    delay_movie_queue(live, mut spec)?
+    let caps = freemix.live_sink.Sinks.probe() catch { _ => fail MediaError { message: "live delay clips: no encoder" } }
+    caps.require_spec(spec) catch { _ => fail MediaError { message: "live delay clips: unsupported encoder settings" } }
+    .Some(move spec)
+}
+
+priv fn delay_receipts(live: MediaState) -> std.sync.Mutex<freemix.control.LiveDelayReceipts> {
+    std.sync.Mutex.new(freemix.control.LiveDelayReceipts.new(live.delays.run))
+}
+
+priv fn read_delays(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, req: freemix.protocol.LiveDelayStatusRequest)
+    -> Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if freemix.control.authorize_live_delay_status(core, caller, req.request_id) is .Err(answer) { return .Err(answer) }
+    let status = media.with { live => live_delay_status(live.delays, core.server, core.revision(), req.request_id) }
+    .Ok(move status)
+}
+
+/// The enclosing authority lock serializes decisions and media intent.
+/// Journal writes happen without holding the frame buffers.
+priv fn submit_delay(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore,
+    receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.LiveDelayRequest, now_ms: u64) -> freemix.protocol.CommandResult
+    needs { freemix.auth.AuthGate, freemix.persistence.ProjectPersistence, freemix.playback.LiveClips } {
+    let check = receipts.with { rows => freemix.control.check_live_delay_action(core, rows, caller, req, now_ms) }
+    let ticket = match check { .Ok(value) => value, .Err(answer) => return answer }
+    let early = media.with { live => delay_preflight(live.delays, req.command) }
+    if early is .Some(fault) { return freemix.control.refuse_live_delay_action(core, ticket, fault) }
+    let reserved = receipts.with { mut rows =>
+        freemix.control.reserve_live_delay_action(mut core, mut rows, caller, ticket, now_ms)
+    }
+    let permit = match reserved { .Ok(value) => value, .Err(answer) => return answer }
+    let fault = media.with { mut live => apply_live_delay(mut live.delays, req.command) }
+    receipts.with { mut rows => freemix.control.finish_live_delay_action(mut core, mut rows, permit, fault, now_ms) }
+}

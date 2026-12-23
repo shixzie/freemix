@@ -1,0 +1,165 @@
+namespace freemixd_main
+
+// Saves live delay clips as movies through the shared encoder sinks.
+
+/// Names tried when earlier runs have left clips behind.
+priv const LIVE_CLIP_NAMES: u64 = 32
+
+priv struct LiveClipMovie {
+    ticket: u64
+    handle: freemix.live_sink.SinkHandle
+    /// A picture in one colour, or black, at full size.
+    flat: Vec<u8> = []
+    colour: u32 = 0
+    stereo: Vec<f32> = []
+    state: freemix.playback.LiveClipState = freemix.playback.LiveClipState.Working
+}
+
+priv struct LiveClipDesk {
+    movie: Option<LiveClipMovie> = .None
+    number: u64 = 1
+}
+
+priv fn live_clip_desk() -> std.sync.Mutex<LiveClipDesk> { std.sync.Mutex.new(LiveClipDesk {}) }
+
+/// The template for `LiveClipMovies`, or None without `--live-delay-clips`.
+/// Starts nothing. The sink itself refuses to overwrite a file.
+priv fn live_clip_spec(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: LiveDelayLaunch)
+    -> Option<freemix.live_sink.SinkSpec> fails { MediaError } {
+    let .Some(path) = launch.clips else { return .None }
+    let spec = sink_spec(p, config, file_target(path, false, 1)?, 12_000, 192)
+    spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: .None, minimum_free: SPACE_FLOOR })
+    if (try freemix.live_sink.check_sink_spec(spec)).is_err() {
+        fail MediaError { message: "live delay clips: invalid filename, picture size or frame rate" }
+    }
+    .Some(move spec)
+}
+
+/// Opens the next free name. A name taken by an earlier run is passed over.
+priv fn open_live_clip(mut desk: LiveClipDesk, spec: freemix.live_sink.SinkSpec) -> Option<freemix.live_sink.SinkHandle>
+    needs { freemix.live_sink.Sinks } {
+    let .File { path, .. } = spec.target else { return .None }
+    for _ in 0..LIVE_CLIP_NAMES {
+        let next = spec.clone()
+        next.target = file_target(path, false, desk.number) catch { _ => return .None }
+        desk.number += 1
+        match (try freemix.live_sink.Sinks.open(next)) {
+            .Ok(handle) => return .Some(handle),
+            .Err(.Exists { .. }) => continue,
+            .Err(_) => {
+                desk.number -= 1
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+priv fn fill_flat(mut movie: LiveClipMovie, colour: u32, bytes: u64) {
+    if movie.flat.len() == bytes && movie.colour == colour { return }
+    let px: [u8; 4] = [(colour >> 16).to_u8(), ((colour >> 8) & 255).to_u8(), (colour & 255).to_u8(), 255]
+    movie.flat.clear()
+    movie.flat.reserve(bytes)
+    for _ in 0..bytes / 4 { movie.flat.push_bytes(px[0..]) }
+    movie.colour = colour
+}
+
+/// Mono plays on both sides; wider sound keeps its first two channels.
+priv fn clip_stereo(mut out: Vec<f32>, sound: [f32], samples: u64) {
+    out.clear()
+    let channels = if samples == 0 { 0 } else { sound.len() / samples }
+    for f in 0..samples {
+        out.push(if channels == 0 { 0.0 } else { sound[f * channels] })
+        out.push(if channels == 0 { 0.0 } else if channels == 1 { sound[f] } else { sound[f * channels + 1] })
+    }
+}
+
+priv fn push_live_clip(mut movie: LiveClipMovie, spec: freemix.live_sink.SinkSpec, picture: [u8],
+    size: freemix.types.VideoDimensions, sound: [f32], samples: u64)
+    -> freemix.playback.LiveClipAnswer needs { freemix.live_sink.Sinks } {
+    // A push past the queue would drop the frame, so look first.
+    let status = freemix.live_sink.Sinks.status(movie.handle) catch { _ => return .Failed }
+    if status.ended || status.phase is .Failed { .. } | .Finished | .Draining { return .Failed }
+    if status.queued_frames >= spec.queue_frames { return .Full }
+    clip_stereo(mut movie.stereo, sound, samples)
+    let bytes = spec.width * spec.height * 4
+    let pushed = if size.width == spec.width && size.height == spec.height && picture.len() == bytes {
+        try freemix.live_sink.Sinks.push(movie.handle, picture, movie.stereo)
+    } else {
+        let colour: u32 = 0
+        if picture.len() == 4 { colour = (picture[0].to_u32() << 16) | (picture[1].to_u32() << 8) | picture[2].to_u32() }
+        else if picture.len() > 0 { return .Failed }
+        fill_flat(mut movie, colour, bytes)
+        try freemix.live_sink.Sinks.push(movie.handle, movie.flat, movie.stereo)
+    }
+    match pushed { .Ok(.Queued) => .Taken, .Ok(.Dropped) => .Full, _ => .Failed }
+}
+
+/// One clip at a time. Provide it where `Sinks` lives and inside its scope.
+/// Without a spec no clip can be saved.
+priv layer LiveClipMovies(spec: Option<freemix.live_sink.SinkSpec>): freemix.playback.LiveClips needs { freemix.live_sink.Sinks } {
+    let state: std.sync.Mutex<LiveClipDesk> = live_clip_desk()
+
+    fn enabled() -> bool { spec.is_some() }
+    fn begin(ticket: u64, format: freemix.playback.LiveClipFormat) -> bool {
+        let .Some(s) = spec else { return false }
+        if format.width != s.width || format.height != s.height || format.rate.num * s.fps_den != s.fps_num * format.rate.den { return false }
+        state.with { mut desk =>
+            if desk.movie is .Some(m) && m.state == .Working { return false }
+            let .Some(handle) = open_live_clip(mut desk, s) else { return false }
+            desk.movie = .Some(LiveClipMovie { ticket, handle })
+            true
+        }
+    }
+    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> freemix.playback.LiveClipAnswer {
+        let .Some(s) = spec else { return .Failed }
+        state.with { mut desk =>
+            let .Some(movie) = desk.movie.take() else { return .Failed }
+            let answer = if movie.ticket == ticket && movie.state == .Working {
+                push_live_clip(mut movie, s, picture, size, sound, samples)
+            } else { .Failed }
+            desk.movie = .Some(move movie)
+            answer
+        }
+    }
+    fn finish(ticket: u64) {
+        state.with { mut desk =>
+            if desk.movie is .Some(m) && m.ticket == ticket { let _ = try freemix.live_sink.Sinks.stop(m.handle) }
+        }
+    }
+    fn poll(ticket: u64) -> freemix.playback.LiveClipState {
+        state.with { mut desk =>
+            let .Some(movie) = desk.movie.take() else { return .Failed }
+            if movie.ticket == ticket && movie.state == .Working { settle_live_clip(mut movie) }
+            let answer = if movie.ticket == ticket { movie.state } else { .Failed }
+            desk.movie = .Some(move movie)
+            answer
+        }
+    }
+    fn abandon(ticket: u64) {
+        state.with { mut desk =>
+            if desk.movie is .Some(m) && m.ticket == ticket && m.state == .Working {
+                let _ = try freemix.live_sink.Sinks.abort(m.handle)
+                let _ = try freemix.live_sink.Sinks.reap(m.handle)
+                desk.movie = .None
+            }
+        }
+    }
+}
+
+/// Moves queued data for at most 2 ms, then looks whether the encoder has ended.
+priv fn settle_live_clip(mut movie: LiveClipMovie) needs { freemix.live_sink.Sinks } {
+    let _ = try freemix.live_sink.Sinks.pump(2000)
+    let failed = false
+    match (try freemix.live_sink.Sinks.status(movie.handle)) {
+        .Ok(s) => {
+            if !s.ended { return }
+            failed = s.phase != .Finished
+        },
+        .Err(_) => failed = true,
+    }
+    let _ = try freemix.live_sink.Sinks.reap(movie.handle)
+    movie.state = if failed { .Failed } else { .Saved }
+    movie.flat = []
+    movie.stereo = []
+}

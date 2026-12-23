@@ -1,0 +1,369 @@
+namespace freemixd_main
+
+// Presentation decks on air (IN-014). `freemix.presentations.stage_presentation` turns a granted
+// deck into slideshow settings. This file puts them in the project through the ordinary journaled
+// command, and turns pages on the live reel. No message it returns has a host path.
+
+@derive(Copy, Eq, Show)
+priv enum PresentationMount {
+    Created
+    Replaced
+    /// The saved input is this deck already.
+    Unchanged
+    /// The saved input plays this deck as an operator edited it. The edits stay.
+    Kept
+}
+
+/// `discard` is false when the project may refer to the staged pictures after all.
+priv struct PresentationFault {
+    message: str
+    discard: bool = true
+}
+
+/// What the wire carries. Captions stay behind.
+priv fn uncaptioned(config: freemix.model.SlideshowConfig) -> freemix.model.SlideshowConfig {
+    let out = config.clone()
+    if config.source is .List { items } {
+        out.source = .List { items: items.map { item => freemix.model.SlideshowItem { asset_uri: item.asset_uri.clone() } } }
+    }
+    out
+}
+
+priv fn deck_wire(config: freemix.model.SlideshowConfig) -> freemix.protocol.WireSlideshow {
+    freemix.protocol.WireSlideshow {
+        images: match config.source {
+            .Folder { folder } => .Folder { uri: folder.clone() },
+            .List { items } => .List { uris: items.map { item => item.asset_uri.clone() } },
+        }
+        slide_frames: config.slide_frames, transition_frames: config.transition_frames
+        transition: match config.transition { .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .Slide => .Slide }
+        order: if config.random_order { .Shuffle { seed: config.seed } } else { .Listed }
+        repeat: config.loop_list, fit: config.fit
+    }
+}
+
+/// Every picture a show names, repeats included, or its one folder.
+priv fn deck_pictures(config: freemix.model.SlideshowConfig) -> Vec<str> {
+    match config.source {
+        .Folder { folder } => [folder.clone()].to_vec(),
+        .List { items } => items.map { item => item.asset_uri.clone() },
+    }
+}
+
+/// `asset://decks/<16 hex digits>` when the URI is that folder or lies in it, and "" otherwise.
+/// The name is a digest of a staged deck's pictures and their pages.
+priv fn staged_folder(uri: str) -> str {
+    let prefix: u64 = "asset://decks/".len()
+    if !uri.starts_with("asset://decks/") || uri.len() < prefix + 16 { return "" }
+    for i in prefix..prefix + 16 {
+        let b = uri.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return "" }
+    }
+    if uri.len() > prefix + 16 && uri.byte(prefix + 16) != '/' { return "" }
+    uri[0..prefix + 16].clone()
+}
+
+priv fn staged_folders(uris: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for uri in uris {
+        let folder = staged_folder(uri)
+        if !folder.is_empty() && !out.contains(folder) { out.push(folder) }
+    }
+    out
+}
+
+priv fn times_named(uris: Vec<str>, wanted: str) -> u64 {
+    let n: u64 = 0
+    for uri in uris { if uri == wanted { n += 1 } }
+    n
+}
+
+/// The same pictures in any order, or pictures of the same staged deck. One shared picture among
+/// others proves nothing.
+priv fn same_deck(saved: freemix.model.SlideshowConfig, config: freemix.model.SlideshowConfig) -> bool {
+    let old = deck_pictures(saved)
+    let new = deck_pictures(config)
+    let known = staged_folders(old)
+    let staged = staged_folders(new)
+    if !staged.is_empty() && staged.len() == known.len() && !(staged.any { folder => !known.contains(folder) }) { return true }
+    old.len() == new.len() && !(new.any { uri => times_named(old, uri) != times_named(new, uri) })
+}
+
+/// None without such an input, and `.Some(.None)` for one that is no slideshow.
+priv fn saved_pages(core: freemix.control.ControlCore, input: freemix.types.InputId) -> Option<Option<freemix.model.SlideshowConfig>> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(i) = show.input_index(input) else { return .None }
+    if show.inputs[i].saved_kind is .Some(.Slideshow { config }) { return .Some(.Some(config.clone())) }
+    .Some(.None)
+}
+
+/// What mounting would do without a command: nothing, refuse, or None when a command is needed.
+priv fn mount_verdict(core: freemix.control.ControlCore, id: u64, config: freemix.model.SlideshowConfig, replace: bool)
+    -> Option<PresentationMount> fails { PresentationFault } {
+    let .Some(found) = saved_pages(core, freemix.types.InputId { value: id }) else { return .None }
+    if found is .Some(saved) {
+        if uncaptioned(saved) == uncaptioned(config) { return .Some(.Unchanged) }
+        if !replace && same_deck(saved, config) { return .Some(.Kept) }
+    }
+    if !replace { fail PresentationFault { message: "input ${id} already has another source" } }
+    .None
+}
+
+/// Creates input `id` for the deck, or with `replace` gives an existing one to it. Call it after
+/// journal recovery and before `prepare_media`. An unrelated input is never taken over unasked.
+priv fn mount_presentation(mut core: freemix.control.ControlCore, id: u64, name: str,
+    config: freemix.model.SlideshowConfig, replace: bool, now_ms: u64) -> PresentationMount
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { PresentationFault } {
+    if mount_verdict(core, id, config, replace)? is .Some(settled) { return settled }
+    let exists = saved_pages(core, freemix.types.InputId { value: id }).is_some()
+    let wire = freemix.protocol.WireInputId { value: id }
+    let source: freemix.protocol.WireInputSource = .Slideshow { config: deck_wire(config) }
+    let revision = core.revision()
+    let tag = "deck-${core.server.log_id}-${id}-${revision}"
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag,
+        expected_revision: .Some(revision), deadline_ms: .None
+        payload: .Inputs { operation: if exists { .Replace { input: wire, source } }
+            else { .Create { input: wire, name: name.clone(), source } } }
+    }
+    let caller = freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: ADMIN_PRINCIPAL_ID, role: .Admin }
+    match (try freemix.control.control_submit_at(mut core, caller, cmd, now_ms)) {
+        .Ok(.Accepted { .. }) => if exists { .Replaced } else { .Created },
+        .Ok(.Rejected { code, .. }) => fail PresentationFault {
+            message: "input ${id}: the project refused the presentation (${code})", discard: !core.append_uncertain()
+        },
+        .Err(_) => fail PresentationFault { message: "input ${id}: the presentation could not be saved", discard: false },
+    }
+}
+
+// ---------------------------------------------------------------- launch
+
+/// One launched deck. `pages` has the notes and `remarks` the diagnostics, all without paths.
+priv struct DeckMounted {
+    input: u64
+    mount: PresentationMount
+    pages: Vec<freemix.presentations.PlannedPage>
+    remarks: Vec<freemix.presentations.PlayoutNote>
+}
+
+/// Safe to print. Cleaning up is already done.
+priv struct DeckFault {
+    message: str
+    /// The journal may hold the last deck even so. Its pictures stay; recover before trying again.
+    uncertain: bool = false
+}
+
+/// Newest first, because a later deck can live in a folder an earlier one made.
+priv fn discard_decks(staged: Vec<freemix.presentations.StagedPresentation>, first: u64) -> bool needs { std.sys.Fs } {
+    let clean = true
+    let i = staged.len()
+    while i > first {
+        i -= 1
+        if !staged[i].discard() { clean = false }
+    }
+    clean
+}
+
+priv fn deck_fault(message: str, clean: bool, uncertain: bool) -> DeckFault {
+    DeckFault { message: if clean { message.clone() } else { "${message}; some copied pages may remain" }, uncertain }
+}
+
+/// Input names are unique in a project, so the number is part of it. An operator may already have
+/// used that name elsewhere.
+priv fn deck_name(core: freemix.control.ControlCore, id: u64) -> str {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let name: str = "Presentation ${id}"
+    let copy: u64 = 2
+    while show.input_by_name(name).is_some() {
+        name = "Presentation ${id} (${copy})"
+        copy += 1
+    }
+    name
+}
+
+/// Puts every launched deck into the project, or explains the first one that cannot be. Blocking:
+/// call it once, after journal recovery and before `prepare_media`. All files are granted before
+/// anything is written, and all decks are staged and checked before the project changes. A later
+/// deck the project itself refuses leaves the earlier ones saved; the next launch finds them.
+priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, root: str, now_ms: u64) -> Vec<DeckMounted>
+    needs { std.sys.Fs, freemix.live_sink.Volume, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { DeckFault } {
+    if decks.len() > MAX_DECKS { fail DeckFault { message: "at most ${MAX_DECKS} presentations can be launched" } }
+    let grants: Vec<freemix.presentations.DeckGrant> = []
+    for i in 0..decks.len() {
+        let id = decks[i].input
+        for k in 0..i { if decks[k].input == id { fail DeckFault { message: "input ${id} has two presentations" } } }
+        // No deck can match an input that is not a slideshow.
+        if !decks[i].replace && saved_pages(core, freemix.types.InputId { value: id }) is .Some(.None) {
+            fail DeckFault { message: "input ${id} already has another source" }
+        }
+        let grant = freemix.presentations.grant_deck(decks[i].file) catch {
+            error => fail DeckFault { message: "input ${id}: ${error.message()}" }
+        }
+        grants.push(move grant)
+    }
+    let staged: Vec<freemix.presentations.StagedPresentation> = []
+    for i in 0..decks.len() {
+        let id = decks[i].input
+        // Read again for each deck: the one before it used some.
+        let budget = freemix.persistence.ImportBudget {
+            available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES
+        }
+        let settings = freemix.presentations.PlayoutSettings { hold_frames: decks[i].hold_frames, include_hidden: decks[i].hidden }
+        let ready = freemix.presentations.stage_presentation(root, grants[i], decks[i].pages, settings, budget) catch {
+            error => {
+                let clean = discard_decks(staged, 0)
+                fail deck_fault("input ${id}: ${error.message()}", clean, false)
+            }
+        }
+        staged.push(move ready)
+        let _ = mount_verdict(core, id, staged[i].config, decks[i].replace) catch {
+            fault => {
+                let clean = discard_decks(staged, 0)
+                fail deck_fault(fault.message, clean, false)
+            }
+        }
+    }
+    let mounted: Vec<DeckMounted> = []
+    for i in 0..decks.len() {
+        let name = deck_name(core, decks[i].input)
+        let mount = mount_presentation(mut core, decks[i].input, name, staged[i].config, decks[i].replace, now_ms) catch {
+            fault => {
+                let clean = discard_decks(staged, if fault.discard { i } else { i + 1 })
+                fail deck_fault(fault.message, clean, !fault.discard)
+            }
+        }
+        mounted.push(DeckMounted { input: decks[i].input, mount, pages: staged[i].pages.clone(), remarks: staged[i].remarks.clone() })
+    }
+    mounted
+}
+
+// ---------------------------------------------------------------- turning pages
+
+/// Answers kept for repeated requests, so a lost reply never turns two pages.
+priv const MAX_PAGE_ANSWERS: u64 = 64
+
+@derive(Copy, Eq, Show)
+priv struct PagePosition { page: u32, count: u32 }
+
+priv struct PageAnswer {
+    principal: u64
+    key: str
+    input: u64
+    navigation: freemix.protocol.PagedNavigation
+    revision: u64
+}
+
+/// Page turns are live actions like a media cue: they are not journaled.
+pub struct PageDesk {
+    answers: Vec<PageAnswer> = []
+}
+
+/// Called with the authority held, including for a late, read-only retry.
+/// A key used by a durable edit must never be usable for a page turn (or
+/// vice versa). The original command retains its unscoped request ID.
+priv fn peer_page(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, lookup: bool)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let turning = cmd.payload is .PageNavigate { .. }
+    if !turning && !(media.with { live =>
+        live.pages.answers.any { row => row.principal == caller.principal_id && row.key == cmd.idempotency_key }
+    }) { return .None }
+    let revision = core.revision()
+    if (try cmd.validate()).is_err() {
+        return .Some(import_refusal(cmd.id, revision, .InvalidCommand, "invalid page request"))
+    }
+    if !freemix.control.allows_media_transport(caller) {
+        return .Some(import_refusal(cmd.id, revision, .PermissionDenied, "turning pages needs an operator"))
+    }
+    if turning && freemix.control.read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
+    media.with { mut live =>
+        if lookup || !turning { return page_receipt(live.pages, caller, cmd, revision) }
+        let show = freemix.engine.authority_show_view(core.engine)
+        .Some(page_command(mut live.pages, mut live.images, show, revision, caller, cmd, core.now_ms))
+    }
+}
+
+priv fn page_reel(timed: TimedImages, input: freemix.types.InputId) -> Option<u64> {
+    for k in 0..timed.inputs.len() {
+        if timed.inputs[k].ticket.input == input && timed.inputs[k].status.kind == "slideshow" { return .Some(k) }
+    }
+    .None
+}
+
+/// The page on air, the incoming one during a transition. None while the show has no pages yet.
+priv fn page_position(timed: TimedImages, input: freemix.types.InputId) -> Option<PagePosition> {
+    let .Some(k) = page_reel(timed, input) else { return .None }
+    let now = timed.inputs[k].reel.status()
+    if now.slides == 0 { return .None }
+    .Some(PagePosition { page: now.slide.to_u32(), count: now.slides.to_u32() })
+}
+
+/// Moves in list order and stops at both ends. A single step forward plays the show's own
+/// transition; any other move, or a step during a transition, cuts.
+priv fn turn_page(mut timed: TimedImages, input: freemix.types.InputId, navigation: freemix.protocol.PagedNavigation)
+    -> Option<PagePosition> {
+    let .Some(k) = page_reel(timed, input) else { return .None }
+    let .Some(at) = page_position(timed, input) else { return .None }
+    let page = navigation.target(at.page, at.count)
+    if page == at.page { return .Some(at) }
+    if navigation == .Next { let _ = timed.inputs[k].reel.next_slide() }
+    if timed.inputs[k].reel.status().slide != page.to_u64() {
+        if (try timed.inputs[k].reel.seek_slide(page.to_u64())).is_err() { return .None }
+    }
+    let present = timed.inputs[k].shown.is_some()
+    note_timed_status(mut timed.inputs[k], present)
+    .Some(PagePosition { page, count: at.count })
+}
+
+/// The answer to a request whose key already turned a page, or None for a new key. It changes
+/// nothing and ignores deadlines, so a late retry still learns that its page was turned. Any other
+/// command under that key is a conflict, and a caller that lost the operator role learns nothing.
+priv fn page_receipt(desk: PageDesk, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+    revision: u64) -> Option<freemix.protocol.CommandResult> {
+    for old in desk.answers {
+        if old.principal != caller.principal_id || old.key != cmd.idempotency_key { continue }
+        if !caller.role.allows_transition() {
+            return .Some(import_refusal(cmd.id, revision, .PermissionDenied, "turning pages needs an operator"))
+        }
+        let same = if cmd.payload is .PageNavigate { input, navigation } {
+            old.input == input.value && old.navigation == navigation
+        } else { false }
+        if !same { return .Some(import_refusal(cmd.id, revision, .Conflict, "the key belongs to another page command")) }
+        return .Some(.Accepted { id: cmd.id.clone(), revision: old.revision, scheduled_frame: .None })
+    }
+    .None
+}
+
+/// Answers one `PageNavigate`. Call it with the authority and the media state held, instead of
+/// submitting the command to the engine, which has no pages.
+priv fn page_command(mut desk: PageDesk, mut timed: TimedImages, show: freemix.engine.ShowState, revision: u64,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    -> freemix.protocol.CommandResult {
+    let .PageNavigate { input, navigation } = cmd.payload else {
+        return import_refusal(cmd.id, revision, .InvalidCommand, "not a page command")
+    }
+    if (try cmd.validate()).is_err() || input.value == 0 {
+        return import_refusal(cmd.id, revision, .InvalidCommand, "invalid page command")
+    }
+    if !caller.role.allows_transition() {
+        return import_refusal(cmd.id, revision, .PermissionDenied, "turning pages needs an operator")
+    }
+    if page_receipt(desk, caller, cmd, revision) is .Some(answer) { return answer }
+    if cmd.deadline_exceeded(now_ms) {
+        return import_refusal(cmd.id, revision, .DeadlineExceeded, "page command deadline exceeded", true)
+    }
+    if cmd.expected_revision is .Some(expected) && expected != revision {
+        return import_refusal(cmd.id, revision, .RevisionConflict, "the project changed", true)
+    }
+    let id = freemix.types.InputId { value: input.value }
+    let owned = if page_reel(timed, id) is .Some(k) { owns_input(show, timed.inputs[k].ticket) } else { false }
+    if !owned { return import_refusal(cmd.id, revision, .Unavailable, "the input has no pages") }
+    if turn_page(mut timed, id, navigation).is_none() {
+        return import_refusal(cmd.id, revision, .Unavailable, "the pages are still loading", true)
+    }
+    if desk.answers.len() >= MAX_PAGE_ANSWERS { let _ = desk.answers.try_remove(0) }
+    desk.answers.push(PageAnswer { principal: caller.principal_id, key: cmd.idempotency_key.clone(),
+        input: input.value, navigation, revision })
+    .Accepted { id: cmd.id.clone(), revision, scheduled_frame: .None }
+}

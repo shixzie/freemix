@@ -280,6 +280,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .FeedDesk(_)
         | .ClockDesk(_)
         | .IsoDesk(_)
+        | .LiveDelayStatus(_)
         | .TitlePreviewPart(_)
         | .SceneLayout(_)
         | .ScreenCaptureTargets(_)

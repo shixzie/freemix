@@ -1,0 +1,121 @@
+namespace freemix.playback
+
+/// Every frame has `rate`; its sound is at 48 kHz.
+@derive(Copy, Eq, Show)
+pub struct LiveClipFormat {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    /// Zero for a clip without sound.
+    pub channels: u64
+    pub frames: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveClipAnswer {
+    Taken
+    /// Offer the same frame again later.
+    Full
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveClipState { Working, Saved, Failed }
+
+/// Whoever stores a saved clip. `ticket` is the caller's and is never reused.
+/// No operation may wait: the caller is the thread that also keeps the show on air.
+pub service LiveClips default LiveClips.Off {
+    /// Whether clips can be saved at all.
+    fn enabled() -> bool
+    fn begin(ticket: u64, format: LiveClipFormat) -> bool
+    /// Tightly packed RGBA8 of this size, or empty for black. One pixel stands
+    /// for a picture of one colour. `samples` sample frames belong to this
+    /// frame, and `sound` holds them unless the clip is silent. Copy what is
+    /// needed: the memory is reused once this returns.
+    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer
+    /// No more frames will come.
+    fn finish(ticket: u64)
+    /// Also advances the work. Called until it is no longer `Working`.
+    fn poll(ticket: u64) -> LiveClipState
+    fn abandon(ticket: u64)
+}
+
+pub layer LiveClips.Off: LiveClips {
+    fn enabled() -> bool { false }
+    fn begin(ticket: u64, format: LiveClipFormat) -> bool { false }
+    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer { .Failed }
+    fn finish(ticket: u64) {}
+    fn poll(ticket: u64) -> LiveClipState { .Failed }
+    fn abandon(ticket: u64) {}
+}
+
+/// Hands the ring's pinned clip to `LiveClips`. Keep it until it has ended.
+pub struct LiveClipExport {
+    ticket: u64
+    clip: u64
+    begun: bool = false
+    finished: bool = false
+    /// Set once; the clip then holds no memory in the ring.
+    ended: Option<LiveClipState> = .None
+    sound: Vec<f32> = []
+}
+
+pub fn LiveClipExport.new(ticket: u64, clip: LiveDelayClip) -> LiveClipExport { LiveClipExport { ticket, clip: clip.id } }
+
+pub fn LiveClipExport.ticket(job: LiveClipExport) -> u64 { job.ticket }
+
+priv fn end_export(mut job: LiveClipExport, mut ring: LiveDelayRing, state: LiveClipState) -> LiveClipState {
+    let _ = try ring.release_clip(job.clip)
+    job.sound = []
+    job.ended = .Some(state)
+    state
+}
+
+/// Offers at most `most` frames, so the caller decides how long a call takes.
+/// Each frame's memory returns to the ring as soon as it is taken.
+pub fn LiveClipExport.advance(mut job: LiveClipExport, mut ring: LiveDelayRing, most: u64) -> LiveClipState needs { LiveClips } {
+    if job.ended is .Some(state) { return state }
+    if !job.finished {
+        let clip = ring.clip()
+        if !(clip is .Some(c) && c.id == job.clip) { return job.cancel(mut ring) }
+        if clip is .Some(c) && !job.begun {
+            let spec = ring.spec
+            job.begun = LiveClips.begin(job.ticket, LiveClipFormat {
+                width: spec.width, height: spec.height, rate: spec.rate, channels: c.channels, frames: c.frames })
+            if !job.begun { return end_export(mut job, mut ring, .Failed) }
+        }
+        for _ in 0..most {
+            let .Some(cell) = next_clip_cell(ring) else { break }
+            copy_clip_sound(ring, mut job.sound)
+            let samples = ring.cells[cell].count
+            let answer: LiveClipAnswer = .Failed
+            if ring.cells[cell].picture is .Some(p) && ring.pictures[p].image is .Some(image) {
+                answer = LiveClips.frame(job.ticket, image.data, image.format.dims, job.sound, samples)
+            } else {
+                let none: Vec<u8> = []
+                answer = LiveClips.frame(job.ticket, none, freemix.types.VideoDimensions { width: 0, height: 0 }, job.sound, samples)
+            }
+            match answer {
+                .Taken => { let _ = try ring.take_clip_frame() },
+                .Full => break,
+                .Failed => return job.cancel(mut ring),
+            }
+        }
+        if next_clip_cell(ring).is_none() {
+            LiveClips.finish(job.ticket)
+            job.finished = true
+            let _ = try ring.release_clip(job.clip)
+        }
+    }
+    let state = LiveClips.poll(job.ticket)
+    if state == .Working { return state }
+    if state == .Saved && !job.finished { return job.cancel(mut ring) }
+    end_export(mut job, mut ring, state)
+}
+
+/// Gives the clip up, unless it has already ended.
+pub fn LiveClipExport.cancel(mut job: LiveClipExport, mut ring: LiveDelayRing) -> LiveClipState needs { LiveClips } {
+    if job.ended is .Some(state) { return state }
+    if job.begun { LiveClips.abandon(job.ticket) }
+    end_export(mut job, mut ring, .Failed)
+}

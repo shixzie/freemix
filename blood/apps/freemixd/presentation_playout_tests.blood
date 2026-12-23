@@ -1,0 +1,376 @@
+namespace freemixd_main
+
+// Memory-backed files, a memory journal and in-process queues only.
+
+priv fn page_step(key: str, navigation: freemix.protocol.PagedNavigation, input: u64) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: key.clone(), idempotency_key: key.clone()
+        expected_revision: .None, deadline_ms: .None
+        payload: .PageNavigate { input: freemix.protocol.WireInputId { value: input }, navigation }
+    }
+}
+
+priv fn page_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role }
+}
+
+priv fn refused_as(result: freemix.protocol.CommandResult, why: freemix.protocol.RefusalCode) -> bool {
+    if result is .Rejected { reason, .. } { reason == .Some(why) } else { false }
+}
+
+priv fn deck_settings(uris: Vec<str>) -> freemix.model.SlideshowConfig {
+    freemix.model.SlideshowConfig {
+        source: .List { items: uris.map { uri => freemix.model.SlideshowItem { asset_uri: uri.clone(), caption: "Page" } } }
+        slide_frames: 1_000_000, transition: .Fade, transition_frames: 4, loop_list: false
+    }
+}
+
+test "presentation playout: an operator turns decoded pages, a retry turns none and both ends hold" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("a.png", 10, 0)?
+        put_timed("b.png", 20, 0)?
+        put_timed("c.png", 30, 0)?
+        let p = timed_project([.Slideshow { config:
+            deck_settings(["asset://pics/a.png", "asset://pics/b.png", "asset://pics/c.png"]) }])?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(10)
+
+        let desk = PageDesk {}
+        let operator = page_caller(.Operator)
+        let first = page_command(mut desk, mut timed, show, 5, operator, page_step("k1", .Next, id.value), 0)
+        assert first is .Accepted { revision, .. } && revision == 5
+        // The same request again is answered without another page.
+        assert page_command(mut desk, mut timed, show, 6, operator, page_step("k1", .Next, id.value), 0) == first
+        assert refused_as(page_command(mut desk, mut timed, show, 6, operator, page_step("k1", .Last, id.value), 0), .Conflict)
+        assert page_position(timed, id) == .Some(PagePosition { page: 1, count: 3 })
+        // The show's own fade runs, then page two stays up.
+        timed_turn(mut timed, mut show, mut frames)
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) is .Some(red) && red > 10 && red < 20
+        for _ in 0..10 { timed_turn(mut timed, mut show, mut frames) }
+        assert timed_red(frames, id.value) == .Some(20)
+
+        // Two quick steps land two pages on, not one.
+        let _ = page_command(mut desk, mut timed, show, 6, operator, page_step("k2", .First, id.value), 0)
+        let _ = page_command(mut desk, mut timed, show, 6, operator, page_step("k3", .Next, id.value), 0)
+        let _ = page_command(mut desk, mut timed, show, 6, operator, page_step("k4", .Next, id.value), 0)
+        assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+        assert page_command(mut desk, mut timed, show, 6, operator, page_step("k5", .Next, id.value), 0) is .Accepted { .. }
+        assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(30)
+        let _ = page_command(mut desk, mut timed, show, 6, operator, page_step("k6", .Goto(0), id.value), 0)
+        assert turn_page(mut timed, id, .Previous) == .Some(PagePosition { page: 0, count: 3 })
+
+        assert refused_as(page_command(mut desk, mut timed, show, 6, page_caller(.Viewer), page_step("k7", .Next, id.value), 0), .PermissionDenied)
+        let stale = page_step("k8", .Next, id.value)
+        stale.expected_revision = .Some(1)
+        assert refused_as(page_command(mut desk, mut timed, show, 6, operator, stale, 0), .RevisionConflict)
+        // An input that was reopened belongs to nobody until its new reel is registered.
+        show.inputs[0].generation += 1
+        assert refused_as(page_command(mut desk, mut timed, show, 6, operator, page_step("k9", .Next, id.value), 0), .Unavailable)
+        close_timed_images(mut timed)
+    }
+}
+
+test "presentation playout: any walk through a deck agrees with the page rule and keeps answers bounded" {
+    // Reels need the host queue, so the walk is a fixed sequence and not a drawn one.
+    for count in [1u64, 2, 5, 12] { provide { std.sys.MemFs, TimedImageQueue.Live } {
+        let roll: u64 = 17 + count
+        let uris: Vec<str> = []
+        for i in 0..count { uris.push("asset://pics/p${i}.png") }
+        let config = deck_settings(uris)
+        config.loop_list = count % 2 == 0
+        let p = timed_project([.Slideshow { config }])?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let timed = mount_timed(show, p, 1)?
+        let desk = PageDesk {}
+        let page: u32 = 0
+        for step in 0..100u64 {
+            roll = (roll * 75 + 74) % 65537
+            let goto = (roll / 6 % 15).to_u32()
+            let navigation: freemix.protocol.PagedNavigation = match roll % 6 {
+                0 => .Previous, 1 => .First, 2 => .Last, 3 => .Goto(goto), _ => .Next,
+            }
+            page = navigation.target(page, count.to_u32())
+            let answer = page_command(mut desk, mut timed, show, 0, page_caller(.Admin), page_step("w${step}", navigation, id.value), 0)
+            assert answer is .Accepted { .. }
+            assert page_position(timed, id) == .Some(PagePosition { page, count: count.to_u32() })
+        }
+        assert desk.answers.len() == MAX_PAGE_ANSWERS
+        close_timed_images(mut timed)
+    } }
+}
+
+test "presentation playout: a deck becomes a saved input once, and its edits survive a restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "talk.freemix"
+        let config = freemix.control.ControlConfig.demo().with_bundle(root)
+        let core = freemix.control.ControlCore.from_project(config, default_demo_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let deck = deck_settings(["asset://decks/0011223344556677/0001.png", "asset://decks/0011223344556677/0002.png"])
+        assert mount_presentation(mut core, 40, "Talk", deck, false, 1)? == .Created
+        let revision = core.revision()
+        assert mount_presentation(mut core, 40, "Talk", deck, false, 2)? == .Unchanged && core.revision() == revision
+
+        // The operator swaps the pages; launching the same deck again leaves that alone.
+        let edited = deck_settings(["asset://decks/0011223344556677/0002.png", "asset://decks/0011223344556677/0001.png"])
+        assert mount_presentation(mut core, 40, "Talk", edited, true, 3)? == .Replaced
+        let again = freemix.control.recover_control_core(config, root)?
+        assert again.revision() == core.revision()
+        assert mount_presentation(mut again, 40, "Talk", deck, false, 4)? == .Kept
+        let show = again.show()
+        let .Some(i) = show.input_index(freemix.types.InputId { value: 40 }) else { assert false; return }
+        assert show.inputs[i].name == "Talk"
+        assert show.inputs[i].saved_kind == .Some(.Slideshow { config: uncaptioned(edited) })
+
+        // Another deck needs permission, and so does an input that is no deck at all.
+        let other = deck_settings(["asset://decks/8899aabbccddeeff/0001.png"])
+        let before = again.revision()
+        assert (try mount_presentation(mut again, 40, "Talk", other, false, 5)) is .Err(why) && why.discard
+        assert (try mount_presentation(mut again, 1, "Talk", other, false, 6)) is .Err(_)
+        assert again.revision() == before
+        assert mount_presentation(mut again, 40, "Talk", other, true, 7)? == .Replaced
+    }
+}
+
+priv layer DeckSpace(free: Option<u64>): freemix.live_sink.Volume {
+    fn available(directory: str) -> Option<u64> { free }
+}
+
+priv const DECK_ROOT: str = "/talk.freemix"
+priv const DECK_FREE: u64 = IMPORT_RESERVE_BYTES + 100_000
+
+/// Stored entries, any bytes.
+priv fn deck_zip(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    for part in parts {
+        let at = out.len()
+        for local in [true, false] {
+            let head = std.bytes.Bytes.new()
+            head.push_u32_le(if local { freemix.presentations.ZIP_LOCAL_SIGNATURE } else { freemix.presentations.ZIP_CENTRAL_SIGNATURE })
+            if !local { head.push_u16_le(20) }
+            head.push_u16_le(20)
+            for _ in 0..4 { head.push_u16_le(0) }
+            head.push_u32_le(freemix.presentations.crc32(part.1.view_of()))
+            head.push_u32_le(part.1.len().to_u32())
+            head.push_u32_le(part.1.len().to_u32())
+            head.push_u16_le(part.0.len().to_u16())
+            head.push_u16_le(0)
+            if !local {
+                for _ in 0..3 { head.push_u16_le(0) }
+                head.push_u32_le(0)
+                head.push_u32_le(at.to_u32())
+            }
+            head.push_str(part.0)
+            if local {
+                out.push_bytes(head.view_of())
+                out.push_bytes(part.1.view_of())
+            } else { central.push_bytes(head.view_of()) }
+        }
+    }
+    let at = out.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(freemix.presentations.ZIP_EOCD_SIGNATURE)
+    out.push_u32_le(0)
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u32_le(central.len().to_u32())
+    out.push_u32_le(at.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes `/private/<name>`: one full-slide picture per red value, or a text slide for 0.
+priv fn put_launch_deck(name: str, reds: Vec<u8>) needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let parts: Vec<(str, Vec<u8>)> = []
+    let ids: str = ""
+    let rels: str = ""
+    for i in 0..reds.len() {
+        ids.push("<p:sldId id=\"${300 + i}\" r:id=\"rId${i + 1}\"/>")
+        rels.push("<Relationship Id=\"rId${i + 1}\" Type=\"http://x/slide\" Target=\"slides/s${i}.xml\"/>")
+        let shape: str = if reds[i] == 0 { "<p:sp><p:txBody><a:p><a:r><a:t>Words</a:t></a:r></a:p></p:txBody></p:sp>" }
+            else { "<p:pic><p:blipFill><a:blip r:embed=\"rId9\"/></p:blipFill><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"4000\" cy=\"3000\"/></a:xfrm></p:spPr></p:pic>" }
+        parts.push(("ppt/slides/s${i}.xml", std.bytes.of_str("<p:sld><p:cSld><p:spTree>${shape}</p:spTree></p:cSld></p:sld>")))
+        parts.push(("ppt/slides/_rels/s${i}.xml.rels", std.bytes.of_str("<Relationships><Relationship Id=\"rId9\" Type=\"http://x/image\" Target=\"../media/i${i}.png\"/></Relationships>")))
+        let pixels: Vec<u8> = []
+        for _ in 0..12 { for c in [reds[i], 0u8, 0u8, 255u8] { pixels.push(c) } }
+        parts.push(("ppt/media/i${i}.png", image.png_encode(image.Image { w: 4, h: 3, pixels })?.view_of().to_vec()))
+    }
+    parts.push(("ppt/presentation.xml", std.bytes.of_str("<p:presentation><p:sldIdLst>${ids}</p:sldIdLst><p:sldSz cx=\"4000\" cy=\"3000\"/></p:presentation>")))
+    parts.push(("ppt/_rels/presentation.xml.rels", std.bytes.of_str("<Relationships>${rels}</Relationships>")))
+    std.sys.Fs.make_dir_all("/private")?
+    std.sys.Fs.write_atomic("/private/${name}", deck_zip(parts).view_of())?
+}
+
+/// A saved demo project in the in-memory bundle.
+priv fn launch_core() -> freemix.control.ControlCore
+    needs { std.sys.Fs, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { BootError, freemix.ingress.AuthorityError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DECK_ROOT)?
+    let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle(DECK_ROOT), default_demo_project()?)?
+    let _ = freemix.control.save_control_project(mut core)?
+    core
+}
+
+priv fn launch_deck(input: u64, name: str) -> DeckLaunch { DeckLaunch { input, file: "/private/${name}" } }
+
+/// The refusal, which must not name a private file.
+priv fn launch_fault(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch>, free: Option<u64>) -> str
+    needs { std.sys.Fs, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let before = core.revision()
+    let text: str = "mounted"
+    provide { DeckSpace(free) } {
+        if (try mount_decks(mut core, decks, DECK_ROOT, 1)) is .Err(fault) { text = fault.message.clone() }
+    }
+    if text.contains("private") || text.contains("Secret") || text.contains(DECK_ROOT) || core.revision() != before { return "leak" }
+    text
+}
+
+test "presentation playout: launch grants and checks every deck before it writes or saves anything" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = launch_core()?
+        put_launch_deck("Secret1.pptx", [10, 20])?
+        put_launch_deck("Secret2.pptx", [30, 0])?
+        let good = launch_deck(40, "Secret1.pptx")
+        // The second file is missing, a duplicate, or meant for a camera: the first is not copied.
+        assert launch_fault(mut core, [good.clone(), launch_deck(41, "SecretX.pptx")], .Some(DECK_FREE)).starts_with("input 41: ")
+        assert launch_fault(mut core, [good.clone(), good.clone()], .Some(DECK_FREE)) == "input 40 has two presentations"
+        assert launch_fault(mut core, [good.clone(), launch_deck(1, "Secret2.pptx")], .Some(DECK_FREE)) ==
+            "input 1 already has another source"
+        assert !std.sys.Fs.exists("${DECK_ROOT}/assets/decks")?
+        // Slide two of the second deck has no picture: the first deck's copies go again.
+        assert launch_fault(mut core, [good.clone(), launch_deck(41, "Secret2.pptx")], .Some(DECK_FREE)).starts_with("input 41: slide 2 ")
+        for free in [Option<u64>.None, .Some(IMPORT_RESERVE_BYTES), .Some(IMPORT_RESERVE_BYTES + 10)] {
+            assert launch_fault(mut core, [good.clone()], free).contains("free-space reserve")
+        }
+        assert !std.sys.Fs.exists("${DECK_ROOT}/assets/decks")?
+        assert core.show().input_index(freemix.types.InputId { value: 40 }).is_none()
+    }
+}
+
+test "presentation playout: launched decks are saved once, keep edits and leave no copies of a refused one" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)) } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        put_launch_deck("b.pptx", [30])?
+        let decks: Vec<DeckLaunch> = [launch_deck(40, "a.pptx"), launch_deck(41, "b.pptx")]
+        decks[0].hold_frames = .Some(50)
+        // Someone already used the name the second deck would get.
+        assert mount_presentation(mut core, 50, "Presentation 41", deck_settings(["asset://p/a.png"]), false, 1)? == .Created
+        let first = mount_decks(mut core, decks, DECK_ROOT, 1)?
+        let named = core.show()
+        assert named.input_by_name("Presentation 40").is_some() && named.input_by_name("Presentation 41 (2)").is_some()
+        assert first.len() == 2 && first[0].mount == .Created && first[1].mount == .Created
+        assert first[0].input == 40 && first[0].pages.len() == 2
+        assert first[1].remarks.is_empty()
+        let .Some(.Some(saved)) = saved_pages(core, freemix.types.InputId { value: 40 }) else { assert false; return }
+        assert saved.slide_frames == 50
+        for uri in deck_pictures(saved) { assert std.sys.Fs.exists("${DECK_ROOT}/assets/${uri[8..]}")? }
+        let revision = core.revision()
+        let second = mount_decks(mut core, decks, DECK_ROOT, 2)?
+        assert second[0].mount == .Unchanged && second[1].mount == .Unchanged && core.revision() == revision
+        // An operator's timing survives the next launch.
+        let edited = saved.clone()
+        edited.slide_frames = 75
+        assert mount_presentation(mut core, 40, "Presentation", edited, true, 3)? == .Replaced
+        let kept = mount_decks(mut core, decks, DECK_ROOT, 4)?
+        assert kept[0].mount == .Kept && kept[1].mount == .Unchanged
+        // Another deck for that input is refused and removed, unless the launch says otherwise.
+        put_launch_deck("c.pptx", [99])?
+        let other: Vec<DeckLaunch> = [launch_deck(40, "c.pptx")]
+        assert launch_fault(mut core, other, .Some(DECK_FREE)) == "input 40 already has another source"
+        assert std.sys.Fs.list("${DECK_ROOT}/assets/decks")?.len() == 2
+        other[0].replace = true
+        let taken = mount_decks(mut core, other, DECK_ROOT, 5)?
+        assert taken[0].mount == .Replaced && std.sys.Fs.list("${DECK_ROOT}/assets/decks")?.len() == 3
+    }
+}
+
+test "presentation playout: decks match by all their pictures or their staged folder, never by one shared picture" {
+    let list = deck_settings(["asset://p/logo.png", "asset://p/a.png", "asset://p/a.png"])
+    assert same_deck(deck_settings(["asset://p/a.png", "asset://p/logo.png", "asset://p/a.png"]), list)
+    for uris in [
+        ["asset://p/logo.png", "asset://p/b.png", "asset://p/c.png"].to_vec(), ["asset://p/logo.png"].to_vec(),
+        ["asset://p/logo.png", "asset://p/logo.png", "asset://p/a.png"].to_vec(),
+    ] { assert !same_deck(deck_settings(uris), list) && !same_deck(list, deck_settings(uris)) }
+    let staged = deck_settings(["asset://decks/0011223344556677/0001.png", "asset://p/logo.png"])
+    assert same_deck(deck_settings(["asset://decks/0011223344556677/0002.png"]), staged)
+    assert !same_deck(deck_settings(["asset://decks/8899aabbccddeeff/0001.png", "asset://p/logo.png"]), staged)
+    let folder = deck_settings([])
+    folder.source = .Folder { folder: "asset://decks/0011223344556677" }
+    assert same_deck(folder, staged)
+    for other in ["asset://decks/mine/0001.png", "asset://decks/0011223344556677x/1.png", "asset://decks/001122334455667é/1.png", "asset://p"] {
+        assert staged_folder(other) == ""
+    }
+}
+
+test "presentation playout: a receipt answers late retries, refuses key reuse and turns no page" {
+    let desk = PageDesk {}
+    desk.answers.push(PageAnswer { principal: 9, key: "k", input: 40, navigation: .Next, revision: 3 })
+    let operator = page_caller(.Operator)
+    let retry = page_step("k", .Next, 40)
+    retry.id = "again"
+    retry.deadline_ms = .Some(1)
+    assert page_receipt(desk, operator, retry, 8) == .Some(.Accepted { id: "again", revision: 3, scheduled_frame: .None })
+    let timed = TimedImages { root: "show" }
+    let show = freemix.engine.from_project(default_demo_project()?)?
+    assert page_command(mut desk, mut timed, show, 8, operator, retry, 1000) is .Accepted { revision: 3, .. }
+    let late = page_step("new", .Next, 40)
+    late.deadline_ms = .Some(1)
+    assert page_receipt(desk, operator, late, 8).is_none()
+    assert refused_as(page_command(mut desk, mut timed, show, 8, operator, late, 1000), .DeadlineExceeded)
+    let foreign = retry.clone()
+    foreign.payload = .Undo { expected_edit: 2 }
+    for reused in [page_step("k", .Last, 40), page_step("k", .Next, 41), foreign] {
+        let .Some(answer) = page_receipt(desk, operator, reused, 8) else { assert false; return }
+        assert refused_as(answer, .Conflict)
+    }
+    let .Some(demoted) = page_receipt(desk, page_caller(.Viewer), retry, 8) else { assert false; return }
+    assert refused_as(demoted, .PermissionDenied)
+    let stranger = freemix.ingress.CallerContext { principal_id: 10, session_id: 9, role: .Operator }
+    assert page_receipt(desk, stranger, retry, 8).is_none() && desk.answers.len() == 1
+}
+
+priv fn deck_options(args: Vec<(str, str)>) -> Vec<DeckLaunch> fails { freemix.daemon_arguments.ArgError } {
+    let decks: Vec<DeckLaunch> = []
+    for arg in args {
+        if !is_presentation_option(arg.0) { deck_refuse("unknown option")? }
+        presentation_option(mut decks, arg.0, arg.1)?
+    }
+    decks
+}
+
+test "presentation playout: launch options bind pages to their deck and never repeat a path" {
+    let decks = deck_options([
+        ("--presentation", "7=/private/Secret.PPTX"), ("--presentation-page", "7=asset://pics/a.png"),
+        ("--presentation-page", "7=-"), ("--presentation-hold", "7=250"), ("--presentation-hidden", "7=on"),
+        ("--presentation", "8=/private/b.pdf"), ("--presentation-replace", "8=on"),
+    ])?
+    assert decks.len() == 2 && decks[0].input == 7 && decks[0].pages == ["asset://pics/a.png", ""].to_vec()
+    assert decks[0].hold_frames == .Some(250) && decks[0].hidden && !decks[0].replace && decks[1].replace
+    check_presentation_launch(decks, true)?
+    assert (try check_presentation_launch(decks, false)).is_err()
+    let bad: Vec<(str, str)> = [
+        ("--presentation", "/private/Secret.pptx"), ("--presentation", "0=/private/Secret.pptx"),
+        ("--presentation", "7=private/Secret.pptx"), ("--presentation", "7=/private/../Secret.pptx"),
+        ("--presentation", "7=/private/Secret.key"), ("--presentation-page", "7=asset://pics/a.png"),
+    ]
+    for arg in bad {
+        let refused = try deck_options([arg.clone()])
+        assert refused is .Err(why) && !why.message.contains("Secret")
+    }
+    for page in ["/private/Secret.png", "asset://../Secret.png", "asset://pics/Secret.mov"] {
+        let refused = try deck_options([("--presentation", "7=/d.odp"), ("--presentation-page", "7=${page}")])
+        assert refused is .Err(why) && !why.message.contains("Secret")
+    }
+}

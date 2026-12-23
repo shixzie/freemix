@@ -6,6 +6,13 @@ pub fn peer_fingerprint(payload: freemix.protocol.CommandPayload) -> str {
     "peer-${freemix.persistence.sha256_text(std.json.encode(payload))}"
 }
 
+/// Live transports are applied at the reader. Check the same gate used by
+/// the engine, including before disclosing any previous reader answer.
+pub fn allows_media_transport(caller: freemix.ingress.CallerContext) -> bool needs { freemix.auth.AuthGate } {
+    caller.session_id != 0 && caller.principal_id != 0 && caller.role.allows_transition() &&
+        authorize_action(caller, .MediaTransport).is_ok()
+}
+
 /// A late network retry may ask about a command whose acknowledgement was
 /// lost. No writable authority, media queue, file grant or clock is needed.
 /// Never expose a receipt before checking the current principal and role.

@@ -1,0 +1,610 @@
+namespace freemix.presentations
+
+// The real slide pictures inside a presentation package (IN-014). A picture stands in for a
+// slide only when the slide shows nothing else: one whole, unaltered picture that covers it, as
+// "PowerPoint Picture Presentation" and image exports produce. Everything else is reported.
+
+pub const MAX_PICTURE_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_PICTURE_SIDE: u64 = 8192
+/// Decoded RGBA, the limit of the live still decoder.
+pub const MAX_PICTURE_RGBA_BYTES: u64 = 134_217_728
+
+/// Why a slide has no usable picture of its own.
+@derive(Copy, Eq, Show)
+pub enum PictureGap {
+    /// PDF pages need a renderer.
+    NotRendered
+    NoPicture
+    /// Text, shapes or more pictures would be lost.
+    Layered
+    /// Cropped, turned, recoloured or stretched on the slide.
+    Altered
+    /// Smaller or larger than the slide.
+    Partial
+    /// Kept outside the package.
+    Linked
+    Missing
+    /// Not PNG or JPEG.
+    Unsupported
+    TooLarge
+    Damaged
+}
+
+/// One encoded PNG or JPEG file, checked but not decoded.
+@derive(Eq, Show)
+pub struct PagePicture {
+    pub bytes: Vec<u8>
+    pub extension: str
+    pub width: u64
+    pub height: u64
+    /// False when the file may hold transparency, through which the slide's background would show.
+    pub opaque: bool
+}
+
+@derive(Eq, Show)
+pub struct DeckPage {
+    /// Zero-based place in the file, hidden slides included.
+    pub source: u64
+    pub hidden: bool = false
+    pub title: str = ""
+    pub notes: str = ""
+    pub picture: Option<PagePicture> = .None
+    /// Set exactly when `picture` is not.
+    pub gap: Option<PictureGap> = .None
+}
+
+@derive(Eq, Show)
+pub struct DeckPages {
+    pub format: DocumentFormat
+    pub title: str
+    pub pages: Vec<DeckPage>
+    /// The small preview of the first slide that office suites save.
+    pub cover: Option<PagePicture> = .None
+}
+
+pub fn DeckPages.shown(deck: DeckPages) -> u64 {
+    let n: u64 = 0
+    for page in deck.pages { if !page.hidden { n += 1 } }
+    n
+}
+
+// ---------------------------------------------------------------- picture files
+
+priv fn png_opaque(bytes: [u8]) -> bool {
+    let color = bytes[25]
+    if color != 0 && color != 2 && color != 3 { return false }
+    let at: u64 = 33
+    while bytes.len() >= 12 && at <= bytes.len() - 12 {
+        let kind = std.bytes.load_u32_be(bytes, at + 4)
+        if kind == 0x7452_4e53 { return false } // tRNS
+        if kind == 0x4944_4154 { return true } // IDAT
+        at += 12 + std.bytes.load_u32_be(bytes, at).to_u64()
+    }
+    false
+}
+
+/// Width and height from the first frame header.
+priv fn jpeg_size(bytes: [u8]) -> Option<(u64, u64)> {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xff { return .None }
+        let marker = bytes[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker == 0xd9 || marker == 0xda { return .None }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+            at += 2
+            continue
+        }
+        let size = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        if size < 2 { return .None }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            if size < 8 || at + 9 > bytes.len() { return .None }
+            return .Some((std.bytes.load_u16_be(bytes, at + 7).to_u64(), std.bytes.load_u16_be(bytes, at + 5).to_u64()))
+        }
+        at += 2 + size
+    }
+    .None
+}
+
+priv struct PictureHeader { extension: str, width: u64, height: u64, opaque: bool }
+
+priv fn picture_header(data: [u8]) -> PictureHeader fails { PictureGap } {
+    let png = data.len() >= 8 && std.bytes.load_u32_be(data, 0) == 0x8950_4e47 && std.bytes.load_u32_be(data, 4) == 0x0d0a_1a0a
+    if png {
+        if data.len() < 45 || std.bytes.load_u32_be(data, 8) != 13 || std.bytes.load_u32_be(data, 12) != 0x4948_4452 {
+            fail PictureGap.Damaged
+        }
+        return PictureHeader { extension: "png", width: std.bytes.load_u32_be(data, 16).to_u64()
+            height: std.bytes.load_u32_be(data, 20).to_u64(), opaque: png_opaque(data) }
+    }
+    if data.len() < 3 || data[0] != 0xff || data[1] != 0xd8 || data[2] != 0xff { fail PictureGap.Unsupported }
+    let .Some(size) = jpeg_size(data) else { fail PictureGap.Damaged }
+    PictureHeader { extension: "jpg", width: size.0, height: size.1, opaque: true }
+}
+
+/// Checks the header of an encoded picture. The name it had is not trusted.
+pub fn inspect_picture(move bytes: Vec<u8>) -> PagePicture fails { PictureGap } {
+    if bytes.len() > MAX_PICTURE_BYTES { fail PictureGap.TooLarge }
+    let h = picture_header(bytes.view_of())?
+    if h.width == 0 || h.height == 0 { fail PictureGap.Damaged }
+    if h.width > MAX_PICTURE_SIDE || h.height > MAX_PICTURE_SIDE || h.width * h.height * 4 > MAX_PICTURE_RGBA_BYTES {
+        fail PictureGap.TooLarge
+    }
+    PagePicture { bytes: move bytes, extension: h.extension.clone(), width: h.width, height: h.height, opaque: h.opaque }
+}
+
+/// Reads a picture part whole. It has to match the size and checksum the package gives for it.
+priv fn package_picture(mut package: Package, part: str) -> Result<PagePicture, PictureGap> fails { DocumentError } {
+    let .Some(meta) = package.archive.entry(part) else { return .Err(.Missing) }
+    if meta.uncompressed_size > MAX_PICTURE_BYTES { return .Err(.TooLarge) }
+    let .Some(bytes) = package.read(part, MAX_PICTURE_BYTES + 1)? else { return .Err(.Missing) }
+    if bytes.len() != meta.uncompressed_size || crc32(bytes.view_of()) != meta.crc32 { return .Err(.Damaged) }
+    try inspect_picture(move bytes)
+}
+
+// ---------------------------------------------------------------- what a slide shows
+
+/// Slide geometry in EMU.
+@derive(Copy, Eq)
+priv struct PageBox { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0 }
+
+/// The visible objects of one slide so far.
+priv struct PageScan {
+    objects: u64 = 0
+    pictures: u64 = 0
+    altered: bool = false
+    linked: bool = false
+    /// The relationship or package path of the last picture.
+    target: str = ""
+    place: PageBox = PageBox {}
+    title: str = ""
+}
+
+/// Half a percent of the slide hides rounding by exporters, and no content.
+priv fn near(a: i64, b: i64, side: i64) -> bool { a - b <= side / 200 && b - a <= side / 200 }
+
+priv fn covers(place: PageBox, page: PageBox) -> bool {
+    page.width > 0 && page.height > 0 && near(place.x, 0, page.width) && near(place.y, 0, page.height) &&
+        near(place.x + place.width, page.width, page.width) && near(place.y + place.height, page.height, page.height)
+}
+
+/// Whether the picture has the slide's shape, within two percent.
+priv fn same_shape(picture: PagePicture, page: PageBox) -> bool {
+    let a = picture.width * page.height.to_u64()
+    let b = picture.height * page.width.to_u64()
+    let gap = if a > b { a - b } else { b - a }
+    gap <= b / 50
+}
+
+/// The target of the slide's only picture, or why there is none.
+priv fn scan_target(scan: PageScan, page: PageBox) -> Result<str, PictureGap> {
+    if scan.objects == 0 { return .Err(.NoPicture) }
+    if scan.objects > 1 || scan.pictures != 1 { return .Err(.Layered) }
+    if scan.linked { return .Err(.Linked) }
+    if scan.altered { return .Err(.Altered) }
+    if scan.target.is_empty() { return .Err(.Missing) }
+    if !covers(scan.place, page) { return .Err(.Partial) }
+    .Ok(scan.target.clone())
+}
+
+priv fn set_picture(mut page: DeckPage, found: Result<PagePicture, PictureGap>, size: PageBox) {
+    match found {
+        .Ok(picture) => if same_shape(picture, size) { page.picture = .Some(picture.clone()) } else { page.gap = .Some(.Altered) },
+        .Err(gap) => page.gap = .Some(gap),
+    }
+}
+
+/// EMU attributes, limited so sums cannot overflow.
+priv fn emu(token: XmlToken, name: str) -> Option<i64> {
+    let .Some(text) = attr_local(token, name) else { return .None }
+    let value = std.num.parse_i64(text) catch { _ => return .None }
+    if value > 1_000_000_000_000 || value < -1_000_000_000_000 { .None } else { .Some(value) }
+}
+
+/// An attribute that is present and not a kind of zero.
+priv fn nonzero(token: XmlToken, name: str) -> bool {
+    let .Some(text) = attr_local(token, name) else { return false }
+    text != "" && text != "0" && text != "false" && text != "0%"
+}
+
+priv fn is_pptx_object(local: str) -> bool {
+    local == "sp" || local == "pic" || local == "graphicFrame" || local == "cxnSp" || local == "grpSp" || local == "contentPart"
+}
+
+/// The top-level objects of a `p:sld`. An empty placeholder is not shown in a show.
+priv fn scan_pptx_slide(tokens: Vec<XmlToken>) -> PageScan {
+    let out = PageScan {}
+    let tree = false
+    let depth: u64 = 0
+    // The object being read is only a property of the tree.
+    let skipped = false
+    let picture = false
+    let hidden = false
+    let placeholder = false
+    let heading = false
+    let content = false
+    let blip: u64 = 0
+    let texts: u64 = 0
+    let text: str = ""
+    for token in tokens {
+        let opens = token.kind == .Start || token.kind == .Empty
+        let name = token.local.clone()
+        if !tree {
+            if token.kind == .Start && name == "spTree" { tree = true }
+            continue
+        }
+        if opens && depth == 0 {
+            skipped = !is_pptx_object(name)
+            // Alternate content may draw anything.
+            if name == "AlternateContent" { out.objects += 2 }
+            picture = name == "pic"
+            hidden = false
+            placeholder = false
+            heading = false
+            // Only an ordinary shape can turn out to be an empty placeholder.
+            content = name != "sp"
+            text = ""
+            if picture {
+                out.place = PageBox {}
+                out.target = ""
+            }
+        }
+        if opens && name == "cNvPr" && depth <= 2 && nonzero(token, "hidden") { hidden = true }
+        if opens && name == "ph" {
+            placeholder = true
+            if attr_local(token, "type") is .Some(kind) { heading = kind == "title" || kind == "ctrTitle" }
+        }
+        if opens && blip == 0 && depth > 0 &&
+            (name == "solidFill" || name == "gradFill" || name == "pattFill" || name == "blipFill") { content = true }
+        if opens && picture {
+            if blip > 0 && name != "extLst" && name != "ext" && name != "useLocalDpi" && name != "svgBlip" { out.altered = true }
+            match name {
+                "blip" => {
+                    if attr_local(token, "link").is_some() { out.linked = true }
+                    out.target = attr_local(token, "embed") ?? ""
+                },
+                "srcRect" | "fillRect" => { for side in ["l", "t", "r", "b"] { if nonzero(token, side) { out.altered = true } } },
+                "tile" => out.altered = true,
+                "xfrm" => { for change in ["rot", "flipH", "flipV"] { if nonzero(token, change) { out.altered = true } } },
+                "off" => {
+                    out.place.x = emu(token, "x") ?? 0
+                    out.place.y = emu(token, "y") ?? 0
+                },
+                "ext" => {
+                    // Extension lists use the same name without a size.
+                    if emu(token, "cx") is .Some(width) {
+                        out.place.width = width
+                        out.place.height = emu(token, "cy") ?? 0
+                    }
+                },
+                "prstGeom" => { if attr_local(token, "prst") != .Some("rect") { out.altered = true } },
+                "custGeom" => out.altered = true,
+                _ => {},
+            }
+        }
+        if token.kind == .Start {
+            depth += 1
+            if picture && (blip > 0 || name == "blip") { blip += 1 }
+            if name == "t" { texts += 1 }
+        } else if token.kind == .End {
+            if depth == 0 {
+                tree = false // the end of spTree
+                continue
+            }
+            depth -= 1
+            if blip > 0 { blip -= 1 }
+            if name == "t" && texts > 0 { texts -= 1 }
+            if name == "p" && !text.is_empty() { text.push(" ") }
+        } else if texts > 0 && (token.kind == .Text || token.kind == .CData) {
+            text.push(token.text)
+        }
+        // The object is complete.
+        if depth == 0 && (token.kind == .End || token.kind == .Empty) {
+            if skipped { continue }
+            if heading && out.title.is_empty() { out.title = page_title(text) }
+            if hidden || (placeholder && !content && text.trim().is_empty()) { continue }
+            out.objects += 1
+            if picture { out.pictures += 1 }
+        }
+    }
+    out
+}
+
+priv fn page_title(text: str) -> str { bounded_paged_text(text.trim(), MAX_SLIDE_TITLE_BYTES, false) }
+
+priv fn part_relationships(mut package: Package, part: str) -> Vec<Relationship> fails { DocumentError } {
+    let .Some(xml) = package.optional(rels_path(part))? else { return [] }
+    match (try relationships(xml, directory_of(part))) {
+        .Ok(rows) => rows,
+        .Err(err) => { fail malformed("a relationships part", xml_error_text(err)) }
+    }
+}
+
+priv fn read_pptx_pages(mut package: Package, most: u64) -> Vec<DeckPage> fails { DocumentError } {
+    let rels = part_relationships(mut package, "ppt/presentation.xml")?
+    let ids: Vec<str> = []
+    let size = PageBox {}
+    let listed = false
+    for token in tokenize_part("ppt/presentation.xml", package.required("ppt/presentation.xml")?)? {
+        let opens = token.kind == .Start || token.kind == .Empty
+        if token.local == "sldIdLst" { listed = token.kind == .Start }
+        else if listed && opens && token.local == "sldId" {
+            if attr_endswith_colon(token, ":id") is .Some(id) { ids.push(id) }
+            if ids.len() > most { fail DocumentError.TooManyPages { count: ids.len() } }
+        } else if opens && token.local == "sldSz" {
+            size.width = emu(token, "cx") ?? 0
+            size.height = emu(token, "cy") ?? 0
+        }
+    }
+    let pages: Vec<DeckPage> = []
+    for id in ids {
+        let .Some(rel) = find_relationship(rels, id) else {
+            fail DocumentError.Malformed { detail: "slide relationship ${id} names no part" }
+        }
+        let part = rel.target
+        let tokens = tokenize_part("a slide", package.required(part)?)?
+        let page = DeckPage { source: pages.len() }
+        for token in tokens {
+            if token.kind != .Start && token.kind != .Empty { continue }
+            if attr_local(token, "show") is .Some(show) { page.hidden = show == "0" || show == "false" }
+            break
+        }
+        let links = part_relationships(mut package, part)?
+        if find_relationship_kind_suffix(links, "/notesSlide") is .Some(notes) {
+            if package.optional(notes.target)? is .Some(xml) {
+                page.notes = match (try pptx_body_text(xml)) {
+                    .Ok(text) => text,
+                    .Err(err) => { fail malformed("a notes slide", xml_error_text(err)) }
+                }
+            }
+        }
+        let scan = scan_pptx_slide(tokens)
+        page.title = scan.title.clone()
+        let found: Result<PagePicture, PictureGap> = match scan_target(scan, size) {
+            .Ok(target) => if find_relationship(links, target) is .Some(image) { package_picture(mut package, image.target)? }
+                else { .Err(.Missing) },
+            .Err(gap) => .Err(gap),
+        }
+        set_picture(mut page, found, size)
+        pages.push(page)
+    }
+    pages
+}
+
+// ---------------------------------------------------------------- OpenDocument
+
+/// `28cm`, `-0.02in`, `793.7pt` in EMU.
+priv fn length_emu(text: str) -> Option<i64> {
+    if text.len() < 3 { return .None }
+    for i in 0..text.len() { if text.byte(i) >= 128 { return .None } }
+    let unit: str = text[text.len() - 2..].clone()
+    let scale: i64 = match unit {
+        "cm" => 360_000, "mm" => 36_000, "in" => 914_400, "pt" => 12_700, _ => return .None,
+    }
+    let minus = text.starts_with("-")
+    let whole: i64 = 0
+    let part: i64 = 1
+    let point = false
+    let digits: u64 = 0
+    let first: u64 = if minus { 1 } else { 0 }
+    for i in first..text.len() - 2 {
+        let b = text.byte(i)
+        if b == '.' && !point {
+            point = true
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        // Six decimals are finer than an EMU needs.
+        if point && part >= 1_000_000 { continue }
+        whole = whole * 10 + (b - '0').to_i64()
+        if point { part = part * 10 }
+        digits += 1
+        if digits > 11 { return .None }
+    }
+    if digits == 0 { return .None }
+    let value = whole * scale / part
+    // The limit of `emu`, so products with picture sizes cannot overflow.
+    if value > 1_000_000_000_000 { return .None }
+    .Some(if minus { -value } else { value })
+}
+
+priv fn length_of(token: XmlToken, name: str) -> i64 {
+    let .Some(text) = attr_local(token, name) else { return 0 }
+    length_emu(text) ?? 0
+}
+
+/// Whether a length list such as `rect(0cm, 0cm, 0cm, 0cm)` holds anything but zeros.
+priv fn has_nonzero_digit(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= '1' && text.byte(i) <= '9' { return true } }
+    false
+}
+
+/// Page sizes by master page name.
+priv fn odp_masters(xml: str) -> Vec<(str, PageBox)> fails { DocumentError } {
+    let layouts: Vec<(str, PageBox)> = []
+    let out: Vec<(str, PageBox)> = []
+    let layout: str = ""
+    for token in tokenize_part("styles.xml", xml)? {
+        if token.kind != .Start && token.kind != .Empty { continue }
+        if token.local == "page-layout" { layout = attr_local(token, "name") ?? "" }
+        else if token.local == "page-layout-properties" {
+            layouts.push((layout.clone(), PageBox { width: length_of(token, "page-width"), height: length_of(token, "page-height") }))
+        } else if token.local == "master-page" {
+            let wanted = attr_local(token, "page-layout-name") ?? ""
+            for row in layouts { if row.0 == wanted { out.push((attr_local(token, "name") ?? "", row.1)) } }
+        }
+        if layouts.len() > 1024 || out.len() > 1024 { fail DocumentError.Malformed { detail: "too many page layouts" } }
+    }
+    out
+}
+
+/// Styles that crop or recolour a picture.
+priv fn alters_picture(token: XmlToken) -> bool {
+    if token.local != "graphic-properties" { return false }
+    if attr_local(token, "clip") is .Some(clip) && has_nonzero_digit(clip) { return true }
+    if attr_local(token, "image-opacity") is .Some(opacity) && opacity != "100%" { return true }
+    if attr_local(token, "color-mode") is .Some(mode) && mode != "standard" { return true }
+    if attr_local(token, "mirror") is .Some(mirror) && mirror != "none" { return true }
+    nonzero(token, "luminance") || nonzero(token, "contrast")
+}
+
+priv struct OdpPage { page: DeckPage, scan: PageScan, size: PageBox }
+
+priv fn is_quiet_odp(local: str) -> bool {
+    local == "forms" || local == "par" || local == "seq" || local == "event-listeners" || local == "layer-set" ||
+        local == "title" || local == "desc" || local == "animations"
+}
+
+priv fn scan_odp_pages(tokens: Vec<XmlToken>, masters: Vec<(str, PageBox)>, notes: Vec<str>, most: u64) -> Vec<OdpPage>
+    fails { DocumentError } {
+    let out: Vec<OdpPage> = []
+    let hidden_styles: Vec<str> = []
+    let altering: Vec<str> = []
+    let style: Option<str> = .None
+    let named: str = ""
+    let shown: u64 = 0
+    let row = OdpPage { page: DeckPage { source: 0 }, scan: PageScan {}, size: PageBox {} }
+    let inside = false
+    // Below the page itself; `quiet` counts levels of a subtree that shows nothing.
+    let depth: u64 = 0
+    let quiet: u64 = 0
+    let empty = false
+    let heading = false
+    let place = PageBox {}
+    let altered = false
+    let target: str = ""
+    let other = false
+    let text: str = ""
+    for token in tokens {
+        let opens = token.kind == .Start || token.kind == .Empty
+        let name = token.local.clone()
+        if !inside {
+            if opens {
+                let (next, hides) = hidden_page_style(token, style)
+                style = next
+                if hides is .Some(found) { hidden_styles.push(found) }
+                if name == "style" { named = attr_local(token, "name") ?? "" }
+                if alters_picture(token) { altering.push(named.clone()) }
+            }
+            if !opens || name != "page" { continue }
+            if out.len() >= most { fail DocumentError.TooManyPages { count: out.len() + 1 } }
+            row = OdpPage { page: DeckPage { source: out.len(), hidden: style_is_hidden(token, hidden_styles) }
+                scan: PageScan {}, size: PageBox {} }
+            let master = attr_local(token, "master-page-name") ?? ""
+            for known in masters { if known.0 == master { row.size = known.1 } }
+            if token.kind == .Empty { out.push(row.clone()) } else { inside = true }
+            depth = 0
+            continue
+        }
+        if token.kind == .Text || token.kind == .CData {
+            if depth > 0 && quiet == 0 { text.push(token.text) }
+            continue
+        }
+        if opens && depth == 0 {
+            // Speaker notes are read by `odp_notes`.
+            if name == "notes" || is_quiet_odp(name) { quiet = 1 }
+            else {
+                empty = nonzero(token, "placeholder")
+                heading = attr_local(token, "class") == .Some("title")
+                place = PageBox { x: length_of(token, "x"), y: length_of(token, "y"),
+                    width: length_of(token, "width"), height: length_of(token, "height") }
+                altered = attr_local(token, "transform").is_some() || nonzero(token, "rel-width") || nonzero(token, "rel-height") ||
+                    (attr_local(token, "style-name") is .Some(used) && altering.contains(used))
+                target = ""
+                other = name != "frame"
+                text = ""
+            }
+        } else if opens && quiet == 0 {
+            if name == "image" {
+                // Later images of a frame are replacements of the first.
+                if target.is_empty() && !other { target = attr_local(token, "href") ?? "" }
+            } else if depth == 1 && name != "title" && name != "desc" && name != "event-listeners" && name != "glue-point" {
+                other = true
+            }
+        }
+        if token.kind == .Start { depth += 1 }
+        if token.kind == .End {
+            if depth == 0 {
+                inside = false
+                if !row.page.hidden {
+                    if shown < notes.len() { row.page.notes = notes[shown].clone() }
+                    shown += 1
+                }
+                out.push(row.clone())
+                continue
+            }
+            depth -= 1
+            if name == "p" && !text.is_empty() { text.push(" ") }
+        }
+        if depth != 0 || (token.kind != .End && token.kind != .Empty) { continue }
+        if quiet > 0 {
+            quiet = 0
+            continue
+        }
+        if heading && row.scan.title.is_empty() { row.scan.title = page_title(text) }
+        if empty { continue }
+        row.scan.objects += 1
+        if other || target.is_empty() { continue }
+        row.scan.pictures += 1
+        row.scan.place = place
+        row.scan.altered = altered
+        row.scan.linked = target.contains(":") || target.starts_with("/") || target.starts_with("..")
+        row.scan.target = resolve_part("", target)
+    }
+    out
+}
+
+priv fn read_odp_pages(mut package: Package, most: u64) -> Vec<DeckPage> fails { DocumentError } {
+    let content = package.required("content.xml")?
+    let notes = odp_notes(content)?
+    let masters: Vec<(str, PageBox)> = if package.optional("styles.xml")? is .Some(xml) { odp_masters(xml)? } else { [] }
+    let pages: Vec<DeckPage> = []
+    for row in scan_odp_pages(tokenize_part("content.xml", content)?, masters, notes, most)? {
+        let page = row.page.clone()
+        page.title = row.scan.title.clone()
+        let found: Result<PagePicture, PictureGap> = match scan_target(row.scan, row.size) {
+            .Ok(target) => package_picture(mut package, target)?,
+            .Err(gap) => .Err(gap),
+        }
+        set_picture(mut page, found, row.size)
+        pages.push(page)
+    }
+    pages
+}
+
+// ---------------------------------------------------------------- whole decks
+
+/// A preview is a convenience: a broken one is only left out.
+priv fn read_cover(mut package: Package, format: DocumentFormat) -> Option<PagePicture> {
+    let part: str = "Thumbnails/thumbnail.png"
+    if format == .Pptx {
+        part = "docProps/thumbnail.jpeg"
+        if (try part_relationships(mut package, "")) is .Ok(rows) {
+            if find_relationship_kind_suffix(rows, "/metadata/thumbnail") is .Some(rel) { part = rel.target }
+        }
+    }
+    if (try package_picture(mut package, part)) is .Ok(.Ok(picture)) { .Some(picture.clone()) } else { .None }
+}
+
+/// Every slide in file order, with its notes and, where there is one, its picture. At most `most`
+/// slides and `budget` uncompressed bytes are read.
+pub fn read_deck_pages(format: DocumentFormat, bytes: [u8], most: u64, budget: u64) -> DeckPages fails { DocumentError } {
+    if format == .Pdf {
+        let info = probe(.Pdf, bytes)?
+        if info.page_count > most { fail DocumentError.TooManyPages { count: info.page_count } }
+        let pages: Vec<DeckPage> = []
+        for i in 0..info.page_count { pages.push(DeckPage { source: i, gap: .Some(.NotRendered) }) }
+        return DeckPages { format, title: info.title ?? "", pages }
+    }
+    if format == .Keynote { fail DocumentError.Unsupported { format } }
+    let package = Package.open(bytes, budget)?
+    let pages = if format == .Pptx { read_pptx_pages(mut package, most)? } else { read_odp_pages(mut package, most)? }
+    if pages.is_empty() { fail DocumentError.Malformed { detail: "the presentation has no slides" } }
+    let properties = package.optional(if format == .Pptx { "docProps/core.xml" } else { "meta.xml" })?
+    let title: str = if properties is .Some(xml) { dc_title(xml) ?? "" } else { "" }
+    let cover = read_cover(mut package, format)
+    DeckPages { format, title, pages, cover }
+}

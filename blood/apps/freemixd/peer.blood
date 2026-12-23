@@ -8,6 +8,7 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
     state.with_try { mut core =>
         let now = core.now_ms
         let before = core.revision()
+        if peer_page(media, core, caller, cmd, false) is .Some(answer) { return answer }
         let generation = freemix.engine.authority_show_view(core.engine).input_generation
         let result = freemix.control.control_submit_at(mut core, caller, scoped, now)?
         let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())

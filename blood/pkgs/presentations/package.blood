@@ -2,8 +2,11 @@ Package {
     name: "freemix.presentations"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.persistence" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
+        Dep { name: "freemix.live_source", allow_ffi: true }
     ]
 }
