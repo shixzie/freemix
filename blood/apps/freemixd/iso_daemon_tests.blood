@@ -1,0 +1,351 @@
+namespace freemixd_main
+
+priv struct IsoSeen {
+    frames: u64 = 0
+    values: u64 = 0
+    pixel: u8 = 0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+priv fn iso_answer(c: IsoSeen, handle: freemix.live_sink.SinkHandle, stuck: bool) -> freemix.live_sink.SinkStatus {
+    let done = c.stopped && !stuck
+    let phase: freemix.live_sink.SinkPhase = if c.aborted { .Failed { reason: .Aborted } }
+        else if done { .Finished } else if c.stopped { .Draining } else { .Running }
+    freemix.live_sink.SinkStatus {
+        handle, phase, ended: c.aborted || done, accepted_frames: c.frames, accepted_samples: c.values / 2,
+        dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0, encoded_frames: c.frames,
+        encoded_us: 0, output_bytes: 0, committed_frames: c.frames,
+    }
+}
+
+/// Answers calls from counters. It launches, encodes and stores nothing.
+/// With `stuck`, a stop never completes and only an abort ends a sink. The
+/// first sink's queue is full after `room` frames.
+priv layer IsoCalls(stuck: bool, room: u64): freemix.live_sink.Sinks {
+    let seen: std.sync.Mutex<Vec<IsoSeen>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            all.push(IsoSeen {})
+            freemix.live_sink.SinkHandle { id: all.len() }
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped { return .Ended }
+            if i == 0 && all[i].frames >= room { return .Dropped }
+            all[i].frames += 1
+            all[i].values += master.len()
+            all[i].pixel = rgba[rgba.len() - 4]
+            all[i].left = master[0]
+            all[i].right = master[1]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => iso_answer(all[handle.id - 1], handle, stuck) }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "/private/log" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].stopped = true }
+    }
+    fn abort(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].aborted = true }
+    }
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let c = all[handle.id - 1]
+            // Carries the last push out of the layer in place of a file name.
+            freemix.live_sink.SinkReport { status: iso_answer(c, handle, stuck), log: "/private/log",
+                outputs: ["${c.pixel} ${c.left} ${c.right}"] }
+        }
+    }
+}
+
+priv layer IsoSpace(free: Option<u64>): freemix.live_sink.Volume {
+    fn available(directory: str) -> Option<u64> { free }
+}
+
+/// Inputs 1 and 2 are granted cameras, 3 a granted stream, 4 stays a generator.
+priv fn iso_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    for i in 0..2 {
+        p.inputs[i].kind = .Device { stable_key: "cam${i}", capture: freemix.model.CaptureConfig {} }
+    }
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://camera.test/a" } }
+    move p
+}
+
+priv fn iso_config(p: freemix.model.Project) -> freemix.daemon_arguments.DaemonConfig {
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    c.capture_inputs = [p.inputs[0].id.value, p.inputs[1].id.value]
+    c.network_inputs = [p.inputs[2].id.value]
+    move c
+}
+
+priv fn iso_two(p: freemix.model.Project) -> IsoLaunch {
+    IsoLaunch { grants: [
+        IsoGrant { input: p.inputs[0].id.value, path: "/iso/wide.mp4" },
+        IsoGrant { input: p.inputs[1].id.value, path: "/iso/close.mp4" },
+    ] }
+}
+
+priv fn iso_picture(width: u64, red: u8) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for _ in 0..width * width { data.push_bytes([red, 0u8, 0, 255]) }
+    freemix.types.RawVideo { format: freemix.sim.sim_video_format(width, width, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1, data }
+}
+
+priv fn iso_flag(name: str, value: str) -> bool {
+    let launch = IsoLaunch { grants: [IsoGrant { input: 1, path: "/a.mp4" }] }
+    (try iso_option(mut launch, name, value)).is_ok()
+}
+
+test "iso daemon: options name one file per input and never repeat a path in an error" {
+    let launch = IsoLaunch {}
+    iso_option(mut launch, "--record-iso", "2=cam=2.mp4")?
+    iso_option(mut launch, "--record-iso-audio", "2=5:3,4")?
+    iso_option(mut launch, "--record-iso-wav", "on")?
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    c.capture_inputs = [2, 3]
+    // The camera's own permission does not cover the borrowed microphone.
+    assert (try check_iso_launch(launch, .Some(c.clone()))) is .Err(e) && e.message.contains("input 5")
+    c.network_inputs = [5]
+    check_iso_launch(launch, .Some(c.clone()))?
+    assert launch.grants[0].path == "cam=2.mp4"
+    assert iso_pick(launch, 2) == .Some(IsoPick { input: 5, left: 2, right: 3 })
+    assert iso_pick(launch, 7) == .Some(IsoPick { input: 7 })
+    assert (try check_iso_launch(launch, .None)).is_err()
+    iso_option(mut launch, "--record-iso-audio", "3=off")?
+    assert iso_pick(launch, 3) is .None
+    // Sound for a camera that is not recorded.
+    assert (try check_iso_launch(launch, .Some(c.clone()))).is_err()
+    for bad in ["1=/b.mp4", "0=/b.mp4", "x=/b.mp4", "2=", "/b.mp4", "2=/b.mkv"] { assert !iso_flag("--record-iso", bad) }
+    for bad in ["1=2", "1=2:0,1", "1=2:1,17", "1=2:1"] { assert !iso_flag("--record-iso-audio", bad) }
+    assert !iso_flag("--record-iso-bitrate-kbps", "49") && iso_flag("--record-iso-bitrate-kbps", "50")
+    let secret = try iso_option(mut launch, "--record-iso", "9=/private/name.mov")
+    assert secret is .Err(e) && !e.message.contains("private")
+}
+
+test "iso daemon: plans need both grants, room for every encoder and names nothing else can reach" {
+    let p = iso_project()?
+    let c = iso_config(p)
+    let two = iso_two(p)
+    let plans = plan_iso(p, c, two, [], IsoReserved { fallback: .Some("/spare") })?
+    assert plans.len() == 2 && plans[0].spec.queue_frames == 8 && plans[0].spec.recording is .Some(_)
+    // The input grant alone, or the ISO grant alone, is not enough.
+    let bare = c.clone()
+    bare.capture_inputs = [p.inputs[0].id.value]
+    assert (try plan_iso(p, bare, two, [], IsoReserved {})).is_err()
+    let generator = two.clone()
+    generator.grants[1].input = p.inputs[3].id.value
+    assert (try plan_iso(p, c, generator, [], IsoReserved {})).is_err()
+    for (dir, stem, clash) in [("/iso", "wide", true), ("/ISO", "Wide", true), ("/iso", "wide-002", true),
+        ("/iso", "wider", false), ("/other", "wide", false), ("/spare", "close", true)] {
+        let reserved = IsoReserved { places: [iso_place("${dir}/${stem}.mp4")], fallback: .Some("/spare") }
+        assert (try plan_iso(p, c, two, [], reserved)).is_err() == clash
+    }
+    for (root, clash) in [("/iso", true), ("/", false), ("/iso/hls", false), ("/is", false)] {
+        // The filesystem root is never a real reservation.
+        assert (try plan_iso(p, c, two, [], IsoReserved { closed: [root.clone()] })).is_err() == clash
+    }
+    let inside = two.clone()
+    inside.grants[0].path = "/shows/Main.freemix/wide.mp4"
+    let denied = try plan_iso(p, c, inside, [], IsoReserved {})
+    assert denied is .Err(e) && !e.message.contains("shows")
+    // Fifteen other encoders leave one; a segmented recorder needs two.
+    let others: Vec<Destination> = []
+    let spec = plans[0].spec.clone()
+    for n in 0..14 {
+        others.push(Destination { status: DestinationStatus { kind: "stream", id: n + 1, output: .None },
+            spec: spec.clone(), route: .Bus(.Program), recorder: false })
+    }
+    let _ = plan_iso(p, c, two, others, IsoReserved {})?
+    others[0].segment_frames = 30
+    assert (try plan_iso(p, c, two, others, IsoReserved {})).is_err()
+    let hd = 1920u64 * 1080 * 4
+    assert iso_queue(hd, 8, 0) == .Some(5)
+    assert iso_queue(hd, 2, 0) == .Some(8)
+    assert iso_queue(hd, 8, 1_000_000_000) is .None
+}
+
+test "iso daemon: a replaced sample phase never drifts past one sample" {
+    let skew = 0i64
+    let total = 0u64
+    for n in 0..3000 {
+        // A mixer without a phase would always answer 1601.
+        total += iso_samples(mut skew, 1601, 30_000, 1001)
+        let exact = (n + 1) * 48_000 * 1001 / 30_000
+        assert total == exact || total == exact + 1
+    }
+}
+
+test "iso daemon: real frames and blocks reach their own lane, and a replaced input is dropped at once" {
+    provide { IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let launch = iso_two(p)
+        // The second camera borrows the first one's channels, swapped.
+        launch.sounds = [(p.inputs[1].id.value, p.inputs[0].id.value, 2, 1)]
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), launch, [], IsoReserved {})?, requested: true }
+        let (a, b) = (p.inputs[0].id, p.inputs[1].id)
+        let sound: Vec<f32> = []
+        for _ in 0..1600 {
+            sound.push(0.25)
+            sound.push(0.5)
+        }
+        let blocks = [freemix.live_audio.SourceBlock { input: a, samples: sound }]
+        // B sends a uniform one-pixel picture.
+        let frames = [freemix.render.SourceFrame { input: a.value, frame: iso_picture(16, 7) },
+            freemix.render.SourceFrame { input: b.value, frame: iso_picture(1, 90) }]
+        show.current_frame = 50
+        feed_iso(mut desk, show, p, frames, blocks, 1600)
+        feed_iso(mut desk, show, p, frames, blocks, 1600)
+        show.current_frame = 53
+        feed_iso(mut desk, show, p, frames, blocks, 1600)
+        assert poll_iso(mut desk, 0) && iso_ok(desk)
+        let .Some(r) = describe_iso(desk) else { assert false; return }
+        // The repeated frame was not recorded; two skipped ones are reported.
+        assert r.state == "recording" && r.first_frame == .Some(50) && r.skipped == 2
+        assert r.lanes[0].ticks == 2 && r.lanes[1].ticks == 2 && r.lanes[1].gaps == 0 && r.lanes[1].silent == 0
+
+        // Another source takes over A's ID, frames and all.
+        show.inputs[show.input_index(a) ?? 99].generation += 1
+        show.current_frame = 54
+        feed_iso(mut desk, show, p, frames, blocks, 1600)
+        stop_iso(mut desk, 1000)
+        assert !poll_iso(mut desk, 1000)
+        let .Some(g) = desk.group else { assert false; return }
+        let rows = g.status()
+        assert rows[0].end == .Some(.Revoked) && rows[0].ticks == 2 && rows[0].complete
+        assert rows[0].outputs == ["7 ${0.25f32} ${0.5f32}"]
+        // B keeps recording, but no longer hears A's successor.
+        assert rows[1].ticks == 3 && rows[1].silent == 1 && rows[1].complete
+        assert rows[1].outputs == ["90 ${0.0f32} ${0.0f32}"]
+        assert iso_ok(desk)
+        let text = std.json.encode(describe_iso(desk))
+        assert text.contains("source_revoked") && !text.contains("wide") && !text.contains("/")
+    }
+}
+
+test "iso daemon: takes are numbered, a changed source is not started and stuck encoders are killed" {
+    provide { IsoCalls(true, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true }
+        start_iso(mut desk, show, p)
+        feed_iso(mut desk, show, p, [], [], 1600)
+        request_iso(mut desk, false, 1000)
+        assert poll_iso(mut desk, 1000 + ISO_STOP_MS - 1)
+        // The next take waits for the old encoders.
+        request_iso(mut desk, true, 1000)
+        start_iso(mut desk, show, p)
+        assert desk.take == 1
+        assert !poll_iso(mut desk, 1000 + ISO_STOP_MS) && !iso_ok(desk)
+        let changed = p.clone()
+        changed.inputs[1].kind = .Device { stable_key: "someone else", capture: freemix.model.CaptureConfig {} }
+        start_iso(mut desk, show, changed)
+        assert desk.take == 2 && desk.lanes.len() == 1
+        assert desk.lanes[0].spec.target is .File { path, .. } && path == "/iso/wide-002.mp4"
+        let .Some(r) = describe_iso(desk) else { assert false; return }
+        assert r.lanes[1].state == "source_missing" && !iso_ok(desk)
+    }
+}
+
+test "iso daemon: no space is reported in bytes and an empty desk costs nothing" {
+    provide { IsoCalls(false, 1000), IsoSpace(.Some(5)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let idle = IsoDesk {}
+        feed_iso(mut idle, show, p, [], [], 1600)
+        assert !poll_iso(mut idle, 0) && iso_ok(idle) && describe_iso(idle) is .None && iso_pump_us(idle) == 2000
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true }
+        feed_iso(mut desk, show, p, [], [], 1600)
+        let .Some(r) = describe_iso(desk) else { assert false; return }
+        assert r.state == "failed" && r.lanes[0].reason == .Some("low_space") && r.lanes[0].free_bytes == .Some(5)
+        assert !poll_iso(mut desk, 0) && !iso_ok(desk)
+    }
+}
+
+priv fn iso_args(more: [str]) -> Vec<str> {
+    let args = ["serve", "show.freemix", "--port", "8176"].to_vec()
+    for a in more { args.push(a.clone()) }
+    move args
+}
+
+test "iso daemon: the command line records nothing by default and never widens input permission" {
+    let plain = opt_serve(iso_args(["--native-media", "--allow-capture", "2"]))?
+    assert plain.iso.grants.is_empty()
+    let options = opt_serve(iso_args(["--native-media", "--allow-capture", "2", "--record-iso", "2=/iso/wide.mp4",
+        "--record-iso-audio=2=off"]))?
+    assert options.iso.grants.len() == 1 && options.iso.grants[0].path == "/iso/wide.mp4"
+    assert options.native is .Some(c) && c.capture_inputs == [2u64] && c.network_inputs.is_empty()
+    assert !describe_runtime_options(options).contains("wide")
+    for bad in [
+        ["--native-media", "--record-iso", "2=/private/a.mp4"].to_vec(),
+        ["--native-media", "--allow-capture=3", "--record-iso=2=/private/a.mp4"].to_vec(),
+        ["--allow-capture=2", "--record-iso=2=/private/a.mp4", "--headless"].to_vec(),
+        ["--native-media", "--allow-capture=2", "--record-iso-wav=on"].to_vec(),
+    ] {
+        let message = opt_error(iso_args(bad))
+        assert !message.is_empty() && !message.contains("private")
+    }
+}
+
+test "iso daemon: embedded channels and mono microphones map to the granted pair, and overload ends one lane" {
+    provide { IsoCalls(false, 2), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let (a, b) = (p.inputs[0].id, p.inputs[1].id)
+        let launch = iso_two(p)
+        launch.sounds = [(a.value, a.value, 4, 3)]
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), launch, [], IsoReserved {})?, requested: true }
+        let embedded: Vec<f32> = []
+        let mono: Vec<f32> = Vec.filled(1600, 0.125f32)
+        for _ in 0..1600 { for c in 0..4 { embedded.push(c.to_f32()) } }
+        let blocks = [freemix.live_audio.SourceBlock { input: a, samples: embedded, channels: 4 },
+            freemix.live_audio.SourceBlock { input: b, samples: mono, channels: 1 }]
+        for n in 0..4 {
+            show.current_frame = n
+            feed_iso(mut desk, show, p, [], blocks, 1600)
+        }
+        let _ = poll_iso(mut desk, 0)
+        let .Some(r) = describe_iso(desk) else { assert false; return }
+        assert r.state == "recording" && !iso_ok(desk)
+        assert r.lanes[0].reason == .Some("queue_overflow") && r.lanes[0].state == "finished" && r.lanes[0].ticks == 2
+        assert r.lanes[1].state == "recording" && r.lanes[1].ticks == 4 && r.lanes[1].silent == 0 && r.lanes[1].gaps == 4
+        stop_iso(mut desk, 0)
+        let _ = poll_iso(mut desk, 0)
+        let .Some(g) = desk.group else { assert false; return }
+        assert g.status()[0].outputs == ["0 ${3.0f32} ${2.0f32}"]
+        assert g.status()[1].outputs == ["0 ${0.125f32} ${0.125f32}"]
+    }
+}
+
+test "iso daemon: the output service polls and drains cameras without any other destination" {
+    provide { IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)), std.sys.Clock.Live } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = new_media()
+        assert service_outputs(mut live, true) && describe_media(live).iso is .None
+        live.iso = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true }
+        assert describe_media(live).iso is .Some(r) && r.state == "off"
+        feed_iso(mut live.iso, show, p, live.frames, [], 1600)
+        assert service_outputs(mut live, false)
+        assert describe_media(live).iso is .Some(r) && r.state == "recording"
+        assert service_outputs(mut live, true)
+        assert describe_media(live).iso is .Some(r) && r.state == "finished"
+        // Draining is final: a later tick does not open another take.
+        show.current_frame += 1
+        feed_iso(mut live.iso, show, p, live.frames, [], 1600)
+        assert live.iso.take == 1 && describe_media(live).iso is .Some(r) && r.lanes[0].ticks == 1
+    }
+}

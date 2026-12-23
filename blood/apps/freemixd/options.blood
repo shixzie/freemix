@@ -35,6 +35,8 @@ pub struct DaemonRuntimeOptions {
     pub sessions: freemix.session_io.Ports
     pub web: freemix.daemon_arguments.WebSettings
     pub keys: StaticDigests
+    /// The optional UDP listener is always on 127.0.0.1.
+    osc_listen: Option<u16> = .None
     pub advertise: bool = false
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
@@ -43,6 +45,8 @@ pub struct DaemonRuntimeOptions {
     import_files: Vec<str> = []
     /// The operator's data feed file. One launch only, like `import_files`.
     data_feeds: Option<str> = .None
+    /// Camera recordings granted for this launch. Empty records none.
+    iso: IsoLaunch = IsoLaunch {}
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -79,6 +83,7 @@ priv struct Credentials {
     admin: Option<str> = .None
     imports: Vec<str> = []
     data_feeds: Option<str> = .None
+    iso: IsoLaunch = IsoLaunch {}
 }
 
 /// An absolute path outside every `.freemix` folder. The loader checks links.
@@ -102,7 +107,7 @@ priv fn extract_extra_tokens(
         let name = raw[0..split].clone()
         at += 1
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" {
+            name != "--data-feeds" && !is_iso_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -116,6 +121,10 @@ priv fn extract_extra_tokens(
             args[at - 1].clone()
         }
         if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if is_iso_option(name) {
+            iso_option(mut secrets.iso, name, value)?
+            continue
+        }
         if name == "--data-feeds" {
             if secrets.data_feeds.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--data-feeds`" } }
             if !valid_data_feeds_path(value) {
@@ -157,11 +166,13 @@ pub fn daemon_help_text() -> str {
     out.push("  FREEMIX_OPERATOR_TOKEN and FREEMIX_VIEWER_TOKEN supply defaults without argv.\n")
     out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
     out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
+    out.push(OSC_HELP)
     out.push("  --allow-import FILE            grant one absolute media file to local Admin\n")
     out.push("                                input import/replace (repeat up to 64; requires --native-media)\n")
     out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
     out.push("                                (requires --native-media). Keep it outside projects and\n")
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
+    out.push(ISO_HELP)
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
@@ -388,7 +399,8 @@ pub fn resolve_options(
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    let (filtered, secrets) = extract_extra_tokens(args)?
+    let (rest, osc) = take_osc_option(args)?
+    let (filtered, secrets) = extract_extra_tokens(rest)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
         .Help => DaemonCliCommand.Help,
@@ -398,6 +410,11 @@ priv fn resolve_options_with_tokens(
             if secrets.viewer is .None { secrets.viewer = viewer.clone() }
             if secrets.admin is .None { secrets.admin = admin.clone() }
             let options = resolve_serve(config, secrets.operator, secrets.viewer, secrets.admin)?
+            check_osc_option(osc, options.keys)?
+            if osc.is_some() && (secrets.operator ?? "").len() < 32 {
+                fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
+            }
+            options.osc_listen = osc
             if !secrets.imports.is_empty() {
                 if options.native.is_none() || options.keys.admin.is_none() {
                     fail freemix.daemon_arguments.ArgError {
@@ -415,6 +432,8 @@ priv fn resolve_options_with_tokens(
                 }
                 options.data_feeds = .Some(file.clone())
             }
+            check_iso_launch(secrets.iso, options.native)?
+            options.iso = move secrets.iso
             DaemonCliCommand.Serve { options }
         },
     }

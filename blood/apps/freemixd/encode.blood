@@ -380,7 +380,7 @@ priv fn output_tick(
     }
     if live.presenting { refresh_screens(mut live, p, unavailable) }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
-    if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(2000) }
+    if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(iso_pump_us(live.iso)) }
 }
 
 priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavailable: Vec<PictureRoute>)
@@ -410,7 +410,7 @@ priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavaila
 
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     needs { freemix.live_sink.Sinks, std.sys.Clock } {
-    if live.destinations.is_empty() { return true }
+    if live.destinations.is_empty() && live.iso.plans.is_empty() { return true }
     let start = std.sys.Clock.now() / 1_000_000
     let ok = true
     if draining {
@@ -419,9 +419,10 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
             slot.status.desired = false
             finish_segment(mut slot, start)
         }
+        request_iso(mut live.iso, false, start)
     }
     loop {
-        if (try freemix.live_sink.Sinks.pump(if draining { 10_000 } else { 2000 })).is_err() { ok = false }
+        if (try freemix.live_sink.Sinks.pump(if draining { 10_000 } else { iso_pump_us(live.iso) })).is_err() { ok = false }
         let now = std.sys.Clock.now() / 1_000_000
         let pending = false
         for slot in mut live.destinations {
@@ -429,6 +430,8 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
             if !slot.finishing.is_empty() { pending = true }
             if slot.latched { ok = false }
         }
+        // Before the deadline below, which matches the ISO desk's own.
+        if poll_iso(mut live.iso, now) { pending = true }
         if !draining || !pending { break }
         if now.saturating_sub(start) >= 18_000 {
             for slot in mut live.destinations {
@@ -442,5 +445,5 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    ok
+    ok && iso_ok(live.iso)
 }

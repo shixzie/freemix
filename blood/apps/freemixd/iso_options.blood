@@ -1,0 +1,131 @@
+namespace freemixd_main
+
+@derive(Copy, Eq)
+priv struct IsoPick {
+    input: u64
+    /// Zero-based device channels.
+    left: u64 = 0
+    right: u64 = 1
+}
+
+@derive(Eq)
+priv struct IsoGrant {
+    input: u64
+    path: str
+}
+
+/// Launch grants for camera recordings. They hold paths, so there is no Show
+/// and nothing here may be persisted, advertised or put in an error.
+@derive(Eq)
+priv struct IsoLaunch {
+    grants: Vec<IsoGrant> = []
+    /// A camera and the sound recorded with it, which may be another input's.
+    sounds: Vec<(u64, u64, u64, u64)> = []
+    fallback: Option<str> = .None
+    kbps: Option<u64> = .None
+    wav: Option<bool> = .None
+}
+
+priv const ISO_HELP: str = "  --record-iso ID=FILE.mp4       record this granted capture or network input by itself\n                                (repeat up to 8; starts with the daemon; needs --native-media and the\n                                input's --allow-capture or --allow-network-input)\n  --record-iso-audio ID=SOURCE:L,R\n                                take its sound from another granted input's channels (from 1),\n                                or `ID=off` for silence. Default: its own channels 1,2.\n  --record-iso-wav on|off        also write a WAV for each camera\n  --record-iso-bitrate-kbps N    video bitrate of each camera (default 6000)\n  --record-iso-fallback-dir DIR  existing directory on another volume\n"
+
+priv fn iso_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
+    fail freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn is_iso_option(name: str) -> bool {
+    name == "--record-iso" || name == "--record-iso-audio" || name == "--record-iso-wav" ||
+        name == "--record-iso-bitrate-kbps" || name == "--record-iso-fallback-dir"
+}
+
+priv fn iso_number(text: str, most: u64, what: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > most { iso_refuse("${what} is not a number in range")? }
+    n
+}
+
+priv fn iso_sound(camera: u64, text: str) -> (u64, u64, u64, u64) fails { freemix.daemon_arguments.ArgError } {
+    if text == "off" { return (camera, 0, 0, 0) }
+    let form = "--record-iso-audio needs ID=SOURCE:LEFT,RIGHT or ID=off"
+    let parts = std.text.split(text, ":")
+    if parts.len() != 2 { iso_refuse(form)? }
+    let sides = std.text.split(parts[1], ",")
+    if sides.len() != 2 { iso_refuse(form)? }
+    let most = freemix.live_sink.ISO_MAX_CHANNELS
+    (camera, iso_number(parts[0], std.u32.MAX.to_u64(), "the sound input")?,
+        iso_number(sides[0], most, "the left channel")?, iso_number(sides[1], most, "the right channel")?)
+}
+
+/// One `is_iso_option` with its value. The value is never repeated in an error.
+priv fn iso_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--record-iso-wav" {
+        if launch.wav is .Some(_) || (value != "on" && value != "off") { iso_refuse("${name} takes on or off, once")? }
+        launch.wav = .Some(value == "on")
+        return
+    }
+    if name == "--record-iso-bitrate-kbps" {
+        if launch.kbps is .Some(_) { iso_refuse("duplicate option `${name}`")? }
+        let kbps = iso_number(value, 200_000, "the camera bitrate")?
+        if kbps < 50 { iso_refuse("${name} must be 50 to 200000")? }
+        launch.kbps = .Some(kbps)
+        return
+    }
+    if name == "--record-iso-fallback-dir" {
+        if launch.fallback is .Some(_) || value.trim().is_empty() { iso_refuse("${name} needs one directory")? }
+        launch.fallback = .Some(value.clone())
+        return
+    }
+    let at = std.text.find(value, "=") ?? 0
+    if at == 0 || at + 1 == value.len() { iso_refuse("${name} needs INPUT=VALUE")? }
+    let id = iso_number(value[0..at], std.u32.MAX.to_u64(), "the camera input")?
+    let rest = value[at + 1..].clone()
+    if name == "--record-iso-audio" {
+        if (launch.sounds.any { s => s.0 == id }) { iso_refuse("input ${id} already has an ISO sound")? }
+        launch.sounds.push(iso_sound(id, rest)?)
+        return
+    }
+    if (launch.grants.any { g => g.input == id }) { iso_refuse("input ${id} is already an ISO recording")? }
+    if launch.grants.len() >= freemix.record.MAX_ISO_TAPS {
+        iso_refuse("--record-iso accepts up to ${freemix.record.MAX_ISO_TAPS} inputs")?
+    }
+    if !rest.ends_with(".mp4") { iso_refuse("--record-iso files must end in .mp4")? }
+    launch.grants.push(IsoGrant { input: id, path: rest })
+}
+
+/// After every option is known. An ISO grant never implies the permission to
+/// open its input: that has to be on the same command line. `prepare_iso`
+/// checks again that each permission fits the loaded project's input.
+priv fn check_iso_launch(launch: IsoLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>) fails { freemix.daemon_arguments.ArgError } {
+    if launch.grants.is_empty() {
+        if !launch.sounds.is_empty() || launch.fallback is .Some(_) || launch.kbps is .Some(_) || launch.wav is .Some(_) {
+            iso_refuse("ISO recording options need --record-iso")?
+        }
+        return
+    }
+    let .Some(config) = native else {
+        fail freemix.daemon_arguments.ArgError { message: "--record-iso requires --native-media" }
+    }
+    for sound in launch.sounds {
+        if !(launch.grants.any { g => g.input == sound.0 }) {
+            iso_refuse("--record-iso-audio ${sound.0} has no matching --record-iso")?
+        }
+    }
+    for grant in launch.grants {
+        iso_permitted(config, grant.input)?
+        if iso_pick(launch, grant.input) is .Some(pick) { iso_permitted(config, pick.input)? }
+    }
+}
+
+priv fn iso_permitted(config: freemix.daemon_arguments.DaemonConfig, id: u64) fails { freemix.daemon_arguments.ArgError } {
+    if !config.capture_inputs.contains(id) && !config.network_inputs.contains(id) {
+        iso_refuse("recording input ${id} also requires --allow-capture ${id} or --allow-network-input ${id}")?
+    }
+}
+
+priv fn iso_pick(launch: IsoLaunch, input: u64) -> Option<IsoPick> {
+    for (camera, source, left, right) in launch.sounds {
+        if camera != input { continue }
+        if source == 0 { return .None }
+        return .Some(IsoPick { input: source, left: left - 1, right: right - 1 })
+    }
+    .Some(IsoPick { input })
+}

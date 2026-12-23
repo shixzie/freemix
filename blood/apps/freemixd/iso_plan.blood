@@ -1,0 +1,246 @@
+namespace freemixd_main
+
+/// The source an input had at launch. A later replacement may reuse the ID,
+/// and must not inherit permission to be recorded.
+priv struct IsoSource {
+    input: freemix.types.InputId
+    kind: freemix.model.InputKind
+}
+
+priv struct IsoPlan {
+    source: IsoSource
+    sound: Option<(IsoSource, u64, u64)>
+    /// The first take's target; later takes number the same name.
+    spec: freemix.live_sink.SinkSpec
+}
+
+/// Files another output of this process may create, by folder and stem.
+priv struct IsoPlace { dir: str, stem: str }
+
+/// What the ISO files must stay clear of. Directories are real paths.
+priv struct IsoReserved {
+    places: Vec<IsoPlace> = []
+    closed: Vec<str> = []
+    fallback: Option<str> = .None
+}
+
+priv fn iso_error(reason: str) -> MediaError { MediaError { message: "ISO recording: ${reason}" } }
+
+/// Folded because the usual macOS volumes ignore case.
+priv fn iso_fold(text: str) -> str { std.text.ascii_lower_str(text) }
+
+priv fn iso_place(path: str) -> IsoPlace {
+    let leaf = freemix.persistence.path_leaf(path)
+    let stem = if leaf.len() > 4 { leaf[0..leaf.len() - 4].clone() } else { leaf.clone() }
+    IsoPlace { dir: iso_fold(freemix.persistence.path_parent(path)), stem: iso_fold(stem) }
+}
+
+/// Segments, takes and failover parts all append `-NNN` or `-partNNN` to a
+/// stem, so a name that continues another with a dash could meet it later.
+priv fn iso_names_meet(a: str, b: str) -> bool {
+    a == b || a.starts_with("${b}-") || b.starts_with("${a}-")
+}
+
+priv fn iso_inside(dir: str, root: str) -> bool {
+    let a = iso_fold(dir)
+    let b = iso_fold(root)
+    a == b || a.starts_with("${b}/")
+}
+
+priv fn iso_source(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, number: u64, camera: bool)
+    -> IsoSource fails { MediaError } {
+    let id = freemix.types.InputId { value: number }
+    let .Some(row) = p.input(id) else { fail input_error(id, "unknown ISO recording grant") }
+    let (granted, fits) = match row.kind {
+        .Device { .. } => (config.capture_inputs.contains(number), true),
+        .ScreenCapture { .. } => (config.capture_inputs.contains(number), camera),
+        .SystemAudio { .. } => (config.capture_inputs.contains(number), !camera),
+        .NetworkStream { .. } => (config.network_inputs.contains(number), true),
+        _ => (false, false),
+    }
+    if !fits { fail input_error(id, if camera { "ISO recording needs a camera, screen or network input" } else { "this input has no live sound" }) }
+    if !granted { fail input_error(id, "ISO recording also needs this input's capture or network grant") }
+    IsoSource { input: id, kind: row.kind.clone() }
+}
+
+/// Encoders the other outputs can hold at once. A segmented recorder
+/// finishes one file while it starts the next.
+priv fn iso_other_sinks(others: [Destination]) -> u64 {
+    let n = 0u64
+    for d in others { n += if d.segment_frames > 0 { 2 } else { 1 } }
+    n
+}
+
+priv fn iso_other_bytes(others: [Destination]) -> u64 {
+    let n = 0u64
+    for d in others { n += d.spec.width * d.spec.height * 4 * d.spec.queue_frames }
+    n
+}
+
+/// The longest queue, up to 8, that every camera can have. Beyond the queues
+/// a sink recycles two frames, and the group holds one gap and one flat frame.
+priv fn iso_queue(frame: u64, lanes: u64, used: u64) -> Option<u64> {
+    let limit = freemix.live_sink.IsoLimits {}
+    let room = std.num.min<u64>(limit.picture_bytes, freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used))
+    let frames = (room / frame).saturating_sub(2) / lanes
+    if frames < 4 { .None } else { .Some(std.num.min<u64>(frames - 2, 8)) }
+}
+
+/// Every rule that needs no filesystem. `launch` paths are already real and
+/// absolute. Nothing is opened, and no message contains a path.
+priv fn plan_iso(
+    p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: IsoLaunch,
+    others: [Destination], reserved: IsoReserved,
+) -> Vec<IsoPlan> fails { MediaError } {
+    let plans: Vec<IsoPlan> = []
+    let count = launch.grants.len()
+    if count == 0 { return move plans }
+    if iso_other_sinks(others) + count > freemix.live_sink.SINK_MAX { fail iso_error("encoder capacity exhausted") }
+    let dims = p.settings.video.dims
+    if dims.width == 0 || dims.height == 0 { fail iso_error("invalid picture size") }
+    let .Some(queue) = iso_queue(dims.width * dims.height * 4, count, iso_other_bytes(others)) else {
+        fail iso_error("encoder queue budget exceeded")
+    }
+    let lanes: Vec<freemix.live_sink.IsoLane> = []
+    let used: Vec<IsoPlace> = []
+    for grant in launch.grants {
+        let source = iso_source(p, config, grant.input, true)?
+        let id = source.input
+        let sound: Option<(IsoSource, u64, u64)> = .None
+        if iso_pick(launch, grant.input) is .Some(pick) {
+            // A screen has no sound of its own, so by default it is silent.
+            let mute = pick.input == grant.input && source.kind is .ScreenCapture { .. }
+            if !mute { sound = .Some((iso_source(p, config, pick.input, false)?, pick.left, pick.right)) }
+        }
+        let place = iso_place(grant.path)
+        let dirs = [freemix.persistence.path_parent(grant.path)].to_vec()
+        if reserved.fallback is .Some(dir) {
+            if iso_fold(dir) == place.dir { fail input_error(id, "the ISO fallback must be another directory") }
+            dirs.push(dir.clone())
+        }
+        for dir in dirs {
+            for part in std.text.split(dir, "/") {
+                if iso_fold(part).ends_with(".freemix") { fail input_error(id, "ISO files must stay outside projects") }
+            }
+            for root in reserved.closed {
+                if iso_inside(dir, root) { fail input_error(id, "another output owns this ISO directory") }
+            }
+            for other in reserved.places {
+                if other.dir == iso_fold(dir) && iso_names_meet(place.stem, other.stem) {
+                    fail input_error(id, "the ISO filename could collide with another recording")
+                }
+            }
+        }
+        for other in used {
+            if iso_names_meet(place.stem, other.stem) { fail input_error(id, "two ISO filenames could collide") }
+        }
+        used.push(move place)
+        let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
+            (launch.kbps ?? 6000).to_u32(), 160)
+        spec.queue_frames = queue
+        spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR })
+        lanes.push(freemix.live_sink.IsoLane {
+            camera: freemix.live_sink.IsoFeed { input: grant.input, generation: 0 }, spec: spec.clone(),
+        })
+        plans.push(IsoPlan { source: move source, sound: move sound, spec: move spec })
+    }
+    if (try freemix.live_sink.check_iso_lanes(lanes, freemix.live_sink.IsoLimits {})).is_err() {
+        fail iso_error("invalid filename, picture size or encoder settings")
+    }
+    move plans
+}
+
+/// Resolves links, so two spellings of one folder are recognized.
+priv fn iso_real_path(path: str, cwd: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+    let dir = std.sys.Fs.resolve(freemix.persistence.path_parent(full)) catch {
+        _ => fail iso_error("an output directory is missing")
+    }
+    std.path.join(dir, freemix.persistence.path_leaf(full))
+}
+
+priv fn iso_real_dir(path: str, cwd: str) -> str needs { std.sys.Fs } fails { MediaError } {
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+    std.sys.Fs.resolve(full) catch { _ => fail iso_error("an output directory is missing") }
+}
+
+priv fn iso_reserve(others: [Destination], config: freemix.daemon_arguments.DaemonConfig, launch: IsoLaunch, cwd: str)
+    -> IsoReserved needs { std.sys.Fs } fails { MediaError } {
+    let r = IsoReserved { closed: [iso_real_dir(config.project, cwd)?] }
+    if launch.fallback is .Some(dir) { r.fallback = .Some(iso_real_dir(dir, cwd)?) }
+    for dir in [config.replay_dir.clone(), config.replay_export_dir.clone()] {
+        if dir is .Some(d) { r.closed.push(iso_real_dir(d, cwd)?) }
+    }
+    for d in others {
+        match d.spec.target {
+            .File { path, .. } => {
+                r.places.push(iso_place(iso_real_path(path, cwd)?))
+                if d.spec.recording is .Some(plan) && plan.fallback is .Some(dir) {
+                    r.places.push(iso_place(std.path.join(iso_real_dir(dir, cwd)?, freemix.persistence.path_leaf(path))))
+                }
+            },
+            .Hls { dir, .. } | .Cmaf { dir } => r.closed.push(iso_real_path(dir, cwd)?),
+            _ => (),
+        }
+    }
+    move r
+}
+
+/// Replaces every granted path by its real one.
+priv fn iso_resolved(launch: IsoLaunch, cwd: str) -> IsoLaunch needs { std.sys.Fs } fails { MediaError } {
+    let out = launch.clone()
+    for grant in mut out.grants { grant.path = iso_real_path(grant.path, cwd)? }
+    if launch.fallback is .Some(dir) { out.fallback = .Some(iso_real_dir(dir, cwd)?) }
+    move out
+}
+
+/// Says which camera, not which file, and does not call it a destination.
+priv fn iso_new_path(path: str, mut seen: Vec<str>, id: freemix.types.InputId) needs { std.sys.Fs } fails { MediaError } {
+    check_new_path(path, mut seen, id.value) catch {
+        _ => fail input_error(id, "an ISO file already exists or its directory cannot be used")
+    }
+}
+
+/// Call after `prepare_destinations`, whose list is final by then. Checks all
+/// grants, paths and limits, and starts nothing.
+priv fn prepare_iso(
+    others: [Destination], p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+    launch: IsoLaunch, cwd: str,
+) -> IsoDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
+    if launch.grants.is_empty() { return IsoDesk {} }
+    let real = iso_resolved(launch, cwd)?
+    let plans = plan_iso(p, config, real, others, iso_reserve(others, config, launch, cwd)?)?
+    let caps = freemix.live_sink.Sinks.probe() catch { error => fail iso_error(iso_sink_token(error)) }
+    let seen: Vec<str> = []
+    for plan in plans {
+        let id = plan.source.input
+        caps.require_spec(plan.spec) catch { error => fail input_error(id, iso_sink_token(error)) }
+        let .File { path, wav, .. } = plan.spec.target else { continue }
+        iso_new_path(path, mut seen, id)?
+        if wav is .Some(sidecar) { iso_new_path(sidecar, mut seen, id)? }
+        if real.fallback is .Some(dir) {
+            check_roots(freemix.persistence.path_parent(path), dir, id.value) catch {
+                _ => fail input_error(id, "the ISO directories must be distinct real directories")
+            }
+            iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(path)), mut seen, id)?
+            if wav is .Some(w) { iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(w)), mut seen, id)? }
+        }
+    }
+    IsoDesk { plans: move plans, requested: true }
+}
+
+/// Repairs interrupted takes. Run beside `recover_movies`, before
+/// `prepare_iso` refuses names that already exist. Prints counts only.
+priv fn recover_iso(launch: IsoLaunch, cwd: str) needs { std.sys.Fs, std.sys.Stdio } fails { MediaError } {
+    let real = iso_resolved(launch, cwd)?
+    let seen: Vec<str> = []
+    for grant in real.grants {
+        let dir = freemix.persistence.path_parent(grant.path)
+        if seen.contains(dir) { continue }
+        let r = freemix.live_sink.recover_recordings(dir, real.fallback)
+        seen.push(dir)
+        if r.recovered + r.locked + r.failed > 0 {
+            std.sys.Stdio.eprintln("FREEMIXD_ISO_RECOVERY\tv=1\trecovered=${r.recovered}\tlocked=${r.locked}\tfailed=${r.failed}")
+        }
+    }
+}

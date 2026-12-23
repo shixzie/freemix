@@ -1,0 +1,53 @@
+namespace freemixd_main
+
+pub const OSC_HELP: str = "  --osc-listen 127.0.0.1:PORT    fire saved OSC shortcuts from local UDP messages\n                                (requires a random operator token of at least 32 bytes)\n"
+
+priv const OSC_OPTION: str = "--osc-listen"
+
+priv fn osc_arg_error(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// Exactly `127.0.0.1:PORT`: no name, no IPv6, no port chosen by the system.
+priv fn osc_port(text: str) -> Option<u16> {
+    let host = "127.0.0.1:"
+    if !text.starts_with(host) { return .None }
+    let .Some(port) = osc_number(text[host.len()..].clone()) else { return .None }
+    if port == 0 || port > 65_535 { return .None }
+    .Some(port.to_u16())
+}
+
+/// Takes `--osc-listen` out of `args` and returns the rest with its port.
+pub fn take_osc_option(args: Vec<str>) -> (Vec<str>, Option<u16>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let listen: Option<u16> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${OSC_OPTION}=")
+        if raw != OSC_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if listen.is_some() { fail osc_arg_error("duplicate option `--osc-listen`") }
+        let value: str = ""
+        if joined {
+            value = raw[OSC_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail osc_arg_error("missing value for --osc-listen") }
+        let .Some(port) = osc_port(value) else { fail osc_arg_error("--osc-listen requires 127.0.0.1 and a port from 1 to 65535") }
+        listen = .Some(port)
+    }
+    (rest, listen)
+}
+
+/// Call after the tokens are resolved, so a refusal comes before startup.
+pub fn check_osc_option(listen: Option<u16>, keys: StaticDigests) fails { freemix.daemon_arguments.ArgError } {
+    if listen.is_some() && keys.operator.matches(freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN)) {
+        fail osc_arg_error(OscOpenError.DefaultToken.message())
+    }
+}

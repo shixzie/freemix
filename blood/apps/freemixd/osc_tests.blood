@@ -1,0 +1,303 @@
+namespace freemixd_main
+
+priv const OSC_TOKEN: str = "osc-operator-0123456789-0123456789"
+
+test "osc receiver: resolving the listener requires an explicit strong operator credential" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    assert opt_serve(args)?.osc_listen.is_none()
+    args.push("--osc-listen=127.0.0.1:9000")
+    assert opt_error(args).contains("--osc-listen")
+    assert (try resolve_options_with_tokens(args, .Some("short"), .None)).is_err()
+    let .Serve { options } = resolve_options_with_tokens(args, .Some(OSC_TOKEN), .None)? else { assert false; return }
+    assert options.osc_listen == .Some(9000) && !describe_runtime_options(options).contains(OSC_TOKEN)
+    args.push("--token")
+    args.push("short-override")
+    assert (try resolve_options_with_tokens(args, .Some(OSC_TOKEN), .None)).is_err()
+    assert daemon_help_text().contains("--osc-listen")
+}
+
+// ---- a UDP socket in memory
+
+priv struct OscMail { from: std.sys.SocketAddr, bytes: Vec<u8> }
+priv struct OscWireState { mail: Vec<OscMail> = [], bound: Option<std.sys.SocketAddr> = .None, polling: bool = false, closed: u64 = 0, sent: u64 = 0 }
+
+priv shareable service OscWire {
+    fn deliver(from: std.sys.SocketAddr, bytes: [u8])
+    fn bound(addr: std.sys.SocketAddr)
+    fn polling(on: bool)
+    fn ended()
+    fn answered()
+    fn next() -> Option<OscMail>
+    fn view() -> (Option<std.sys.SocketAddr>, bool, u64, u64, u64)
+}
+
+priv layer OscWire.Memory: OscWire {
+    let state: std.sync.Mutex<OscWireState> = std.sync.Mutex.new(OscWireState {})
+    fn deliver(from: std.sys.SocketAddr, bytes: [u8]) { state.with { mut s => s.mail.push(OscMail { from, bytes: bytes.to_vec() }) } }
+    fn bound(addr: std.sys.SocketAddr) { state.with { mut s => s.bound = .Some(addr) } }
+    fn polling(on: bool) { state.with { mut s => s.polling = on } }
+    fn ended() { state.with { mut s => s.closed += 1 } }
+    fn answered() { state.with { mut s => s.sent += 1 } }
+    fn next() -> Option<OscMail> { state.with { mut s => if s.mail.is_empty() { Option<OscMail>.None } else { s.mail.try_remove(0) } } }
+    fn view() -> (Option<std.sys.SocketAddr>, bool, u64, u64, u64) {
+        state.with { s => (s.bound, s.polling, s.closed, s.sent, s.mail.len()) }
+    }
+}
+
+priv fn osc_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+priv layer OscNet: std.sys.Net needs { OscWire } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if !(kind is .Datagram) { fail osc_io(.Invalid) }
+        std.os.from_raw(900)
+    }
+    fn bind(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { OscWire.bound(addr) }
+    fn set_nonblocking(_fd: std.os.Fd, on: bool) fails { std.sys.IoError } { OscWire.polling(on) }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        let .Some(addr) = OscWire.view().0 else { fail osc_io(.Invalid) }
+        addr.port()
+    }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let .Some(mail) = OscWire.next() else { fail osc_io(.WouldBlock) }
+        if mail.bytes.len() > max { fail osc_io(.Other { code: 40 }) }
+        into.push_bytes(mail.bytes.view_of())
+        std.sys.DatagramInfo { addr: mail.from, len: mail.bytes.len() }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        OscWire.ended()
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        OscWire.answered()
+        fail osc_io(.Invalid)
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail osc_io(.Invalid) }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+}
+
+// ---- messages
+
+priv fn osc_words(words: [str]) -> Vec<freemix.automation.OscArg> {
+    let out: Vec<freemix.automation.OscArg> = []
+    for word in words { out.push(.String(word.clone())) }
+    out
+}
+
+priv fn osc_bytes(address: str, args: Vec<freemix.automation.OscArg>) -> Vec<u8> fails { freemix.automation.OscError } {
+    freemix.automation.encode_osc_packet(.Message(freemix.automation.OscMessage.new(address, args)), freemix.automation.OscLimits.standard())?
+}
+
+/// What a well-behaved sender sends.
+priv fn osc_press(name: str, request: str, revision: u64, selected: str, sequence: Option<i32>) -> Vec<u8> fails { freemix.automation.OscError } {
+    let args = osc_words([OSC_TOKEN, request.clone(), "${revision}", selected.clone()])
+    if sequence is .Some(n) { args.push(.Int(n)) }
+    osc_bytes("/freemix/user/${name}", args)?
+}
+
+priv fn osc_why(bytes: [u8]) -> Option<OscRefusal> {
+    match (try osc_trigger(bytes, freemix.auth.TokenDigest.from_token(OSC_TOKEN))) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn osc_config() -> OscConfig { OscConfig { listen: .Some(9_100), operator: freemix.auth.TokenDigest.from_token(OSC_TOKEN) } }
+
+priv fn osc_hear(bytes: [u8], now_ms: u64) -> Option<OscOutcome> needs { OscWire, OscReceiver } {
+    OscWire.deliver(std.sys.SocketAddr.localhost(5_000), bytes)
+    OscReceiver.poll_once(now_ms)
+    OscReceiver.report().last
+}
+
+priv fn osc_save(id: u64, name: str, target: freemix.protocol.WireInputTarget, enabled: bool) -> u64
+    needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let take = freemix.protocol.WireCueAction.Take { input: .Some(target), effect: .Cut, duration_frames: 0 }
+    let spec = freemix.protocol.ShortcutSpec {
+        name: name.clone(), enabled, key: .None, osc: .Some(name.clone()),
+        action: .Actions([take].to_vec()),
+    }
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "save-${id}", idempotency_key: "save-${id}",
+        expected_revision: .None, deadline_ms: .None, payload: .Shortcut { operation: .Create { shortcut: id, spec } },
+    }
+    let editor = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Graphics }
+    match freemix.ingress.Authority.submit(editor, command)? { .Accepted { revision, .. } => revision, .Rejected { .. } => 0 }
+}
+
+// ---- tests
+
+test "osc receiver: only one exact message with the operator token is a trigger" {
+    let digest = freemix.auth.TokenDigest.from_token(OSC_TOKEN)
+    let plain = osc_trigger(osc_press("take-1", "r1", 7, "-", .None)?.view_of(), digest)?
+    assert plain.name == "take-1" && plain.request == "r1" && plain.revision == 7
+    assert plain.selected is .None && plain.sequence is .None
+    let full = osc_trigger(osc_press("take-1", "r1", 0, "18446744073709551615", .Some(4))?.view_of(), digest)?
+    assert full.selected is .Some(input) && input.value == std.u64.MAX && full.sequence == .Some(4)
+
+    let address = "/freemix/user/go"
+    let good = osc_words([OSC_TOKEN, "r1", "7", "-"])
+    let message = freemix.automation.OscPacket.Message(freemix.automation.OscMessage.new(address, good.clone()))
+    let bundle = freemix.automation.OscPacket.Bundle(freemix.automation.OscBundle { time_tag: 1, elements: [message].to_vec() })
+    assert osc_why(freemix.automation.encode_osc_packet(bundle, freemix.automation.OscLimits.standard())?.view_of()) == .Some(.Malformed)
+    let shapes: Vec<Vec<freemix.automation.OscArg>> = [osc_words([OSC_TOKEN]), osc_words([OSC_TOKEN, "r1", "7"]), osc_words([OSC_TOKEN, "r1", "7", "-", "5"])].to_vec()
+    let nothing: Vec<freemix.automation.OscArg> = []
+    shapes.push(nothing)
+    let extra = good.clone()
+    extra.push(.Int(1))
+    extra.push(.Int(2))
+    shapes.push(extra)
+    let numeric = osc_words([OSC_TOKEN, "r1"])
+    numeric.push(.Int(7))
+    numeric.push(.String("-"))
+    shapes.push(numeric)
+    for args in shapes { assert osc_why(osc_bytes(address, args.clone())?.view_of()) == .Some(.Malformed) }
+    let raw = osc_bytes(address, good.clone())?
+    assert osc_why(raw.view_of()) is .None
+    for cut in 0..raw.len() { assert osc_why(raw.view_of()[0..cut]) == .Some(.Malformed) }
+
+    for token in ["", "wrong", "OSC-operator-0123456789-0123456789", "osc-operator-0123456789-0123456789x"] {
+        assert osc_why(osc_bytes(address, osc_words([token.clone(), "r1", "7", "-"]))?.view_of()) == .Some(.Denied)
+        // A bad address says no more than a bad token.
+        assert osc_why(osc_bytes("/other", osc_words([token.clone(), "r1", "7", "-"]))?.view_of()) == .Some(.Denied)
+    }
+    for bad in ["/freemix/user", "/freemix/user/*", "/freemix/user/g?", "/freemix/user/[a-z]o", "/freemix/user/{go,no}", "/freemix/user/GO",
+        "/freemix/user/go/now", "/freemix/switcher/cut", "/x/freemix/user/go"] {
+        assert osc_why(osc_bytes(bad, good.clone())?.view_of()) == .Some(.Invalid)
+    }
+    for words in [["", "7", "-"], ["a b", "7", "-"], [std.text.repeat("r", 65), "7", "-"], [OSC_TOKEN, "7", "-"], ["x${OSC_TOKEN}", "7", "-"],
+        ["r1", "", "-"], ["r1", "07", "-"], ["r1", "-1", "-"], ["r1", "+7", "-"], ["r1", "18446744073709551616", "-"],
+        ["r1", "7", ""], ["r1", "7", "0"], ["r1", "7", "01"], ["r1", "7", "preview"]] {
+        assert osc_why(osc_bytes(address, osc_words([OSC_TOKEN, words[0].clone(), words[1].clone(), words[2].clone()]))?.view_of()) == .Some(.Invalid)
+    }
+    assert osc_why(osc_press("go", "r1", 7, "-", .Some(-1))?.view_of()) == .Some(.Invalid)
+}
+
+test "osc receiver: a saved shortcut fires once, at its revision, for the operator" {
+    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { OscNet } {
+            provide { OscReceiver.Live(osc_config()) } {
+                let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+                assert osc_save(1, "cut-to", .Input(input), true)? > 0
+                assert osc_save(2, "selected", .Selected, true)? > 0
+                let revision = osc_save(3, "off", .Program, false)?
+                assert revision > 0 && OscReceiver.open()? == .Some(9_100)
+
+                assert osc_hear(osc_press("cut-to", "a", revision + 1, "-", .None)?.view_of(), 100) == .Some(.Refused(.Rejected))
+                assert osc_hear(osc_press("nothing", "b", revision, "-", .None)?.view_of(), 200) == .Some(.Refused(.Unknown))
+                assert osc_hear(osc_press("off", "c", revision, "-", .None)?.view_of(), 300) == .Some(.Refused(.Rejected))
+                assert osc_hear(osc_press("cut-to", "d", revision, "${input.value}", .None)?.view_of(), 400) == .Some(.Refused(.Selection))
+                assert osc_hear(osc_press("selected", "e", revision, "-", .None)?.view_of(), 500) == .Some(.Refused(.Selection))
+                assert osc_hear(osc_press("selected", "f", revision, "999999", .None)?.view_of(), 600) == .Some(.Refused(.Rejected))
+                assert freemix.ingress.Authority.snapshot()?.revision == revision
+
+                assert osc_hear(osc_press("cut-to", "g", revision, "-", .Some(1))?.view_of(), 700) == .Some(.Accepted)
+                let fired = freemix.ingress.Authority.snapshot()?
+                assert fired.revision == revision + 1 && fired.desired_program == input
+                // The same request again answers the same and changes nothing.
+                assert osc_hear(osc_press("cut-to", "g", revision, "-", .None)?.view_of(), 800) == .Some(.Accepted)
+                assert osc_hear(osc_press("cut-to", "h", revision + 1, "-", .Some(1))?.view_of(), 900) == .Some(.Refused(.Duplicate))
+                assert freemix.ingress.Authority.snapshot()?.revision == revision + 1
+                assert osc_hear(osc_press("selected", "i", revision + 1, "${input.value}", .Some(2))?.view_of(), 1000) == .Some(.Accepted)
+                assert freemix.ingress.Authority.snapshot()?.revision == revision + 2
+                let report = OscReceiver.report()
+                assert report.accepted == 3 && report.refused == 7
+            }
+        }
+    }
+}
+
+test "osc receiver: work per turn, per second and after a stall is bounded" {
+    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { OscNet } {
+            provide { OscReceiver.Live(osc_config()) } {
+                let _ = OscReceiver.open()?
+                let here = std.sys.SocketAddr.localhost(5_000)
+                for _ in 0..40 { OscWire.deliver(here, b"junk") }
+                OscReceiver.poll_once(0)
+                assert OscWire.view().4 == 24 && OscReceiver.report().refused == 16
+                OscReceiver.poll_once(5)
+                OscReceiver.poll_once(10)
+                assert OscWire.view().4 == 0 && OscReceiver.report().refused == 40
+
+                for i in 0..5 { OscWire.deliver(here, osc_press("nothing", "a${i}", 1, "-", .None)?.view_of()) }
+                OscReceiver.poll_once(15)
+                assert OscWire.view().4 == 3 && OscReceiver.report().last == .Some(.Refused(.Unknown))
+                OscReceiver.poll_once(20)
+                OscReceiver.poll_once(25)
+                for i in 0..15 { assert osc_hear(osc_press("nothing", "b${i}", 1, "-", .None)?.view_of(), 30 + i) == .Some(.Refused(.Unknown)) }
+                assert osc_hear(osc_press("nothing", "c", 1, "-", .None)?.view_of(), 50) == .Some(.Refused(.Busy))
+                assert osc_hear(osc_press("nothing", "d", 1, "-", .None)?.view_of(), 1_049) == .Some(.Refused(.Unknown))
+
+                assert osc_hear(osc_press("nothing", "e", 1, "-", .None)?.view_of(), 5_000) == .Some(.Refused(.Late))
+                assert osc_hear(osc_press("nothing", "f", 1, "-", .None)?.view_of(), 5_005) == .Some(.Refused(.Unknown))
+
+                let long = std.bytes.of_str(std.text.repeat("x", 769))
+                assert osc_hear(long.view_of(), 5_010) == .Some(.Refused(.Receive))
+                OscWire.deliver(std.sys.SocketAddr.parse("192.0.2.7:5000")?, osc_press("nothing", "g", 1, "-", .None)?.view_of())
+                OscReceiver.poll_once(5_015)
+                assert OscReceiver.report().last == .Some(.Refused(.Source))
+            }
+        }
+    }
+}
+
+test "osc receiver: it opens only when asked, on loopback, and never answers" {
+    provide { OscWire.Memory, freemix.ingress.Authority.Unavailable } {
+        provide { OscNet } {
+            provide { OscReceiver.Live(OscConfig { listen: .None, ..osc_config() }) } {
+                assert OscReceiver.open()? is .None
+                OscReceiver.poll_once(0)
+                OscReceiver.close()
+            }
+            provide { OscReceiver.Live(OscConfig { listen: .Some(9_100), operator: freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN) }) } {
+                assert (try OscReceiver.open()) == .Err(.DefaultToken)
+            }
+            let (bound, _, closed, _, _) = OscWire.view()
+            assert bound is .None && closed == 0
+            provide { OscReceiver.Live(osc_config()) } {
+                assert OscReceiver.open()? == .Some(9_100) && OscReceiver.open()? == .Some(9_100)
+                // No authority is attached here, so even a good message does nothing.
+                assert osc_hear(osc_press("go", "a", 1, "-", .None)?.view_of(), 0) == .Some(.Refused(.Unavailable))
+                assert !std.text.show(OscReceiver.report()).contains(OSC_TOKEN)
+                OscReceiver.close()
+                OscReceiver.close()
+                assert OscReceiver.report().port is .None
+            }
+            let (address, polling, ended, sent, _) = OscWire.view()
+            assert address == .Some(std.sys.SocketAddr.localhost(9_100)) && polling && ended == 1 && sent == 0
+        }
+    }
+}
+
+priv fn osc_args(parts: [str]) -> Result<(Vec<str>, Option<u16>), freemix.daemon_arguments.ArgError> { try take_osc_option(parts.to_vec()) }
+
+test "osc receiver: the option is one explicit loopback port with a private token" {
+    assert osc_args(["serve", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .None))
+    assert osc_args(["serve", "--osc-listen", "127.0.0.1:9100", "a.freemix"]) == .Ok((["serve", "a.freemix"].to_vec(), .Some(9_100)))
+    let none: Vec<str> = []
+    assert osc_args(["--osc-listen=127.0.0.1:65535"]) == .Ok((none, .Some(65_535)))
+    for bad in ["9100", ":9100", "0.0.0.0:9100", "localhost:9100", "[::1]:9100", "127.0.0.2:9100", "192.0.2.7:9100", "127.0.0.1:0", "127.0.0.1:09100",
+        "127.0.0.1:65536", "127.0.0.1:", "127.0.0.1:9100 ", "127.0.0.1"] {
+        assert osc_args(["--osc-listen=${bad}"]) is .Err(e) && e.message == "--osc-listen requires 127.0.0.1 and a port from 1 to 65535"
+    }
+    for missing in [["--osc-listen"].to_vec(), ["--osc-listen="].to_vec(), ["--osc-listen", "--once"].to_vec()] {
+        assert osc_args(missing.view_of()) is .Err(e) && e.message == "missing value for --osc-listen"
+    }
+    assert osc_args(["--osc-listen=127.0.0.1:1", "--osc-listen=127.0.0.1:1"]) is .Err(e) && e.message == "duplicate option `--osc-listen`"
+    let keys = StaticDigests {
+        operator: freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN), viewer: freemix.auth.TokenDigest.from_token("v"), admin: .None,
+    }
+    check_osc_option(.None, keys)?
+    assert (try check_osc_option(.Some(1), keys)).is_err()
+    keys.operator = freemix.auth.TokenDigest.from_token(OSC_TOKEN)
+    check_osc_option(.Some(1), keys)?
+}

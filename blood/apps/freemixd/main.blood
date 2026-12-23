@@ -276,6 +276,18 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         std.sys.Stdio.eprintln("freemixd: recording recovery: ${error.message}")
         return 1
     }
+    if !options.iso.grants.is_empty() {
+        let cwd = std.sys.cwd() catch {
+            _ => {
+                std.sys.Stdio.eprintln("freemixd: camera recording recovery needs a working directory")
+                return 1
+            }
+        }
+        if (try recover_iso(options.iso, cwd)) is .Err(error) {
+            std.sys.Stdio.eprintln("freemixd: camera recording recovery: ${error.message}")
+            return 1
+        }
+    }
     let initial = prepare_media(mut core, options, delivery) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
@@ -373,19 +385,23 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
         ConfiguredCatalog,
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
         freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
+        OscReceiver.Live(OscConfig { listen: options.osc_listen, operator: options.keys.operator }),
     } {
         try {
             let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
             defer { watcher.close() ?? () }
             defer freemix.session_io.SessionIo.close()
             start_sockets(options.sessions)?
+            let osc_port = OscReceiver.open()?
+            defer OscReceiver.close()
+            if osc_port is .Some(port) { std.sys.Stdio.eprintln("freemixd: OSC UDP 127.0.0.1:${port} (operator token required)") }
             announce_delivery(delivery)
             defer { let _ = try freemix.server.SessionServer.begin_draining() }
             let started_ms = std.sys.Clock.now() / 1_000_000
             provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
                 DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
                 provide { freemix.web_access.PairingApi, SessionTicker(server) } {
-                    provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                    provide { OscTicker, MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
                             provide { WebBoundary(gateway, options.port) } {
                                 provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
@@ -399,6 +415,8 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
             Result.Ok(())
         } catch {
             WebError { message } => Result.Err(message),
+            OscOpenError.DefaultToken => Result.Err(OscOpenError.DefaultToken.message()),
+            OscOpenError.Bind => Result.Err(OscOpenError.Bind.message()),
             std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
             freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
             freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),

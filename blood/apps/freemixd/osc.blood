@@ -1,0 +1,300 @@
+namespace freemixd_main
+
+// Opt-in OSC triggers. One UDP socket on 127.0.0.1 fires the project's saved
+// OSC shortcuts. It never answers, and nothing it reports or fails with holds
+// a token, address, request ID or sender.
+//
+//   /freemix/user/NAME ,ssss[i]  TOKEN REQUEST REVISION SELECTED [SEQUENCE]
+
+/// Larger than any valid message.
+priv const OSC_MAX_PACKET: u64 = 768
+priv const OSC_MAX_STRING: u64 = 256
+/// Leaves room for the prefix that keeps OSC requests apart from other clients'.
+priv const OSC_MAX_REQUEST: u64 = 64
+priv const OSC_PACKETS_PER_TURN: u64 = 16
+priv const OSC_COMMANDS_PER_TURN: u64 = 2
+priv const OSC_COMMANDS_PER_SECOND: u64 = 20
+priv const OSC_SEQUENCES_KEPT: u64 = 256
+/// After a pause this long, what waited in the socket is too old to act on.
+priv const OSC_STALL_MS: u64 = 1_000
+
+/// Why a packet did nothing.
+@derive(Copy, Eq, Show)
+pub enum OscRefusal {
+    /// Too large for any valid message, or the socket reported a fault.
+    Receive
+    /// The sender is not on this machine.
+    Source
+    /// Not one OSC message, or not the exact arguments.
+    Malformed
+    /// The operator token is wrong.
+    Denied
+    /// The address or an argument's value is not valid.
+    Invalid
+    Duplicate
+    Busy
+    /// It arrived while the daemon was not listening.
+    Late
+    /// No single saved shortcut has this OSC name.
+    Unknown
+    /// The shortcut needs a selected input and got none, or the reverse.
+    Selection
+    /// The authority or its shortcut list could not be used.
+    Unavailable
+    /// The authority refused the command.
+    Rejected
+}
+
+@derive(Copy, Eq, Show)
+pub enum OscOutcome {
+    /// Also the answer to a repeated request, which does not fire again.
+    Accepted
+    Refused(OscRefusal)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OscReport {
+    pub port: Option<u16> = .None
+    pub accepted: u64 = 0
+    pub refused: u64 = 0
+    pub last: Option<OscOutcome> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum OscOpenError { DefaultToken, Bind }
+
+pub fn OscOpenError.message(e: OscOpenError) -> str {
+    match e {
+        .DefaultToken => "--osc-listen requires an operator token other than the default"
+        .Bind => "could not open the OSC port on 127.0.0.1"
+    }
+}
+
+/// `None` leaves the receiver off.
+pub struct OscConfig { listen: Option<u16>, operator: freemix.auth.TokenDigest }
+
+// ---------------------------------------------------------------- messages
+
+/// No `Show`: it is built from a message that carried the token.
+priv struct OscTrigger {
+    name: str
+    request: str
+    revision: u64
+    selected: Option<freemix.protocol.WireInputId>
+    sequence: Option<u32>
+}
+
+/// Decimal digits only, with no leading zero.
+priv fn osc_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 || (text.len() > 1 && text.byte(0) == '0') { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    value
+}
+
+/// Checks the shape, then the token, then everything else, so a sender without
+/// the token can only ever be `Malformed` or `Denied`.
+priv fn osc_trigger(bytes: [u8], operator: freemix.auth.TokenDigest) -> OscTrigger fails { OscRefusal } {
+    // No bundle is within a depth of zero.
+    let limits = freemix.automation.OscLimits {
+        max_bundle_depth: 0, max_messages: 1, max_arguments: 5, max_string_bytes: OSC_MAX_STRING,
+    }
+    // The parser's own errors repeat the address, so they stop here.
+    let packet = freemix.automation.decode_osc_packet(bytes, limits) catch { _ => fail OscRefusal.Malformed }
+    let .Message(message) = packet else { fail OscRefusal.Malformed }
+    if message.args.len() != 4 && message.args.len() != 5 { fail OscRefusal.Malformed }
+    let words: Vec<str> = []
+    for i in 0..4 {
+        let .String(text) = message.args[i] else { fail OscRefusal.Malformed }
+        words.push(text.clone())
+    }
+    let sequence: Option<i32> = .None
+    if message.args.len() == 5 {
+        let .Int(value) = message.args[4] else { fail OscRefusal.Malformed }
+        sequence = .Some(value)
+    }
+    if !valid_bearer_token(words[0]) || !operator.matches(freemix.auth.TokenDigest.from_token(words[0])) { fail OscRefusal.Denied }
+
+    let prefix = freemix.protocol.SHORTCUT_OSC_PREFIX
+    if !message.address.starts_with(prefix) { fail OscRefusal.Invalid }
+    let name: str = message.address[prefix.len()..].clone()
+    // Also refuses patterns: a name has no wildcard characters.
+    if !freemix.protocol.shortcut_osc_is_valid(name) { fail OscRefusal.Invalid }
+    // Requests are saved with the project. A misplaced token must not be.
+    if words[1].len() > OSC_MAX_REQUEST || words[1].contains(words[0]) ||
+        (try freemix.protocol.validate_request_id(words[1])).is_err() { fail OscRefusal.Invalid }
+    let .Some(revision) = osc_number(words[2]) else { fail OscRefusal.Invalid }
+    let selected: Option<freemix.protocol.WireInputId> = .None
+    if words[3] != "-" {
+        let .Some(input) = osc_number(words[3]) else { fail OscRefusal.Invalid }
+        if input == 0 { fail OscRefusal.Invalid }
+        selected = .Some(freemix.protocol.WireInputId { value: input })
+    }
+    let order: Option<u32> = .None
+    if sequence is .Some(value) {
+        if value < 0 { fail OscRefusal.Invalid }
+        order = .Some(value.to_u32())
+    }
+    OscTrigger { name, request: words[1].clone(), revision, selected, sequence: order }
+}
+
+/// Turns a name into the one saved shortcut and submits it. The expected
+/// revision makes the authority refuse if anything changed after the lookup.
+priv fn osc_fire(trigger: OscTrigger) -> OscOutcome needs { freemix.ingress.Authority } {
+    let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Refused(.Unavailable) }
+    // A very large show publishes only how many shortcuts it has.
+    if snapshot.shortcuts.len() != snapshot.shortcut_count.to_u64() { return .Refused(.Unavailable) }
+    let found: Option<(u64, bool)> = .None
+    for row in snapshot.shortcuts {
+        if row.osc != .Some(trigger.name.clone()) { continue }
+        if found.is_some() { return .Refused(.Unknown) }
+        found = .Some((row.id, row.needs_selection))
+    }
+    let .Some((shortcut, needs_selection)) = found else { return .Refused(.Unknown) }
+    if needs_selection != trigger.selected.is_some() { return .Refused(.Selection) }
+    let id = "osc:${trigger.request}"
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        id: id.clone(), idempotency_key: id
+        expected_revision: .Some(trigger.revision), deadline_ms: .None
+        payload: .Shortcut { operation: .Invoke { shortcut, selected: trigger.selected } }
+    }
+    // The same identity the operator token gives over HTTP. The authority
+    // checks this role against every action of the shortcut.
+    let caller = freemix.ingress.CallerContext {
+        principal_id: OPERATOR_PRINCIPAL_ID, session_id: OPERATOR_PRINCIPAL_ID, role: .Operator,
+    }
+    match (try freemix.ingress.Authority.submit(caller, command)) {
+        .Ok(.Accepted { .. }) => .Accepted
+        .Ok(.Rejected { .. }) => .Refused(.Rejected)
+        .Err(_) => .Refused(.Unavailable)
+    }
+}
+
+// ---------------------------------------------------------------- receiver
+
+priv struct OscState {
+    socket: Option<i32> = .None
+    report: OscReport = OscReport {}
+    polled_ms: Option<u64> = .None
+    late: bool = false
+    /// When each of the last second's commands was sent on.
+    recent: Vec<u64> = []
+    sequences: Vec<u32> = []
+}
+
+pub service OscReceiver {
+    /// Returns the open port, or `None` when OSC is off.
+    fn open() -> Option<u16> fails { OscOpenError }
+    /// Handles a bounded number of waiting packets and never waits for more.
+    fn poll_once(now_ms: u64)
+    fn report() -> OscReport
+    fn close()
+}
+
+priv fn osc_open(port: u16) -> (i32, u16) needs { std.sys.Net } fails { OscOpenError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port)) catch { _ => fail OscOpenError.Bind }
+    let actual: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.Some(std.sys.Net.local_port(fd)?)
+    } catch { _ => Option.None }
+    match actual {
+        .Some(bound) => (std.os.into_raw(move fd), bound)
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            fail OscOpenError.Bind
+        }
+    }
+}
+
+/// `None` once nothing is waiting.
+priv fn osc_receive(raw: i32) -> Option<Result<std.bytes.Bytes, OscRefusal>> needs { std.sys.Net } {
+    let buffer = std.bytes.Bytes.with_capacity(OSC_MAX_PACKET)
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.recv_from(fd, mut buffer, OSC_MAX_PACKET)
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Err(std.sys.IoError { kind, .. }) => if kind is .WouldBlock { .None } else { .Some(.Err(.Receive)) }
+        .Ok(from) => if from.addr.ip() != std.sys.SocketAddr.localhost(0).ip() { .Some(.Err(.Source)) } else { .Some(.Ok(move buffer)) }
+    }
+}
+
+/// Everything about a trigger that depends on earlier ones.
+priv fn osc_admit(mut s: OscState, trigger: OscTrigger, now_ms: u64) -> Option<OscRefusal> {
+    if trigger.sequence is .Some(n) && s.sequences.contains(n) { return .Some(.Duplicate) }
+    s.recent.retain { at => now_ms.saturating_sub(at) < 1_000 }
+    if s.recent.len() >= OSC_COMMANDS_PER_SECOND { return .Some(.Busy) }
+    s.recent.push(now_ms)
+    if trigger.sequence is .Some(n) {
+        if s.sequences.len() >= OSC_SEQUENCES_KEPT { let _ = s.sequences.try_remove(0) }
+        s.sequences.push(n)
+    }
+    .None
+}
+
+priv fn osc_poll(mut s: OscState, config: OscConfig, now_ms: u64) needs { std.sys.Net, freemix.ingress.Authority } {
+    let .Some(raw) = s.socket else { return }
+    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > OSC_STALL_MS { s.late = true }
+    s.polled_ms = .Some(now_ms)
+    let commands: u64 = 0
+    for _ in 0..OSC_PACKETS_PER_TURN {
+        if commands >= OSC_COMMANDS_PER_TURN { return }
+        let .Some(packet) = osc_receive(raw) else {
+            s.late = false
+            return
+        }
+        let outcome: OscOutcome = match packet {
+            .Err(why) => .Refused(why)
+            .Ok(bytes) => match (try osc_trigger(bytes.view_of(), config.operator)) {
+                .Err(why) => .Refused(why)
+                .Ok(_) if s.late => .Refused(.Late)
+                .Ok(trigger) => match osc_admit(mut s, trigger, now_ms) {
+                    .Some(why) => .Refused(why)
+                    .None => {
+                        commands += 1
+                        osc_fire(trigger)
+                    }
+                }
+            }
+        }
+        if outcome is .Accepted { s.report.accepted += 1 } else { s.report.refused += 1 }
+        s.report.last = .Some(outcome)
+    }
+}
+
+pub layer OscReceiver.Live(config: OscConfig): OscReceiver needs { std.sys.Net, freemix.ingress.Authority } {
+    let state: std.sync.Mutex<OscState> = std.sync.Mutex.new(OscState {})
+
+    fn open() -> Option<u16> fails { OscOpenError } {
+        let .Some(port) = config.listen else { return .None }
+        if config.operator.matches(freemix.auth.TokenDigest.from_token(DEFAULT_OPERATOR_TOKEN)) { fail OscOpenError.DefaultToken }
+        state.with_try { mut s =>
+            if s.socket.is_none() {
+                let (raw, bound) = osc_open(port)?
+                s.socket = .Some(raw)
+                s.report.port = .Some(bound)
+            }
+            s.report.port
+        }
+    }
+
+    fn poll_once(now_ms: u64) { state.with { mut s => osc_poll(mut s, config, now_ms) } }
+
+    fn report() -> OscReport { state.with { s => s.report } }
+
+    fn close() {
+        state.with { mut s =>
+            if s.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+            s.report.port = .None
+        }
+    }
+}
+
+/// Serves OSC from the reactor, and only while the server is not stopping.
+priv layer OscTicker: http.Ticker needs { http.Ticker, OscReceiver } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue { OscReceiver.poll_once(now_ms) }
+        action
+    }
+}

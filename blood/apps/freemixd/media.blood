@@ -65,6 +65,7 @@ pub struct MediaState {
     displays: Vec<ScreenStatus> = []
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
+    iso: IsoDesk = IsoDesk {}
     replay: Option<freemix.live_replay.ReplaySession> = .None
 }
 

@@ -1,0 +1,382 @@
+namespace freemixd_main
+
+/// Beyond the sinks' own 15 s drain limit, as for the other outputs.
+priv const ISO_STOP_MS: u64 = 18_000
+/// A generation no input ever has.
+priv const ISO_ABSENT: u64 = std.u64.MAX
+
+@derive(Eq, Show, std.Json)
+pub struct IsoLaneReport {
+    pub input: u64
+    pub sound: Option<u64> = .None
+    /// off, source_missing, recording, congested, draining, finished or failed.
+    pub state: str = "off"
+    /// Why it stopped, as a fixed token. Never a path or encoder output.
+    pub reason: Option<str> = .None
+    pub complete: bool = false
+    pub ticks: u64 = 0
+    pub gaps: u64 = 0
+    pub silent: u64 = 0
+    pub queued: u64 = 0
+    pub encoded: u64 = 0
+    pub committed_frames: u64 = 0
+    pub muxed_bytes: u64 = 0
+    pub backup: bool = false
+    pub storage_switches: u64 = 0
+    pub files: u64 = 0
+    /// Only when admission failed for lack of space.
+    pub needed_bytes: Option<u64> = .None
+    pub free_bytes: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IsoReport {
+    /// off, recording, draining, finished or failed.
+    pub state: str
+    pub take: u64
+    /// Show frame of the first tick: the files' common zero.
+    pub first_frame: Option<u64>
+    /// Show frames the daemon skipped. All files lack them equally.
+    pub skipped: u64
+    pub lanes: Vec<IsoLaneReport>
+}
+
+priv struct IsoDesk {
+    plans: Vec<IsoPlan> = []
+    /// A take waits for the next tick, or for the previous one to finish.
+    requested: bool = false
+    group: Option<freemix.live_sink.IsoGroup> = .None
+    lanes: Vec<freemix.live_sink.IsoLane> = []
+    take: u64 = 0
+    stopping: bool = false
+    deadline_ms: u64 = 0
+    aborted: bool = false
+    first: Option<u64> = .None
+    frame: u64 = 0
+    tick: u64 = 0
+    skipped: u64 = 0
+    skew: i64 = 0
+    /// One expanded single-colour picture, as diagnostic cameras send.
+    flat: Vec<u8> = []
+    colour: u32 = 0
+    mono: Vec<f32> = []
+}
+
+priv fn iso_sink_token(error: freemix.live_sink.SinkError) -> str {
+    match error {
+        .TooManySinks => "encoder_capacity",
+        .Missing { .. } => "encoder_unsupported",
+        .Exists { .. } => "file_exists",
+        .Io { .. } => "storage",
+        .Process { .. } => "encoder_start",
+        .InvalidSpec { .. } => "settings",
+        _ => "encoder",
+    }
+}
+
+priv fn iso_reason(end: freemix.live_sink.IsoEnd) -> str {
+    match end {
+        .Stopped => "stopped",
+        .Revoked => "source_revoked",
+        .Overloaded { .. } => "queue_overflow",
+        .ClockBroken { .. } => "clock",
+        .NoSpace { .. } => "low_space",
+        .NotOpened { error } | .Encoder { error } => iso_sink_token(error),
+        .Failed { reason } => failure_for(reason).token(),
+    }
+}
+
+priv fn iso_feed_of(show: freemix.engine.ShowState, source: IsoSource) -> Option<freemix.live_sink.IsoFeed> {
+    let .Some(i) = show.input_index(source.input) else { return .None }
+    if show.inputs[i].lifecycle.closed { return .None }
+    .Some(freemix.live_sink.IsoFeed { input: source.input.value, generation: show.inputs[i].generation })
+}
+
+/// Only the source granted at launch may be recorded, whatever its ID holds now.
+priv fn iso_bound(show: freemix.engine.ShowState, p: freemix.model.Project, source: IsoSource)
+    -> Option<freemix.live_sink.IsoFeed> {
+    let .Some(row) = p.input(source.input) else { return .None }
+    if row.kind != source.kind { return .None }
+    iso_feed_of(show, source)
+}
+
+priv fn iso_current(show: freemix.engine.ShowState, feed: freemix.live_sink.IsoFeed) -> bool {
+    owns_input(show, InputTicket { input: freemix.types.InputId { value: feed.input }, generation: feed.generation })
+}
+
+priv fn iso_lanes(plans: [IsoPlan], show: freemix.engine.ShowState, p: freemix.model.Project, take: u64)
+    -> Vec<freemix.live_sink.IsoLane> {
+    let lanes: Vec<freemix.live_sink.IsoLane> = []
+    for plan in plans {
+        let .Some(camera) = iso_bound(show, p, plan.source) else { continue }
+        let spec = plan.spec.clone()
+        if spec.target is .File { path, wav, .. } {
+            let next = file_target(path, wav is .Some(_), take) catch { _ => continue }
+            spec.target = move next
+        }
+        let sound: Option<freemix.live_sink.IsoSound> = .None
+        if plan.sound is .Some((source, left, right)) {
+            // A missing microphone is recorded as counted silence.
+            let absent = freemix.live_sink.IsoFeed { input: source.input.value, generation: ISO_ABSENT }
+            let feed = iso_bound(show, p, source) ?? absent
+            sound = .Some(freemix.live_sink.IsoSound { feed, left, right })
+        }
+        lanes.push(freemix.live_sink.IsoLane { camera, sound, spec })
+    }
+    move lanes
+}
+
+/// Opens a requested take once the previous one is gone. `feed_iso` calls it
+/// on the first media tick, like the program recorders, so a daemon that never
+/// serves opens nothing. Launching blocks that tick. A failed take is not retried.
+priv fn start_iso(mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.model.Project)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    if !desk.requested { return }
+    if desk.group is .Some(old) && !old.finished() { return }
+    desk.requested = false
+    desk.group = .None
+    desk.take += 1
+    desk.stopping = false
+    desk.aborted = false
+    desk.first = .None
+    desk.tick = 0
+    desk.skipped = 0
+    desk.skew = 0
+    desk.lanes = iso_lanes(desk.plans, show, p, desk.take)
+    if desk.lanes.is_empty() { return }
+    // The plan has already passed every group rule this could refuse.
+    if (try freemix.live_sink.IsoGroup.start(desk.lanes, freemix.live_sink.IsoLimits {})) is .Ok(group) {
+        desk.group = .Some(move group)
+    }
+}
+
+/// Operator intent. A new take gets numbered files, `name-002.mp4` onwards.
+priv fn request_iso(mut desk: IsoDesk, on: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if desk.plans.is_empty() { return }
+    if on {
+        let busy = !desk.stopping && desk.group is .Some(g) && !g.finished()
+        if !busy { desk.requested = true }
+    } else {
+        desk.requested = false
+        stop_iso(mut desk, now_ms)
+    }
+}
+
+priv fn stop_iso(mut desk: IsoDesk, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if desk.stopping { return }
+    if desk.group.take() is .Some(g) {
+        g.stop()
+        desk.group = .Some(move g)
+        desk.stopping = true
+        desk.deadline_ms = now_ms.saturating_add(ISO_STOP_MS)
+    }
+}
+
+/// Ends lanes whose exact input generation is gone. Call it when the roster
+/// changes; `feed_iso` repeats it, so no replaced source is ever recorded.
+priv fn revoke_iso(mut desk: IsoDesk, show: freemix.engine.ShowState) needs { freemix.live_sink.Sinks } {
+    let .Some(g) = desk.group.take() else { return }
+    for lane in desk.lanes {
+        if !iso_current(show, lane.camera) { g.revoke(lane.camera.input) }
+        if lane.sound is .Some(sound) && sound.feed.generation != ISO_ABSENT && !iso_current(show, sound.feed) {
+            g.revoke(sound.feed.input)
+        }
+    }
+    desk.group = .Some(move g)
+}
+
+/// The mixer's count, unless a rebuilt mixer lost its phase. Then the nearest
+/// count that keeps the files on time wins, and that tick's sound is silent.
+priv fn iso_samples(mut skew: i64, given: u64, num: u64, den: u64) -> u64 {
+    let step = 48_000 * den
+    let low = step / num
+    for n in [given, low, low + 1] {
+        if n > 96_000 { continue }
+        let next = skew + (n * num).to_i64() - step.to_i64()
+        if next < num.to_i64() && next > 0 - num.to_i64() {
+            skew = next
+            return n
+        }
+    }
+    low
+}
+
+/// Expands a one-pixel picture, which stands for a uniform one. Opaque black
+/// is a capture's loss slate and counts as a gap.
+priv fn iso_flat(mut desk: IsoDesk, frame: freemix.types.RawVideo, bytes: u64) -> bool {
+    let d = frame.format.dims
+    if d.width != 1 || d.height != 1 || frame.data.len() != 4 { return false }
+    let px: [u8; 4] = [frame.data[0], frame.data[1], frame.data[2], 255]
+    let colour = (px[0].to_u32() << 16) | (px[1].to_u32() << 8) | px[2].to_u32()
+    if colour == 0 { return false }
+    if desk.colour != colour || desk.flat.len() != bytes {
+        desk.flat.clear()
+        desk.flat.reserve(bytes)
+        for _ in 0..bytes / 4 { desk.flat.push_bytes(px[0..]) }
+        desk.colour = colour
+    }
+    true
+}
+
+priv fn iso_offer(
+    mut desk: IsoDesk, mut g: freemix.live_sink.IsoGroup, lane: freemix.live_sink.IsoLane, rgba: [u8],
+    blocks: [freemix.live_audio.SourceBlock],
+) needs { freemix.live_sink.Sinks } {
+    if lane.sound is .Some(sound) {
+        for block in blocks {
+            if block.input.value != sound.feed.input { continue }
+            if block.channels == 1 {
+                // One microphone plays on both sides, as it does in the mixer.
+                desk.mono.clear()
+                for x in block.samples {
+                    desk.mono.push(x)
+                    desk.mono.push(x)
+                }
+                let _ = g.offer(lane.camera, rgba, .Some(sound.feed), desk.mono, 2)
+            } else { let _ = g.offer(lane.camera, rgba, .Some(sound.feed), block.samples, block.channels) }
+            return
+        }
+    }
+    let _ = g.offer(lane.camera, rgba, .None, [], 0)
+}
+
+priv fn iso_tick(
+    mut desk: IsoDesk, mut g: freemix.live_sink.IsoGroup, show: freemix.engine.ShowState,
+    frames: [freemix.render.SourceFrame], blocks: [freemix.live_audio.SourceBlock], given: u64,
+) needs { freemix.live_sink.Sinks } {
+    let now = show.current_frame
+    if desk.first is .None { desk.first = .Some(now) } else {
+        if now <= desk.frame { return }
+        desk.skipped += now - desk.frame - 1
+    }
+    desk.frame = now
+    let rate = desk.lanes[0].spec
+    let samples = iso_samples(mut desk.skew, given, rate.fps_num, rate.fps_den)
+    // Ticks count delivered frames, so a late daemon shortens every file alike.
+    if (try g.begin(desk.tick, samples)).is_err() { return }
+    desk.tick += 1
+    for i in 0..desk.lanes.len() {
+        let lane = desk.lanes[i].clone()
+        let bytes = lane.spec.width * lane.spec.height * 4
+        let found: Option<u64> = .None
+        for k in 0..frames.len() { if frames[k].input == lane.camera.input && frames[k].frame.format.pixel == .Rgba8 { found = .Some(k) } }
+        let sent = false
+        if found is .Some(k) {
+            let picture = frames[k].frame
+            let d = picture.format.dims
+            if d.width == lane.spec.width && d.height == lane.spec.height {
+                iso_offer(mut desk, mut g, lane, picture.data, blocks)
+                sent = true
+            } else if iso_flat(mut desk, picture, bytes) {
+                let flat = std.mem.take(mut desk.flat)
+                iso_offer(mut desk, mut g, lane, flat, blocks)
+                desk.flat = move flat
+                sent = true
+            }
+        }
+        if !sent { iso_offer(mut desk, mut g, lane, [], blocks) }
+    }
+    g.end_tick()
+}
+
+/// Once per media tick, with the frames and pre-fader blocks the sources just
+/// delivered and the sample count they were read with. Never pumps.
+priv fn feed_iso(
+    mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], blocks: [freemix.live_audio.SourceBlock], samples: u64,
+) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    if desk.plans.is_empty() { return }
+    start_iso(mut desk, show, p)
+    if desk.stopping || desk.group is .None { return }
+    revoke_iso(mut desk, show)
+    if desk.group.take() is .Some(g) {
+        iso_tick(mut desk, mut g, show, frames, blocks, samples)
+        desk.group = .Some(move g)
+    }
+}
+
+/// After every `Sinks.pump`. True while encoders still need pumping. Past the
+/// stop deadline they are killed; one that will not die is left to the sink
+/// layer, so shutdown always ends.
+priv fn poll_iso(mut desk: IsoDesk, now_ms: u64) -> bool needs { freemix.live_sink.Sinks } {
+    let .Some(g) = desk.group.take() else { return false }
+    g.poll()
+    if desk.stopping && !g.finished() && now_ms >= desk.deadline_ms {
+        g.abort()
+        desk.aborted = true
+    }
+    let pending = !g.finished() && !desk.aborted
+    if g.finished() {
+        desk.flat = []
+        desk.mono = []
+    }
+    desk.group = .Some(move g)
+    pending
+}
+
+/// False if any granted camera has failed or was absent when the take began.
+/// Deliberate stops and revocations are not failures.
+priv fn iso_ok(desk: IsoDesk) -> bool {
+    if desk.take == 0 { return true }
+    if desk.aborted || desk.lanes.len() != desk.plans.len() { return false }
+    let .Some(g) = desk.group else { return false }
+    g.status().all { s =>
+        let meant = s.end is .None | .Some(.Stopped) | .Some(.Revoked)
+        meant && (s.phase != .Ended || s.complete || s.ticks == 0)
+    }
+}
+
+/// How long each output pump may take. Every camera moves a whole raw frame
+/// per tick through its own pipe.
+priv fn iso_pump_us(desk: IsoDesk) -> u64 {
+    let active = 0u64
+    if desk.group is .Some(g) { for s in g.status() { if s.phase == .Recording { active += 1 } } }
+    2000 + active * 1000
+}
+
+priv fn iso_lane_report(s: freemix.live_sink.IsoStatus) -> IsoLaneReport {
+    let r = IsoLaneReport { input: s.camera.input, complete: s.complete, ticks: s.ticks, gaps: s.gaps, silent: s.silent,
+        files: s.outputs.len() }
+    if s.end is .Some(end) {
+        r.reason = .Some(iso_reason(end))
+        if end is .NoSpace { free, need } {
+            r.needed_bytes = .Some(need)
+            r.free_bytes = free
+        }
+    }
+    r.state = match s.phase {
+        .Recording => "recording",
+        .Draining => "draining",
+        .Ended => if s.complete { "finished" } else { "failed" },
+    }
+    if s.sink is .Some(st) {
+        if s.phase == .Recording && st.phase == .Stalled { r.state = "congested" }
+        r.queued = st.queued_frames
+        r.encoded = st.encoded_frames
+        r.committed_frames = st.committed_frames
+        r.muxed_bytes = st.output_bytes
+        r.backup = st.storage_backup
+        r.storage_switches = st.storage_switches
+    }
+    move r
+}
+
+/// Safe for the HTTP status: numbers and fixed tokens. `.None` without grants.
+priv fn describe_iso(desk: IsoDesk) -> Option<IsoReport> {
+    if desk.plans.is_empty() { return .None }
+    let state = "off"
+    let rows: Vec<IsoLaneReport> = []
+    if desk.group is .Some(g) {
+        for s in g.status() { rows.push(iso_lane_report(s)) }
+        state = if !g.finished() { if desk.stopping { "draining" } else { "recording" } }
+            else if iso_ok(desk) { "finished" } else { "failed" }
+    } else if desk.take > 0 { state = "failed" }
+    let lanes: Vec<IsoLaneReport> = []
+    for plan in desk.plans {
+        let row = IsoLaneReport { input: plan.source.input.value, state: if desk.take > 0 { "source_missing" } else { "off" } }
+        for r in rows { if r.input == row.input { row = r.clone() } }
+        if plan.sound is .Some((source, _, _)) { row.sound = .Some(source.input.value) }
+        lanes.push(move row)
+    }
+    .Some(IsoReport { state, take: desk.take, first_frame: desk.first, skipped: desk.skipped, lanes: move lanes })
+}
