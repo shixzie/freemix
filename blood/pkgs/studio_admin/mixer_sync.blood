@@ -1,0 +1,306 @@
+namespace freemix.studio_admin
+
+// What the mixer knows of the daemon's strips, buses and Master (AU-001,
+// AU-002). It does no I/O and reads no clock. The host feeds it every durable
+// revision and every answer, and sends the request `next` returns.
+//
+// It asks only while the mixer is open. Once the desk is complete, durable
+// changes alone keep it current. A desk is current or absent, never outdated.
+
+priv const MX_ANSWER_MS: u64 = 5_000
+priv const MX_RETRY_MS: u64 = 500
+priv const MX_RETRY_MAX_MS: u64 = 8_000
+priv const MX_REFUSED_MS: u64 = 30_000
+// Between two reads from the first page, and after an answer that came late.
+priv const MX_PAUSE_MS: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum MixerCommit {
+    Applied
+    /// At or below the current revision. Nothing was done.
+    Repeated
+    /// Revisions were missed. The desk is read again, and the host should
+    /// also ask for a new snapshot.
+    Gap
+    /// Offline, or of another server. Nothing was done.
+    Foreign
+}
+
+@derive(Copy, Eq, Show)
+pub enum MixerReceipt {
+    Applied
+    /// Ahead of the durable stream. It is used when the stream gets there.
+    Held
+    /// Not the answer to the request in flight. Nothing was done.
+    Ignored
+    /// A genuine answer that a newer change made useless.
+    Overtaken
+    /// An answer that cannot be right. The desk is read again after a delay.
+    Rejected
+}
+
+@derive(Eq)
+priv struct MxFlight { id: str, query: freemix.protocol.MixerQuery, at: u64, base: u64 }
+
+@derive(Eq)
+priv struct MxHeld { message: freemix.protocol.MixerDeskMessage, query: freemix.protocol.MixerQuery, at: u64 }
+
+@derive(Eq)
+priv struct MxRetry { failures: u64 = 0, at: u64 = 0, problem: str = "" }
+
+pub struct MixerSync {
+    nonce: str
+    serial: u64 = 0
+    online: bool = false
+    wanted: bool = false
+    version: u64 = 0
+    // Its server and revision are those of the durable stream, also while the
+    // mixer is closed and it has no rows.
+    desk: freemix.protocol.MixerDeskView
+    // The revision its first page was read at.
+    read_from: u64 = 0
+    // When the first page was last asked for.
+    started: Option<u64> = .None
+    // At most one of these two.
+    flight: Option<MxFlight> = .None
+    held: Option<MxHeld> = .None
+    retry: MxRetry = MxRetry {}
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn MixerSync.new(nonce: str) -> MixerSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-mixer${std.u64.MAX}")?
+    let nobody = freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }
+    MixerSync { nonce: nonce.clone(), desk: freemix.protocol.MixerDeskView.new(nobody, 0) }
+}
+
+// ---- What the mixer shows ------------------------------------------------
+
+/// Changes whenever any value below may have changed, except the revision.
+/// An unrelated durable revision does not change it, so a host can skip its
+/// work until it does.
+pub fn MixerSync.version(s: MixerSync) -> u64 { s.version }
+
+/// The last durable revision seen. The desk includes every change up to it.
+pub fn MixerSync.revision(s: MixerSync) -> u64 { s.desk.revision }
+
+/// The complete desk, borrowed. None while it is closed, offline or being
+/// read: a control must not work from a part of it.
+pub fn MixerSync.desk(s: MixerSync) -> Option<view freemix.protocol.MixerDeskView> {
+    if s.ready() { .Some(s.desk) } else { .None }
+}
+
+/// Whether `desk` has a value.
+pub fn MixerSync.ready(s: MixerSync) -> bool { s.online && s.wanted && s.desk.is_complete() }
+
+/// The Master fader, current from the first page on.
+pub fn MixerSync.master(s: MixerSync) -> Option<freemix.protocol.MixerMasterState> { s.desk.master }
+
+pub fn MixerSync.is_open(s: MixerSync) -> bool { s.wanted }
+
+/// The mixer is open and its desk is being read.
+pub fn MixerSync.reading(s: MixerSync) -> bool { s.online && s.wanted && !s.desk.is_complete() }
+
+/// Why the mixer cannot be read right now, or empty. Requests continue.
+pub fn MixerSync.problem(s: MixerSync) -> str { s.retry.problem.clone() }
+
+// ---- Connection ----------------------------------------------------------
+
+/// Call with every installed snapshot. A snapshot of the same server at the
+/// known revision only drops the request in flight; any other one starts over.
+pub fn MixerSync.connect(mut s: MixerSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    let current = s.online && server == s.desk.server && revision == s.desk.revision
+    mx_drop_requests(mut s)
+    if !current { s.desk = freemix.protocol.MixerDeskView.new(server, revision) }
+    s.online = true
+    s.version += 1
+}
+
+/// Call when the connection is lost. No later answer can be mistaken for one
+/// of the next connection. The mixer stays open.
+pub fn MixerSync.disconnect(mut s: MixerSync) {
+    if !s.online { return }
+    s.online = false
+    mx_drop_requests(mut s)
+    mx_forget(mut s)
+    s.version += 1
+}
+
+/// Starts reading. Safe to call on every pass.
+pub fn MixerSync.open(mut s: MixerSync) {
+    if s.wanted { return }
+    s.wanted = true
+    s.version += 1
+}
+
+/// Stops asking and frees the desk. Safe to call on every pass. Keep calling
+/// `commit` while closed.
+pub fn MixerSync.close(mut s: MixerSync) {
+    if !s.wanted { return }
+    s.wanted = false
+    mx_drop_requests(mut s)
+    mx_forget(mut s)
+    s.version += 1
+}
+
+/// Ends any delay after a failure, for a Retry button.
+pub fn MixerSync.retry_now(mut s: MixerSync) { s.retry.at = 0 }
+
+priv fn mx_drop_requests(mut s: MixerSync) {
+    s.flight = .None
+    s.held = .None
+    s.retry = MxRetry {}
+}
+
+priv fn mx_forget(mut s: MixerSync) {
+    s.desk = freemix.protocol.MixerDeskView.new(s.desk.server, s.desk.revision)
+}
+
+// Whether any page was read.
+priv fn mx_started(s: MixerSync) -> bool { s.desk.next_query() != .Some(.Strips { offset: 0 }) }
+
+// ---- Durable revisions ---------------------------------------------------
+
+/// Call once for every durable batch, also without mixer changes and while
+/// closed, with all of its changes in order. Do it together with advancing the
+/// session's own revision. Set `reread` when any event of the batch may have
+/// added, removed, renamed, reordered or replaced inputs or buses, undid or
+/// redid something, replaced the show, or is not understood.
+pub fn MixerSync.commit(mut s: MixerSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    changes: [freemix.protocol.MixerChange], reread: bool = false) -> MixerCommit {
+    if !s.online || server != s.desk.server { return .Foreign }
+    if revision <= s.desk.revision { return .Repeated }
+    let gap = revision - s.desk.revision > 1
+    let had = mx_started(s)
+    let lost = reread
+    // An unreadable change may be about any control.
+    if !lost { lost = (try s.desk.observe(server, revision, changes)).is_err() }
+    if lost { let _ = s.desk.invalidate(server, revision) }
+    if had && (!changes.is_empty() || !mx_started(s)) { s.version += 1 }
+    mx_settle(mut s)
+    if gap { .Gap } else { .Applied }
+}
+
+/// Forgets a desk with anything read before `revision`, for a host that learns
+/// of a catalogue or unknown change outside of `commit`. A revision ahead of
+/// the stream counts as seen. Repeating it does nothing. Returns whether
+/// anything was done.
+pub fn MixerSync.invalidate(mut s: MixerSync, server: freemix.protocol.ServerIdentity, revision: u64) -> bool {
+    if !s.online || server != s.desk.server { return false }
+    let had = mx_started(s)
+    // Any page still to come is at least as new as the desk.
+    if revision <= s.desk.revision && (!had || s.read_from >= revision) { return false }
+    let _ = s.desk.invalidate(server, std.num.max(revision, s.desk.revision))
+    if had { s.version += 1 }
+    mx_settle(mut s)
+    true
+}
+
+// Uses or drops the held answer after the desk moved.
+priv fn mx_settle(mut s: MixerSync) {
+    if s.held.is_none() { return }
+    let .Some(h) = s.held.take() else { return }
+    if h.message.revision < s.desk.revision || s.desk.next_query() != .Some(h.query) { return }
+    if h.message.revision > s.desk.revision {
+        s.held = .Some(move h)
+        return
+    }
+    let _ = mx_land(mut s, h.message, h.query, h.at)
+}
+
+// ---- Requests and answers ------------------------------------------------
+
+/// The next request, at most one at a time. It counts as sent from here on.
+/// Call on every pass while connected, whether or not anything changed.
+pub fn MixerSync.next(mut s: MixerSync, now_ms: u64) -> Option<freemix.protocol.MixerDeskRequest> {
+    if !s.online || !s.wanted { return .None }
+    // Pages already read stay valid through both failures.
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < MX_ANSWER_MS { return .None }
+        s.flight = .None
+        mx_fail(mut s, "The daemon did not answer the mixer request in time.", now_ms)
+    }
+    if s.held is .Some(h) {
+        if now_ms.saturating_sub(h.at) < MX_ANSWER_MS { return .None }
+        // The revisions before it may never come.
+        s.held = .None
+        mx_fail(mut s, "The mixer is ahead of the show.", now_ms)
+    }
+    if now_ms < s.retry.at { return .None }
+    let .Some(query) = s.desk.next_query() else { return .None }
+    if !mx_started(s) {
+        // Several changes in a row that each forget the desk cost one read.
+        if s.started is .Some(at) && now_ms.saturating_sub(at) < MX_PAUSE_MS { return .None }
+        s.started = .Some(now_ms)
+    }
+    s.serial += 1
+    let id = "${s.nonce}-mixer${s.serial}"
+    s.flight = .Some(MxFlight { id: id.clone(), query, at: now_ms, base: s.desk.revision })
+    .Some(freemix.protocol.MixerDeskRequest { request_id: id, query })
+}
+
+/// The daemon answered a request with an error. `reason` is shown to the
+/// operator. False when it is not about the request in flight.
+pub fn MixerSync.refuse(mut s: MixerSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    if s.flight is .Some(f) && f.id == request_id {
+        s.flight = .None
+        mx_fail(mut s, reason, now_ms, !retryable)
+        return true
+    }
+    false
+}
+
+/// Takes an answer. Everything but the one to the request in flight, from the
+/// connected server, is ignored.
+pub fn MixerSync.receive(mut s: MixerSync, message: freemix.protocol.MixerDeskMessage, now_ms: u64) -> MixerReceipt {
+    let .Some(f) = s.flight.clone() else { return .Ignored }
+    if f.id != message.request_id || message.server != s.desk.server { return .Ignored }
+    s.flight = .None
+    // The daemon cannot answer from before a revision it had already sent.
+    if message.revision < f.base { return mx_reject(mut s, now_ms) }
+    if message.revision < s.desk.revision || s.desk.next_query() != .Some(f.query) {
+        s.retry.at = std.num.max(s.retry.at, now_ms.saturating_add(MX_PAUSE_MS))
+        return .Overtaken
+    }
+    if message.revision > s.desk.revision {
+        // Using it now would throw away the pages before it.
+        if (try message.validate()).is_err() { return mx_reject(mut s, now_ms) }
+        s.held = .Some(MxHeld { message: message.clone(), query: f.query, at: now_ms })
+        return .Held
+    }
+    mx_land(mut s, message, f.query, now_ms)
+}
+
+// Adds an answer of exactly the desk's revision to the query it still needs.
+priv fn mx_land(mut s: MixerSync, message: freemix.protocol.MixerDeskMessage, query: freemix.protocol.MixerQuery,
+    now_ms: u64) -> MixerReceipt {
+    let fits = match query {
+        .Strips { offset: asked } => match message.reply { .Strips { offset, .. } => offset == asked, _ => false },
+        .Buses { offset: asked } => match message.reply { .Buses { offset, .. } => offset == asked, _ => false },
+    }
+    if !fits { return mx_reject(mut s, now_ms) }
+    let first = !mx_started(s)
+    if (try s.desk.install(message)) != .Ok(true) { return mx_reject(mut s, now_ms) }
+    if first { s.read_from = message.revision }
+    // Only a whole desk ends a series of failures: a first page that is fine
+    // must not hurry the next try of a second one that never is.
+    if s.desk.is_complete() { s.retry = MxRetry {} }
+    s.version += 1
+    .Applied
+}
+
+priv fn mx_reject(mut s: MixerSync, now_ms: u64) -> MixerReceipt {
+    // Any page before it may be the wrong one.
+    mx_forget(mut s)
+    s.version += 1
+    mx_fail(mut s, "The daemon sent a mixer Studio cannot use.", now_ms)
+    .Rejected
+}
+
+priv fn mx_fail(mut s: MixerSync, reason: str, now_ms: u64, slow: bool = false) {
+    let wait = std.num.min(MX_RETRY_MS << std.num.min(s.retry.failures, 4).to_u32(), MX_RETRY_MAX_MS)
+    s.retry.failures = s.retry.failures.saturating_add(1)
+    s.retry.at = now_ms.saturating_add(if slow { MX_REFUSED_MS } else { wait })
+    if s.retry.problem != reason { s.version += 1 }
+    s.retry.problem = reason.clone()
+}

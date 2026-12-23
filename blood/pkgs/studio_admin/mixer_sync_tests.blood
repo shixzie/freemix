@@ -1,0 +1,370 @@
+namespace freemix.studio_admin
+
+// Pure: no transport, clock, storage or tasks.
+
+priv fn mt_server(epoch: u64 = 1) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: epoch, log_id: "log" }
+}
+
+priv fn mt_strip(id: u64, gain: i32 = 0) -> freemix.protocol.MixerStripState {
+    freemix.protocol.MixerStripState {
+        input: freemix.protocol.WireInputId { value: id }, name: "Camera ${id}", label: "", group: .None, gain_millidb: gain, muted: false,
+        soloed: false, follow_video: true, pan_bp: 0, balance_bp: 0, delay_samples: 0, master_send: true,
+        sends: Vec.filled(7, freemix.protocol.MixerSendState { enabled: false, level_millidb: 0, pre_fader: false }),
+        dsp: freemix.protocol.MixerDspState { bypass: false, delay_us: 0, invert_polarity: false, high_pass_enabled: false,
+            high_pass_hz: 80, eq_enabled: false, gate_enabled: false, gate_threshold_millidb: -50_000, compressor_enabled: false,
+            limiter_enabled: false, limiter_ceiling_millidb: -1_000 },
+    }
+}
+
+priv fn mt_bus(gain: i32 = 0) -> freemix.protocol.MixerBusState {
+    freemix.protocol.MixerBusState { bus: freemix.protocol.WireBusId { value: 1 }, name: "Main", gain_millidb: gain, muted: false }
+}
+
+priv fn mt_page(offset: u32, total: u32, ids: [u64]) -> freemix.protocol.MixerReply {
+    let strips: Vec<freemix.protocol.MixerStripState> = []
+    for id in ids { strips.push(mt_strip(id)) }
+    .Strips { offset, total, soloed: 0, strips }
+}
+
+priv fn mt_buses(gain: i32 = 0) -> freemix.protocol.MixerReply { .Buses { offset: 0, total: 1, buses: [mt_bus(gain)] } }
+
+priv fn mt_answer(request: freemix.protocol.MixerDeskRequest, revision: u64, reply: freemix.protocol.MixerReply,
+    master: i32 = 0) -> freemix.protocol.MixerDeskMessage {
+    freemix.protocol.MixerDeskMessage { request_id: request.request_id.clone(), server: mt_server(), revision,
+        master: freemix.protocol.MixerMasterState { gain_millidb: master, muted: false }, reply: reply.clone() }
+}
+
+// Asks, checks what was asked, and answers it.
+priv fn mt_serve(mut s: MixerSync, now: u64, query: freemix.protocol.MixerQuery, revision: u64,
+    reply: freemix.protocol.MixerReply) -> Option<MixerReceipt> {
+    let .Some(request) = s.next(now) else { return .None }
+    if request.query != query || (try request.validate()).is_err() { return .None }
+    .Some(s.receive(mt_answer(request, revision, reply), now))
+}
+
+// Open at revision 5 with nothing read.
+priv fn mt_open() -> MixerSync fails { freemix.protocol.WireError } {
+    let s = MixerSync.new("run1")?
+    s.connect(mt_server(), 5)
+    s.open()
+    s
+}
+
+// Strips 1 to 3 and one bus, complete at revision 5.
+priv fn mt_ready() -> MixerSync fails { freemix.protocol.WireError } {
+    let s = mt_open()?
+    if mt_serve(mut s, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2, 3])) != .Some(.Applied) ||
+        mt_serve(mut s, 0, .Buses { offset: 0 }, 5, mt_buses()) != .Some(.Applied) || !s.ready() {
+        fail freemix.protocol.WireError.InvalidField { field: "test", value: "not ready" }
+    }
+    s
+}
+
+priv fn mt_gains(s: MixerSync) -> Vec<i32> {
+    match s.desk() { .Some(desk) => desk.strips.map { row => row.gain_millidb }, .None => [] }
+}
+
+test "mixer sync: one correlated request at a time reads strips, then buses" {
+    assert (try MixerSync.new("bad nonce")).is_err()
+    let s = MixerSync.new("run1")?
+    s.open()
+    assert s.next(0).is_none() && s.commit(mt_server(), 1, []) == .Foreign && !s.reading()
+    s.connect(mt_server(), 5)
+    let .Some(first) = s.next(0) else { return assert false }
+    assert first.query == .Strips { offset: 0 } && s.next(1).is_none() && s.reading()
+    let good = mt_answer(first, 5, mt_page(0, 3, [1, 2]), -3_000)
+    for other in [freemix.protocol.MixerDeskMessage { request_id: "run1-mixer9", ..good.clone() },
+        freemix.protocol.MixerDeskMessage { server: mt_server(2), ..good.clone() }] {
+        assert s.receive(other, 1) == .Ignored && s.next(1).is_none() && s.master().is_none()
+    }
+    assert s.receive(good, 1) == .Applied && s.receive(good, 1) == .Ignored
+    // Master shows before the rest does.
+    assert s.desk().is_none() && s.master() is .Some(master) && master.gain_millidb == -3_000
+    assert mt_serve(mut s, 1, .Strips { offset: 2 }, 5, mt_page(2, 3, [3])) == .Some(.Applied) && !s.ready()
+    assert mt_serve(mut s, 1, .Buses { offset: 0 }, 5, mt_buses()) == .Some(.Applied)
+    assert s.desk() is .Some(desk) && desk.strips.len() == 3 && desk.buses.len() == 1 && desk.revision == 5
+    assert !s.reading() && s.next(1_000_000).is_none()
+}
+
+test "mixer sync: a complete desk follows changes without asking" {
+    let s = mt_ready()?
+    let version = s.version()
+    for revision in 6..=40u64 { assert s.commit(mt_server(), revision, []) == .Applied }
+    assert s.version() == version && s.revision() == 40 && s.next(1_000).is_none()
+    for step in 1..=30u64 {
+        let gain = -(step.to_i64() * 100).to_i32()
+        // The last change of a strip in a batch counts.
+        assert s.commit(mt_server(), 40 + step, [.Strip { state: mt_strip(2, 500) }, .Strip { state: mt_strip(2, gain) },
+            .Bus { state: mt_bus(gain) }, .Master { state: freemix.protocol.MixerMasterState { gain_millidb: gain, muted: true } }]) == .Applied
+        assert mt_gains(s) == [0, gain, 0] && s.version() == version + step && s.next(1_000 + step).is_none()
+        assert s.desk() is .Some(desk) && desk.buses[0].gain_millidb == gain && s.master() == desk.master
+    }
+}
+
+test "mixer sync: a fader ridden while pages are read reaches the desk" {
+    let s = mt_open()?
+    assert mt_serve(mut s, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2])) == .Some(.Applied)
+    let .Some(late) = s.next(0) else { return assert false }
+    let _ = s.commit(mt_server(), 6, [.Strip { state: mt_strip(1, -600) }, .Strip { state: mt_strip(3, -900) }])
+    // From before the move of strip 3. The first page stays.
+    assert s.receive(mt_answer(late, 5, mt_page(2, 3, [3])), 10) == .Overtaken && s.problem().is_empty()
+    assert s.next(109).is_none()
+    let moved: freemix.protocol.MixerReply = .Strips { offset: 2, total: 3, soloed: 0, strips: [mt_strip(3, -900)] }
+    assert mt_serve(mut s, 110, .Strips { offset: 2 }, 6, moved) == .Some(.Applied)
+    let _ = s.commit(mt_server(), 7, [.Bus { state: mt_bus(-50) }])
+    assert mt_serve(mut s, 110, .Buses { offset: 0 }, 7, mt_buses(-50)) == .Some(.Applied) && mt_gains(s) == [-600, 0, -900]
+}
+
+test "mixer sync: an answer ahead of the stream waits for it and keeps the pages before it" {
+    let s = mt_open()?
+    let _ = mt_serve(mut s, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2, 3]))
+    assert mt_serve(mut s, 0, .Buses { offset: 0 }, 8, mt_buses(-80)) == .Some(.Held)
+    assert !s.ready() && s.revision() == 5 && s.next(1).is_none()
+    let _ = s.commit(mt_server(), 6, [.Strip { state: mt_strip(1, -100) }])
+    let _ = s.commit(mt_server(), 7, [.Bus { state: mt_bus(-70) }])
+    assert !s.ready() && s.next(2).is_none()
+    let _ = s.commit(mt_server(), 8, [.Bus { state: mt_bus(-80) }])
+    assert mt_gains(s) == [-100, 0, 0] && s.desk() is .Some(desk) && desk.buses[0].gain_millidb == -80 && s.next(3).is_none()
+
+    // A catalogue change on the way there makes it useless.
+    let t = mt_open()?
+    let _ = mt_serve(mut t, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2, 3]))
+    let _ = mt_serve(mut t, 0, .Buses { offset: 0 }, 7, mt_buses())
+    let _ = t.commit(mt_server(), 6, [], true)
+    assert mt_serve(mut t, 100, .Strips { offset: 0 }, 6, mt_page(0, 1, [3])) == .Some(.Applied)
+
+    // A stream that never gets there does not block the desk forever.
+    let u = mt_open()?
+    let _ = mt_serve(mut u, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2, 3]))
+    let _ = mt_serve(mut u, 0, .Buses { offset: 0 }, 9, mt_buses())
+    assert u.next(4_999).is_none() && u.next(5_000).is_none() && u.problem().contains("ahead") && u.next(5_499).is_none()
+    assert mt_serve(mut u, 5_500, .Buses { offset: 0 }, 5, mt_buses()) == .Some(.Applied) && u.ready() && u.problem().is_empty()
+}
+
+test "mixer sync: only an open mixer asks, and closing frees it" {
+    let s = MixerSync.new("run1")?
+    s.connect(mt_server(), 5)
+    assert s.next(0).is_none() && s.commit(mt_server(), 6, [.Strip { state: mt_strip(1) }, .Stale]) == .Applied && s.next(0).is_none()
+    s.open()
+    let .Some(old) = s.next(0) else { return assert false }
+    s.close()
+    let version = s.version()
+    s.close()
+    assert s.version() == version && s.next(1_000_000).is_none() && !s.is_open()
+    assert s.receive(mt_answer(old, 6, mt_page(0, 1, [1])), 1) == .Ignored && !s.refuse(old.request_id, "Busy", true, 1)
+    assert s.commit(mt_server(), 7, []) == .Applied
+    // Opened again at once: a new id, and not faster than the pause.
+    s.open()
+    assert s.next(99).is_none() && s.next(100) is .Some(again) && again.request_id != old.request_id
+    assert s.receive(mt_answer(old, 7, mt_page(0, 1, [1])), 100) == .Ignored
+
+    let t = mt_ready()?
+    t.open()
+    assert t.ready()
+    t.close()
+    assert t.desk().is_none() && t.master().is_none() && t.revision() == 5
+    t.open()
+    assert t.reading() && t.next(100) is .Some(request) && request.query == .Strips { offset: 0 }
+}
+
+test "mixer sync: malformed answers are rejected and never shown" {
+    let same = mt_strip(2)
+    let loud = mt_strip(3, 90_000)
+    let bad: Vec<freemix.protocol.MixerReply> = [mt_page(2, 3, []), mt_page(2, 3, [2]), mt_page(2, 4, [3]), mt_page(2, 3, [3, 4]),
+        mt_page(1, 3, [3]), mt_page(0, 3, [1, 2]), mt_buses(), .Strips { offset: 2, total: 3, soloed: 0, strips: [loud.clone()] },
+        .Strips { offset: 2, total: 3, soloed: 4, strips: [same] }]
+    for reply in bad {
+        let s = mt_open()?
+        let _ = mt_serve(mut s, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2]))
+        assert mt_serve(mut s, 0, .Strips { offset: 2 }, 5, reply) == .Some(.Rejected)
+        assert s.master().is_none() && s.problem().contains("cannot use") && s.next(499).is_none()
+        // A good first page does not make the next failure retry sooner.
+        assert mt_serve(mut s, 500, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2])) == .Some(.Applied) && !s.problem().is_empty()
+        assert mt_serve(mut s, 500, .Strips { offset: 2 }, 5, reply) == .Some(.Rejected) && s.next(1_499).is_none()
+        assert mt_serve(mut s, 1_500, .Strips { offset: 0 }, 5, mt_page(0, 1, [1])) == .Some(.Applied)
+        assert mt_serve(mut s, 1_500, .Buses { offset: 0 }, 5, mt_buses()) == .Some(.Applied) && s.ready() && s.problem().is_empty()
+    }
+    // Older than a revision the daemon had already sent, and bad while ahead.
+    let s = mt_open()?
+    assert mt_serve(mut s, 0, .Strips { offset: 0 }, 4, mt_page(0, 1, [1])) == .Some(.Rejected)
+    assert mt_serve(mut s, 500, .Strips { offset: 0 }, 9, mt_page(0, 3, [1, 1])) == .Some(.Rejected)
+    // The wrong list, found out only once the stream gets there.
+    assert mt_serve(mut s, 1_500, .Strips { offset: 0 }, 6, mt_buses()) == .Some(.Held)
+    let _ = s.commit(mt_server(), 6, [])
+    assert !s.problem().is_empty() && s.next(3_499).is_none() && s.next(3_500).is_some()
+    // A change that cannot be right costs the desk, not the session.
+    let r = mt_ready()?
+    assert r.commit(mt_server(), 6, [.Strip { state: loud }]) == .Applied && !r.ready() && r.revision() == 6 && r.next(100).is_some()
+}
+
+test "mixer sync: timeouts and refusals back off and keep the pages" {
+    let s = mt_open()?
+    let _ = mt_serve(mut s, 0, .Strips { offset: 0 }, 5, mt_page(0, 3, [1, 2, 3]))
+    let .Some(lost) = s.next(0) else { return assert false }
+    assert s.next(4_999).is_none() && s.next(5_000).is_none() && s.problem().contains("in time")
+    assert s.receive(mt_answer(lost, 5, mt_buses()), 5_001) == .Ignored && !s.refuse(lost.request_id, "Old", true, 5_001)
+    let now = 5_500u64
+    for wait in [1_000u64, 2_000, 4_000, 8_000, 8_000, 8_000] {
+        let .Some(request) = s.next(now) else { return assert false }
+        assert request.query == .Buses { offset: 0 }
+        assert !s.refuse("run1-mixer1", "Old", true, now) && s.refuse(request.request_id, "Busy", true, now) && s.problem() == "Busy"
+        // Mixer moves meanwhile do not shorten the delay.
+        let _ = s.commit(mt_server(), s.revision() + 1, [.Strip { state: mt_strip(1, -100) }])
+        assert s.next(now + wait - 1).is_none()
+        now += wait
+    }
+    let .Some(request) = s.next(now) else { return assert false }
+    assert s.refuse(request.request_id, "Not allowed", false, now)
+    // Neither does losing the desk, as with changes a viewer cannot read.
+    let _ = s.commit(mt_server(), s.revision() + 1, [.Stale])
+    assert s.next(now + 29_999).is_none()
+    s.retry_now()
+    let revision = s.revision()
+    assert mt_serve(mut s, now, .Strips { offset: 0 }, revision, mt_page(0, 1, [1])) == .Some(.Applied)
+    assert mt_serve(mut s, now, .Buses { offset: 0 }, revision, mt_buses()) == .Some(.Applied) && s.problem().is_empty()
+}
+
+test "mixer sync: invalidation reads again once per revision" {
+    let s = mt_ready()?
+    let version = s.version()
+    assert s.commit(mt_server(), 6, [.Stale, .Strip { state: mt_strip(1) }, .Stale], true) == .Applied
+    assert s.version() == version + 1 && s.desk().is_none() && s.reading()
+    // Said again outside of the batch: still the one read.
+    assert !s.invalidate(mt_server(), 6) && !s.invalidate(mt_server(2), 9)
+    let .Some(request) = s.next(100) else { return assert false }
+    // A burst of roster changes costs one more read, after the pause.
+    for revision in 7..=20u64 { let _ = s.commit(mt_server(), revision, [], true) }
+    assert s.next(110).is_none() && s.receive(mt_answer(request, 6, mt_page(0, 3, [1, 2, 3])), 110) == .Overtaken
+    assert s.next(199).is_none() && mt_serve(mut s, 210, .Strips { offset: 0 }, 20, mt_page(0, 2, [2, 3])) == .Some(.Applied)
+    assert !s.invalidate(mt_server(), 20) && mt_serve(mut s, 210, .Buses { offset: 0 }, 20, mt_buses()) == .Some(.Applied)
+    // The host learns late that revision 21 changed the roster.
+    let _ = s.commit(mt_server(), 21, [])
+    let _ = s.commit(mt_server(), 22, [])
+    assert s.ready() && s.invalidate(mt_server(), 21) && !s.ready() && s.revision() == 22 && !s.invalidate(mt_server(), 21)
+    // Ahead of the stream: what comes up to there is already covered.
+    assert s.invalidate(mt_server(), 25) && s.commit(mt_server(), 25, [.Stale]) == .Repeated
+    assert mt_serve(mut s, 400, .Strips { offset: 0 }, 25, mt_page(0, 1, [3])) == .Some(.Applied) && s.commit(mt_server(), 26, []) == .Applied
+    // A strip nobody announced.
+    let t = mt_ready()?
+    let _ = t.commit(mt_server(), 6, [.Strip { state: mt_strip(9) }])
+    assert t.reading()
+}
+
+test "mixer sync: gaps, repeats, reconnects and other servers" {
+    let s = mt_ready()?
+    assert s.commit(mt_server(), 5, [.Stale]) == .Repeated && s.commit(mt_server(2), 6, [.Stale]) == .Foreign && s.ready()
+    // A snapshot that adds nothing keeps the desk.
+    s.connect(mt_server(), 5)
+    assert s.ready() && s.next(0).is_none()
+    assert s.commit(mt_server(), 8, [.Strip { state: mt_strip(1, -100) }]) == .Gap && !s.ready() && s.revision() == 8
+    let .Some(old) = s.next(100) else { return assert false }
+    s.connect(mt_server(), 8)
+    assert s.receive(mt_answer(old, 8, mt_page(0, 1, [1])), 100) == .Ignored
+    assert mt_serve(mut s, 200, .Strips { offset: 0 }, 8, mt_page(0, 0, [])) == .Some(.Applied)
+    assert mt_serve(mut s, 200, .Buses { offset: 0 }, 8, .Buses { offset: 0, total: 0, buses: [] }) == .Some(.Applied) && s.ready()
+    s.disconnect()
+    assert s.desk().is_none() && s.master().is_none() && s.next(1_000).is_none() && s.is_open() && !s.invalidate(mt_server(), 9)
+    // The same revision after an outage is still read again.
+    s.connect(mt_server(), 8)
+    let .Some(again) = s.next(1_000) else { return assert false }
+    s.connect(mt_server(2), 1)
+    assert s.revision() == 1 && s.receive(mt_answer(again, 8, mt_page(0, 1, [1])), 1_000) == .Ignored
+    assert s.next(1_100) is .Some(request) && request.query == .Strips { offset: 0 }
+}
+
+// The daemon's desk at one revision.
+priv struct MtDesk { strips: Vec<freemix.protocol.MixerStripState>, bus: i32, master: i32 }
+
+// At most two strips per page.
+priv fn mt_reply(desk: MtDesk, query: freemix.protocol.MixerQuery) -> freemix.protocol.MixerReply {
+    match query {
+        .Strips { offset } => {
+            let total = desk.strips.len()
+            let from = std.num.min(offset.to_u64(), total)
+            let strips: Vec<freemix.protocol.MixerStripState> = []
+            for i in from..std.num.min(from + 2, total) { strips.push(desk.strips[i].clone()) }
+            .Strips { offset: from.to_u32(), total: total.to_u32(), soloed: 0, strips }
+        },
+        .Buses { .. } => mt_buses(desk.bus),
+    }
+}
+
+priv struct MtBatch { revision: u64, changes: Vec<freemix.protocol.MixerChange>, reread: bool }
+
+// A daemon model with an ordered but delayed stream, and answers that come
+// before or after it, twice, or never.
+test "mixer sync: any order of moves, delays and losses ends at the daemon's desk" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4 {
+        // history[k] is the desk at revision k + 5.
+        let history: Vec<MtDesk> = [MtDesk { strips: [mt_strip(1), mt_strip(2), mt_strip(3), mt_strip(4), mt_strip(5)], bus: 0, master: 0 }]
+        let stream: Vec<MtBatch> = []
+        let waiting: Vec<freemix.protocol.MixerDeskMessage> = []
+        let fresh = 6u64
+        let s = mt_open()?
+        let now = 0u64
+        for step in 0..160u64 {
+            let calm = step >= 110
+            now += if calm { 9_000 } else { t.uint_span(0, 400) }
+            if !calm && t.pick(3) == 0 {
+                let desk = history[history.len() - 1].clone()
+                let gain = -(step.to_i64() + 1).to_i32()
+                let batch = MtBatch { revision: history.len() + 5, changes: [], reread: false }
+                match t.pick(8) {
+                    0 => {}
+                    1 => {
+                        desk.bus = gain
+                        batch.changes.push(.Bus { state: mt_bus(gain) })
+                    }
+                    2 => {
+                        desk.master = gain
+                        batch.changes.push(.Master { state: freemix.protocol.MixerMasterState { gain_millidb: gain, muted: false } })
+                    }
+                    3 => {
+                        for i in 0..desk.strips.len() { desk.strips[i].gain_millidb = gain }
+                        batch.changes.push(.Stale)
+                    }
+                    4 => {
+                        if desk.strips.len() > 3 { let _ = desk.strips.try_remove(t.pick(desk.strips.len())) } else {
+                            desk.strips.push(mt_strip(fresh))
+                            fresh += 1
+                        }
+                        batch.reread = true
+                    }
+                    _ => {
+                        let i = t.pick(desk.strips.len())
+                        desk.strips[i].gain_millidb = gain
+                        batch.changes.push(.Strip { state: desk.strips[i].clone() })
+                    }
+                }
+                history.push(move desk)
+                stream.push(move batch)
+            }
+            if !stream.is_empty() && (calm || t.bool()) {
+                let .Some(batch) = stream.try_remove(0) else { return assert false }
+                assert s.commit(mt_server(), batch.revision, batch.changes, batch.reread) == .Applied
+            }
+            if !waiting.is_empty() && (calm || t.bool()) {
+                let i = t.pick(waiting.len())
+                let message = waiting[i].clone()
+                if calm || t.pick(4) != 0 { let _ = waiting.try_remove(i) }
+                assert s.receive(message, now) != .Rejected
+            }
+            if !calm && t.pick(40) == 0 {
+                s.close()
+                s.open()
+            }
+            // Whatever is shown is the daemon's desk at exactly that revision.
+            if s.desk() is .Some(desk) {
+                let truth = history[desk.revision - 5]
+                assert desk.strips == truth.strips && desk.buses == [mt_bus(truth.bus)]
+                assert s.master() is .Some(master) && master.gain_millidb == truth.master
+            }
+            if s.next(now) is .Some(request) && (calm || t.pick(8) != 0) {
+                let desk = history[history.len() - 1]
+                waiting.push(mt_answer(request, history.len() + 4, mt_reply(desk, request.query), desk.master))
+            }
+        }
+        assert s.revision() == history.len() + 4 && s.ready() && s.problem().is_empty() && s.next(now + 1_000_000).is_none()
+    }
+}
