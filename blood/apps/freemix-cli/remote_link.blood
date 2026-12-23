@@ -1,0 +1,178 @@
+namespace freemix_cli_main
+
+// One short authenticated control session per invocation. Each asks only for
+// the role its command needs, even when the token could grant more.
+
+priv const REMOTE_POLL_MS: i64 = 5
+priv const REMOTE_UNKNOWN: str = "the command was sent but its outcome is unknown; check remote status before retrying"
+
+/// Not `Show`: `secrets` holds the token and any PIN, to keep them out of
+/// text the daemon sends back.
+priv struct RemoteWire {
+    rx: freemix.transport.TcpLineSplitter
+    lines: Vec<str>
+    server: Option<freemix.protocol.ServerIdentity>
+    sent: bool
+    secrets: Vec<str>
+}
+
+priv fn remote_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Before the command is sent nothing can have changed; afterwards a failure
+/// leaves its outcome unknown.
+priv fn remote_fault(w: RemoteWire, message: str) -> CliFailure {
+    if w.sent { return CliFailure { code: 3, message: "${message}; ${REMOTE_UNKNOWN}" } }
+    CliFailure.domain(message)
+}
+
+/// Drops control characters so remote text cannot drive the terminal.
+priv fn remote_clean(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] < 0xa0 {
+            out.push_byte('?')
+            i += 2
+            continue
+        }
+        if b < 0x20 || b == 0x7f { out.push_byte('?') } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? "?"
+}
+
+priv fn remote_text(w: RemoteWire, text: str) -> str {
+    for secret in w.secrets {
+        if text.contains(secret) { return "details withheld" }
+    }
+    remote_clean(text)
+}
+
+priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str) needs { std.sys.Net } fails { CliFailure } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, bytes.view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        _ => fail remote_fault(w, "the control connection was lost")
+    }
+}
+
+/// The next record, or `.None` at `until`. Heartbeats are answered here.
+priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<freemix.client.InboundFrame>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    loop {
+        while w.lines.try_remove(0) is .Some(line) {
+            let frame = freemix.client.decode_inbound_line(line) catch {
+                _ => fail remote_fault(w, "the daemon sent an invalid control record")
+            }
+            if frame is .Server(.Heartbeat(beat)) {
+                let ack = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: remote_now(),
+                    },
+                )) catch { _ => fail remote_fault(w, "the daemon sent an invalid heartbeat") }
+                remote_write(fd, w, ack)?
+                continue
+            }
+            return .Some(frame)
+        }
+        if remote_now() >= until { return .None }
+        let room = w.rx.remaining_room()
+        let limit = if room > 4096 { 4096u64 } else { room }
+        match (try std.sys.Net.recv_upto(fd, mut w.rx.buffer, limit)) {
+            .Ok(0) => fail remote_fault(w, if w.server is .None {
+                "the daemon refused ${REMOTE_TOKEN_ENV}"
+            } else { "the daemon closed the control session" }),
+            .Ok(_) => {
+                w.lines = w.rx.extract_lines() catch {
+                    _ => fail remote_fault(w, "the daemon sent an invalid control record")
+                }
+            }
+            .Err(error) => {
+                if error.kind != .WouldBlock { fail remote_fault(w, "the control connection was lost") }
+                std.tasks.sleep(std.time.millis(REMOTE_POLL_MS)) catch { _ => fail remote_fault(w, "cancelled") }
+            }
+        }
+    }
+}
+
+/// Sends the token and handshake, checks the granted role, and returns the
+/// project state.
+priv fn remote_hello(
+    fd: std.os.Fd, mut w: RemoteWire, token: str, role: freemix.protocol.Role, until: u64,
+) -> freemix.protocol.SnapshotMessage needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Cli, desired_role: role, resume_cursor: .None,
+    })) catch { _ => fail CliFailure.domain("invalid handshake") }
+    remote_write(fd, w, "Bearer ${token}\n${hello}")?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.HandshakeResponse(response)) => {
+                if response.outcome is .Rejected { .. } {
+                    fail CliFailure.domain("the daemon rejected this CLI version or is not ready")
+                }
+                if response.granted_role != role {
+                    fail CliFailure.domain("this command needs ${role.token()} access; the token grants only ${response.granted_role.token()}")
+                }
+                w.server = .Some(response.server.clone())
+            }
+            .Server(.Snapshot(snapshot)) => {
+                if w.server is .None { fail CliFailure.domain("the daemon skipped the handshake") }
+                return snapshot.clone()
+            }
+            .Server(.Error(_)) => fail CliFailure.domain("the daemon refused the control session"),
+            _ => (),
+        }
+    }
+    fail CliFailure.domain("the daemon did not answer in time; nothing was changed")
+}
+
+priv fn remote_id() -> str needs { std.sys.Random } fails { CliFailure } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail CliFailure.domain("no random source for a command ID") }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("cli-")
+    for b in bytes {
+        out.push_byte(std.text.byte(digits, (b / 16).to_u64()))
+        out.push_byte(std.text.byte(digits, (b % 16).to_u64()))
+    }
+    out.to_str() ?? "cli"
+}
+
+/// Submits one command and returns the revision that applied it.
+priv fn remote_submit(
+    fd: std.os.Fd, mut w: RemoteWire, payload: freemix.protocol.CommandPayload,
+    expected: Option<u64>, until: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: expected, deadline_ms: .None, payload: payload.clone(),
+    })) catch { _ => fail CliFailure.domain("invalid command") }
+    w.sent = true
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id: got, code, message, current_revision, reason, .. }) if got == id => {
+                w.sent = false
+                if reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) || code == "revision_conflict" {
+                    fail CliFailure.domain("the show changed first (now revision ${current_revision}); nothing was applied, check status and retry")
+                }
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}; revision ${current_revision}")
+            }
+            .Server(.Error(error)) if error.request_id == .Some(id.clone()) || error.request_id is .None =>
+                fail remote_fault(w, "the daemon reported an error"),
+            _ => (),
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}

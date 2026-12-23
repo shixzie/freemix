@@ -205,5 +205,6 @@ pub fn help_text() -> str {
     out.push("  freemix-cli fade studio.freemix 30\n")
     out.push("  freemix-cli render studio.freemix program.ppm --width 1280 --height 720\n")
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
+    out.push(remote_help())
     out
 }

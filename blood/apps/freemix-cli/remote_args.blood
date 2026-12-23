@@ -1,0 +1,212 @@
+namespace freemix_cli_main
+
+// `freemix-cli remote` arguments. Errors never repeat what was typed, so a
+// credential passed by mistake does not reach the terminal or a log.
+
+pub const REMOTE_TOKEN_ENV: str = "FREEMIX_CONTROL_TOKEN"
+pub const REMOTE_PIN_ENV: str = "FREEMIX_LIVE_LAN_PIN"
+pub const DEFAULT_REMOTE_TIMEOUT_MS: u64 = 5_000
+pub const DEFAULT_WATCH_SECONDS: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum RemoteSection { All, LiveLan, Recorders, Streams }
+
+/// Unset fields keep the daemon's current value, including the PIN.
+@derive(Copy, Eq, Show)
+pub struct RemoteLiveLanEdit {
+    pub enabled: Option<bool> = .None
+    pub source: Option<freemix.protocol.LiveLanSource> = .None
+    pub max_viewers: Option<u8> = .None
+    pub pin_from_env: bool = false
+    pub clear_pin: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum RemoteAction {
+    Status { section: RemoteSection }
+    Watch { seconds: u64 }
+    LiveLanSet { edit: RemoteLiveLanEdit }
+    Record { slot: u8, active: bool }
+    Stream { target: u64, active: bool }
+    History { redo: bool, edit: Option<u64> }
+}
+
+@derive(Eq, Show)
+pub struct RemoteInvocation {
+    pub endpoint: str
+    pub action: RemoteAction
+    pub json: bool = false
+    pub wait: bool = false
+    pub timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
+    pub expect_revision: Option<u64> = .None
+}
+
+priv fn remote_usage(message: str) -> CliUsageError {
+    CliUsageError { message: message.clone() }
+}
+
+priv fn remote_number(text: str, what: str, low: u64, high: u64) -> u64 fails { CliUsageError } {
+    let value = std.num.parse_u64(text) catch {
+        _ => fail remote_usage("${what} must be a number from ${low} to ${high}")
+    }
+    if value < low || value > high {
+        fail remote_usage("${what} must be a number from ${low} to ${high}")
+    }
+    value
+}
+
+priv fn remote_value(args: Vec<str>, at: u64, option: str) -> str fails { CliUsageError } {
+    match args.get_cloned(at + 1) {
+        .Some(value) => value,
+        .None => fail remote_usage("missing value for ${option}"),
+    }
+}
+
+priv fn remote_source(text: str) -> freemix.protocol.LiveLanSource fails { CliUsageError } {
+    if text == "program" { return .Program }
+    if text.starts_with("output:") {
+        let id = remote_number(text[7..text.len()].clone(), "output ID", 1, 18_446_744_073_709_551_615)?
+        return .Output(freemix.protocol.WireOutputId { value: id })
+    }
+    fail remote_usage("--source must be program or output:ID")
+}
+
+/// The control protocol is plaintext, so credentials stay on this machine.
+priv fn remote_address(endpoint: str) -> std.sys.SocketAddr fails { CliUsageError } {
+    let (host, port) = freemix.transport.parse_tcp_connect_endpoint(endpoint) catch {
+        _ => fail remote_usage("control endpoint must be 127.0.0.1:PORT")
+    }
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        fail remote_usage("remote control works only over loopback (127.0.0.1:PORT); use an SSH tunnel for another machine")
+    }
+    freemix.transport.tcp_socket_addr(host, port) catch {
+        _ => fail remote_usage("control endpoint must be 127.0.0.1:PORT")
+    }
+}
+
+priv fn remote_word(args: Vec<str>, at: u64) -> str {
+    args.get_cloned(at) ?? ""
+}
+
+/// `args` start after the word `remote`.
+pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let endpoint = require_arg(args, 0, "control endpoint (127.0.0.1:PORT)")?
+    let _ = remote_address(endpoint)?
+    let command = remote_word(args, 1)
+    let verb = remote_word(args, 2)
+    let at: u64 = 3
+    let edit = RemoteLiveLanEdit {}
+    let seconds = DEFAULT_WATCH_SECONDS
+    let edit_id: Option<u64> = .None
+    let action: RemoteAction = match command {
+        "status" | "watch" | "undo" | "redo" => {
+            at = 2
+            match command {
+                "status" => .Status { section: .All },
+                "watch" => .Watch { seconds },
+                _ => .History { redo: command == "redo", edit: .None },
+            }
+        }
+        "live-lan" => match verb {
+            "status" => .Status { section: .LiveLan },
+            "set" => .LiveLanSet { edit },
+            _ => fail remote_usage("live-lan needs status or set"),
+        },
+        "record" => match verb {
+            "status" => .Status { section: .Recorders },
+            "start" | "stop" => {
+                let slot: u8 = 1
+                let text = remote_word(args, 3)
+                if !text.is_empty() && !text.starts_with("--") {
+                    slot = remote_number(text, "recorder", 1, 2)?.to_u8()
+                    at = 4
+                }
+                .Record { slot, active: verb == "start" }
+            }
+            _ => fail remote_usage("record needs status, start or stop"),
+        },
+        "stream" => match verb {
+            "status" => .Status { section: .Streams },
+            "start" | "stop" => {
+                let id = require_arg(args, 3, "stream target ID")?
+                at = 4
+                .Stream { target: remote_number(id, "stream target ID", 1, 18_446_744_073_709_551_615)?, active: verb == "start" }
+            }
+            _ => fail remote_usage("stream needs status, start or stop"),
+        },
+        "" => fail remote_usage("missing remote command"),
+        _ => fail remote_usage("unknown remote command"),
+    }
+    let out = RemoteInvocation { endpoint, action }
+    let settings = action is .LiveLanSet { .. }
+    let switches = action is .Record { .. } | .Stream { .. }
+    let mutates = !(action is .Status { .. } | .Watch { .. })
+    let history = action is .History { .. }
+    while at < args.len() {
+        let option = args[at].clone()
+        at += 1
+        match option {
+            "--json" => out.json = true,
+            "--wait" if switches => out.wait = true,
+            "--on" | "--off" if settings => {
+                if edit.enabled is .Some(_) { fail remote_usage("use --on or --off once") }
+                edit.enabled = .Some(option == "--on")
+            }
+            "--pin-env" if settings => edit.pin_from_env = true,
+            "--clear-pin" if settings => edit.clear_pin = true,
+            "--timeout-ms" => {
+                out.timeout_ms = remote_number(remote_value(args, at - 1, option)?, option, 100, 60_000)?
+                at += 1
+            }
+            "--expect-revision" if mutates => {
+                out.expect_revision = .Some(remote_number(remote_value(args, at - 1, option)?, option, 0, 18_446_744_073_709_551_615)?)
+                at += 1
+            }
+            "--source" if settings => {
+                edit.source = .Some(remote_source(remote_value(args, at - 1, option)?)?)
+                at += 1
+            }
+            "--max-viewers" if settings => {
+                edit.max_viewers = .Some(remote_number(remote_value(args, at - 1, option)?, option, 1, 32)?.to_u8())
+                at += 1
+            }
+            "--edit" if history => {
+                edit_id = .Some(remote_number(remote_value(args, at - 1, option)?, option, 1, 18_446_744_073_709_551_615)?)
+                at += 1
+            }
+            "--seconds" if action is .Watch { .. } => {
+                seconds = remote_number(remote_value(args, at - 1, option)?, option, 1, 86_400)?
+                at += 1
+            }
+            _ => fail remote_usage("unknown or misplaced remote option (secrets go in ${REMOTE_TOKEN_ENV} and ${REMOTE_PIN_ENV}, never arguments)"),
+        }
+    }
+    if settings {
+        if edit.pin_from_env && edit.clear_pin { fail remote_usage("use --pin-env or --clear-pin, not both") }
+        if edit == (RemoteLiveLanEdit {}) { fail remote_usage("live-lan set needs at least one change") }
+        out.action = .LiveLanSet { edit }
+    }
+    if action is .Watch { .. } { out.action = .Watch { seconds } }
+    if action is .History { redo, .. } { out.action = .History { redo, edit: edit_id } }
+    out
+}
+
+pub fn remote_help() -> str {
+    let out: str = "\nRemote control of a running daemon (its --control-listen address, loopback only):\n"
+    out.push("  freemix-cli remote <127.0.0.1:PORT> status\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> watch [--seconds N]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan status\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan set [--on|--off] [--source program|output:ID] [--max-viewers 1-32] [--pin-env|--clear-pin]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> undo|redo [--edit ID]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> record status|start|stop [1|2] [--wait]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
+    out.push("  All accept --json and --timeout-ms N (default 5000). Changes also accept --expect-revision N.\n\n")
+    out.push("  ${REMOTE_TOKEN_ENV} holds the daemon token. Status and watch need viewer access,\n")
+    out.push("  record and stream need operator, live-lan set and undo/redo need graphics or admin.\n")
+    out.push("  --pin-env sets the viewer PIN (4-12 digits) from ${REMOTE_PIN_ENV}. Without --pin-env\n")
+    out.push("  or --clear-pin the saved PIN is kept. Undo and redo act on the latest project edit,\n")
+    out.push("  whatever it was, and can restore an earlier PIN.\n")
+    out.push("  --wait returns once the output reports it is running or stopped.\n")
+    out.push("  Exit codes: 0 done, 1 not applied, 2 usage, 3 outcome unknown or not confirmed.\n")
+    out
+}

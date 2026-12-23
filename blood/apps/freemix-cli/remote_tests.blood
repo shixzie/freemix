@@ -1,0 +1,180 @@
+namespace freemix_cli_main
+
+priv const EDITOR: str = "test-editor-0123456789abcdef"
+priv const OPERATOR: str = "test-operator-0123456789abcdef"
+priv const VIEWER: str = "test-viewer-0123456789abcdef"
+priv const PIN: str = "00987654"
+
+priv fn remote_refused(line: str) -> bool {
+    let args: Vec<str> = []
+    for word in line.split(" ") { args.push(word.clone()) }
+    (try parse_remote(args)).is_err()
+}
+
+priv fn remote_parsed(line: str) -> RemoteInvocation fails { CliUsageError } {
+    let args: Vec<str> = []
+    for word in line.split(" ") { args.push(word.clone()) }
+    parse_remote(args)?
+}
+
+test "remote args: endpoints, commands and options" {
+    assert remote_parsed("127.0.0.1:9 status")?.action == .Status { section: .All }
+    assert remote_parsed("localhost:9 record status")?.action == .Status { section: .Recorders }
+    assert remote_parsed("127.0.0.1:9 record stop")?.action == .Record { slot: 1, active: false }
+    let start = remote_parsed("127.0.0.1:9 record start 2 --wait --json --timeout-ms 900 --expect-revision 0")?
+    assert start.action == .Record { slot: 2, active: true } && start.wait && start.json
+    assert start.timeout_ms == 900 && start.expect_revision == .Some(0)
+    assert remote_parsed("127.0.0.1:9 stream stop 3")?.action == .Stream { target: 3, active: false }
+    assert remote_parsed("127.0.0.1:9 redo --edit 4")?.action == .History { redo: true, edit: .Some(4) }
+    assert remote_parsed("127.0.0.1:9 watch --seconds 2")?.action == .Watch { seconds: 2 }
+    let set = remote_parsed("127.0.0.1:9 live-lan set --on --source output:2 --max-viewers 3 --clear-pin")?
+    assert set.action == .LiveLanSet { edit: RemoteLiveLanEdit {
+        enabled: .Some(true), source: .Some(.Output(freemix.protocol.WireOutputId { value: 2 })),
+        max_viewers: .Some(3), clear_pin: true,
+    } }
+    for bad in ["192.168.1.2:9 status", "example.com:9 status", "127.0.0.1 status", "127.0.0.1:9", "127.0.0.1:9 nope",
+        "127.0.0.1:9 live-lan set", "127.0.0.1:9 live-lan set --on --off", "127.0.0.1:9 live-lan set --pin-env --clear-pin",
+        "127.0.0.1:9 live-lan set --max-viewers 33", "127.0.0.1:9 live-lan set --source output:0",
+        "127.0.0.1:9 record start 3", "127.0.0.1:9 stream start", "127.0.0.1:9 stream start 0",
+        "127.0.0.1:9 status --wait", "127.0.0.1:9 status --expect-revision 1", "127.0.0.1:9 undo --timeout-ms 1",
+        "127.0.0.1:9 status --timeout-ms"] {
+        assert remote_refused(bad)
+    }
+}
+
+test "remote args: errors never repeat what was typed" {
+    for line in ["127.0.0.1:9 live-lan set --pin 00987654", "127.0.0.1:9 live-lan set --pin=00987654",
+        "127.0.0.1:9 live-lan set --max-viewers 00987654", "127.0.0.1:9 00987654", "00987654 status"] {
+        match (try remote_parsed(line)) {
+            .Ok(_) => assert false,
+            .Err(error) => assert !error.message.contains(PIN),
+        }
+    }
+}
+
+test "remote text cannot drive the terminal" {
+    assert remote_clean("a\u{1b}[2J\n\u{9b}é") == "a?[2J??é"
+}
+
+priv fn remote_binding(token: str, id: u64, role: freemix.protocol.Role) -> freemix.api.TokenBinding {
+    freemix.api.TokenBinding { token: token.clone(), caller: freemix.ingress.CallerContext { principal_id: id, session_id: id, role } }
+}
+
+priv fn remote_as(token: str, port: u16, line: str) -> CliOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
+    let args: Vec<str> = ["127.0.0.1:${port}"].to_vec()
+    for word in line.split(" ") { args.push(word.clone()) }
+    let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, token.clone()), (REMOTE_PIN_ENV, PIN)])?
+    let out = provide { std.sys.Env.Fixed(move env) } { run_remote(args) }
+    assert_private(out)
+    out
+}
+
+priv fn assert_private(out: CliOutcome) {
+    let clean = true
+    for secret in [EDITOR, OPERATOR, VIEWER, PIN] {
+        if out.stdout.contains(secret) || out.stderr.contains(secret) { clean = false }
+    }
+    assert clean
+}
+
+test "remote control over the real socket: roles, PIN, history, outputs and watch" {
+    let bindings: Vec<freemix.api.TokenBinding> = [
+        remote_binding(EDITOR, 1, .Admin), remote_binding(OPERATOR, 2, .Operator), remote_binding(VIEWER, 3, .Viewer),
+    ].to_vec()
+    let config = freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }
+    let project = default_project("Test")?
+    let show = freemix.engine.from_project(project)?
+    show.switcher.recorders[0].armed = true
+    show.switcher.recorders[1].armed = true
+    let core = freemix.control.ControlCore.new(show, project, freemix.control.ControlConfig.demo())
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks,
+        std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlWith(core), freemix.api.TokenAuthenticator.Memory(bindings),
+        freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = freemix.session_io.SessionIo.open()?
+        defer freemix.session_io.SessionIo.close()
+        let port = ports.control ?? 0
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server = fork {
+                let due: u64 = 0
+                while !stop.load(.Acquire) {
+                    let now = std.sys.Clock.now() / 1_000_000
+                    let _ = freemix.session_io.SessionIo.poll_once(now)
+                    if now >= due {
+                        due = now + 100
+                        let on = match (try freemix.ingress.Authority.snapshot()) {
+                            .Ok(s) => s.recordings.len() > 0 && s.recordings[0].desired_active,
+                            .Err(_) => false,
+                        }
+                        freemix.session_io.SessionIo.publish_status(.RecorderStatus(freemix.protocol.RecorderStatusMessage {
+                            server: freemix.control.ControlConfig.default_server(), sequence: now,
+                            samples: [freemix.protocol.RecorderStatusSample {
+                                recorder: freemix.protocol.WireRecorderSlot { value: 1 },
+                                realized: if on { .Recording } else { .Off }, elapsed_ms: if on { 5 } else { 0 },
+                                failure: .None, free_bytes: .Some(1000), remaining_seconds: .Some(60),
+                            }].to_vec(),
+                        }), now)
+                    }
+                    std.tasks.sleep(std.time.millis(1)) ?? ()
+                }
+            }
+            defer server.join_ok()
+            defer stop.store(true, .Release)
+
+            let wrong = remote_as("wrong-token", port, "status")?
+            assert wrong.exit_code == 1 && wrong.stderr.contains(REMOTE_TOKEN_ENV)
+            assert remote_as("", port, "status")?.exit_code == 2
+            let denied = remote_as(OPERATOR, port, "live-lan set --on")?
+            assert denied.exit_code == 1 && denied.stderr.contains("needs graphics access")
+            assert remote_as(VIEWER, port, "record start")?.stderr.contains("needs operator access")
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+
+            let on = remote_as(EDITOR, port, "live-lan set --on --max-viewers 7 --pin-env")?
+            assert on.exit_code == 0 && on.stdout.contains("revision=1 changed=live_lan_changed")
+            let off = remote_as(EDITOR, port, "live-lan set --off --expect-revision 1")?
+            assert off.exit_code == 0
+            let kept = freemix.ingress.Authority.snapshot()?.live_lan
+            assert !kept.enabled && kept.max_viewers == 7 && kept.has_pin
+            assert remote_as(EDITOR, port, "live-lan set --clear-pin")?.exit_code == 0
+            assert !freemix.ingress.Authority.snapshot()?.live_lan.has_pin
+            let stale = remote_as(EDITOR, port, "live-lan set --on --expect-revision 1")?
+            assert stale.exit_code == 1 && stale.stderr.contains("revision 3, not 1")
+            assert remote_as(EDITOR, port, "undo --edit 2")?.exit_code == 1
+            assert remote_as(EDITOR, port, "undo --edit 3")?.exit_code == 0
+            assert freemix.ingress.Authority.snapshot()?.live_lan.has_pin
+            assert remote_as(EDITOR, port, "redo --json")?.stdout.contains("\"command\":\"redo\"")
+            assert !freemix.ingress.Authority.snapshot()?.live_lan.has_pin
+            assert remote_as(EDITOR, port, "redo")?.stderr.contains("nothing to redo")
+
+            let started = remote_as(OPERATOR, port, "record start --wait")?
+            assert started.exit_code == 0 && started.stdout.contains("confirmed")
+            let status = remote_as(VIEWER, port, "record status --json")?
+            let decoded = std.json.decode<RemoteStatus>(status.stdout)?
+            assert decoded.live_lan is .None && decoded.recorders[0].desired_active
+            assert decoded.recorders[0].runtime is .Some(_)
+            let slow = remote_as(OPERATOR, port, "record start 2 --wait --timeout-ms 400")?
+            assert slow.exit_code == 3 && slow.stderr.contains("applied at revision")
+            assert remote_as(OPERATOR, port, "record stop --wait")?.exit_code == 0
+            assert remote_as(OPERATOR, port, "stream start 99")?.stderr.contains("no stream target 99")
+
+            assert remote_as(VIEWER, port, "watch --seconds 1 --json")?.exit_code == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"recorders\"")
+        }
+    }
+}
+
+test "remote: no listener means nothing was sent" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        let silent = try remote_as(EDITOR, port, "undo --timeout-ms 200")
+        std.sys.Net.close_quiet(move listener)
+        assert silent is .Ok(out) && out.exit_code == 1 && out.stderr.contains("nothing was changed")
+        assert remote_as(EDITOR, port, "undo")?.stderr.contains("cannot reach")
+    }
+}
