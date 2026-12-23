@@ -545,6 +545,10 @@ test "host lifecycle transitions and control lines match binary protocol" {
     assert lifecycle.state is .Starting
     lifecycle.transition(.Ready)?
     let pong = handle_control_line(lifecycle.clone(), "ping")
+    assert handle_control_line(lifecycle, "ping\r\n") == pong
+    assert trim_control_line("\r\n") == ""
+    assert trim_control_line("é \r\n") == "é "
+    assert trim_control_line("pi\nng\r\n") == "pi\nng"
     assert pong == "pong"
     assert handle_control_line(lifecycle.clone(), "status") == "status ready"
     assert handle_control_line(lifecycle.clone(), "nope").contains("unknown control command")
