@@ -1,0 +1,117 @@
+namespace freemix.live_sink
+
+/// A JUNK chunk reserves the ds64 fields so crossing 4 GiB never shifts
+/// samples on disk. The payload is 48 kHz interleaved signed stereo PCM24.
+priv const PCM_HEADER: u64 = 80
+priv const PCM_ALIGN: u64 = 6
+
+priv fn pcm_header(bytes: u64) -> Vec<u8> {
+    let full = bytes + PCM_HEADER - 8
+    let out = std.bytes.Bytes.with_capacity(PCM_HEADER)
+    if full > freemix.record.MAX_RIFF_SIZE {
+        out.push_bytes(b"RF64")
+        out.push_u32_le(0xffffffff)
+        out.push_bytes(b"WAVEds64")
+        out.push_u32_le(28)
+        out.push_u64_le(full)
+        out.push_u64_le(bytes)
+        out.push_u64_le(bytes / PCM_ALIGN)
+        out.push_u32_le(0)
+    } else {
+        out.push_bytes(b"RIFF")
+        out.push_u32_le(full.to_u32())
+        out.push_bytes(b"WAVEJUNK")
+        out.push_u32_le(28)
+        for _ in 0..7 { out.push_u32_le(0) }
+    }
+    out.push_bytes(b"fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(288000)
+    out.push_u16_le(6)
+    out.push_u16_le(24)
+    out.push_bytes(b"data")
+    out.push_u32_le(if full > freemix.record.MAX_RIFF_SIZE { 0xffffffff } else { bytes.to_u32() })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn record_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+priv fn exclusive_file(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.file_id() is .None { fail record_io(.Invalid) }
+    stamp(st)
+}
+
+priv fn owned_file(path: str, owner: Option<Stamp>) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || owner != .Some(stamp(st)) { fail record_io(.Invalid) }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(current) && current.kind == .File && owner == .Some(stamp(current)) {
+        return move fd
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail record_io(.Invalid)
+}
+
+priv fn discard_empty(path: str, owner: Option<Stamp>) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && st.len == 0 && owner == .Some(stamp(st)) {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// Refuse a replaced or externally modified recording. A short write can
+/// leave a prefix, so on failure roll both files back to their commit marks.
+priv fn append_pcm(path: str, part: RecordedPart, pcm: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = owned_file(path, part.audio)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = if part.video_bytes == 0 { 0u64 } else { part.pcm_bytes + PCM_HEADER }
+    if std.sys.Fs.size(fd)? != at { fail record_io(.Invalid) }
+    let _ = std.sys.Fs.write_at(fd, PCM_HEADER + part.pcm_bytes, pcm)?
+    let header = pcm_header(part.pcm_bytes + pcm.len())
+    let _ = std.sys.Fs.write_at(fd, 0, header)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn write_pair(path: str, part: RecordedPart, init: [u8], media: [u8], pcm: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = owned_file(path, part.video)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != part.video_bytes { fail record_io(.Invalid) }
+    if part.audio is .Some(_) { append_pcm(wav_path(path), part, pcm)? }
+    let at = part.video_bytes
+    if at == 0 { at += std.sys.Fs.write_at(fd, 0, init)? }
+    let _ = std.sys.Fs.write_at(fd, at, media)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn undo_pair(path: str, part: RecordedPart) needs { std.sys.Fs } {
+    if (try owned_file(path, part.video)) is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.size(fd)) is .Ok(n) && n > part.video_bytes {
+            let _ = try std.sys.Fs.truncate(fd, part.video_bytes)
+        }
+    }
+    if part.audio is .Some(_) && (try owned_file(wav_path(path), part.audio)) is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = if part.video_bytes == 0 { 0u64 } else { PCM_HEADER + part.pcm_bytes }
+        if (try std.sys.Fs.size(fd)) is .Ok(n) && n >= size {
+            let _ = try std.sys.Fs.truncate(fd, size)
+            if size > 0 { let _ = try std.sys.Fs.write_at(fd, 0, pcm_header(part.pcm_bytes)) }
+        }
+    }
+}
+
+priv fn index_file(path: str, part: RecordedPart, index: freemix.record.Fmp4Index)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = owned_file(path, part.video)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != part.video_bytes { fail record_io(.Invalid) }
+    let bytes = index.trailer()
+    let _ = std.sys.Fs.write_at(fd, part.video_bytes, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}

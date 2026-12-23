@@ -47,6 +47,12 @@ priv fn add_wav(mut args: Vec<str>, path: str) {
 priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
     match spec.target {
         .File { path, container, wav } => {
+            if spec.recording is .Some(_) {
+                // The parent commits complete fragments and writes a fresh
+                // per-file random access index. No child ever opens a path.
+                add(mut args, ["-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1"])
+                return
+            }
             if container == .Mp4 { add(mut args, ["-movflags", MOVFLAGS]) }
             add(mut args, ["-f", muxer_name(container), "file:${path}"])
             if wav is .Some(w) { add_wav(mut args, w) }
@@ -100,8 +106,9 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     let rate = "${spec.fps_num}/${spec.fps_den}"
     // The longest a forced keyframe interval can be, so the encoder adds none of its own.
     let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
+    let progress = if spec.recording is .Some(_) { "pipe:2" } else { "pipe:1" }
     let args: Vec<str> = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-stats_period", "0.5", "-y",
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
         "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size.clone(),
         "-framerate", rate.clone(), "-i", "pipe:0",
         "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",

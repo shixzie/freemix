@@ -48,6 +48,11 @@ priv struct Sink {
     preset: Option<str>
     hidden: Vec<str>
     outputs: Vec<Output>
+    writer: Option<RecordWriter> = .None
+    progress_read: u64 = 0
+    storage_backup: bool = false
+    storage_switches: u64 = 0
+    committed_frames: u64 = 0
 }
 
 priv struct Table {
@@ -85,7 +90,8 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         handle: SinkHandle { id: s.id, directory_id: s.directory_id }, phase, ended: s.ended, accepted_frames: s.accepted,
         accepted_samples: s.samples, dropped_frames: s.dropped, repaired_values: s.repaired,
         queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
-        encoded_us: s.encoded_us, output_bytes: s.output_bytes
+        encoded_us: s.encoded_us, output_bytes: s.output_bytes,
+        storage_backup: s.storage_backup, storage_switches: s.storage_switches, committed_frames: s.committed_frames,
     }
 }
 
@@ -159,7 +165,7 @@ priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) ->
 }
 
 priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) -> SinkHandle
-    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { SinkError } {
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, Volume } fails { SinkError } {
     check_sink_spec(spec)?
     if t.sinks.len() >= SINK_MAX { fail SinkError.TooManySinks }
     let hidden = hidden_of(spec.target)
@@ -169,7 +175,14 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
     } else { .None }
     let made: Vec<Output> = []
     let directory_id: Option<std.sys.FileId> = .None
-    let started: Result<u64, SinkError> = match (try reserve(spec.target, mut made)) {
+    let writer: Option<RecordWriter> = .None
+    let backup = false
+    let started: Result<u64, SinkError> = if spec.recording is .Some(plan) {
+        let w = start_record(spec, plan)?
+        backup = w.backup
+        writer = .Some(move w)
+        try start_ffmpeg(config, spec, preset)
+    } else { match (try reserve(spec.target, mut made)) {
         .Ok(_) => if working_dir(spec.target) is .Some(root) {
             match (try std.sys.Fs.lstat(root)) {
                 .Ok(st) if st.kind == .Dir && st.file_id() is .Some(_) => {
@@ -180,9 +193,10 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
             }
         } else { try start_ffmpeg(config, spec, preset) },
         .Err(e) => .Err(io_failed("create output", e)),
-    }
+    } }
     match started {
         .Err(e) => {
+            if writer.take() is .Some(w) { let _ = finish_record(mut w) }
             if preset is .Some(p) { let _ = try std.sys.Fs.remove(p) }
             drop_empty(mut made)
             fail e
@@ -194,7 +208,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
                 id, directory_id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
                 queue_frames: spec.queue_frames, stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
-                hidden: hidden.values.clone(), outputs: made
+                hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,
             })
             SinkHandle { id, directory_id }
         }
@@ -233,6 +247,14 @@ priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutco
     if s.video.len() >= s.queue_frames || s.audio.len() - s.audio_at > AUDIO_LIMIT {
         s.dropped += 1
         return .Dropped
+    }
+    if s.writer.take() is .Some(w) {
+        let ok = queue_pcm(mut w, master)
+        s.writer = .Some(move w)
+        if !ok {
+            s.dropped += 1
+            return .Dropped
+        }
     }
     // An idle sink is not a stalled one: the clock starts when there is something to move.
     if queued_bytes(s) == 0 { s.progress_ns = now }
@@ -310,8 +332,58 @@ priv fn take_line(mut s: Sink, now: u64) {
             s.encoded = value
         }
         "out_time_us" => { s.encoded_us = value }
-        "total_size" => { s.output_bytes = value }
+        "total_size" => if s.writer is .None { s.output_bytes = value },
         _ => (),
+    }
+}
+
+/// Managed recordings use stdout for media. Only consume new bytes of the
+/// bounded stderr tail, which also carries FFmpeg's progress records.
+priv fn recorder_progress(mut s: Sink, total: u64, now: u64)
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    if s.progress_read == total { return }
+    let tail = freemix.process.Processes.stderr(s.proc)?
+    let start = std.num.min<u64>(s.progress_read.saturating_sub(tail.dropped), tail.bytes.len())
+    if s.progress_read < tail.dropped { s.line.clear() }
+    for b in tail.bytes[start..] {
+        if b == '\n' { take_line(mut s, now) } else if s.line.len() < 256 { s.line.push(b) }
+    }
+    s.progress_read = tail.dropped + tail.bytes.len()
+}
+
+priv fn read_movie(mut s: Sink, now: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Fs, Volume } fails { freemix.process.ProcError } {
+    let buf: [u8; 65536] = [0u8; 65536]
+    for _ in 0..16 {
+        match freemix.process.Processes.read(s.proc, .Stdout, mut buf)? {
+            .Moved { bytes } => {
+                if s.failure is .Some(_) { continue }
+                let .Some(w) = s.writer.take() else { return false }
+                let ok = consume_record(mut w, buf[0..bytes])
+                s.storage_backup = w.backup
+                s.storage_switches = w.switches
+                s.committed_frames = w.frames
+                s.output_bytes = w.bytes
+                s.writer = .Some(move w)
+                s.progress_ns = now
+                if !ok { end_child(mut s, .Storage)? }
+            },
+            .Closed => return true,
+            .Blocked => return false,
+        }
+    }
+    false
+}
+
+priv fn finish_movie(mut s: Sink) needs { std.sys.Fs } {
+    if s.writer.take() is .Some(w) {
+        let ok = finish_record(mut w)
+        s.outputs = move w.outputs
+        if s.failure is .None {
+            if !ok { s.failure = .Some(.Storage) }
+            else if s.committed_frames != s.accepted { s.failure = .Some(.Incomplete) }
+            else { s.log = "" }
+        }
     }
 }
 
@@ -347,9 +419,9 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
             s.failure = .Some(.Incomplete)
         }
     }
+    if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     drop_queue(mut s)
     remove_preset(mut s)
-    drop_empty(mut s.outputs)
 }
 
 priv fn end_child(mut s: Sink, reason: SinkFailure)
@@ -359,14 +431,19 @@ priv fn end_child(mut s: Sink, reason: SinkFailure)
     freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
 }
 
-priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock }
+priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, Volume }
     fails { freemix.process.ProcError } {
     if s.ended { return }
     let now = std.sys.Clock.now()
-    let _ = read_progress(mut s, now)?
-    if freemix.process.Processes.poll_once(s.proc)?.phase is .Exited { exit } {
-        // Its last report can still be in the pipe.
-        let _ = read_progress(mut s, now)?
+    let movie = s.writer is .Some(_)
+    if movie { let _ = read_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
+    let child = freemix.process.Processes.poll_once(s.proc)?
+    if movie { recorder_progress(mut s, child.stderr_bytes, now)? }
+    if child.phase is .Exited { exit } {
+        // Its last report or a complete final fragment can still be in the pipe.
+        if movie {
+            if !read_movie(mut s, now)? { return }
+        } else { let _ = read_progress(mut s, now)? }
         settle(mut s, exit)?
         return
     }
@@ -399,13 +476,16 @@ priv fn kill_sink(mut s: Sink, reason: SinkFailure) needs { freemix.process.Proc
     if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = clean_log(tail, s.hidden.view_of()) }
     if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) {
         s.ended = true
-        drop_empty(mut s.outputs)
+        if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     }
 }
 
 priv fn end_sinks(state: std.sync.Mutex<Table>) needs { freemix.process.Processes, std.sys.Fs } {
     state.with { mut t =>
-        for s in mut t.sinks { kill_sink(mut s, .Aborted) }
+        for s in mut t.sinks {
+            kill_sink(mut s, .Aborted)
+            finish_movie(mut s)
+        }
         t.sinks = []
     }
 }
@@ -418,7 +498,7 @@ priv fn secret_dir_of(config: SinkConfig) -> str needs { std.sys.Env } {
 /// Sinks live in this layer. Leaving its scope kills whatever still runs, so stop sinks and pump
 /// until they end first.
 pub layer Sinks.Live(move config: SinkConfig): Sinks
-    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, Volume } {
     let dir: str = secret_dir_of(config)
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table {})
     defer end_sinks(state)

@@ -13,7 +13,7 @@ test "volume: statvfs uses unprivileged blocks, fragment units and checked multi
 
 test "volume: live measurement works on the temp volume and never guesses for a missing path" {
     if !(std.os.target() is .Linux | .MacOs) { return }
-    provide { HostRig, VolumeSys, Volume.Posix } {
+    provide { HostRig } {
         let dir = std.test.TempDir.with_prefix("free space")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = std.test.TempDir.path(dir)

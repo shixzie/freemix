@@ -2,8 +2,14 @@ namespace freemix.live_sink
 
 /// Bytes available to an ordinary process, excluding the filesystem's reserve.
 /// An unavailable measurement is distinct from an exhausted volume.
-pub service Volume {
+pub service Volume default Volume.Unavailable {
     fn available(directory: str) -> Option<u64>
+}
+
+/// Ordinary network sinks and one-shot exports need no volume capability.
+/// A managed recorder without a live grant fails preflight.
+pub layer Volume.Unavailable: Volume {
+    fn available(directory: str) -> Option<u64> { .None }
 }
 
 pub extern service VolumeSys {

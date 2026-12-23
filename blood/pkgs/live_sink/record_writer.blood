@@ -1,0 +1,264 @@
+namespace freemix.live_sink
+
+/// Holds only the initialization segment, one in-flight fragment, its
+/// matching PCM blocks and a bounded index. Never reopen a movie by pathname
+/// without checking the identity recorded at exclusive creation.
+priv struct RecordWriter {
+    roots: Vec<RecordRoot> = []
+    minimum: u64
+    book: RecordBook
+    active: Option<u64> = .None
+    backup: bool = false
+    switches: u64 = 0
+    frames: u64 = 0
+    bytes: u64 = 0
+    init: Vec<u8> = []
+    framer: freemix.record.Fmp4Framer = freemix.record.Fmp4Framer {}
+    index: freemix.record.Fmp4Index = freemix.record.Fmp4Index {}
+    pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    held: u64 = 0
+    outputs: Vec<Output> = []
+}
+
+priv fn unavailable_storage() -> SinkError { .Io { operation: "recording", path: "", kind: .Denied } }
+
+priv fn absent(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Err(std.sys.IoError { kind: .NotFound, .. })
+}
+
+priv fn acquire_roots(mut w: RecordWriter, primary: str, fallback: Option<str>) needs { std.sys.Fs } fails { SinkError } {
+    let leaf = manifest_name(w.book.name)
+    let _ = lock_root(mut w.roots, primary, leaf, false)?
+    if fallback is .Some(folder) { let _ = lock_root(mut w.roots, folder, leaf, true)? }
+    if w.roots.is_empty() { fail unavailable_storage() }
+    for root in w.roots {
+        let path = std.path.join(root.path, w.book.name)
+        if !absent(path) || (w.book.wav && !absent(wav_path(path))) || !absent(std.path.join(root.path, leaf)) {
+            fail SinkError.Exists { path: path.clone() }
+        }
+    }
+    for root in mut w.roots {
+        if !writable(root) {
+            root.disabled = true
+            continue
+        }
+        let path = std.path.join(root.path, leaf)
+        match (try exclusive_file(path)) {
+            .Ok(id) => {
+                root.manifest = .Some(id)
+                if w.book.origin is .None { w.book.origin = .Some(root.lock_id) }
+            },
+            .Err(e) if e.kind == .Exists => fail SinkError.Exists { path },
+            .Err(_) => root.disabled = true,
+        }
+    }
+    if !publish_book(mut w.book, mut w.roots) { fail unavailable_storage() }
+}
+
+priv fn remove_empty_book(w: RecordWriter) needs { std.sys.Fs } {
+    if w.frames != 0 { return }
+    let leaf = manifest_name(w.book.name)
+    for root in w.roots {
+        if root.manifest is .None || !same_root(root) { continue }
+        for part in w.book.parts {
+            if part.directory != root.id { continue }
+            let path = std.path.join(root.path, part_leaf(w.book.name, part.number))
+            discard_empty(path, part.video)
+            if w.book.wav { discard_empty(wav_path(path), part.audio) }
+        }
+        let path = std.path.join(root.path, leaf)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && root.manifest == .Some(stamp(st)) &&
+            (st.len == 0 || read_book(root.path, leaf) == .Some(w.book.clone())) {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+priv fn reserve_part(mut w: RecordWriter, which: u64) -> bool needs { std.sys.Fs } {
+    if w.book.parts.len() >= PART_LIMIT || !writable(w.roots[which]) { return false }
+    let id = w.roots[which].id
+    let number = 1u64
+    for part in w.book.parts { if part.directory == id { number += 1 } }
+    let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, number))
+    let part = RecordedPart { directory: id, number }
+    let i = w.book.parts.len()
+    w.book.parts.push(part)
+    // Announce the intended names before creating them. A recovery cannot
+    // modify either file until the second write has pinned its identity.
+    if !publish_book(mut w.book, mut w.roots) {
+        w.book.parts[i].closed = true
+        return false
+    }
+    let .Ok(video) = (try exclusive_file(path)) else {
+        w.book.parts[i].closed = true
+        return false
+    }
+    w.book.parts[i].video = .Some(video)
+    if w.book.wav {
+        let .Ok(audio) = (try exclusive_file(wav_path(path))) else {
+            discard_empty(path, .Some(video))
+            w.book.parts[i].closed = true
+            return false
+        }
+        w.book.parts[i].audio = .Some(audio)
+    }
+    if !publish_book(mut w.book, mut w.roots) {
+        discard_empty(path, .Some(video))
+        if w.book.wav { discard_empty(wav_path(path), w.book.parts[i].audio) }
+        w.book.parts[i].closed = true
+        return false
+    }
+    w.active = .Some(which)
+    if w.backup != w.roots[which].backup { w.switches += 1 }
+    w.backup = w.roots[which].backup
+    w.index = freemix.record.Fmp4Index {}
+    true
+}
+
+priv fn choose_part(mut w: RecordWriter) -> bool needs { std.sys.Fs, Volume } {
+    for i in 0..w.roots.len() {
+        if !space_ready(mut w.roots[i], w.minimum) { continue }
+        if reserve_part(mut w, i) { return true }
+        w.roots[i].disabled = true
+    }
+    false
+}
+
+priv fn start_record(spec: SinkSpec, plan: RecordPlan) -> RecordWriter needs { std.sys.Fs, Volume } fails { SinkError } {
+    let .File { path, wav, container: .Mp4 } = spec.target else { fail unavailable_storage() }
+    let root = std.path.parent(path) ?? ""
+    let name = std.path.file_name_in(.Posix, path) ?? ""
+    let w = RecordWriter {
+        minimum: plan.minimum_free,
+        book: RecordBook { name, wav: wav is .Some(_), fps_num: spec.fps_num, fps_den: spec.fps_den },
+    }
+    if (try acquire_roots(mut w, root, plan.fallback)) is .Err(e) {
+        remove_empty_book(w)
+        unlock_roots(mut w.roots)
+        fail e.clone()
+    }
+    if !choose_part(mut w) {
+        remove_empty_book(w)
+        unlock_roots(mut w.roots)
+        fail unavailable_storage()
+    }
+    move w
+}
+
+priv fn close_part(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
+    let .Some(which) = w.active.take() else { return false }
+    let last = w.book.parts.len() - 1
+    let part = w.book.parts[last].clone()
+    if !same_root(w.roots[which]) { return false }
+    let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, part.number))
+    if part.video_bytes == 0 {
+        discard_empty(path, part.video)
+        if w.book.wav { discard_empty(wav_path(path), part.audio) }
+    } else if (try index_file(path, part, w.index)).is_err() { return false }
+    w.book.parts[last].closed = true
+    true
+}
+
+priv fn finish_record(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
+    let closed = close_part(mut w)
+    w.book.finished = w.book.parts.all { part => part.closed }
+    let saved = if w.frames == 0 && (w.book.parts.all { part => part.video_bytes == 0 }) {
+        remove_empty_book(w)
+        false
+    } else { publish_book(mut w.book, mut w.roots) }
+    unlock_roots(mut w.roots)
+    closed && saved && w.framer.complete() && w.held == 0
+}
+
+/// Keep the exact fractional-frame phase sent to the encoder. Pairs are
+/// consumed at fragment boundaries, so a retry cannot duplicate a WAV tick.
+priv fn queue_pcm(mut w: RecordWriter, samples: [f32]) -> bool {
+    if !w.book.wav { return true }
+    if w.held + samples.len() * 3 > freemix.record.MAX_WAV_BUFFER_BYTES || w.pcm.len() >= 4096 { return false }
+    let bytes = std.bytes.Bytes.with_capacity(samples.len() * 3)
+    for sample in samples {
+        let x = if std.f32.is_finite(sample) { sample } else { 0.0 }
+        freemix.record.encode_wav_sample(.Pcm24, x, mut bytes)
+    }
+    w.held += bytes.len()
+    w.pcm.push_back(std.bytes.Bytes.into_vec(move bytes))
+    true
+}
+
+priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment,
+    frames: u64, media: [u8], pcm: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    // Every retry moves to a different authorized root. A disabled volume
+    // stays disabled; only space exhaustion is eligible for restoration.
+    for _ in 0..w.roots.len() {
+        if w.active is .Some(current) {
+            let restore = w.backup && !w.roots[0].backup && w.roots[0].low is .Some(_) &&
+                space_ready(mut w.roots[0], w.minimum)
+            if restore || !space_ready(mut w.roots[current], w.minimum) {
+                if !restore && w.roots[current].low is .None { w.roots[current].disabled = true }
+                let _ = close_part(mut w)
+            }
+        }
+        if w.active is .None && !choose_part(mut w) { return false }
+        let .Some(which) = w.active else { return false }
+        let last = w.book.parts.len() - 1
+        let part = w.book.parts[last].clone()
+        let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, part.number))
+        let result = try write_pair(path, part, w.init, media, pcm)
+        // Retry only transient kernel failures, and only from both commit
+        // marks. An identity/length mismatch must never trigger a truncate.
+        for _ in 0..2 {
+            if !(result is .Err(e) && (e.kind == .WouldBlock || e.kind == .TimedOut)) { break }
+            undo_pair(path, part)
+            if !writable(w.roots[which]) { break }
+            result = try write_pair(path, part, w.init, media, pcm)
+        }
+        if result is .Err(error) {
+            if error.kind != .Invalid { undo_pair(path, part) }
+            if error.kind is .Other { code: 28 } {
+                w.roots[which].low = .Some(Volume.available(w.roots[which].path) ?? 0)
+            } else { w.roots[which].disabled = true }
+            let _ = close_part(mut w)
+            continue
+        }
+        let at = if part.video_bytes == 0 { w.init.len() } else { part.video_bytes }
+        w.book.parts[last].frames += frames
+        w.book.parts[last].video_bytes = at + media.len()
+        w.book.parts[last].pcm_bytes += pcm.len()
+        w.index.note(fragment, at)
+        if !publish_book(mut w.book, mut w.roots) {
+            // A directory flush can fail after rename. Never replay a
+            // possibly committed unit with an ambiguous durable outcome.
+            return false
+        }
+        if part.video_bytes == 0 {
+            w.outputs.push(Output { path: path.clone(), is_dir: false })
+            if w.book.wav { w.outputs.push(Output { path: wav_path(path), is_dir: false }) }
+            w.bytes += w.init.len()
+        }
+        w.frames += frames
+        w.bytes += media.len()
+        return true
+    }
+    false
+}
+
+priv fn consume_record(mut w: RecordWriter, data: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    if (try w.framer.append(data)).is_err() { return false }
+    loop {
+        let next = w.framer.next() catch { _ => return false }
+        let .Some(unit) = next else { return true }
+        let .Some(fragment) = unit.fragment else {
+            w.init = move unit.bytes
+            continue
+        }
+        let pcm: Vec<u8> = []
+        if w.book.wav {
+            for _ in 0..unit.video_frames {
+                let .Some(samples) = w.pcm.pop_front() else { return false }
+                pcm.push_bytes(samples)
+                w.held -= samples.len()
+            }
+        }
+        if !record_fragment(mut w, fragment, unit.video_frames, unit.bytes, pcm) { return false }
+    }
+}

@@ -30,16 +30,11 @@ priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix
 }
 
 priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
-    if storage_directory(d) is .Some(dir) {
-        let .Some(free) = freemix.live_sink.Volume.available(dir) else {
-            output_failed(mut d, "output free space is unavailable", now_ms, .WriteError)
-            return
-        }
-        set_free(mut d, free)
-        if free < SPACE_FLOOR {
+    if (try preflight_storage(mut d)).is_err() {
+        if d.status.free_bytes is .Some(free) && free < SPACE_FLOOR {
             output_failed(mut d, "storage:low_space", now_ms, .DiskFull)
-            return
-        }
+        } else { output_failed(mut d, "output free space is unavailable", now_ms, .WriteError) }
+        return
     }
     let spec = d.spec.clone()
     if spec.target is .File { path, wav, .. } && d.status.generation > 0 {
@@ -90,18 +85,26 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
         let (handle, take) = d.finishing[i]
         match (try freemix.live_sink.Sinks.status(handle)) {
             .Ok(st) if !st.ended => {
+                if d.recorder && d.handle is .None && i + 1 == d.finishing.len() { d.status.backup = st.storage_backup }
                 d.status.queued += st.queued_frames
                 d.status.encoded += st.encoded_frames
                 d.status.muxed_bytes += st.output_bytes
+                d.status.committed_frames += st.committed_frames
+                d.status.storage_switches += st.storage_switches
                 i += 1
                 continue
             },
             .Ok(st) => {
+                if d.recorder && d.handle is .None && i + 1 == d.finishing.len() { d.status.backup = st.storage_backup }
                 let _ = try freemix.live_sink.Sinks.reap(handle)
                 d.status.encoded += st.encoded_frames
                 d.completed_frames += st.encoded_frames
                 d.status.muxed_bytes += st.output_bytes
                 d.completed_bytes += st.output_bytes
+                d.status.committed_frames += st.committed_frames
+                d.completed_commits += st.committed_frames
+                d.status.storage_switches += st.storage_switches
+                d.completed_switches += st.storage_switches
                 if st.phase == .Finished {
                     d.status.finalized += 1
                     if d.recorder && d.take == take && st.encoded_frames > 0 { d.confirmed = true }
@@ -120,6 +123,8 @@ priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.
     d.status.queued = 0
     d.status.encoded = d.completed_frames
     d.status.muxed_bytes = d.completed_bytes
+    d.status.committed_frames = d.completed_commits
+    d.status.storage_switches = d.completed_switches
     finalizers(mut d, now_ms)
     if d.latched && d.handle is .Some(_) { finish_segment(mut d, now_ms) }
     let .Some(handle) = d.handle else {
@@ -136,12 +141,17 @@ priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.
     d.status.queued += st.queued_frames
     d.status.encoded += st.encoded_frames
     d.status.muxed_bytes += st.output_bytes
+    d.status.committed_frames += st.committed_frames
+    d.status.storage_switches += st.storage_switches
+    if d.recorder { d.status.backup = st.storage_backup }
     account_progress(mut d, now_ms)
     if st.ended {
         let _ = try freemix.live_sink.Sinks.reap(handle)
         d.handle = .None
         d.completed_frames += st.encoded_frames
         d.completed_bytes += st.output_bytes
+        d.completed_commits += st.committed_frames
+        d.completed_switches += st.storage_switches
         let failure = if st.phase is .Failed { reason } { failure_for(reason) } else {
             freemix.protocol.OutputFailure.new(.FfmpegExited)
         }
@@ -175,7 +185,7 @@ priv fn set_desired(mut d: Destination, desired: bool, now_ms: u64) needs { free
         d.status.desired = desired
         d.attempts = 0
         d.retry_at = 0
-        d.status.backup = false
+        if !d.recorder { d.status.backup = false }
         d.started_ms = .None
         d.status.elapsed_ms = 0
         d.status.bitrate_kbps = 0

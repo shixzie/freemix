@@ -48,9 +48,18 @@ pub enum SinkTarget {
     }
 }
 
+/// Opt in to a supervised, resumable-at-fragment-boundaries recording.
+/// Both directories are operator grants. Never infer permission from a manifest.
+@derive(Eq, Show)
+pub struct RecordPlan {
+    pub fallback: Option<str> = .None
+    pub minimum_free: u64 = 536_870_912
+}
+
 @derive(Eq, Show)
 pub struct SinkSpec {
     pub target: SinkTarget
+    pub recording: Option<RecordPlan> = .None
     /// Even, as 4:2:0 video needs.
     pub width: u64
     pub height: u64
@@ -108,6 +117,8 @@ pub enum SinkFailure {
     DrainTimeout
     /// FFmpeg reported success but encoded a different number of frames than it was given.
     Incomplete
+    /// A managed fragment could not be committed or finalized.
+    Storage
     Aborted
     Pipe
 }
@@ -143,6 +154,9 @@ pub struct SinkStatus {
     pub encoded_us: u64
     /// Zero for segments and HLS, where FFmpeg reports no total.
     pub output_bytes: u64
+    pub storage_backup: bool = false
+    pub storage_switches: u64 = 0
+    pub committed_frames: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -189,8 +203,8 @@ pub struct SinkConfig {
 
 /// Live encoders, each one child FFmpeg fed through pipes.
 ///
-/// Once per frame call `push` for each sink and then `pump`. Only `probe`, a first `open` (which
-/// probes) and `abort` can block, for a bounded time.
+/// Once per frame call `push` for each sink and then `pump`. Process pipes
+/// are nonblocking; probe, open, abort, and managed fragment syncs may block.
 pub service Sinks {
     /// Asks FFmpeg what it supports, once; later calls answer from memory.
     fn probe() -> SinkCaps fails { SinkError }
@@ -202,6 +216,7 @@ pub service Sinks {
     /// Moves queued data for every sink until it is gone or `budget_us` has passed, and advances
     /// stops, stalls and exits. A budget of 0 makes one nonblocking pass, which moves about one
     /// pipeful (64 KiB); a 1080p frame is 127 of those, so give large frames a few milliseconds.
+    /// A managed recorder can exceed this budget while committing one fragment to disk.
     fn pump(budget_us: u64) fails { SinkError }
     fn status(handle: SinkHandle) -> SinkStatus fails { SinkError }
     /// The end of FFmpeg's error output with secrets replaced.
@@ -272,6 +287,20 @@ priv fn check_period(seconds: u64, spec: SinkSpec) fails { SinkError } {
 
 /// Refuses anything the pipes, the encoder or the target could not honour.
 pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
+    if spec.recording is .Some(plan) {
+        let .File { path, container: .Mp4, wav } = spec.target else {
+            fail SinkError.InvalidSpec { detail: "managed recording requires fragmented MP4" }
+        }
+        let name = std.path.file_name_in(.Posix, path) ?? ""
+        if !valid_movie_leaf(name) || spec.keyframe_s > 2 {
+            bad("managed MP4 requires a filename and at most two seconds between keyframes")?
+        }
+        if wav is .Some(sidecar) && sidecar != wav_path(path) { bad("WAV must use the movie stem")? }
+        if plan.fallback is .Some(folder) {
+            check_path(folder)?
+            if folder == (std.path.parent(path) ?? "") { bad("the two recording directories must be distinct")? }
+        }
+    }
     between(spec.width, 16, 8192, "width")?
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }

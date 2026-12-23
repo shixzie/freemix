@@ -305,7 +305,7 @@ test "a threaded worker records, replays, exports and shuts down" {
         let dir = std.test.TempDir.path(tmp)
         std.sys.Fs.make_dir_all("${dir}/out")?
         let c = test_config(dir)
-        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
             let encoder = (try freemix.live_sink.Sinks.probe()).is_ok()
             let best = reel_of(1)?
             let path = "${dir}/out/best.mp4"
@@ -313,7 +313,7 @@ test "a threaded worker records, replays, exports and shuts down" {
                 // Its own encoder service, and an environment that is safe to read from a thread.
                 let worker = fork {
                     provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
-                        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
+                        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
                     }
                 }
                 let t0 = std.sys.Clock.now()

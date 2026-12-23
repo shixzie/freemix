@@ -1,0 +1,209 @@
+namespace freemix.live_sink
+
+/// Only aggregate counts cross the daemon boundary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordRecovery {
+    pub recovered: u64 = 0
+    pub locked: u64 = 0
+    pub failed: u64 = 0
+    pub indexed: u64 = 0
+    pub indexed_bytes: u64 = 0
+    pub truncated_bytes: u64 = 0
+    pub sidecars: u64 = 0
+}
+
+priv struct Prefix {
+    bytes: u64 = 0
+    frames: u64 = 0
+    pcm: u64 = 0
+    index: freemix.record.Fmp4Index = freemix.record.Fmp4Index {}
+}
+
+/// The two sidecar size fields may be torn. All format fields and the
+/// reserved RF64 space must still belong to this writer.
+priv fn pcm_capacity(path: str, part: RecordedPart) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = owned_file(path, part.audio)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    let prefix = std.bytes.Bytes.with_capacity(PCM_HEADER)
+    if len < PCM_HEADER || std.sys.Fs.read_at(fd, 0, PCM_HEADER, mut prefix)? != PCM_HEADER {
+        fail record_io(.Invalid)
+    }
+    let b = prefix.view_of()
+    let template = pcm_header(0)
+    if !(b[0..4] == b"RIFF" || b[0..4] == b"RF64") || b[8..12] != b"WAVE" || b[48..76] != template[48..76] {
+        fail record_io(.Invalid)
+    }
+    freemix.record.align_down(len - PCM_HEADER, PCM_ALIGN)
+}
+
+/// Recover only whole video fragments with enough matching PCM. The
+/// manifest preserves the exact phase at a normal commit boundary. A cut
+/// within that last commit can only be estimated to the nearest sample.
+priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: RecordBook, capacity: u64)
+    -> Prefix needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = Prefix {}
+    let framer = freemix.record.Fmp4Framer {}
+    let buffer = std.bytes.Bytes.with_capacity(262144)
+    let at = 0u64
+    while at < length {
+        buffer.clear()
+        let n = std.num.min<u64>(length - at, 262144)
+        if std.sys.Fs.read_at(fd, at, n, mut buffer)? != n { fail record_io(.UnexpectedEof) }
+        at += n
+        if (try framer.append(buffer.view_of())).is_err() { break }
+        loop {
+            let next = framer.next() catch { _ => return move prefix }
+            let .Some(unit) = next else { break }
+            if unit.fragment is .Some(frag) {
+                let frames = prefix.frames + unit.video_frames
+                if book.wav {
+                    let pcm = if frames == part.frames && part.pcm_bytes > 0 { part.pcm_bytes } else {
+                        let ticks = frames.saturating_mul(book.fps_den)
+                        let seconds = ticks / book.fps_num
+                        let samples = ((ticks % book.fps_num) * 48000 + book.fps_num / 2) / book.fps_num
+                        seconds.saturating_mul(48000).saturating_add(samples).saturating_mul(PCM_ALIGN)
+                    }
+                    if pcm > capacity && pcm - capacity > PCM_ALIGN { return move prefix }
+                    prefix.pcm = std.num.min<u64>(pcm, capacity)
+                }
+                prefix.index.note(frag, prefix.bytes)
+                prefix.frames = frames
+            }
+            prefix.bytes += unit.bytes.len()
+        }
+    }
+    move prefix
+}
+
+priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool, mut report: RecordRecovery)
+    -> RecordedPart needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = part.clone()
+    done.closed = true
+    // A crash before the pin was durable grants no right to change a file.
+    if part.video is .None { return done }
+    if part.video_bytes == 0 && absent(path) { return done }
+    let fd = owned_file(path, part.video)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let length = std.sys.Fs.size(fd)?
+    if length == 0 && part.video_bytes == 0 {
+        discard_empty(path, part.video)
+        if book.wav { discard_empty(wav_path(path), part.audio) }
+        return done
+    }
+    let capacity = if book.wav { pcm_capacity(wav_path(path), part)? } else { 0u64 }
+    // A failed root may have a partial duplicate of a unit replayed on the
+    // next root. Adopt an extra complete fragment only on the last part.
+    let limit = if last { length } else { std.num.min<u64>(length, part.video_bytes) }
+    let prefix = disk_prefix(fd, limit, part, book, capacity)?
+    if prefix.frames == 0 || prefix.index.fragments == 0 { fail record_io(.Invalid) }
+    let tail = prefix.index.trailer()
+    let _ = std.sys.Fs.write_at(fd, prefix.bytes, tail)?
+    std.sys.Fs.truncate(fd, prefix.bytes + tail.len())?
+    std.sys.Fs.sync(fd, .Ordered)?
+    if book.wav {
+        let audio = owned_file(wav_path(path), part.audio)?
+        defer std.sys.Fs.close_quiet(move audio)
+        let size = PCM_HEADER + prefix.pcm
+        let before = std.sys.Fs.size(audio)?
+        if before < size { fail record_io(.Invalid) }
+        let _ = std.sys.Fs.write_at(audio, 0, pcm_header(prefix.pcm))?
+        std.sys.Fs.truncate(audio, size)?
+        std.sys.Fs.sync(audio, .Ordered)?
+        report.truncated_bytes += before - size
+        report.sidecars += 1
+    }
+    report.truncated_bytes += length - prefix.bytes
+    report.indexed += 1
+    report.indexed_bytes += tail.len()
+    done.frames = prefix.frames
+    done.video_bytes = prefix.bytes
+    done.pcm_bytes = prefix.pcm
+    done
+}
+
+priv fn repair_book(mut roots: Vec<RecordRoot>, leaf: str, mut report: RecordRecovery) needs { std.sys.Fs } {
+    let best: Option<RecordBook> = .None
+    let stale = false
+    for root in mut roots {
+        let path = std.path.join(root.path, leaf)
+        let .Ok(st) = (try std.sys.Fs.lstat(path)) else { continue }
+        if st.kind != .File || !same_root(root) { continue }
+        let .Some(book) = read_book(root.path, leaf) else { continue }
+        root.manifest = .Some(stamp(st))
+        if best is .Some(previous) {
+            if previous.origin != book.origin || (previous.generation == book.generation && previous != book) {
+                report.failed += 1
+                return
+            }
+            if previous.generation != book.generation { stale = true }
+            if previous.generation >= book.generation { continue }
+        }
+        best = .Some(move book)
+    }
+    let .Some(book) = best else {
+        report.failed += 1
+        return
+    }
+    if book.finished {
+        if stale && !publish_book(mut book, mut roots) { report.failed += 1 }
+        return
+    }
+    let changed = false
+    for i in 0..book.parts.len() {
+        if book.parts[i].closed { continue }
+        for root in roots {
+            if root.id != book.parts[i].directory || !same_root(root) { continue }
+            let path = std.path.join(root.path, part_leaf(book.name, book.parts[i].number))
+            if (try repair_part(path, book, book.parts[i], i + 1 == book.parts.len(), mut report)) is .Ok(repaired) {
+                book.parts[i] = repaired
+                changed = true
+            }
+            break
+        }
+    }
+    book.finished = book.parts.all { part => part.closed }
+    if (changed || book.finished) && !publish_book(mut book, mut roots) {
+        report.failed += 1
+        return
+    }
+    if book.finished { report.recovered += 1 } else { report.failed += 1 }
+}
+
+/// Only a matching manifest under an explicitly granted recording directory
+/// can authorize recovery. No absolute path or directory is taken from disk.
+pub fn recover_recordings(primary: str, fallback: Option<str>) -> RecordRecovery needs { std.sys.Fs } {
+    let dirs = [primary.clone()].to_vec()
+    if fallback is .Some(alt) && alt != primary { dirs.push(alt.clone()) }
+    let names: Map<str, bool> = Map.new()
+    let report = RecordRecovery {}
+    for dir in dirs {
+        let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { continue }
+        if st.kind != .Dir { continue }
+        let .Ok(files) = (try std.sys.Fs.list(dir)) else { continue }
+        for file in files {
+            let name = file.name
+            if file.kind != .File || !name.starts_with(RECORD_PREFIX) || !name.ends_with(RECORD_SUFFIX) { continue }
+            if name.len() <= RECORD_PREFIX.len() + RECORD_SUFFIX.len() ||
+                !valid_movie_leaf(name[RECORD_PREFIX.len()..name.len() - RECORD_SUFFIX.len()]) { continue }
+            if names.len() >= freemix.record.MAX_SESSION_SEGMENTS {
+                report.failed += 1
+                break
+            }
+            names.insert(name.clone(), true)
+        }
+    }
+    for leaf in names.keys_view() {
+        let roots: Vec<RecordRoot> = []
+        let busy = false
+        for dir in dirs {
+            if (try lock_root(mut roots, dir, leaf, dir != primary)).is_err() {
+                busy = true
+                break
+            }
+        }
+        if busy { report.locked += 1 } else { repair_book(mut roots, leaf, mut report) }
+        unlock_roots(mut roots)
+    }
+    report
+}

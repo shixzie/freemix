@@ -27,6 +27,8 @@ pub struct DestinationStatus {
     pub muxed_bytes: u64 = 0
     pub bitrate_kbps: u32 = 0
     pub elapsed_ms: u64 = 0
+    pub committed_frames: u64 = 0
+    pub storage_switches: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -55,6 +57,9 @@ priv struct Destination {
     confirmed: bool = false
     completed_frames: u64 = 0
     completed_bytes: u64 = 0
+    completed_commits: u64 = 0
+    completed_switches: u64 = 0
+    observed_backup: bool = false
     started_ms: Option<u64> = .None
     sampled_ms: u64 = 0
     sampled_bytes: u64 = 0
@@ -189,6 +194,11 @@ priv fn prepare_recorder(
     let route = picture_route(p, output)?
     let target = file_target(output_path(path, cwd)?, config.record_wav, 1)?
     let spec = sink_spec(p, config, target, video ?? 6000, audio ?? 160)
+    if target is .File { container: .Mp4, .. } {
+        spec.recording = .Some(freemix.live_sink.RecordPlan {
+            fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
+        })
+    }
     let frames = if seconds is .Some(duration) {
         (duration.to_u64() * spec.fps_num + spec.fps_den - 1) / spec.fps_den
     } else { 0u64 }
@@ -280,6 +290,14 @@ priv fn prepare_destinations(
             .File { path, wav, .. } => {
                 check_new_path(path, mut paths, id)?
                 if wav is .Some(sidecar) { check_new_path(sidecar, mut paths, id)? }
+                if slot.spec.recording is .Some(plan) && plan.fallback is .Some(backup) {
+                    let folder = freemix.persistence.path_parent(path)
+                    check_roots(folder, backup, id)?
+                    check_new_path(std.path.join(backup, freemix.persistence.path_leaf(path)), mut paths, id)?
+                    if wav is .Some(w) {
+                        check_new_path(std.path.join(backup, freemix.persistence.path_leaf(w)), mut paths, id)?
+                    }
+                }
             },
             .Hls { dir, .. } => check_new_path(dir, mut paths, id)?,
             _ => (),

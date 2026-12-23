@@ -91,7 +91,7 @@ priv fn failure_for(reason: freemix.live_sink.SinkFailure) -> freemix.protocol.O
     let code: freemix.protocol.OutputFailureCode = match reason {
         .Exited { .. } => .FfmpegExited,
         .Stalled => .StreamStalled,
-        .Incomplete | .DrainTimeout | .Pipe => .WriteError,
+        .Incomplete | .DrainTimeout | .Pipe | .Storage => .WriteError,
         .Aborted => .InternalError,
     }
     let failure = freemix.protocol.OutputFailure.new(code)

@@ -23,6 +23,9 @@ priv fn report_disk(status: MediaStatus) needs { std.sys.Stdio } {
 /// HLS and CMAF create a new leaf on the already checked parent. Once
 /// started, measure the actual publication volume.
 priv fn storage_directory(slot: Destination) -> Option<str> {
+    if slot.status.backup && slot.spec.recording is .Some(plan) && plan.fallback is .Some(dir) {
+        return .Some(dir.clone())
+    }
     match slot.spec.target {
         .File { path, .. } => .Some(freemix.persistence.path_parent(path)),
         .Hls { dir, .. } | .Cmaf { dir } => {
@@ -30,6 +33,61 @@ priv fn storage_directory(slot: Destination) -> Option<str> {
         }
         _ => .None,
     }
+}
+
+priv fn recording_fallback(config: freemix.daemon_arguments.DaemonConfig, cwd: str) -> Option<str> {
+    let .Some(dir) = config.record_fallback_dir else { return .None }
+    let abs = if dir.starts_with("/") { dir.clone() } else { std.path.join(cwd, dir) }
+    .Some(std.path.trim_dir_in(.Posix, abs))
+}
+
+priv fn check_roots(primary: str, fallback: str, id: u64) needs { std.sys.Fs } fails { MediaError } {
+    let .Ok(a) = (try std.sys.Fs.lstat(primary)) else { fail destination_error(id, "output directory is missing") }
+    let .Ok(b) = (try std.sys.Fs.lstat(fallback)) else { fail destination_error(id, "fallback directory is missing") }
+    if a.kind != .Dir || b.kind != .Dir || a.file_id() is .None || b.file_id() is .None || a.file_id() == b.file_id() {
+        fail destination_error(id, "recording directories must be distinct real directories")
+    }
+}
+
+/// Recovery precedes the no-clobber checks. Even a restart requesting the
+/// previous filename must first make the interrupted recording playable.
+priv fn recover_movies(options: DaemonRuntimeOptions)
+    needs { std.sys.Process, std.sys.FsSys, std.sys.Fs, std.sys.Stdio } fails { MediaError } {
+    let .Some(config) = options.native else { return }
+    if config.record_program is .None && config.record_program_2 is .None { return }
+    let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "working directory is unavailable" } }
+    let backup = recording_fallback(config, cwd)
+    let seen: Vec<str> = []
+    let id = 0u64
+    for file in [config.record_program.clone(), config.record_program_2.clone()] {
+        id += 1
+        let .Some(path) = file else { continue }
+        if !path.ends_with(".mp4") { continue }
+        let dir = freemix.persistence.path_parent(output_path(path, cwd)?)
+        if seen.contains(dir) { continue }
+        if backup is .Some(alt) { check_roots(dir, alt, id)? }
+        let r = freemix.live_sink.recover_recordings(dir, backup)
+        seen.push(dir)
+        if r.locked > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=locked\tcount=${r.locked}") }
+        if r.failed > 0 { std.sys.Stdio.eprintln("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=failed\tcount=${r.failed}") }
+        if r.recovered > 0 {
+            let line = "FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=recovered\tcount=${r.recovered}"
+            line.push("\tindexed=${r.indexed}\tindexed_bytes=${r.indexed_bytes}\ttruncated_bytes=${r.truncated_bytes}\twav=${r.sidecars}")
+            std.sys.Stdio.eprintln(line)
+        }
+    }
+}
+
+priv fn other_volume(slot: Destination) -> Option<str> {
+    let .Some(plan) = slot.spec.recording else { return .None }
+    let .Some(backup) = plan.fallback else { return .None }
+    if slot.status.backup && slot.spec.target is .File { path, .. } {
+        .Some(freemix.persistence.path_parent(path))
+    } else { .Some(backup.clone()) }
+}
+
+priv fn can_switch_volume(slot: Destination) -> bool needs { freemix.live_sink.Volume } {
+    other_volume(slot) is .Some(dir) && freemix.live_sink.Volume.available(dir) is .Some(free) && free >= SPACE_FLOOR
 }
 
 priv fn recording_bps(slot: Destination) -> u64 {
@@ -96,7 +154,15 @@ priv fn report_remaining(mut slot: Destination, thresholds: [u64], free: u64) ne
 
 priv fn preflight_storage(mut slot: Destination) needs { freemix.live_sink.Volume } fails { MediaError } {
     let .Some(dir) = storage_directory(slot) else { return }
-    let .Some(free) = freemix.live_sink.Volume.available(dir) else {
+    let available = freemix.live_sink.Volume.available(dir)
+    if (available ?? 0) < SPACE_FLOOR && other_volume(slot) is .Some(other) {
+        if freemix.live_sink.Volume.available(other) is .Some(free) && free >= SPACE_FLOOR {
+            slot.status.backup = !slot.status.backup
+            set_free(mut slot, free)
+            return
+        }
+    }
+    let .Some(free) = available else {
         fail destination_error(slot.status.id, "output free space is unavailable")
     }
     set_free(mut slot, free)
@@ -130,11 +196,17 @@ priv fn monitor_storage(mut live: MediaState, now_ms: u64)
     let due = now_ms >= live.disk.next_ms
     let minimum: Option<u64> = .None
     for slot in mut live.destinations {
-        if due && storage_directory(slot) is .Some(dir) {
+        let switched = slot.recorder && slot.observed_backup != slot.status.backup
+        if switched {
+            slot.observed_backup = slot.status.backup
+            let kind = if slot.status.backup { "FAILOVER" } else { "RESTORED" }
+            std.sys.Stdio.eprintln("FREEMIXD_RECORDER_${kind}\tv=1\tslot=${slot.status.id}\tcommitted_frames=${slot.status.committed_frames}")
+        }
+        if (due || switched) && storage_directory(slot) is .Some(dir) {
             if freemix.live_sink.Volume.available(dir) is .Some(free) {
                 set_free(mut slot, free)
                 report_remaining(mut slot, live.disk.thresholds.view_of(), free)
-                if free < SPACE_FLOOR && slot.handle is .Some(_) && !slot.latched {
+                if free < SPACE_FLOOR && slot.handle is .Some(_) && !slot.latched && !can_switch_volume(slot) {
                     finish_segment(mut slot, now_ms)
                     output_failed(mut slot, "storage:low_space", now_ms, .DiskFull)
                 }

@@ -4,5 +4,6 @@ Package {
     ffi: Ffi { symbols: ["statvfs"] }
     deps: [
         Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.record" }
     ]
 }

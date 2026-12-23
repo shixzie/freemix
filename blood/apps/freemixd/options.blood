@@ -127,6 +127,8 @@ pub fn daemon_help_text() -> str {
     out.push("  --hls-listen requires a distinct FREEMIXD_HLS_TOKEN (32..256 visible ASCII bytes).\n")
     out.push("  Only explicitly granted HLS targets are served, on loopback. LiveLAN is a\n")
     out.push("  separate plain HTTP viewer on --live-lan-listen. Use a trusted network.\n")
+    out.push("  MP4 recording supports automatic repair at startup and --record-fallback-dir.\n")
+    out.push("  Supply distinct existing directories. A .mkv recorder writes directly to disk.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -184,8 +186,13 @@ priv fn resolve_serve(
     if (try freemix.presenter.requested_outputs(config)).is_err() {
         fail freemix.daemon_arguments.ArgError { message: "invalid or duplicate display selector" }
     }
-    if config.record_fallback_dir is .Some(_) {
-        fail freemix.daemon_arguments.ArgError { message: "recorder directory failover is unavailable" }
+    if config.record_fallback_dir is .Some(dir) {
+        if dir.trim().is_empty() { fail freemix.daemon_arguments.ArgError { message: "expected a recorder fallback directory" } }
+        for file in [config.record_program.clone(), config.record_program_2.clone()] {
+            if file is .Some(movie) && !movie.ends_with(".mp4") {
+                fail freemix.daemon_arguments.ArgError { message: "--record-fallback-dir requires .mp4 recording outputs" }
+            }
+        }
     }
     if config.recover_to_checkpoint {
         fail freemix.daemon_arguments.ArgError {

@@ -1,0 +1,209 @@
+namespace freemix.live_sink
+
+// A session is one FFmpeg process. Each part is a complete, independently
+// playable portion of that process, possibly on a different volume.
+priv const PART_LIMIT: u64 = 256
+priv const MANIFEST_LIMIT: u64 = 262144
+priv const RECORD_PREFIX: str = ".freemix-record-"
+priv const RECORD_SUFFIX: str = ".fmr"
+priv const SPACE_MARGIN: u64 = 268435456
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct Stamp {
+    dev: u64
+    inode: u64
+    high: u64
+}
+
+priv fn stamp(st: std.sys.Stat) -> Stamp {
+    Stamp { dev: st.dev, inode: st.inode, high: st.inode_hi }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RecordedPart {
+    directory: Stamp
+    number: u64
+    video: Option<Stamp> = .None
+    audio: Option<Stamp> = .None
+    frames: u64 = 0
+    video_bytes: u64 = 0
+    pcm_bytes: u64 = 0
+    closed: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RecordBook {
+    version: u64 = 1
+    generation: u64 = 0
+    // Origin is the identity of the first locked, writable root's lock.
+    // Two unrelated sessions can have the same filename in different roots.
+    origin: Option<Stamp> = .None
+    name: str
+    wav: bool
+    fps_num: u64
+    fps_den: u64
+    finished: bool = false
+    parts: Vec<RecordedPart> = []
+}
+
+@derive(std.Json)
+priv struct RecordEnvelope {
+    body: RecordBook
+    crc: u32
+}
+
+priv fn valid_movie_leaf(name: str) -> bool {
+    if !name.ends_with(".mp4") || name.len() <= 4 || name.len() > 190 { return false }
+    for b in std.bytes.of_str(name) { if b < 32 || b == 127 || b == '/' || b == '\\' { return false } }
+    true
+}
+
+priv fn manifest_name(name: str) -> str { "${RECORD_PREFIX}${name}${RECORD_SUFFIX}" }
+
+priv fn part_leaf(name: str, number: u64) -> str {
+    if number == 1 { return name.clone() }
+    "${name[0..name.len() - 4]}-part${freemix.record.zero_padded(number, 3)}.mp4"
+}
+
+priv fn wav_path(path: str) -> str { "${path[0..path.len() - 4]}.wav" }
+
+priv fn book_bytes(book: RecordBook) -> str {
+    let crc = freemix.record.crc32(std.bytes.of_str(std.json.encode(book)))
+    std.json.encode(RecordEnvelope { body: book.clone(), crc })
+}
+
+priv fn valid_book(book: RecordBook, leaf: str) -> bool {
+    if book.version != 1 || book.origin is .None || book.generation == 0 || book.generation > 1_000_000_000_000 ||
+        !valid_movie_leaf(book.name) || manifest_name(book.name) != leaf || book.parts.len() > PART_LIMIT ||
+        book.fps_num == 0 || book.fps_num > 1_000_000 || book.fps_den == 0 || book.fps_den > book.fps_num { return false }
+    for i in 0..book.parts.len() {
+        let part = book.parts[i]
+        if part.number == 0 || part.number > PART_LIMIT || part.video_bytes > 0x7fffffffffffffffu64 ||
+            part.pcm_bytes > 0x7fffffffffffffffu64 || part.pcm_bytes % 6 != 0 { return false }
+        if !book.wav && (part.audio is .Some(_) || part.pcm_bytes > 0) { return false }
+        if part.video_bytes > 0 && (part.video is .None || (book.wav && part.audio is .None)) { return false }
+        if book.finished && !part.closed { return false }
+        for j in 0..i {
+            if book.parts[j].number == part.number && book.parts[j].directory == part.directory { return false }
+        }
+    }
+    true
+}
+
+priv fn read_book(dir: str, leaf: str) -> Option<RecordBook> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(std.path.join(dir, leaf), .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .None }
+    if st.kind != .File || st.len == 0 || st.len > MANIFEST_LIMIT { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    if (try std.sys.Fs.read_at(fd, 0, st.len, mut bytes)).is_err() || bytes.len() != st.len { return .None }
+    let .Ok(text) = (try bytes.to_str()) else { return .None }
+    let .Ok(env) = (try std.json.decode<RecordEnvelope>(text)) else { return .None }
+    if !valid_book(env.body, leaf) || freemix.record.crc32(std.bytes.of_str(std.json.encode(env.body))) != env.crc {
+        return .None
+    }
+    .Some(move env.body)
+}
+
+/// Lock ownership never leaves the private sink table. Its teardown and
+/// every failed opening explicitly return all descriptors to the provider.
+priv struct RecordRoot {
+    path: str
+    id: Stamp
+    backup: bool
+    lock: i32
+    lock_id: Stamp
+    lock_path: str
+    disabled: bool = false
+    low: Option<u64> = .None
+    manifest: Option<Stamp> = .None
+}
+
+priv fn pinned(path: str, expected: Option<Stamp>) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && expected == .Some(stamp(st))
+}
+
+priv fn same_root(root: RecordRoot) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(root.path)) is .Ok(st) && st.kind == .Dir && stamp(st) == root.id &&
+        pinned(root.lock_path, .Some(root.lock_id))
+}
+
+priv fn writable(root: RecordRoot) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(root.path)) is .Ok(st) && st.kind == .Dir && stamp(st) == root.id &&
+        (st.mode == 0 || (st.mode & 0o222) != 0) && pinned(root.lock_path, .Some(root.lock_id))
+}
+
+priv fn unlock_roots(mut roots: Vec<RecordRoot>) needs { std.sys.Fs } {
+    while roots.try_pop() is .Some(root) { std.sys.Fs.close_quiet(std.os.from_raw(root.lock)) }
+}
+
+priv fn lock_root(mut roots: Vec<RecordRoot>, dir: str, leaf: str, backup: bool) -> bool
+    needs { std.sys.Fs } fails { SinkError } {
+    let .Ok(folder) = (try std.sys.Fs.lstat(dir)) else { return false }
+    if folder.kind != .Dir || folder.file_id() is .None { return false }
+    for other in roots {
+        if other.id == stamp(folder) { fail SinkError.InvalidSpec { detail: "duplicate recording directory" } }
+    }
+    let path = std.path.join(dir, "${leaf}.lock")
+    if (try std.sys.Fs.lstat(path)) is .Ok(node) && node.kind != .File { return false }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadWriteCreateNoFollow)) else { return false }
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else {
+        std.sys.Fs.close_quiet(move fd)
+        return false
+    }
+    if st.kind != .File || st.file_id() is .None || !pinned(path, .Some(stamp(st))) {
+        std.sys.Fs.close_quiet(move fd)
+        return false
+    }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind == .WouldBlock { fail SinkError.InvalidSpec { detail: "recording session locked" } }
+        return false
+    }
+    roots.push(RecordRoot {
+        path: dir.clone(), id: stamp(folder), backup, lock: std.os.into_raw(move fd),
+        lock_id: stamp(st), lock_path: path,
+    })
+    true
+}
+
+/// Mirrored durable metadata, newest valid generation wins. A read-only
+/// mirror never prevents a good volume from committing a fragment.
+priv fn publish_book(mut book: RecordBook, mut roots: [RecordRoot]) -> bool needs { std.sys.Fs } {
+    book.generation += 1
+    let leaf = manifest_name(book.name)
+    let text = book_bytes(book)
+    let published = false
+    if text.len() > MANIFEST_LIMIT || book.origin is .None { return false }
+    for root in mut roots {
+        if root.manifest is .None || !writable(root) { continue }
+        let path = std.path.join(root.path, leaf)
+        if !pinned(path, root.manifest) { continue }
+        if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Ordered)).is_err() { continue }
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && st.len == text.len() {
+            root.manifest = .Some(stamp(st))
+            published = true
+        }
+    }
+    published
+}
+
+priv fn space_ready(mut root: RecordRoot, minimum: u64) -> bool needs { Volume, std.sys.Fs } {
+    if root.disabled || !writable(root) { return false }
+    let .Some(free) = Volume.available(root.path) else { return false }
+    if free < minimum {
+        if root.low is .None { root.low = .Some(free) }
+        return false
+    }
+    if root.low is .Some(old) {
+        if free < minimum.saturating_add(SPACE_MARGIN) || free < old.saturating_add(SPACE_MARGIN) { return false }
+        let (pid, n) = std.sys.Fs.temp_seed("freemix-volume")
+        let probe = std.path.join(root.path, ".freemix-probe-${pid}-${n}")
+        let .Ok(fd) = (try std.sys.Fs.open(probe, .ReadWriteCreateNew)) else { return false }
+        let ok = (try std.sys.Fs.write_all(fd, b"FreeMix")).is_ok() && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+        std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.remove(probe)).is_err() || !ok { return false }
+        root.low = .None
+    }
+    true
+}

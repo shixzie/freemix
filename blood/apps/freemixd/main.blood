@@ -225,6 +225,10 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         }
     }
     defer finish_displays()
+    if (try recover_movies(options)) is .Err(error) {
+        std.sys.Stdio.eprintln("freemixd: recording recovery: ${error.message}")
+        return 1
+    }
     let initial = prepare_media(mut core, options, delivery) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")

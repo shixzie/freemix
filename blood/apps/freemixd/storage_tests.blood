@@ -37,6 +37,36 @@ test "storage: startup rejects missing measurements or low volumes and accounts 
     }
 }
 
+test "storage: only MP4 can fail over and a healthy reserve replaces a low initial volume" {
+    let args = ["serve", "show.freemix", "--native-media", "--port", "8176", "--record-program", "take.mp4",
+        "--record-fallback-dir", "safe/"].to_vec()
+    let options = opt_serve(args)?
+    let .Some(config) = options.native else { assert false; return }
+    assert recording_fallback(config, "/") == .Some("/safe")
+    args.push("--record-program-2")
+    args.push("alternate.mkv")
+    assert opt_error(args).contains("requires .mp4")
+    provide { StorageReadings([.Some(5)]) } {
+        let slot = local_test_recorder(1, "/private", true)?
+        slot.spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: .Some("/safe") })
+        preflight_storage(mut slot)?
+        assert slot.status.backup && slot.status.free_bytes == .Some(SPACE_FLOOR * 8)
+        assert storage_directory(slot) == .Some("/safe")
+        assert other_volume(slot) == .Some("/private")
+    }
+    provide { NativeTestHost } {
+        let tmp = std.test.TempDir.with_prefix("recording-folders")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("${path}/second")?
+        std.sys.Fs.symlink("${path}/second", "${path}/link")?
+        check_roots(path, "${path}/second", 1)?
+        assert (try check_roots(path, "${path}/.", 1)).is_err()
+        assert (try check_roots(path, "${path}/link", 1)).is_err()
+        assert (try check_roots(path, "${path}/missing", 1)).is_err()
+    }
+}
+
 test "storage: five second samples retain lost measurements, apply hysteresis and isolate low volumes" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, std.sys.Stdio.Capture,
