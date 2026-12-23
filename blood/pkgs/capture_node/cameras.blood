@@ -8,6 +8,7 @@ pub const CAMERA_FORMAT_KIND: u64 = 1
 pub const CAMERA_IO_PIXEL_YUYV: u64 = 1
 pub const CAMERA_IO_PIXEL_NV12: u64 = 2
 pub const CAMERA_IO_PIXEL_MJPEG: u64 = 3
+pub const CAMERA_IO_PIXEL_BGRA: u64 = 4
 pub const CAMERA_IO_SCAN_PROGRESSIVE: u64 = 0
 pub const CAMERA_IO_SCAN_TFF: u64 = 1
 pub const CAMERA_IO_SCAN_BFF: u64 = 2
@@ -103,6 +104,7 @@ pub fn io_format_pixel_code(pixel: freemix.io.CapturePixelFormat) -> u64 {
         .Yuyv => CAMERA_IO_PIXEL_YUYV
         .Nv12 => CAMERA_IO_PIXEL_NV12
         .Mjpeg => CAMERA_IO_PIXEL_MJPEG
+        .Bgra => CAMERA_IO_PIXEL_BGRA
     }
 }
 
@@ -111,6 +113,7 @@ pub fn capture_pixel_from_code(code: u64) -> Option<freemix.io.CapturePixelForma
         CAMERA_IO_PIXEL_YUYV => .Some(.Yuyv)
         CAMERA_IO_PIXEL_NV12 => .Some(.Nv12)
         CAMERA_IO_PIXEL_MJPEG => .Some(.Mjpeg)
+        CAMERA_IO_PIXEL_BGRA => .Some(.Bgra)
         _ => .None,
     }
 }

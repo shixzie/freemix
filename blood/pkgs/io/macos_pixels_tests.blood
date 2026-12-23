@@ -1,0 +1,66 @@
+namespace freemix.io
+
+test "mac camera: opaque padded BGRA becomes tight RGBA without advancing on a bad frame" {
+    for width in 1..=19 {
+        for pad in 0..=5 {
+            let m = codec_frame_meta(width, 3)
+            m.stride += pad
+            m.payload_len = m.stride * m.height
+            m.primaries = 2
+            let pixels = Vec.zeroed_u8(m.payload_len)
+            let expected: Vec<u8> = []
+            for row in 0..m.height {
+                for x in 0..width {
+                    let at = row * m.stride + x * 4
+                    pixels[at] = x.to_u8()
+                    pixels[at + 1] = row.to_u8()
+                    pixels[at + 2] = (x + row).to_u8()
+                    pixels[at + 3] = 255
+                    expected.push_bytes([(x + row).to_u8(), row.to_u8(), x.to_u8(), 255u8])
+                }
+            }
+            let header = mac_encode_frame_record(m, pixels)?[0..62].to_vec()
+            assert mac_frame_header(header)? == m
+            let reader = MacFrameReader.new(1, .Some(MacDimensions { width, height: 3 }))
+            for i in [0u64, width - 1] {
+                let bad = pixels.clone()
+                bad[m.stride + i * 4 + 3] = 254
+                assert (try reader.read_video(header, move bad, freemix.types.FPS_30)).is_err()
+            }
+            assert reader.frames == 0 && reader.previous_sequence.is_none()
+            let video = reader.read_video(header, move pixels, freemix.types.FPS_30)?
+            assert video.data == expected && video.format.color.primaries == .DisplayP3
+            assert video.format.color.transfer == .Srgb && video.format.color.range == .Full
+            assert video.pts_ns == 1_000_000_000 && video.duration_ns == 33_000_000
+            assert reader.frames == 1 && reader.previous_sequence == .Some(0)
+        }
+    }
+}
+
+test "mac camera: validate the entire length header and reject out of range durations" {
+    let m = codec_frame_meta(16, 16)
+    let bytes = mac_encode_frame_record(m, codec_bgra_pixel(16, 16))?
+    for n in 0..62 { assert (try mac_frame_header(bytes[0..n])).is_err() }
+    bytes[0] += 1
+    assert (try mac_frame_header(bytes)).is_err()
+    let r = MacFrameReader.new(9, .None)
+    m.duration_value = 1
+    m.duration_timescale = 2_000_000_000
+    assert (try r.read_frame(mac_encode_frame_record(m, codec_bgra_pixel(16, 16))?)).is_err()
+    m.duration_value = 184_467_440_738
+    m.duration_timescale = 10
+    assert (try r.read_frame(mac_encode_frame_record(m, codec_bgra_pixel(16, 16))?)).is_err()
+    assert r.frames == 0
+}
+
+test "capture: BGRA negotiation and wide interval limits" {
+    for p in CapturePixelFormat.all() {
+        assert CapturePixelFormat.from_token(p.token()) == .Some(p)
+        assert CapturePixelFormat.from_fourcc(p.fourcc()) == .Some(p)
+    }
+    let interval = V4l2Rate { num: std.u64.MAX, den: std.u64.MAX - 1 }
+    let rates = v4l2_interval_rates(.Range { min: interval, max: interval })
+    assert rates.len() == 1 && rates[0].den == std.u64.MAX
+    let mode = CaptureFormat.from_token("1920x1080@30000/1001:bgra:p")?
+    assert mode.pixel_format == .Bgra && mode.token() == "1920x1080@30000/1001:bgra:p"
+}

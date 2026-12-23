@@ -29,6 +29,7 @@ pub enum CapturePixelFormat {
     Yuyv
     Nv12
     Mjpeg
+    Bgra
 }
 
 pub fn CapturePixelFormat.all() -> Vec<CapturePixelFormat> {
@@ -36,6 +37,7 @@ pub fn CapturePixelFormat.all() -> Vec<CapturePixelFormat> {
     out.push(.Yuyv)
     out.push(.Nv12)
     out.push(.Mjpeg)
+    out.push(.Bgra)
     out
 }
 
@@ -44,6 +46,7 @@ pub fn CapturePixelFormat.token(p: CapturePixelFormat) -> str {
         .Yuyv => "yuyv"
         .Nv12 => "nv12"
         .Mjpeg => "mjpeg"
+        .Bgra => "bgra"
     }
 }
 
@@ -52,6 +55,7 @@ pub fn CapturePixelFormat.from_token(token: str) -> Option<CapturePixelFormat> {
         "yuyv" => .Some(.Yuyv)
         "nv12" => .Some(.Nv12)
         "mjpeg" => .Some(.Mjpeg)
+        "bgra" => .Some(.Bgra)
         _ => .None
     }
 }
@@ -61,6 +65,8 @@ pub fn CapturePixelFormat.fourcc(p: CapturePixelFormat) -> str {
         .Yuyv => "YUYV"
         .Nv12 => "NV12"
         .Mjpeg => "MJPG"
+        // V4L2 ARGB32 (BA24) is B, G, R, A in memory.
+        .Bgra => "BA24"
     }
 }
 
@@ -69,6 +75,7 @@ pub fn CapturePixelFormat.from_fourcc(code: str) -> Option<CapturePixelFormat> {
         "YUYV" => .Some(.Yuyv)
         "NV12" => .Some(.Nv12)
         "MJPG" | "JPEG" => .Some(.Mjpeg)
+        "BA24" => .Some(.Bgra)
         _ => .None
     }
 }
@@ -82,6 +89,7 @@ pub fn CapturePixelFormat.label(p: CapturePixelFormat) -> str {
         .Yuyv => "YUYV"
         .Nv12 => "NV12"
         .Mjpeg => "MJPEG"
+        .Bgra => "BGRA"
     }
 }
 
@@ -90,6 +98,7 @@ pub fn CapturePixelFormat.rank(p: CapturePixelFormat) -> u64 {
         .Yuyv => 0
         .Nv12 => 1
         .Mjpeg => 2
+        .Bgra => 3
     }
 }
 
@@ -168,14 +177,16 @@ pub fn CaptureFormat.token(f: CaptureFormat) -> str {
     "${f.width}x${f.height}@${f.rate.num}/${f.rate.den}:${f.pixel_format.token()}:${f.scan.token()}"
 }
 
-pub fn CaptureFormat.millihertz(f: CaptureFormat) -> u64 {
-    let den = if f.rate.den == 0 { 1 } else { f.rate.den }
-    if f.rate.num <= std.u64.MAX / 1_000 { return f.rate.num * 1_000 / den }
-    let (scaled, _) = std.u64.div_rem_wide(std.u64.mul_wide(f.rate.num, 1_000), den) catch {
+priv fn capture_millihertz(rate: freemix.types.FrameRate) -> u64 {
+    let den = if rate.den == 0 { 1 } else { rate.den }
+    if rate.num <= std.u64.MAX / 1_000 { return rate.num * 1_000 / den }
+    let (scaled, _) = std.u64.div_rem_wide(std.u64.mul_wide(rate.num, 1_000), den) catch {
         _ => return std.u64.MAX,
     }
     scaled
 }
+
+pub fn CaptureFormat.millihertz(f: CaptureFormat) -> u64 { capture_millihertz(f.rate) }
 
 pub fn CaptureFormat.class(f: CaptureFormat) -> ResolutionClass {
     ResolutionClass.of_height(f.height)
@@ -572,13 +583,7 @@ pub fn capture_negotiate(
         .None => .None,
     }
     let target_area = target.width.saturating_mul(target.height)
-    let target_rate = CaptureFormat {
-        width: target.width,
-        height: target.height,
-        rate: target.rate,
-        pixel_format: .Yuyv,
-        scan,
-    }.millihertz()
+    let target_rate = capture_millihertz(target.rate)
     let best: Option<CaptureFormat> = .None
     let best_key: Option<NegotiationKey> = .None
     for f in offered {

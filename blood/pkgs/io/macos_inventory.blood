@@ -1,0 +1,98 @@
+namespace freemix.io
+
+/// The stable selector is independent of enumeration order and display name.
+/// FNV-1a-128 with the source namespace and a terminating NUL, as written by
+/// the macOS capture adapter. It is an identifier, never a credential.
+pub fn mac_source_key(native_id: str, audio: bool) -> str {
+    let name = if audio { "audio" } else { "camera" }
+    let domain = "freemix:macos:${name}:source\0"
+    let hi = 0x6c62_272e_07bb_0142u64
+    let lo = 0x62b8_2175_6295_c58du64
+    for text in [domain, native_id.clone()] {
+        for i in 0..text.len() {
+            lo = lo ^ text.byte(i).to_u64()
+            // The prime is 2^88 + 315, so only three products contribute.
+            let low = std.u64.mul_wide(lo, 315)
+            hi = hi.wrapping_mul(315).wrapping_add(lo << 24).wrapping_add(low.hi)
+            lo = low.lo
+        }
+    }
+    if hi == 0 && lo == 0 { lo = 1 }
+    let id = freemix.command.WideId { hi, lo }
+    "macos.avfoundation.${name}.v1.${id.to_decimal()}"
+}
+
+/// Accept only versioned identifiers and AVFoundation UID selectors. An
+/// index, display name or node path must never acquire a different device.
+pub fn mac_selector(key: str, audio: bool) -> bool {
+    if (try capture_validate_stable_key(key)).is_err() { return false }
+    let uid = if audio { "av:audio:uid:" } else { "av:video:uid:" }
+    if key.starts_with(uid) { return key.len() > uid.len() }
+    let prefix = if audio { "macos.avfoundation.audio.v1." } else { "macos.avfoundation.camera.v1." }
+    if !key.starts_with(prefix) || key.len() <= prefix.len() || key.byte(prefix.len()) == '0' { return false }
+    freemix.command.WideId.from_decimal(key[prefix.len()..]).is_some()
+}
+
+priv fn mac_unique(mut keys: Map<str, bool>, id: str, audio: bool) -> str fails { MacProtocolError } {
+    if id.trim().is_empty() { fail mac_error("missing native capture identifier") }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 || id.byte(i) == 127 { fail mac_error("invalid native capture identifier") }
+    }
+    let key = mac_source_key(id, audio)
+    if keys.contains(key) { fail mac_error("ambiguous native capture identifier") }
+    keys.insert(key.clone(), true)
+    key
+}
+
+/// Keep native IDs private. Callers resolve exact stable keys only. The
+/// `path` field is the opaque argument to `capture`, never a filesystem path.
+pub fn mac_video_inventory(discovery: MacHelperDiscovery) -> Vec<V4l2ProbedDevice> fails { MacProtocolError } {
+    let keys: Map<str, bool> = Map.new()
+    let out: Vec<V4l2ProbedDevice> = []
+    for d in discovery.devices {
+        let key = mac_unique(mut keys, d.id, false)?
+        let formats: Vec<CaptureFormat> = []
+        for f in d.formats {
+            let mode = CaptureFormat {
+                width: f.width, height: f.height, pixel_format: .Bgra, scan: .Progressive,
+                rate: freemix.types.FrameRate { num: f.rate_num, den: f.rate_den },
+            }
+            if (try mode.validate()).is_ok() && !formats.contains(mode) { formats.push(mode) }
+        }
+        out.push(V4l2ProbedDevice {
+            info: CaptureDevice {
+                stable_key: key, name: d.name.clone(), path: d.id.clone(),
+                driver: "avfoundation", bus: "", audio: .None, formats,
+            },
+            no_signal: false,
+        })
+    }
+    out
+}
+
+@derive(Eq)
+pub struct MacMicrophone {
+    pub key: str
+    pub native_id: str
+    pub format: Option<MacAudioFormat>
+}
+
+/// Choose the nearest engine rate, preferring stereo when clocks match.
+pub fn mac_audio_inventory(discovery: MacAudioDiscovery) -> Vec<MacMicrophone> fails { MacProtocolError } {
+    let keys: Map<str, bool> = Map.new()
+    let out: Vec<MacMicrophone> = []
+    for d in discovery.devices {
+        let key = mac_unique(mut keys, d.id, true)?
+        let best: Option<MacAudioFormat> = .None
+        let cost = std.u64.MAX
+        for f in d.formats {
+            if f.sample_rate < 8_000 || f.sample_rate > MAC_MAX_AUDIO_SAMPLE_RATE ||
+                f.channels == 0 || f.channels > 2 { continue }
+            let diff = if f.sample_rate > 48_000 { f.sample_rate - 48_000 } else { 48_000 - f.sample_rate }
+            let score = diff * 2 + 2 - f.channels
+            if score < cost { best = .Some(f); cost = score }
+        }
+        out.push(MacMicrophone { key, native_id: d.id.clone(), format: best })
+    }
+    out
+}

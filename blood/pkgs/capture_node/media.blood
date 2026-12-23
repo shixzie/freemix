@@ -8,6 +8,7 @@ pub fn camera_omt_codec(pixel: freemix.io.CapturePixelFormat) -> freemix.network
         .Yuyv => .Yuy2
         .Nv12 => .Nv12
         .Mjpeg => .Vmx1
+        .Bgra => .Bgra
     }
 }
 

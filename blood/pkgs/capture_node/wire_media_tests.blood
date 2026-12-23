@@ -220,6 +220,11 @@ test "OMT video frame conversion roundtrips through the network codec" {
     let nv_frame = camera_omt_frame(nv12, 0u64, 0i64, nv_payload.clone())?
     assert nv_frame.codec == freemix.network.OmtVideoCodec.Nv12
 
+    let bgra = freemix.io.CaptureFormat { pixel_format: .Bgra, ..format.clone() }
+    let pixels = Vec.filled(64, 255u8)
+    let color = decode_omt_video_frame(encode_omt_video_frame(bgra, 100, pixels)?)?
+    assert color.codec == .Bgra && color.data == pixels
+
     let mjpeg = freemix.io.CaptureFormat { pixel_format: .Mjpeg, ..format.clone() }
     let compressed = camera_omt_frame(mjpeg, 0u64, 0i64, [1u8, 2u8, 3u8].to_vec())?
     assert compressed.codec == freemix.network.OmtVideoCodec.Vmx1

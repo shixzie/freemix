@@ -544,7 +544,9 @@ pub fn mac_encode_frame_record(meta: MacFrameMetadata, payload: Vec<u8>) -> Vec<
     out
 }
 
-pub fn mac_decode_frame_record(bytes: [u8]) -> MacFrameRecord fails { MacProtocolError } {
+/// Validate the length prefix and the entire fixed header before allocating
+/// any pixel storage, including when they came from a short pipe read.
+pub fn mac_frame_header(bytes: [u8]) -> MacFrameMetadata fails { MacProtocolError } {
     let record_len = match io_u32_le(bytes, 0) {
         .Some(v) => v.to_u64(),
         .None => fail mac_error("truncated frame record length")
@@ -555,17 +557,21 @@ pub fn mac_decode_frame_record(bytes: [u8]) -> MacFrameRecord fails { MacProtoco
     if record_len < MAC_FRAME_METADATA_BYTES {
         fail mac_error("capture record is shorter than metadata")
     }
-    if bytes.len() < 4 + record_len {
-        fail mac_error("truncated frame record")
-    }
+    if bytes.len() < 4 + MAC_FRAME_METADATA_BYTES { fail mac_error("truncated frame metadata") }
     let metadata_bytes = bytes[4..4 + MAC_FRAME_METADATA_BYTES]
     let metadata = mac_decode_frame_metadata(metadata_bytes)?
     let payload_len = metadata.payload_len
     if payload_len != record_len - MAC_FRAME_METADATA_BYTES {
         fail mac_error("capture record and BGRA payload lengths disagree")
     }
-    let payload = bytes[4 + MAC_FRAME_METADATA_BYTES..4 + record_len].to_vec()
-    let active = metadata.width * 4
+    metadata
+}
+
+pub fn mac_decode_frame_record(bytes: [u8]) -> MacFrameRecord fails { MacProtocolError } {
+    let metadata = mac_frame_header(bytes)?
+    let end = 4 + MAC_FRAME_METADATA_BYTES + metadata.payload_len
+    if bytes.len() < end { fail mac_error("truncated frame record") }
+    let payload = bytes[4 + MAC_FRAME_METADATA_BYTES..end].to_vec()
     let rows = metadata.height
     let stride = metadata.stride
     let ri: u64 = 0
@@ -609,7 +615,8 @@ priv fn mac_duration_nanos(value: i64, timescale: i64) -> Option<u64> {
     if q > 18_446_744_073 { return .None }
     let whole = q.saturating_mul(1_000_000_000)
     let frac = r.saturating_mul(1_000_000_000) / ts
-    .Some(std.u64.saturating_add(whole, frac))
+    if whole > std.u64.MAX - frac || whole + frac == 0 { return .None }
+    .Some(whole + frac)
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -644,10 +651,11 @@ pub fn MacFrameReader.read_frame(
     bytes: [u8],
 ) -> MacFrameRecord fails { MacProtocolError } {
     let record = mac_decode_frame_record(bytes)?
-    if 4 + record.metadata.payload_len > MAC_MAX_FRAME_BYTES + 4 {
-        fail mac_error("capture record too large")
-    }
-    let meta = record.metadata
+    let _ = mac_advance_frame(mut r, record.metadata)?
+    record
+}
+
+priv fn mac_advance_frame(mut r: MacFrameReader, meta: MacFrameMetadata) -> (i64, u64) fails { MacProtocolError } {
     match r.expected {
         .Some(dim) => {
             if dim.width != meta.width || dim.height != meta.height {
@@ -685,15 +693,13 @@ pub fn MacFrameReader.read_frame(
         }
         .None => (),
     }
-    match mac_duration_nanos(meta.duration_value, meta.duration_timescale) {
-        .Some(_) => (),
-        .None => fail mac_error("invalid duration normalization"),
-    }
+    let .Some(duration) = mac_duration_nanos(meta.duration_value, meta.duration_timescale)
+        else { fail mac_error("invalid duration normalization") }
     r.previous_sequence = .Some(meta.sequence)
     r.previous_native_dropped_total = .Some(meta.native_dropped_total)
     r.previous_pts_nanos = .Some(normalized)
     if r.frames < std.u64.MAX { r.frames += 1 }
-    record
+    (normalized, duration)
 }
 
 @derive(Copy, Eq, Show, std.Json)

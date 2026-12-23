@@ -1,0 +1,63 @@
+namespace freemix.io
+
+/// The write cursor never overtakes the read cursor. Read a complete vector
+/// or pixel before writing so odd row padding and overlapping rows are safe.
+@budget(max_heap_allocs: 0)
+priv fn compact_bgra(mut pixels: [u8], meta: MacFrameMetadata) -> bool {
+    let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let least = std.simd.u8x16.splat(255)
+    let dst = 0u64
+    for row in 0..meta.height {
+        let src = row * meta.stride
+        let end = src + meta.width * 4
+        while src + 16 <= end {
+            let v = std.simd.u8x16.load(pixels, src)
+            least = std.simd.u8x16.min(least, v)
+            std.simd.u8x16.swizzle(v, order).store(mut pixels, dst)
+            src += 16
+            dst += 16
+        }
+        while src < end {
+            let b = pixels[src]
+            let g = pixels[src + 1]
+            let r = pixels[src + 2]
+            if pixels[src + 3] != 255 { return false }
+            pixels[dst] = r
+            pixels[dst + 1] = g
+            pixels[dst + 2] = b
+            pixels[dst + 3] = 255
+            src += 4
+            dst += 4
+        }
+    }
+    let lanes = least.to_array()
+    lanes[3] == 255 && lanes[7] == 255 && lanes[11] == 255 && lanes[15] == 255
+}
+
+/// Convert one owned helper frame directly into a compositor frame. Every
+/// refusal leaves the sequence, clock and dropped counters untouched.
+pub fn MacFrameReader.read_video(
+    mut r: MacFrameReader, header: [u8], move pixels: Vec<u8>, rate: freemix.types.FrameRate,
+) -> freemix.types.RawVideo fails { MacProtocolError } {
+    let m = mac_frame_header(header)?
+    if pixels.len() != m.payload_len { fail mac_error("wrong camera payload length") }
+    if rate.den == 0 || rate.den > 4_294_967_295 || rate.num == 0 || rate.num > 2_147_483_647 ||
+        rate.num > MAC_MAX_FRAMES_PER_SECOND * rate.den || mac_gcd(rate.num, rate.den) != 1 {
+        fail mac_error("invalid negotiated frame rate")
+    }
+    if !compact_bgra(mut pixels, m) { fail mac_error("camera BGRA frame contains nonopaque active pixels") }
+    pixels.truncate(m.width * m.height * 4)
+    let (pts_ns, duration_ns) = mac_advance_frame(mut r, m)?
+    freemix.types.RawVideo {
+        data: move pixels, pts_ns, duration_ns,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: m.width, height: m.height },
+            rate, pixel: .Rgba8, scan: .Progressive,
+            color: freemix.types.ColorMetadata {
+                primaries: match m.primaries { 2 => .DisplayP3, 3 => .Rec2020, _ => .Rec709 },
+                transfer: if m.transfer == 1 { .Srgb } else { .Rec709 },
+                matrix: if m.primaries == 3 { .Bt2020Ncl } else { .Bt709 }, range: .Full,
+            },
+        },
+    }
+}

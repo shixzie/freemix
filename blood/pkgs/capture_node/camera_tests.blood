@@ -79,7 +79,7 @@ priv fn cam_test_snapshot() -> freemix.io.IoDiscoverySnapshot {
 }
 
 test "IO formats roundtrip every capture pixel format and scan" {
-    let pixels = [freemix.io.CapturePixelFormat.Yuyv, .Nv12, .Mjpeg].to_vec()
+    let pixels = freemix.io.CapturePixelFormat.all()
     let scans = [freemix.io.CaptureScan.Progressive, .InterlacedTff, .InterlacedBff].to_vec()
     for pixel in pixels {
         for scan in scans {

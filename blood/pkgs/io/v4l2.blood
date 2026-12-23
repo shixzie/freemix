@@ -275,14 +275,14 @@ pub fn v4l2_interval_rates(intervals: V4l2RawIntervals) -> Vec<freemix.types.Fra
             let slowest = v4l2_interval_rate(max)
             match (fastest, slowest) {
                 (.Some(fast), .Some(slow)) => {
-                    let slow_mh = v4l2_rate_millihertz(slow)
-                    let fast_mh = v4l2_rate_millihertz(fast)
+                    let slow_mh = capture_millihertz(slow)
+                    let fast_mh = capture_millihertz(fast)
                     for pair in V4L2_STANDARD_RATES {
                         let r = match v4l2_standard_rate(pair) {
                             .Some(x) => x,
                             .None => continue,
                         }
-                        let mh = v4l2_rate_millihertz(r)
+                        let mh = capture_millihertz(r)
                         if mh >= slow_mh && mh <= fast_mh {
                             rates.push(r)
                         }
@@ -295,16 +295,11 @@ pub fn v4l2_interval_rates(intervals: V4l2RawIntervals) -> Vec<freemix.types.Fra
     }
     let kept: Vec<freemix.types.FrameRate> = []
     for r in rates {
-        let limit = MAX_CAPTURE_FPS * r.den
+        let limit = MAX_CAPTURE_FPS.saturating_mul(r.den)
         if r.num > limit { continue }
         if !kept.contains(r) { kept.push(r) }
     }
     kept
-}
-
-priv fn v4l2_rate_millihertz(r: freemix.types.FrameRate) -> u64 {
-    let den = if r.den == 0 { 1 } else { r.den }
-    r.num * 1_000 / den
 }
 
 pub fn v4l2_field_scan(field: u64, height: u64) -> CaptureScan {

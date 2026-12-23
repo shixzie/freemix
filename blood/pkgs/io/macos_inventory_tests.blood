@@ -1,0 +1,36 @@
+namespace freemix.io
+
+test "mac camera: source keys match namespaced 128 bit IDs and exact UID selectors" {
+    assert mac_source_key("USB:Camera-A", false) == "macos.avfoundation.camera.v1.177960630767442048274288061049653519741"
+    assert mac_source_key("USB:Camera-A", true) == "macos.avfoundation.audio.v1.248890186047893035632987641835178390072"
+    assert mac_source_key("Cámara", false) == "macos.avfoundation.camera.v1.214354447589046732556892265344985308766"
+    assert mac_selector(mac_source_key("one", false), false)
+    assert mac_selector("av:video:uid:one", false)
+    assert mac_selector("av:audio:uid:two", true)
+    for key in ["av:audio:uid:one", "av:video:uid:", "av:video:Bob", "0", "macos.avfoundation.camera.v1.01",
+        "macos.avfoundation.camera.v1.340282366920938463463374607431768211456", "av:video:uid:one\0two"] {
+        assert !mac_selector(key, false)
+    }
+}
+
+test "mac camera: discovery rejects ambiguous selectors and chooses engine audio and BGRA modes" {
+    let discovery = codec_mac_sample_discovery()
+    let v = mac_video_inventory(discovery)?
+    assert v.len() == 1 && v[0].info.path == "camera-1" && v[0].info.stable_key == mac_source_key("camera-1", false)
+    assert v[0].info.formats[0].token() == "1920x1080@30000/1001:bgra:p"
+    let duplicate = discovery.devices[0].clone()
+    duplicate.name = "Second"
+    discovery.devices.push(duplicate)
+    assert (try mac_video_inventory(discovery)).is_err()
+    discovery.devices[1].id = "first\0second"
+    assert (try mac_video_inventory(discovery)).is_err()
+    let microphones = codec_mac_sample_audio()
+    let stereo = microphones.devices[0].formats[0]
+    microphones.devices[0].formats.push(MacAudioFormat { sample_rate: 48_000, channels: 1 })
+    assert mac_audio_inventory(microphones)?[0].format == .Some(stereo)
+    microphones.devices[0].formats = [MacAudioFormat { sample_rate: 6_000, channels: 1 }]
+    assert mac_audio_inventory(microphones)?[0].format.is_none()
+    let second = microphones.devices[0].clone()
+    microphones.devices.push(second)
+    assert (try mac_audio_inventory(microphones)).is_err()
+}
