@@ -12,7 +12,13 @@ test "timed images: sequence settings are opt-in, bounded and absent from older 
     moving.validate()?
     assert std.json.decode<ImageInputConfig>(std.json.encode(moving))? == moving
     (InputSourceSpec.Image { config: moving.clone() }).validate()?
-    for uri in ["asset://sting/logo.png", "asset://f_0001.png", "asset://sting/f_0001.svg", "asset://sting/f_0001.tif",
+    for uri in ["asset://sting/f_0001.tif", "asset://sting/f_0001.TIFF"] {
+        let tiff = moving.clone()
+        tiff.asset_uri = uri.clone()
+        tiff.validate()?
+        assert is_numbered_image(uri)
+    }
+    for uri in ["asset://sting/logo.png", "asset://f_0001.png", "asset://sting/f_0001.svg", "asset://sting/logo.tif",
         "asset://sting/1234567890123456789.png", "asset://sting/../f_1.png"] {
         let bad = moving.clone()
         bad.asset_uri = uri.clone()

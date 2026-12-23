@@ -34,10 +34,9 @@ priv fn list_catalogue(items: Vec<freemix.model.SlideshowItem>) -> ImageCatalogu
     out
 }
 
-/// Hidden files, names a URI cannot carry and TIFF, which the decoder lacks, are left out.
+/// Hidden files, other kinds of file and names a URI cannot carry are left out.
 priv fn usable_image_name(folder: str, name: str) -> bool {
     !name.starts_with(".") && !name.contains("/") && freemix.model.is_image_file_name(name) &&
-        !freemix.model.has_extension_in(name, ["tif", "tiff"]) &&
         freemix.model.validate_asset_uri("${folder}/${name}", 1024)
 }
 

@@ -94,8 +94,8 @@ priv fn image_stem(uri: str, sequence: bool) -> Option<str> {
     if dot < 2 { return .None }
     let ext: str = base[dot..].clone()
     match category_key(ext) {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => {},
-        "tif" | "tiff" | "svg" if !sequence => {},
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => {},
+        "svg" if !sequence => {},
         _ => return .None,
     }
     .Some(base[0..dot - 1].clone())

@@ -31,9 +31,9 @@ pub struct ImageSequenceConfig {
 }
 
 /// Whether the file name ends in a frame number, as in `asset://sting/f_0001.png`. The number is
-/// the last run of 1..=18 digits before the extension. SVG and TIFF have no sequences.
+/// the last run of 1..=18 digits before the extension. SVG has no sequences.
 pub fn is_numbered_image(uri: str) -> bool {
-    if !has_extension_in(uri, ["png", "jpg", "jpeg", "webp", "gif", "bmp"]) { return false }
+    if !has_extension_in(uri, ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"]) { return false }
     // A sequence needs a directory of its own below the assets.
     if !validate_asset_uri(uri, 1024) || !uri["asset://".len()..uri.len()].contains("/") { return false }
     let stem = media_input_name(uri)

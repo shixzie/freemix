@@ -1,0 +1,154 @@
+namespace freemix.live_source
+
+// TIFF files are built here and live only in std.sys.MemFs.
+
+/// As wide and tall as a 3x2 picture turned on its side.
+priv const UPRIGHT: Canvas = Canvas { width: 2, height: 3, rate: freemix.types.FPS_25 }
+
+priv fn tiff_put(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { out.push(((value >> (i * 8)) & 0xff).to_u8()) }
+}
+
+/// An uncompressed 3x2 gray TIFF holding `base + 1` to `base + 6` by row.
+priv fn tiff_file(base: u8, orientation: u64) -> Vec<u8> {
+    let tags: [(u64, u64); 9] = [
+        (256, 3), (257, 2), (258, 8), (259, 1), (262, 1), (273, 122), (274, orientation), (278, 2), (279, 6),
+    ]
+    let out = b"II".to_vec()
+    tiff_put(mut out, 42, 2)
+    tiff_put(mut out, 8, 4)
+    tiff_put(mut out, 9, 2)
+    for (tag, value) in tags {
+        tiff_put(mut out, tag, 2)
+        tiff_put(mut out, 3, 2)
+        tiff_put(mut out, 1, 4)
+        tiff_put(mut out, value, 4)
+    }
+    tiff_put(mut out, 0, 4)
+    for i in 1..7u8 { out.push(base + i) }
+    out
+}
+
+/// The same picture as displayed on `UPRIGHT`, for the orientations that turn it sideways.
+priv fn tiff_shown(base: u8, orientation: u64) -> Vec<u8> {
+    let order: [u8; 6] = match orientation {
+        5 => [1, 4, 2, 5, 3, 6],
+        6 => [4, 1, 5, 2, 6, 3],
+        7 => [6, 3, 5, 2, 4, 1],
+        _ => [3, 6, 2, 5, 1, 4],
+    }
+    let out: Vec<u8> = []
+    for v in order {
+        for _ in 0..3 { out.push(base + v) }
+        out.push(255)
+    }
+    out
+}
+
+priv fn put_tiff(leaf: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("show/assets/pics")?
+    std.sys.Fs.write("show/assets/pics/${leaf}", bytes.to_vec())?
+}
+
+priv fn tick_shows(mut r: ImageReel, want: [u8]) -> bool {
+    let t = r.tick()
+    if t.image is .Some(v) { v.data.len() == want.len() && std.bytes.eq(v.data, want) } else { false }
+}
+
+priv fn tiff_sequence(uri: str) -> freemix.model.ImageInputConfig {
+    freemix.model.ImageInputConfig {
+        asset_uri: uri.clone(), sequence: .Some(freemix.model.ImageSequenceConfig { gaps: .HoldPrevious, end: .Loop })
+    }
+}
+
+test "tiff inputs: numbered frames play in order, each turned by its own orientation" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            // Written out of order, unpadded, with frame 9 missing.
+            put_tiff("f_10.TIF", tiff_file(30, 7))?
+            put_tiff("f_7.tif", tiff_file(10, 6))?
+            put_tiff("f_11.tif", tiff_file(40, 5))?
+            put_tiff("f_8.tif", tiff_file(20, 8))?
+            // Another spelling of the extension is another sequence.
+            put_tiff("f_9.tiff", tiff_file(90, 6))?
+            put_tiff("g_9.tif", tiff_file(90, 6))?
+            let r = ImageReel.new(1, ImagesSpec.sequence(tiff_sequence("asset://pics/f_8.tif"), UPRIGHT)?)?
+            let _ = drain_jobs(mut r)
+            let s = r.status()
+            assert s.slides == 4 && s.missing_numbers == 1 && s.skipped_names == 2 && s.failed_files == 0 && s.preloaded
+            for _ in 0..2 {
+                assert tick_shows(mut r, tiff_shown(10, 6))
+                assert tick_shows(mut r, tiff_shown(20, 8))
+                // The held gap.
+                assert tick_shows(mut r, tiff_shown(20, 8))
+                assert tick_shows(mut r, tiff_shown(30, 7))
+                assert tick_shows(mut r, tiff_shown(40, 5))
+            }
+        }
+    }
+}
+
+test "tiff inputs: folder and listed slides are turned and keep their order" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_tiff("s10.tif", tiff_file(30, 8))?
+            put_tiff("s2.TIFF", tiff_file(20, 6))?
+            put_tiff("s1.tif", tiff_file(10, 5))?
+            put_tiff(".s0.tif", tiff_file(90, 6))?
+            let folder = freemix.model.SlideshowConfig {
+                source: .Folder { folder: "asset://pics" }, slide_frames: 1, transition_frames: 0
+            }
+            let r = ImageReel.new(1, ImagesSpec.slideshow(folder, UPRIGHT, 1)?)?
+            let _ = drain_jobs(mut r)
+            let page = r.slides(0, 10)
+            assert page.len() == 3 && page[0].uri == "asset://pics/s1.tif" && page[1].uri == "asset://pics/s2.TIFF"
+            assert page[2].uri == "asset://pics/s10.tif" && r.status().skipped_names == 1 && r.status().failed_files == 0
+            assert tick_shows(mut r, tiff_shown(10, 5))
+            assert tick_shows(mut r, tiff_shown(20, 6))
+            assert tick_shows(mut r, tiff_shown(30, 8))
+
+            let listed = freemix.model.SlideshowConfig { source: .List { items: [
+                freemix.model.SlideshowItem { asset_uri: "asset://pics/s10.tif" },
+                freemix.model.SlideshowItem { asset_uri: "asset://pics/s1.tif" },
+            ] }, slide_frames: 1, transition_frames: 0 }
+            let l = ImageReel.new(2, ImagesSpec.slideshow(listed, UPRIGHT, 1)?)?
+            let _ = drain_jobs(mut l)
+            assert tick_shows(mut l, tiff_shown(30, 8))
+            assert tick_shows(mut l, tiff_shown(10, 5))
+        }
+    }
+}
+
+test "tiff inputs: a damaged or unsupported file fails alone" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_tiff("a.tif", tiff_file(10, 6))?
+            let good = tiff_file(20, 6)
+            put_tiff("b.tif", good[0..good.len() - 1])?
+            // JPEG compression in place of none.
+            let jpeg = good.clone()
+            jpeg[10 + 3 * 12 + 8] = 7
+            put_tiff("c.tif", jpeg)?
+            let spec = ImagesSpec { source: .Folder { folder: "asset://pics" }, canvas: UPRIGHT, slide_frames: 1, transition_frames: 0 }
+            let r = ImageReel.new(1, spec)?
+            let _ = drain_jobs(mut r)
+            assert r.status().slides == 3 && r.status().failed_files == 2
+            assert tick_shows(mut r, tiff_shown(10, 6))
+            let limit: u64 = 1024
+            for (leaf, fault) in [("b.tif", ImagesFault.Corrupt), ("c.tif", ImagesFault.Unsupported)] {
+                let got = try decode_image("asset://pics/${leaf}", image_geometry(spec)?, limit)
+                assert got is .Err(e) && e == fault
+            }
+        }
+    }
+}
+
+test "tiff inputs: sequence settings need a numbered TIFF in a folder" {
+    for uri in ["asset://pics/f_01.tif", "asset://pics/f_01.TIFF"] {
+        assert (try ImagesSpec.sequence(tiff_sequence(uri), UPRIGHT)).is_ok()
+    }
+    for uri in ["asset://pics/logo.tif", "asset://f_01.tif", "asset://pics/f_01.svg", "asset://pics/../f_01.tif",
+        "asset://pics/1234567890123456789.tif"] {
+        assert (try ImagesSpec.sequence(tiff_sequence(uri), UPRIGHT)) is .Err(.InvalidSpec)
+    }
+}

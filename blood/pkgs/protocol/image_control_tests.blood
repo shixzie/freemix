@@ -32,8 +32,12 @@ test "image control: host paths, unsafe assets and out-of-range settings are ref
             assert (try image_edit(.Slideshow { config: WireSlideshow { images: images.clone() } }).validate()).is_err()
         }
     }
-    for uri in ["asset://f_1.png", "asset://a/logo.png", "asset://a/f_1.svg", "asset://a/f_1.tif", "asset://a/1234567890123456789.png"] {
+    for uri in ["asset://f_1.png", "asset://a/logo.png", "asset://a/f_1.svg", "asset://a/logo.tif", "asset://f_1.tif", "asset://a/1234567890123456789.png"] {
         assert !(WireImageSequence { uri: uri.clone() }).is_valid()
+    }
+    for uri in ["asset://a/f_1.tif", "asset://a/f_1.TIFF"] {
+        assert (WireImageSequence { uri: uri.clone() }).is_valid()
+        assert (WireSlideshow { images: .List { uris: [uri.clone()] } }).is_valid()
     }
     for rate in [(0u64, 1u64), (1u64, 0u64), (1u64, 2u64), (1001u64, 1u64), (200_000u64, 100_001u64)] {
         assert !(WireImageSequence { uri: "asset://a/1.png", rate: freemix.types.FrameRate { num: rate.0, den: rate.1 } }).is_valid()
