@@ -1,0 +1,131 @@
+namespace freemix.live_sink
+
+/// Lines for the private preset file, and the values that must never be shown.
+priv struct Hidden {
+    lines: str = ""
+    values: Vec<str> = []
+}
+
+priv fn Hidden.add(mut h: Hidden, option: str, secret: SinkSecret) {
+    h.lines.push("${option}=${secret.text}\n")
+    h.values.push(secret.text.clone())
+}
+
+priv fn hidden_of(target: SinkTarget) -> Hidden {
+    let h = Hidden {}
+    match target {
+        .Rtmp { key, .. } => h.add("rtmp_playpath", key),
+        .Srt { stream_id, passphrase, .. } => {
+            if stream_id is .Some(s) { h.add("srt_streamid", s) }
+            if passphrase is .Some(p) { h.add("passphrase", p) }
+        }
+        _ => (),
+    }
+    h
+}
+
+/// The preset file's text. Some FFmpeg releases (9.1 among them) leave a preset's muxer and
+/// protocol options in a global that only `target` hands to the output, so the file ends with one.
+/// The size, rate and formats that sets are overridden by the arguments after `-fpre`.
+priv fn preset_text(lines: str) -> str { "${lines}target=film-dv\n" }
+
+priv fn add(mut args: Vec<str>, more: [str]) {
+    for a in more { args.push(a.clone()) }
+}
+
+priv fn muxer_name(c: SinkContainer) -> str {
+    match c { .Mp4 => "mp4", .Mkv => "matroska" }
+}
+
+/// `delay_moov` keeps the edit list that hides AAC priming, which `empty_moov` would lose.
+priv const MOVFLAGS: str = "+frag_keyframe+delay_moov+default_base_moof"
+
+priv fn add_wav(mut args: Vec<str>, path: str) {
+    add(mut args, ["-map", "1:a:0", "-c:a", "pcm_s24le", "-rf64", "auto", "-f", "wav", "file:${path}"])
+}
+
+priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
+    match spec.target {
+        .File { path, container, wav } => {
+            if container == .Mp4 { add(mut args, ["-movflags", MOVFLAGS]) }
+            add(mut args, ["-f", muxer_name(container), "file:${path}"])
+            if wav is .Some(w) { add_wav(mut args, w) }
+        }
+        .Segments { dir, container, seconds, wav } => {
+            add(mut args, [
+                "-f", "segment", "-segment_time", "${seconds}", "-segment_format", muxer_name(container),
+                "-reset_timestamps", "1",
+            ])
+            if container == .Mp4 { add(mut args, ["-segment_format_options", "movflags=${MOVFLAGS}"]) }
+            // Relative to the child's directory, so a `%` in `dir` is never a pattern.
+            args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
+            if wav { add_wav(mut args, "${dir}/audio.wav") }
+        }
+        .Hls { seconds, window, .. } => {
+            let flags = if window == 0 { "independent_segments+temp_file" } else {
+                "independent_segments+temp_file+delete_segments"
+            }
+            add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${window}", "-hls_flags", flags])
+            if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
+            add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
+        }
+        .Rtmp { url, ca_file, .. } => {
+            add(mut args, ["-rtmp_app", rtmp_app(url)?, "-flvflags", "no_duration_filesize"])
+            if url.starts_with("rtmps://") {
+                add(mut args, ["-tls_verify", "1"])
+                if ca_file is .Some(ca) { add(mut args, ["-ca_file", ca.clone()]) }
+            }
+            add(mut args, ["-f", "flv", url.clone()])
+        }
+        .Srt { host, port, mode, latency_ms, passphrase, .. } => {
+            let role = match mode { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
+            let url = "srt://${host}:${port}?mode=${role}&transtype=live&pkt_size=1316&latency=${latency_ms * 1000}"
+            if passphrase is .Some(_) { url.push("&pbkeylen=32&enforced_encryption=1") }
+            add(mut args, ["-f", "mpegts", url])
+        }
+    }
+}
+
+/// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
+priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkError } {
+    let size = "${spec.width}x${spec.height}"
+    let rate = "${spec.fps_num}/${spec.fps_den}"
+    // The longest a forced keyframe interval can be, so the encoder adds none of its own.
+    let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-stats_period", "0.5", "-y",
+        "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size.clone(),
+        "-framerate", rate.clone(), "-i", "pipe:0",
+        "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
+    ]
+    if preset is .Some(p) { add(mut args, ["-fpre", p.clone()]) }
+    add(mut args, [
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        "-s", size, "-pix_fmt", "yuv420p", "-r", rate, "-fps_mode", "cfr",
+    ])
+    match spec.encoder {
+        .X264 => add(mut args, ["-c:v", "libx264", "-preset", "veryfast", "-sc_threshold", "0"]),
+        .VideoToolbox => add(mut args, ["-c:v", "h264_videotoolbox", "-realtime", "1"]),
+    }
+    add(mut args, [
+        "-profile:v", "high", "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
+        "-bufsize:v", "${spec.video_kbps * 2}k", "-g", "${gop}",
+        "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
+        "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2",
+    ])
+    add_target(mut args, spec)?
+    args
+}
+
+/// The end of stderr as text, without a first line cut in half and with every secret replaced.
+priv fn clean_log(tail: freemix.process.StderrTail, hidden: [str]) -> str {
+    let text = std.text.from_utf8_lossy(tail.bytes.view_of())
+    if tail.dropped > 0 {
+        let cut = std.text.find(text, "\n") ?? text.len()
+        text = text[cut..].clone()
+    }
+    for h in hidden { text = std.text.replace(text, h, "[redacted]") }
+    std.text.trim(text)
+}

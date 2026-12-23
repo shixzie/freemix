@@ -1,0 +1,8 @@
+/// `freemix.live_sink`: live program video and audio encoded by a child FFmpeg to files, HLS, RTMP(S) or SRT.
+Package {
+    name: "freemix.live_sink"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,305 @@
+namespace freemix.live_sink
+
+pub const SINK_MAX: u64 = 16
+pub const SINK_AUDIO_RATE: u64 = 48_000
+/// Queued video one sink may hold, whatever `queue_frames` asks for.
+pub const SINK_MAX_QUEUE_BYTES: u64 = 1_073_741_824
+
+/// A stream key or passphrase. It never appears in `Show`, logs or the child's arguments.
+@derive(Eq)
+pub struct SinkSecret { text: str }
+
+pub fn SinkSecret.new(text: str) -> SinkSecret { SinkSecret { text: text.clone() } }
+
+impl std.Show for SinkSecret {
+    fn show(_x: Self, mut out: str) { out.push("SinkSecret([redacted])") }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SinkEncoder { X264, VideoToolbox }
+
+/// Mp4 is fragmented, so either container stays playable up to its last fragment or cluster after a crash.
+@derive(Copy, Eq, Show)
+pub enum SinkContainer { Mp4, Mkv }
+
+@derive(Copy, Eq, Show)
+pub enum SrtMode { Caller, Listener, Rendezvous }
+
+/// Local paths are absolute. Files and directories are created by the sink and must not exist.
+@derive(Eq, Show)
+pub enum SinkTarget {
+    /// One recording, with an optional 24-bit WAV of the same master audio.
+    File { path: str, container: SinkContainer, wav: Option<str> }
+    /// `seg-00000.mp4` (or .mkv) onwards in a new directory, each starting near time zero.
+    /// `wav` adds one `audio.wav` for the whole recording.
+    Segments { dir: str, container: SinkContainer, seconds: u64, wav: bool }
+    /// `index.m3u8` and MPEG-TS segments in a new directory. `window` is how many segments stay
+    /// listed (older ones are deleted), or 0 to keep them all.
+    Hls { dir: str, seconds: u64, window: u64 }
+    /// `url` is `rtmp[s]://host[:port]/app[/instance]` without the key. RTMPS always verifies the
+    /// server, against `ca_file` when given.
+    Rtmp { url: str, key: SinkSecret, ca_file: Option<str> }
+    Srt {
+        host: str, port: u64, mode: SrtMode, latency_ms: u64
+        stream_id: Option<SinkSecret>, passphrase: Option<SinkSecret>
+    }
+}
+
+@derive(Eq, Show)
+pub struct SinkSpec {
+    pub target: SinkTarget
+    /// Even, as 4:2:0 video needs.
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    pub encoder: SinkEncoder = .X264
+    pub video_kbps: u64 = 6000
+    pub audio_kbps: u64 = 160
+    /// Segment and HLS durations are multiples of this.
+    pub keyframe_s: u64 = 2
+    /// Whole frames held while the encoder is behind; a push past this is dropped.
+    pub queue_frames: u64 = 8
+    /// How long queued data may wait with no progress before the sink fails.
+    pub stall_ms: u64 = 10_000
+    /// How long a stop may take to encode the queue and finish the output.
+    pub drain_ms: u64 = 15_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct SinkHandle { pub id: u64 }
+
+@derive(Eq, Show)
+pub enum SinkError {
+    InvalidSpec { detail: str }
+    TooManySinks
+    /// The installed FFmpeg lacks something the target needs.
+    Missing { what: str }
+    /// The output is already there and was left alone.
+    Exists { path: str }
+    Io { operation: str, path: str, kind: std.sys.IoKind }
+    Process { error: freemix.process.ProcError }
+    UnknownSink { id: u64 }
+    /// The frame or audio block has the wrong length. Nothing was queued or counted.
+    BadFrame { detail: str }
+    /// `reap` came before the child was gone.
+    StillActive { id: u64 }
+}
+
+/// Why a sink ended without a complete output.
+@derive(Copy, Eq, Show)
+pub enum SinkFailure {
+    /// FFmpeg ended by itself or with an error; see `log`.
+    Exited { exit: freemix.process.ProcExit }
+    Stalled
+    DrainTimeout
+    /// FFmpeg reported success but encoded a different number of frames than it was given.
+    Incomplete
+    Aborted
+    Pipe
+}
+
+@derive(Copy, Eq, Show)
+pub enum SinkPhase {
+    /// Nothing has been encoded yet. For RTMP and SRT this includes connecting.
+    Starting
+    Running
+    /// Queued data has made no progress for a second. It returns to Running or becomes Failed.
+    Stalled
+    Draining
+    Finished
+    Failed { reason: SinkFailure }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SinkStatus {
+    pub handle: SinkHandle
+    pub phase: SinkPhase
+    /// The child is gone, so `reap` will succeed.
+    pub ended: bool
+    pub accepted_frames: u64
+    pub accepted_samples: u64
+    /// Whole ticks, video and audio together, refused because the queue was full.
+    pub dropped_frames: u64
+    /// Audio values that were NaN or infinite and were replaced by silence.
+    pub repaired_values: u64
+    pub queued_frames: u64
+    pub queued_bytes: u64
+    /// What FFmpeg last reported, about twice a second.
+    pub encoded_frames: u64
+    pub encoded_us: u64
+    /// Zero for segments and HLS, where FFmpeg reports no total.
+    pub output_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome {
+    Queued
+    /// The queue was full, so this frame and its audio are missing from the output.
+    Dropped
+    /// The sink is stopping or has failed.
+    Ended
+}
+
+@derive(Eq, Show)
+pub struct SinkReport {
+    pub status: SinkStatus
+    pub log: str
+    /// The file, WAV or directory the sink created, except ones that stayed empty and were removed.
+    pub outputs: Vec<str>
+}
+
+/// What the installed FFmpeg can do.
+@derive(Eq, Show)
+pub struct SinkCaps {
+    pub version: str
+    pub x264: bool
+    pub videotoolbox: bool
+    pub aac: bool
+    pub files: bool
+    pub segments: bool
+    pub hls: bool
+    pub rtmp: bool
+    pub rtmps: bool
+    pub srt: bool
+    /// Options can be read from a private file. Without this, targets with secrets are refused.
+    pub private_options: bool
+}
+
+/// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
+/// temporary directory by default) in a 0600 file until FFmpeg has read them.
+@derive(Eq, Show)
+pub struct SinkConfig {
+    pub ffmpeg: str = "ffmpeg"
+    pub secret_dir: Option<str> = .None
+}
+
+/// Live encoders, each one child FFmpeg fed through pipes.
+///
+/// Once per frame call `push` for each sink and then `pump`. Only `probe`, a first `open` (which
+/// probes) and `abort` can block, for a bounded time.
+pub service Sinks {
+    /// Asks FFmpeg what it supports, once; later calls answer from memory.
+    fn probe() -> SinkCaps fails { SinkError }
+    fn open(spec: SinkSpec) -> SinkHandle fails { SinkError }
+    /// Queues one tightly packed RGBA8 frame (alpha is ignored) with its interleaved stereo block
+    /// at 48 kHz. On rational rates block lengths alternate; from any starting phase their sum
+    /// must stay within one sample of the video's duration. Dropped ticks count towards it.
+    fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError }
+    /// Moves queued data for every sink until it is gone or `budget_us` has passed, and advances
+    /// stops, stalls and exits. A budget of 0 makes one nonblocking pass, which moves about one
+    /// pipeful (64 KiB); a 1080p frame is 127 of those, so give large frames a few milliseconds.
+    fn pump(budget_us: u64) fails { SinkError }
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError }
+    /// The end of FFmpeg's error output with secrets replaced.
+    fn log(handle: SinkHandle) -> str fails { SinkError }
+    /// Encodes what is queued and completes the output, while `pump` keeps being called.
+    fn stop(handle: SinkHandle) fails { SinkError }
+    /// Kills the child now; the output keeps what was already written.
+    fn abort(handle: SinkHandle) fails { SinkError }
+    /// Forgets an ended sink.
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError }
+}
+
+priv fn bad(detail: str) fails { SinkError } { fail SinkError.InvalidSpec { detail: detail.clone() } }
+
+priv fn between(n: u64, lo: u64, hi: u64, what: str) fails { SinkError } {
+    if n < lo || n > hi { bad("${what} must be ${lo} to ${hi}")? }
+}
+
+priv fn check_path(path: str) fails { SinkError } {
+    if !path.starts_with("/") || path.ends_with("/") || path.len() > 900 { bad("path must be absolute")? }
+    for b in std.bytes.of_str(path) {
+        if b < 32 || b == 127 { bad("path has a control character")? }
+    }
+}
+
+/// The preset file is line based and FFmpeg reads at most 999 bytes of each line.
+priv fn check_secret(s: SinkSecret, lo: u64, hi: u64, what: str) fails { SinkError } {
+    between(s.text.len(), lo, hi, "${what} length")?
+    for b in std.bytes.of_str(s.text) {
+        if b < 32 || b > 126 { bad("${what} must be printable ASCII")? }
+    }
+}
+
+priv fn check_host(host: str) fails { SinkError } {
+    if host.len() == 0 || host.len() > 255 { bad("host is missing or too long")? }
+    for b in std.bytes.of_str(host) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !ok { bad("host has an invalid character")? }
+    }
+}
+
+/// The `app[/instance]` part of a checked RTMP URL.
+priv fn rtmp_app(url: str) -> str fails { SinkError } {
+    let secure = url.starts_with("rtmps://")
+    if !secure && !url.starts_with("rtmp://") { bad("url must start with rtmp:// or rtmps://")? }
+    let start: u64 = if secure { 8 } else { 7 }
+    let rest = url[start..]
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let host = rest[0..slash]
+    check_host(host)?
+    if slash + 1 >= rest.len() { bad("url has no application")? }
+    let app = rest[slash + 1..].clone()
+    if app.len() > 500 || app.ends_with("/") || app.starts_with("/") { bad("url has an invalid application")? }
+    // No query, user or escape: those are where a key could hide in plain sight.
+    for b in std.bytes.of_str(app) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '-' || b == '_' || b == '/'
+        if !ok { bad("url application may hold only letters, digits and . - _ /")? }
+    }
+    app
+}
+
+priv fn check_period(seconds: u64, spec: SinkSpec) fails { SinkError } {
+    between(seconds, 1, 86_400, "segment seconds")?
+    if seconds % spec.keyframe_s != 0 { bad("segment seconds must be a multiple of keyframe_s")? }
+}
+
+/// Refuses anything the pipes, the encoder or the target could not honour.
+pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
+    between(spec.width, 16, 8192, "width")?
+    between(spec.height, 16, 8192, "height")?
+    if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
+    between(spec.fps_num, 1, 1_000_000, "fps_num")?
+    between(spec.fps_den, 1, 1_000_000, "fps_den")?
+    if spec.fps_num < spec.fps_den || spec.fps_num > spec.fps_den * 240 { bad("frame rate must be 1 to 240")? }
+    between(spec.video_kbps, 50, 200_000, "video_kbps")?
+    between(spec.audio_kbps, 32, 320, "audio_kbps")?
+    between(spec.keyframe_s, 1, 10, "keyframe_s")?
+    between(spec.queue_frames, 1, 240, "queue_frames")?
+    if spec.queue_frames * spec.width * spec.height * 4 > SINK_MAX_QUEUE_BYTES { bad("queue is too large")? }
+    between(spec.stall_ms, 100, 600_000, "stall_ms")?
+    between(spec.drain_ms, 100, 600_000, "drain_ms")?
+    match spec.target {
+        .File { path, wav, .. } => {
+            check_path(path)?
+            if wav is .Some(w) {
+                check_path(w)?
+                if w == path { bad("wav and path are the same")? }
+            }
+        }
+        .Segments { dir, seconds, .. } => {
+            check_path(dir)?
+            check_period(seconds, spec)?
+        }
+        .Hls { dir, seconds, window } => {
+            check_path(dir)?
+            check_period(seconds, spec)?
+            between(window, 0, 10_000, "window")?
+        }
+        .Rtmp { url, key, ca_file } => {
+            let _ = rtmp_app(url)?
+            check_secret(key, 1, 900, "stream key")?
+            if ca_file is .Some(ca) { check_path(ca)? }
+        }
+        .Srt { host, port, latency_ms, stream_id, passphrase, .. } => {
+            check_host(host)?
+            between(port, 1, 65_535, "port")?
+            between(latency_ms, 0, 60_000, "latency_ms")?
+            if stream_id is .Some(s) { check_secret(s, 1, 512, "stream id")? }
+            if passphrase is .Some(p) { check_secret(p, 10, 79, "passphrase")? }
+        }
+    }
+}

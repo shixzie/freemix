@@ -1,0 +1,501 @@
+namespace freemix.live_sink
+
+/// One write's share, so a fast sink cannot hold up the others.
+priv const WRITE_CHUNK: u64 = 1_048_576
+/// A second of audio. FFmpeg reads audio ahead of video, so more than this means it stopped.
+priv const AUDIO_LIMIT: u64 = 384_000
+priv const STALL_SHOWN_NS: u64 = 1_000_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+priv struct Output {
+    path: str
+    is_dir: bool
+}
+
+priv struct Sink {
+    id: u64
+    proc: u64
+    frame_bytes: u64
+    num: u64
+    den: u64
+    queue_frames: u64
+    stall_ns: u64
+    drain_ns: u64
+    /// Offered audio minus offered video, in samples times `num`.
+    skew: i64 = 0
+    video: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    video_at: u64 = 0
+    spare: Vec<Vec<u8>> = []
+    audio: Vec<u8> = []
+    audio_at: u64 = 0
+    accepted: u64 = 0
+    samples: u64 = 0
+    dropped: u64 = 0
+    repaired: u64 = 0
+    encoded: u64 = 0
+    encoded_us: u64 = 0
+    output_bytes: u64 = 0
+    progress_ns: u64
+    line: Vec<u8> = []
+    stopping: bool = false
+    /// The inputs are closed and the child is finishing.
+    closing: bool = false
+    deadline: u64 = 0
+    failure: Option<SinkFailure> = .None
+    ended: bool = false
+    log: str = ""
+    preset: Option<str>
+    hidden: Vec<str>
+    outputs: Vec<Output>
+}
+
+priv struct Table {
+    next: u64 = 1
+    caps: Option<SinkCaps> = .None
+    sinks: Vec<Sink> = []
+}
+
+priv fn index_of(t: Table, h: SinkHandle) -> u64 fails { SinkError } {
+    for i in 0..t.sinks.len() {
+        if t.sinks[i].id == h.id { return i }
+    }
+    fail SinkError.UnknownSink { id: h.id }
+}
+
+priv fn queued_bytes(s: Sink) -> u64 {
+    s.video.len() * s.frame_bytes - s.video_at + s.audio.len() - s.audio_at
+}
+
+priv fn drop_queue(mut s: Sink) {
+    s.video.clear()
+    s.video_at = 0
+    s.spare = []
+    s.audio = []
+    s.audio_at = 0
+}
+
+priv fn status_of(s: Sink, now: u64) -> SinkStatus {
+    let phase: SinkPhase = if s.failure is .Some(reason) { .Failed { reason } } else if s.ended { .Finished } else if s.stopping {
+        .Draining
+    } else if queued_bytes(s) > 0 && now - s.progress_ns >= STALL_SHOWN_NS { .Stalled } else if s.encoded == 0 {
+        .Starting
+    } else { .Running }
+    SinkStatus {
+        handle: SinkHandle { id: s.id }, phase, ended: s.ended, accepted_frames: s.accepted,
+        accepted_samples: s.samples, dropped_frames: s.dropped, repaired_values: s.repaired,
+        queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
+        encoded_us: s.encoded_us, output_bytes: s.output_bytes
+    }
+}
+
+priv fn remove_preset(mut s: Sink) needs { std.sys.Fs } {
+    if s.preset is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+    s.preset = .None
+}
+
+/// Removes outputs that never received a byte, so a failed start leaves nothing behind.
+priv fn drop_empty(mut outputs: Vec<Output>) needs { std.sys.Fs } {
+    let kept: Vec<Output> = []
+    for o in outputs {
+        let empty = if o.is_dir { true } else {
+            try { std.sys.Fs.stat(o.path)?.len == 0 } catch { std.sys.IoError { .. } => false }
+        }
+        // Removing a directory that holds anything fails, which is what keeps it.
+        let gone = empty && (try std.sys.Fs.remove(o.path)) is .Ok(_)
+        if !gone { kept.push(o.clone()) }
+    }
+    outputs = kept
+}
+
+priv fn reserve_file(path: str, mut made: Vec<Output>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    made.push(Output { path: path.clone(), is_dir: false })
+    std.sys.Fs.close(move fd)?
+}
+
+/// Creates the outputs exclusively, so FFmpeg only ever overwrites a file this sink made.
+priv fn reserve(target: SinkTarget, mut made: Vec<Output>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .File { path, wav, .. } => {
+            reserve_file(path, mut made)?
+            if wav is .Some(w) { reserve_file(w, mut made)? }
+        }
+        .Segments { dir, .. } => {
+            std.sys.Fs.create_dir_mode(dir, 493)?
+            made.push(Output { path: dir.clone(), is_dir: true })
+        }
+        .Hls { dir, .. } => {
+            std.sys.Fs.create_dir_mode(dir, 493)?
+            made.push(Output { path: dir.clone(), is_dir: true })
+        }
+        _ => (),
+    }
+}
+
+priv fn working_dir(target: SinkTarget) -> Option<str> {
+    match target {
+        .Segments { dir, .. } => .Some(dir.clone()),
+        .Hls { dir, .. } => .Some(dir.clone()),
+        _ => .None,
+    }
+}
+
+priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) -> u64
+    needs { freemix.process.Processes, std.sys.Env } fails { SinkError } {
+    let proc_spec = freemix.process.ProcSpec {
+        program: config.ffmpeg.clone(), args: sink_args(spec, preset)?, cwd: working_dir(spec.target),
+        env: .Some(child_env()), stdin: true, stdout: true, extra: .ToChild
+    }
+    match (try freemix.process.Processes.start(proc_spec)) {
+        .Ok(id) => id,
+        .Err(error) => fail SinkError.Process { error },
+    }
+}
+
+priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) -> SinkHandle
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { SinkError } {
+    check_sink_spec(spec)?
+    if t.sinks.len() >= SINK_MAX { fail SinkError.TooManySinks }
+    let hidden = hidden_of(spec.target)
+    check_caps(caps_of(mut t, config, dir)?, spec, hidden.values.len() > 0)?
+    let preset: Option<str> = if hidden.values.len() > 0 {
+        .Some(write_private(dir, preset_text(hidden.lines))?)
+    } else { .None }
+    let made: Vec<Output> = []
+    let started: Result<u64, SinkError> = match (try reserve(spec.target, mut made)) {
+        .Ok(_) => try start_ffmpeg(config, spec, preset),
+        .Err(e) => .Err(io_failed("create output", e)),
+    }
+    match started {
+        .Err(e) => {
+            if preset is .Some(p) { let _ = try std.sys.Fs.remove(p) }
+            drop_empty(mut made)
+            fail e
+        }
+        .Ok(proc) => {
+            let id = t.next
+            t.next += 1
+            t.sinks.push(Sink {
+                id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
+                queue_frames: spec.queue_frames, stall_ns: spec.stall_ms * NS_PER_MS,
+                drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
+                hidden: hidden.values.clone(), outputs: made
+            })
+            SinkHandle { id }
+        }
+    }
+}
+
+priv fn caps_of(mut t: Table, config: SinkConfig, dir: str) -> SinkCaps
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { SinkError } {
+    if t.caps is .Some(c) { return c.clone() }
+    // A sink with its own working directory would resolve a relative program differently.
+    if config.ffmpeg.contains("/") && !config.ffmpeg.starts_with("/") {
+        fail SinkError.InvalidSpec { detail: "ffmpeg must be a name or an absolute path" }
+    }
+    if !dir.starts_with("/") || dir.len() > 800 {
+        fail SinkError.InvalidSpec { detail: "secret_dir must be absolute" }
+    }
+    let caps = probe_tools(config, dir)?
+    t.caps = .Some(caps.clone())
+    caps
+}
+
+priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
+    if s.stopping || s.ended || s.failure is .Some(_) { return .Ended }
+    if rgba.len() != s.frame_bytes {
+        fail SinkError.BadFrame { detail: "frame has ${rgba.len()} bytes, not ${s.frame_bytes}" }
+    }
+    if master.len() % 2 != 0 || master.len() > SINK_AUDIO_RATE * 4 {
+        fail SinkError.BadFrame { detail: "audio block has ${master.len()} values" }
+    }
+    let samples = master.len() / 2
+    let skew = s.skew + (samples * s.num).to_i64() - (SINK_AUDIO_RATE * s.den).to_i64()
+    if skew >= s.num.to_i64() || skew <= 0 - s.num.to_i64() {
+        fail SinkError.BadFrame { detail: "audio block of ${samples} samples does not match the frame rate" }
+    }
+    s.skew = skew
+    if s.video.len() >= s.queue_frames || s.audio.len() - s.audio_at > AUDIO_LIMIT {
+        s.dropped += 1
+        return .Dropped
+    }
+    // An idle sink is not a stalled one: the clock starts when there is something to move.
+    if queued_bytes(s) == 0 { s.progress_ns = now }
+    let frame: Vec<u8> = s.spare.try_pop() ?? []
+    frame.clear()
+    frame.push_bytes(rgba)
+    s.video.push_back(move frame)
+    s.audio.reserve(master.len() * 4)
+    for x in master {
+        let bits: u32 = if std.f32.is_finite(x) { std.f32.to_bits(x) } else {
+            s.repaired += 1
+            0
+        }
+        s.audio.push((bits & 255).to_u8())
+        s.audio.push(((bits >> 8) & 255).to_u8())
+        s.audio.push(((bits >> 16) & 255).to_u8())
+        s.audio.push((bits >> 24).to_u8())
+    }
+    s.accepted += 1
+    s.samples += samples
+    .Queued
+}
+
+/// One nonblocking write to each input. Answers the bytes moved.
+priv fn feed(mut s: Sink) -> u64 needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    if s.ended || s.closing || s.failure is .Some(_) { return 0 }
+    let moved: u64 = 0
+    let sent: freemix.process.Transfer = if s.video.front() is .Some(frame) {
+        let end = std.num.min<u64>(frame.len(), s.video_at + WRITE_CHUNK)
+        freemix.process.Processes.write(s.proc, .Stdin, frame[s.video_at..end])?
+    } else { .Blocked }
+    match sent {
+        .Moved { bytes } => {
+            moved += bytes
+            s.video_at += bytes
+            if s.video_at == s.frame_bytes {
+                s.video_at = 0
+                if s.video.pop_front() is .Some(done) { if s.spare.len() < 2 { s.spare.push(done) } }
+            }
+        }
+        // The child closed a pipe it still needed. Its exit, or else the stall timer, reports that.
+        .Closed => (),
+        .Blocked => (),
+    }
+    if s.audio_at < s.audio.len() {
+        match freemix.process.Processes.write(s.proc, .Extra, s.audio[s.audio_at..])? {
+            .Moved { bytes } => {
+                moved += bytes
+                s.audio_at += bytes
+                if s.audio_at == s.audio.len() {
+                    s.audio.clear()
+                    s.audio_at = 0
+                } else if s.audio_at * 2 > s.audio.len() {
+                    s.audio = s.audio[s.audio_at..].to_vec()
+                    s.audio_at = 0
+                }
+            }
+            .Closed => (),
+            .Blocked => (),
+        }
+    }
+    moved
+}
+
+priv fn take_line(mut s: Sink, now: u64) {
+    let text = std.text.from_utf8_lossy(s.line.view_of())
+    s.line.clear()
+    let at = std.text.find(text, "=") ?? 0
+    if at == 0 { return }
+    // `N/A` and anything else that is no number leaves the last value.
+    let value = std.num.parse_u64(std.text.trim(text[at + 1..])) ?? { return }
+    match text[0..at] {
+        "frame" => {
+            if value > s.encoded { s.progress_ns = now }
+            s.encoded = value
+        }
+        "out_time_us" => { s.encoded_us = value }
+        "total_size" => { s.output_bytes = value }
+        _ => (),
+    }
+}
+
+/// Reads FFmpeg's progress reports. True once its stdout has ended.
+priv fn read_progress(mut s: Sink, now: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Fs } fails { freemix.process.ProcError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    for _ in 0..64 {
+        match freemix.process.Processes.read(s.proc, .Stdout, mut buf)? {
+            .Moved { bytes } => {
+                // Reports start after every option has been parsed, so the private file is done with.
+                remove_preset(mut s)
+                for b in buf[0..bytes] {
+                    if b == '\n' { take_line(mut s, now) } else if s.line.len() < 256 { s.line.push(b) }
+                }
+            }
+            .Closed => return true,
+            .Blocked => return false,
+        }
+    }
+    false
+}
+
+priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
+    needs { freemix.process.Processes, std.sys.Fs } fails { freemix.process.ProcError } {
+    s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
+    freemix.process.Processes.release(s.proc)?
+    s.ended = true
+    if s.failure is .None {
+        if !s.closing || exit != (.Code { code: 0 }) {
+            s.failure = .Some(.Exited { exit })
+        } else if s.encoded != s.accepted {
+            s.failure = .Some(.Incomplete)
+        }
+    }
+    drop_queue(mut s)
+    remove_preset(mut s)
+    drop_empty(mut s.outputs)
+}
+
+priv fn end_child(mut s: Sink, reason: SinkFailure)
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    s.failure = .Some(reason)
+    drop_queue(mut s)
+    freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
+}
+
+priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock }
+    fails { freemix.process.ProcError } {
+    if s.ended { return }
+    let now = std.sys.Clock.now()
+    let _ = read_progress(mut s, now)?
+    if freemix.process.Processes.poll_once(s.proc)?.phase is .Exited { exit } {
+        // Its last report can still be in the pipe.
+        let _ = read_progress(mut s, now)?
+        settle(mut s, exit)?
+        return
+    }
+    if s.failure is .Some(_) { return }
+    if s.stopping {
+        if now >= s.deadline {
+            end_child(mut s, .DrainTimeout)?
+        } else if !s.closing && queued_bytes(s) > 0 {
+            // FFmpeg holds back the input that is ahead until the other has more or ends, so each
+            // one ends as soon as its own queue is gone. Waiting for both would deadlock.
+            if s.audio.len() == s.audio_at { freemix.process.Processes.close(s.proc, .Extra)? }
+            if s.video.len() == 0 { freemix.process.Processes.close(s.proc, .Stdin)? }
+        } else if !s.closing {
+            s.closing = true
+            // The deadline above ends a slow drain; this one only outlasts it.
+            let ms = s.drain_ns / NS_PER_MS + 1000
+            freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: ms, terminate_ms: 1000 })?
+        }
+    } else if queued_bytes(s) > 0 && now - s.progress_ns >= s.stall_ns {
+        end_child(mut s, .Stalled)?
+    }
+}
+
+/// Kills the child at once. A kernel that will not let it go leaves the sink unended for `pump`.
+priv fn kill_sink(mut s: Sink, reason: SinkFailure) needs { freemix.process.Processes, std.sys.Fs } {
+    if s.ended { return }
+    if s.failure is .None { s.failure = .Some(reason) }
+    drop_queue(mut s)
+    remove_preset(mut s)
+    if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = clean_log(tail, s.hidden.view_of()) }
+    if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) {
+        s.ended = true
+        drop_empty(mut s.outputs)
+    }
+}
+
+priv fn end_sinks(state: std.sync.Mutex<Table>) needs { freemix.process.Processes, std.sys.Fs } {
+    state.with { mut t =>
+        for s in mut t.sinks { kill_sink(mut s, .Aborted) }
+        t.sinks = []
+    }
+}
+
+priv fn secret_dir_of(config: SinkConfig) -> str needs { std.sys.Env } {
+    if config.secret_dir is .Some(dir) { return dir.clone() }
+    std.path.trim_dir_in(.Posix, std.sys.temp_dir())
+}
+
+/// Sinks live in this layer. Leaving its scope kills whatever still runs, so stop sinks and pump
+/// until they end first.
+pub layer Sinks.Live(move config: SinkConfig): Sinks
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let dir: str = secret_dir_of(config)
+    let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table {})
+    defer end_sinks(state)
+
+    fn probe() -> SinkCaps fails { SinkError } {
+        state.with_try { mut t => caps_of(mut t, config, dir)? }
+    }
+
+    fn open(spec: SinkSpec) -> SinkHandle fails { SinkError } {
+        state.with_try { mut t => open_sink(mut t, config, dir, spec)? }
+    }
+
+    fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+        let now = std.sys.Clock.now()
+        state.with_try { mut t =>
+            let i = index_of(t, handle)?
+            push_tick(mut t.sinks[i], rgba, master, now)?
+        }
+    }
+
+    fn pump(budget_us: u64) fails { SinkError } {
+        let until = std.sys.Clock.now() + std.num.min<u64>(budget_us, 1_000_000) * 1000
+        state.with { mut t =>
+            loop {
+                let moved: u64 = 0
+                let waiting = false
+                for s in mut t.sinks {
+                    // One sink's broken pipe is that sink's failure, never the others'.
+                    match (try feed(mut s)) {
+                        .Ok(n) => {
+                            if n > 0 { s.progress_ns = std.sys.Clock.now() }
+                            moved += n
+                        }
+                        .Err(_) => kill_sink(mut s, .Pipe),
+                    }
+                    if !s.ended && queued_bytes(s) > 0 { waiting = true }
+                }
+                if !waiting || std.sys.Clock.now() >= until { break }
+                // A pipe holds 64 KiB; the child empties one in tens of microseconds.
+                if moved == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 50_000 }) }
+                continue
+            }
+            for s in mut t.sinks {
+                if (try advance(mut s)).is_err() { kill_sink(mut s, .Pipe) }
+            }
+        }
+    }
+
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
+        let now = std.sys.Clock.now()
+        state.with_try { mut t => status_of(t.sinks[index_of(t, handle)?], now) }
+    }
+
+    fn log(handle: SinkHandle) -> str fails { SinkError } {
+        state.with_try { mut t =>
+            let i = index_of(t, handle)?
+            if t.sinks[i].ended { return t.sinks[i].log.clone() }
+            match (try freemix.process.Processes.stderr(t.sinks[i].proc)) {
+                .Ok(tail) => clean_log(tail, t.sinks[i].hidden.view_of()),
+                .Err(error) => fail SinkError.Process { error },
+            }
+        }
+    }
+
+    fn stop(handle: SinkHandle) fails { SinkError } {
+        let now = std.sys.Clock.now()
+        state.with_try { mut t =>
+            let i = index_of(t, handle)?
+            if !t.sinks[i].stopping {
+                t.sinks[i].stopping = true
+                t.sinks[i].deadline = now + t.sinks[i].drain_ns
+            }
+        }
+    }
+
+    fn abort(handle: SinkHandle) fails { SinkError } {
+        state.with_try { mut t =>
+            let i = index_of(t, handle)?
+            kill_sink(mut t.sinks[i], .Aborted)
+        }
+    }
+
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
+        let now = std.sys.Clock.now()
+        state.with_try { mut t =>
+            let i = index_of(t, handle)?
+            if !t.sinks[i].ended { fail SinkError.StillActive { id: handle.id } }
+            let outputs: Vec<str> = []
+            for o in t.sinks[i].outputs { outputs.push(o.path.clone()) }
+            let report = SinkReport { status: status_of(t.sinks[i], now), log: t.sinks[i].log.clone(), outputs }
+            let _ = t.sinks.try_remove(i)
+            report
+        }
+    }
+}

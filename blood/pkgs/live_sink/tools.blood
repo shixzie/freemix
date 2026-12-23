@@ -1,0 +1,169 @@
+namespace freemix.live_sink
+
+priv const TOOL_WAIT_NS: u64 = 10_000_000_000
+priv const TOOL_MAX_OUTPUT: u64 = 1_048_576
+
+priv fn io_failed(operation: str, e: std.sys.IoError) -> SinkError {
+    if e.kind == .Exists { return .Exists { path: e.path.clone() } }
+    .Io { operation: operation.clone(), path: e.path.clone(), kind: e.kind }
+}
+
+/// Only what FFmpeg needs. In particular FFREPORT, which writes logs, and proxies stay behind.
+priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
+/// Writes `text` to a new file only this user can read and answers its path.
+priv fn write_private(dir: str, text: str) -> str needs { std.sys.Fs } fails { SinkError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("freemix-sink")
+    let path = "${dir}/freemix-sink-${pid}-${nonce}.opt"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) {
+            let _ = try std.sys.Fs.remove(path)
+            fail e
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failed("write private options", std.sys.IoError { kind, path }),
+    }
+    path
+}
+
+priv struct ToolRun {
+    ok: bool
+    text: str
+}
+
+/// Runs FFmpeg to its end and returns its stdout. The time and the output are bounded.
+priv fn run_tool(program: str, args: Vec<str>) -> ToolRun
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.process.ProcError } {
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.clone(), args: args.clone(), env: .Some(child_env()), stdout: true
+    })?
+    let began = std.sys.Clock.now()
+    let out: Vec<u8> = []
+    let buf: [u8; 8192] = [0u8; 8192]
+    let closed = false
+    let exit: Option<freemix.process.ProcExit> = .None
+    while std.sys.Clock.now() - began < TOOL_WAIT_NS && out.len() < TOOL_MAX_OUTPUT {
+        if !closed {
+            match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+                .Moved { bytes } => {
+                    out.push_bytes(buf[0..bytes])
+                    continue
+                }
+                .Closed => { closed = true }
+                .Blocked => (),
+            }
+        }
+        if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit: e } { exit = .Some(e) }
+        if closed && exit is .Some(_) { break }
+        let _ = freemix.process.Processes.wait(id, false, 5)?
+    }
+    if closed && exit is .Some(e) {
+        freemix.process.Processes.release(id)?
+        return ToolRun { ok: e == .Code { code: 0 }, text: std.text.from_utf8_lossy(out.view_of()) }
+    }
+    freemix.process.Processes.abort(id)?
+    ToolRun { ok: false, text: "" }
+}
+
+priv fn query(program: str, args: Vec<str>) -> ToolRun
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
+    match (try run_tool(program, args)) {
+        .Ok(run) => run,
+        .Err(error) => {
+            if error is .SpawnFailed { code, .. } {
+                if code == std.os.ENOENT { fail SinkError.Missing { what: "ffmpeg" } }
+            }
+            fail SinkError.Process { error }
+        }
+    }
+}
+
+/// Whether a line of an FFmpeg listing has `name` as its second word, as in ` V....D libx264  ...`.
+priv fn listed(text: str, name: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        let words: Vec<str> = []
+        for w in std.text.split(line, " ") {
+            if w.len() > 0 { words.push(w.clone()) }
+        }
+        if words.len() >= 2 && words[1] == name { return true }
+    }
+    false
+}
+
+/// Whether `name` is an output protocol: a line of its own after `Output:`.
+priv fn output_protocol(text: str, name: str) -> bool {
+    let at = std.text.find(text, "Output:") ?? text.len()
+    let outputs = text[at..].clone()
+    for line in std.text.split(outputs, "\n") {
+        if std.text.trim(line) == name { return true }
+    }
+    false
+}
+
+priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs }
+    fails { SinkError } {
+    let version = query(config.ffmpeg, ["-hide_banner", "-version"])?
+    let encoders = query(config.ffmpeg, ["-hide_banner", "-encoders"])?
+    let muxers = query(config.ffmpeg, ["-hide_banner", "-muxers"])?
+    let protocols = query(config.ffmpeg, ["-hide_banner", "-protocols"])?
+    if !version.ok || !encoders.ok || !muxers.ok || !protocols.ok {
+        fail SinkError.Missing { what: "a working ffmpeg" }
+    }
+    // MP4 to a pipe works only when these flags arrive, so success proves the preset file does.
+    let preset = write_private(dir, preset_text("movflags=+frag_keyframe+empty_moov\n"))?
+    let tried = try query(config.ffmpeg, [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=32x32:rate=25:duration=0.08",
+        "-fpre", preset.clone(), "-an", "-s", "32x32", "-r", "25", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-f", "mp4", "pipe:1",
+    ])
+    let _ = try std.sys.Fs.remove(preset)
+    let private_options = if tried is .Ok(run) { run.ok } else { false }
+    let eol = std.text.find(version.text, "\n") ?? version.text.len()
+    SinkCaps {
+        version: version.text[0..eol].clone()
+        x264: listed(encoders.text, "libx264")
+        videotoolbox: listed(encoders.text, "h264_videotoolbox")
+        aac: listed(encoders.text, "aac")
+        files: listed(muxers.text, "mp4") && listed(muxers.text, "matroska") && listed(muxers.text, "wav") &&
+            output_protocol(protocols.text, "file")
+        segments: listed(muxers.text, "segment")
+        hls: listed(muxers.text, "hls")
+        rtmp: listed(muxers.text, "flv") && output_protocol(protocols.text, "rtmp")
+        rtmps: listed(muxers.text, "flv") && output_protocol(protocols.text, "rtmps")
+        srt: listed(muxers.text, "mpegts") && output_protocol(protocols.text, "srt")
+        private_options
+    }
+}
+
+priv fn require(have: bool, what: str) fails { SinkError } {
+    if !have { fail SinkError.Missing { what: what.clone() } }
+}
+
+priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkError } {
+    require(caps.aac, "the aac encoder")?
+    match spec.encoder {
+        .X264 => require(caps.x264, "the libx264 encoder")?,
+        .VideoToolbox => require(caps.videotoolbox, "the h264_videotoolbox encoder")?,
+    }
+    match spec.target {
+        .File { .. } => require(caps.files, "file output")?,
+        .Segments { .. } => require(caps.files && caps.segments, "segmented output")?,
+        .Hls { .. } => require(caps.files && caps.hls, "HLS output")?,
+        .Rtmp { url, .. } => if url.starts_with("rtmps://") {
+            require(caps.rtmps, "RTMPS output")?
+        } else {
+            require(caps.rtmp, "RTMP output")?
+        }
+        .Srt { .. } => require(caps.srt, "SRT output")?,
+    }
+    if secrets { require(caps.private_options, "a way to pass secrets privately")? }
+}

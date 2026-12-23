@@ -1,0 +1,94 @@
+namespace freemix.live_sink
+
+priv fn spec_for(target: SinkTarget) -> SinkSpec {
+    SinkSpec { target: target.clone(), width: 64, height: 48, fps_num: 30_000, fps_den: 1001, video_kbps: 800, keyframe_s: 1 }
+}
+
+priv fn rtmp_to(url: str, key: str) -> SinkTarget {
+    .Rtmp { url: url.clone(), key: SinkSecret.new(key), ca_file: .None }
+}
+
+priv fn refused(spec: SinkSpec) -> bool { (try check_sink_spec(spec)).is_err() }
+
+priv fn has_pair(args: [str], a: str, b: str) -> bool {
+    for i in 1..args.len() {
+        if args[i - 1] == a && args[i] == b { return true }
+    }
+    false
+}
+
+test "specs that cannot be honoured are refused" {
+    let good = spec_for(.File { path: "/tmp/a.mp4", container: .Mp4, wav: .None })
+    check_sink_spec(good)?
+    let odd = good.clone()
+    odd.width = 65
+    let slow = good.clone()
+    slow.fps_num = 1000
+    let greedy = good.clone()
+    greedy.width = 8192
+    greedy.height = 8192
+    greedy.queue_frames = 200
+    for spec in [odd, slow, greedy] { assert refused(spec) }
+    let targets: Vec<SinkTarget> = [
+        .File { path: "a.mp4", container: .Mp4, wav: .None },
+        .File { path: "/tmp/a\n.mp4", container: .Mp4, wav: .None },
+        .File { path: "/tmp/a.mp4", container: .Mp4, wav: .Some("/tmp/a.mp4") },
+        .Hls { dir: "/tmp/h", seconds: 0, window: 0 },
+        rtmp_to("http://h/app", "k"),
+        rtmp_to("rtmp://h", "k"),
+        rtmp_to("rtmp://user:pw@h/app", "k"),
+        rtmp_to("rtmp://h/app?key=1", "k"),
+        rtmp_to("rtmp://h/app", ""),
+        rtmp_to("rtmp://h/app", "k\nrtmp_app=x"),
+        .Srt { host: "h/x", port: 1, mode: .Caller, latency_ms: 1, stream_id: .None, passphrase: .None },
+        .Srt { host: "h", port: 1, mode: .Caller, latency_ms: 1, stream_id: .None, passphrase: .Some(SinkSecret.new("short")) },
+    ]
+    for target in targets { assert refused(spec_for(target)) }
+}
+
+test "secrets stay out of arguments, Show and logs" {
+    let srt: SinkTarget = .Srt {
+        host: "::1", port: 9000, mode: .Caller, latency_ms: 200
+        stream_id: .Some(SinkSecret.new("#!::r=cam1")), passphrase: .Some(SinkSecret.new("correct horse"))
+    }
+    for target in [rtmp_to("rtmps://live.example/app/inst", "KEY-1?t=a=b"), srt.clone()] {
+        let spec = spec_for(target)
+        check_sink_spec(spec)?
+        let args = sink_args(spec, .Some("/private/x.opt"))?
+        assert has_pair(args.view_of(), "-fpre", "/private/x.opt")
+        let shown = "${spec}"
+        for secret in ["KEY-1", "cam1", "correct horse"] {
+            assert !shown.contains(secret)
+            for a in args { assert !a.contains(secret) }
+        }
+    }
+    assert hidden_of(srt).lines == "srt_streamid=#!::r=cam1\npassphrase=correct horse\n"
+    let tail = freemix.process.StderrTail { bytes: b"ct horse half\nopen KEY-1 failed\n".to_vec(), dropped: 9 }
+    assert clean_log(tail, ["KEY-1"]) == "open [redacted] failed"
+}
+
+test "network targets verify TLS and enforce SRT encryption" {
+    let args = sink_args(spec_for(rtmp_to("rtmps://live.example:443/app/inst", "k")), .Some("/p"))?
+    assert has_pair(args.view_of(), "-tls_verify", "1")
+    assert has_pair(args.view_of(), "-rtmp_app", "app/inst")
+    let srt = sink_args(spec_for(.Srt {
+        host: "h", port: 9000, mode: .Listener, latency_ms: 200, stream_id: .None
+        passphrase: .Some(SinkSecret.new("0123456789"))
+    }), .Some("/p"))?
+    let url = srt[srt.len() - 1].clone()
+    assert url == "srt://h:9000?mode=listener&transtype=live&pkt_size=1316&latency=200000&pbkeylen=32&enforced_encryption=1"
+}
+
+test "a missing capability refuses the target" {
+    let caps = SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: false, srt: false, private_options: false
+    }
+    check_caps(caps, spec_for(.Hls { dir: "/h", seconds: 2, window: 0 }), false)?
+    assert (try check_caps(caps, spec_for(rtmp_to("rtmps://h/a", "k")), true)).is_err()
+    // RTMP works here, but there is no private way to hand over the key.
+    assert (try check_caps(caps, spec_for(rtmp_to("rtmp://h/a", "k")), true)).is_err()
+    let protocols = "Input:\n  srt\nOutput:\n  file\n  rtmp\n"
+    assert output_protocol(protocols, "rtmp") && !output_protocol(protocols, "srt")
+    assert listed(" V....D libx264              H.264\n", "libx264") && !listed(" V....D libx264rgb  x\n", "libx264")
+}
