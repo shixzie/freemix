@@ -30,8 +30,8 @@ pub const MAX_REPLAY_AUTO_RETURN_FRAMES: u32 = 300
 pub const MAX_REPLAY_TRANSITION_FRAMES: u32 = 600
 
 pub fn replay_step_is_valid(frames: i32) -> bool {
-    frames != 0
-        && (if frames < 0 { -frames } else { frames }) <= MAX_REPLAY_STEP_FRAMES.to_i32()
+    let limit = MAX_REPLAY_STEP_FRAMES.to_i32()
+    frames != 0 && frames >= -limit && frames <= limit
 }
 
 pub fn replay_event_name_is_valid(name: str) -> bool {
@@ -189,6 +189,7 @@ pub fn ReplaySettings.is_valid(settings: ReplaySettings) -> bool {
         return false
     }
     for i in 0..settings.sources.len() {
+        if settings.sources[i].value == 0 { return false }
         for j in 0..i {
             if settings.sources[i] == settings.sources[j] {
                 return false
@@ -428,6 +429,33 @@ pub fn ReplayOperation.token(op: ReplayOperation) -> str {
     }
 }
 
+/// Limit the work a request can admit before a disk worker sees it.
+pub fn ReplayOperation.is_valid(op: ReplayOperation) -> bool {
+    match op {
+        .Configure { settings } => settings.is_valid(),
+        .MarkIn | .MarkOut => true,
+        .CaptureMarks { name } => name is .None || (name is .Some(n) && replay_event_name_is_valid(n)),
+        .CaptureLast { seconds } => seconds == 5 || seconds == 10 || seconds == 20,
+        .RenameEvent { event, name } => event != 0 && replay_event_name_is_valid(name),
+        .DeleteEvent { event } => event != 0,
+        .Cue { input, event, angle } => input.value != 0 && event != 0 && !(angle is .Some(a) && a.value == 0),
+        .Angle { input, angle } => input.value != 0 && angle.value != 0,
+        .Play { input, .. } | .Pause { input } | .Live { input, .. } |
+        .PlaylistNext { input } | .PlaylistPrev { input } => input.value != 0,
+        .Step { input, frames } => input.value != 0 && replay_step_is_valid(frames),
+        .Link { input, linked } => input.value != 0 && !(linked is .Some(l) && (l == input || l.value == 0)),
+        .PlaylistSet { input, entries } => {
+            if input.value == 0 || entries.len() > MAX_REPLAY_PLAYLIST_ENTRIES { return false }
+            for item in entries {
+                if item.event == 0 || (item.angle is .Some(a) && a.value == 0) { return false }
+            }
+            true
+        },
+        .PlaylistFromList { input, list } => input.value != 0 && list != 0,
+        .Return { input, to } => input.value != 0 && to.value != 0 && input != to,
+    }
+}
+
 /// Lossy, latest-wins replay status.
 @derive(Eq, Show, std.Json)
 pub struct ReplayStatusMessage {
@@ -658,6 +686,19 @@ pub fn ReelOperation.token(op: ReelOperation) -> str {
         .Export { .. } => "reel_export",
         .CancelExport { .. } => "reel_export_cancel",
         .ForgetExport { .. } => "reel_export_forget",
+    }
+}
+
+pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
+    match op {
+        .Set { spec } => {
+            if spec.id == 0 || (try spec.validate()).is_err() { return false }
+            for clip in spec.clips { if clip.event == 0 || clip.angle.value == 0 { return false } }
+            true
+        },
+        .Delete { reel } => reel != 0,
+        .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
+        .CancelExport { job } | .ForgetExport { job } => job != 0,
     }
 }
 

@@ -1127,6 +1127,12 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
     match command.payload {
+        .Replay { operation } => if !operation.is_valid() {
+            fail WireError.InvalidField { field: "replay", value: operation.token() }
+        },
+        .Reel { operation } => if !operation.is_valid() {
+            fail WireError.InvalidField { field: "reel", value: operation.token() }
+        },
         .Media { operation, .. } => MediaOperation.validate(operation)?,
         .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
         .LiveLanSet { settings } => settings.validate()?,

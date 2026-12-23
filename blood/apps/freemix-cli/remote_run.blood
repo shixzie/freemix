@@ -100,6 +100,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } => .Graphics,
+        .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
             .Create { .. } | .Replace { .. } | .Delete { .. } => .Graphics,

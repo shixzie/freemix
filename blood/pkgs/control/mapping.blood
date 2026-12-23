@@ -576,6 +576,7 @@ pub fn payload_required_action(
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,
+            .Return { .. } => freemix.auth.Action.AutoTransition,
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {

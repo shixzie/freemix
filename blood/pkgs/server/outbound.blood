@@ -246,8 +246,8 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         .RecorderStatus(_) => .Telemetry(.RecorderStatus)
         .SourceSyncStatus(_) => .Telemetry(.SourceSyncStatus)
         .HealthStatus(_) => .Telemetry(.HealthStatus)
-        .ReplayStatus(_) => .Telemetry(.ReplayStatus)
-        .ReelStatus(_) => .Telemetry(.ReelStatus)
+        .ReplayStatus(status) => if status.request_id.is_some() { .Durable } else { .Telemetry(.ReplayStatus) }
+        .ReelStatus(status) => if status.request_id.is_some() { .Durable } else { .Telemetry(.ReelStatus) }
         .MultiviewFrame(f) => .Telemetry(.MultiviewFrame(f.slot, f.view == .Confidence))
         .HandshakeResponse(_)
         | .Snapshot(_)

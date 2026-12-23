@@ -147,7 +147,7 @@ test "LiveLAN status replaces pending samples and never precedes the handshake" 
 test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes and releases EOF" {
     let config = Config { ports: Ports { control: .Some(0) }, max_connections: 1, max_pending_bytes: 16 }
     provide {
-        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
         freemix.server.SessionServer.Memory, SessionIo.Live(config),
     } {
@@ -163,7 +163,12 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
             let fd = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move fd)
             send_text(fd, text)?
-            for _ in 0..32 { let _ = SessionIo.poll_once(0) }
+            // Real loopback delivery may lag the nonblocking server under load.
+            // Keep the logical handshake clock fixed while waiting for EOF.
+            for _ in 0..250 {
+                if SessionIo.poll_once(0) == 0 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
             assert SessionIo.poll_once(1) == 0
             assert freemix.server.SessionServer.session_count() == 0
         }
@@ -178,12 +183,19 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
         let sent = try send_text(eof, "Bearer operator\n")
         std.sys.Net.close_quiet(move eof)
         assert sent is .Ok(_)
-        for _ in 0..32 { let _ = SessionIo.poll_once(5_003) }
+        for _ in 0..250 {
+            if SessionIo.poll_once(5_003) == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert SessionIo.poll_once(5_003) == 0
         assert freemix.server.SessionServer.session_count() == 0
         let slow = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move slow)
         send_text(slow, "Bearer viewer\n${handshake}")?
-        for _ in 0..32 { let _ = SessionIo.poll_once(5_004) }
+        for _ in 0..250 {
+            if SessionIo.poll_once(5_004) == 0 && freemix.server.SessionServer.metrics().handshakes_total == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
         assert SessionIo.poll_once(5_005) == 0
         assert freemix.server.SessionServer.session_count() == 0
         assert freemix.server.SessionServer.metrics().handshakes_total == 1

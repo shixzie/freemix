@@ -118,7 +118,7 @@ pub fn dispatch_managed_line(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -281,6 +281,9 @@ pub fn dispatch_managed_line(
                     dispatch_report(core, session_id, SubmitOutcome.Refused { code }, false)
                 }
                 .Allowed { caller } => {
+                    if command.payload is .Replay { .. } | .Reel { .. } {
+                        return dispatch_replay(mut core, index, caller, command, now_ms)
+                    }
                     let result: Result<
                         freemix.protocol.CommandResult,
                         freemix.ingress.AuthorityError,
@@ -328,22 +331,10 @@ pub fn dispatch_managed_line(
             )
         }
         .ReplayStatusRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_replay_status(mut core, index, session_id, request.request_id, false, now_ms)
         }
         .ReelStatusRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_replay_status(mut core, index, session_id, request.request_id, true, now_ms)
         }
         .DiagnosticsRequest(request) => {
             refuse_unsupported(

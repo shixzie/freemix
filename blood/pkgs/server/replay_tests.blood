@@ -1,0 +1,106 @@
+namespace freemix.server
+
+priv layer PendingReplay: ReplayHost {
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+        -> ReplaySubmission { .Pending }
+    fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        let server = test_server_identity()
+        let id = Option.Some(request_id.clone())
+        if reels {
+            return .Some(.ReelStatus(freemix.protocol.ReelStatusMessage {
+                server, sequence: 5, request_id: id, reels: [], exports: [],
+            }))
+        }
+        .Some(.ReplayStatus(freemix.protocol.ReplayStatusMessage {
+            server, sequence: 6, request_id: id, feed: .Recorded, settings: freemix.protocol.ReplaySettings.default(),
+            root: if request_id == "unsafe" { "/home/user/store" } else { "replay" },
+            live_frame: .None, mark_in: .None, mark_out: .None, recorded: [], events: [], lists: [], players: [], storage: .None,
+        }))
+    }
+}
+
+priv fn desk_line(payload: freemix.protocol.CommandPayload) -> str fails { freemix.protocol.WireError } {
+    let cmd = test_command("request")
+    cmd.payload = payload.clone()
+    freemix.protocol.encode_client_line(.Command(cmd))?
+}
+
+test "replay defers receipts to the worker and only sends a result to the original active session" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Replay, .Replay, 0)?
+        let _ = take_outbound(mut core, id)
+        let line = desk_line(.Replay { operation: .MarkIn })?
+        let _ = dispatch_managed_line(mut core, id, line, 1)
+        assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { code: "unavailable", .. }
+        provide { PendingReplay } {
+            let report = dispatch_managed_line(mut core, id, line, 2)
+            assert report.authority_invoked && report.queued_messages == 0
+            let .Some(caller) = core.sessions[0].caller else { assert false; return }
+            let reply = ReplayReply { caller, result: .Accepted { id: "request", revision: 9, scheduled_frame: .None } }
+            let other = reply.clone()
+            other.caller.principal_id += 1
+            deliver_replay(mut core, [other], 3)
+            assert take_outbound(mut core, id).lines.is_empty() && core.sessions[0].current_revision == 7
+            deliver_replay(mut core, [reply.clone()], 4)
+            assert decode_command_result_line(take_outbound(mut core, id).lines[0]) == reply.result
+            assert core.sessions[0].current_revision == 9
+            core.sessions[0].state = .Draining
+            deliver_replay(mut core, [reply], 5)
+            assert core.sessions[0].outbound.count == 0
+        }
+    }
+}
+
+test "replay permissions distinguish deck, project and Program changes before invoking the worker" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PendingReplay } {
+            for role in [freemix.protocol.Role.Admin, .Graphics, .Operator, .Audio, .Replay, .Viewer] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                let commands: Vec<(freemix.protocol.CommandPayload, bool)> = [
+                    (.Replay { operation: .MarkOut }, role.allows_replay()),
+                    (.Replay { operation: .Configure { settings: freemix.protocol.ReplaySettings.default() } }, role.allows_edit()),
+                    (.Replay { operation: .Return { input: freemix.protocol.WireInputId { value: 1 },
+                        to: freemix.protocol.WireInputId { value: 2 } } }, role.allows_transition()),
+                    (.Reel { operation: .Delete { reel: 7 } }, role.allows_edit()),
+                    (.Reel { operation: .CancelExport { job: 2 } }, role.allows_replay()),
+                ]
+                for (cmd, allowed) in commands {
+                    let report = dispatch_managed_line(mut core, id, desk_line(cmd)?, 1)
+                    assert report.authority_invoked == allowed
+                    let replies = take_outbound(mut core, id)
+                    if allowed { assert replies.lines.is_empty() }
+                    else { assert decode_command_result_line(replies.lines[0]) is .Rejected { code: "forbidden", .. } }
+                }
+            }
+        }
+    }
+}
+
+test "replay and reel requests preserve correlation, reject private paths and share the request budget" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PendingReplay } {
+            let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 4 }, ..test_config() })?
+            let id = admit_and_activate(mut core, .Viewer, .Viewer, 0)?
+            let _ = take_outbound(mut core, id)
+            for req in ["one", "two", "unsafe"] {
+                let line = freemix.protocol.encode_client_line(.ReplayStatusRequest(
+                    freemix.protocol.ReplayStatusRequest { request_id: req.clone() }))?
+                let report = dispatch_managed_line(mut core, id, line, 2)
+                if req == "unsafe" { assert report.outcome == .Refused { code: "internal" } }
+                else { assert report.outcome == .Handled }
+            }
+            let line = freemix.protocol.encode_client_line(.ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: "last" }))?
+            assert dispatch_managed_line(mut core, id, line, 2).queued_messages == 4
+            let lines = take_outbound(mut core, id).lines
+            assert freemix.protocol.decode_server_line(lines[0])? is .ReplayStatus(a) && a.request_id == .Some("one")
+            assert freemix.protocol.decode_server_line(lines[1])? is .ReplayStatus(b) && b.request_id == .Some("two")
+            assert !lines[2].contains("/home")
+            assert freemix.protocol.decode_server_line(lines[3])? is .ReelStatus(r) && r.request_id == .Some("last")
+            assert dispatch_managed_line(mut core, id, line, 3).outcome is .RateLimited { .. }
+        }
+    }
+}

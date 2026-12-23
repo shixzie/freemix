@@ -1,0 +1,84 @@
+namespace freemix.server
+
+/// Enqueueing an irreversible operation is not an acknowledgement. The
+/// host hands the result back after the worker has acted and the authority
+/// has recorded the outcome, even if the initiating client has gone away.
+pub enum ReplaySubmission {
+    Pending
+    Answer(freemix.protocol.CommandResult)
+    Unavailable
+}
+
+pub struct ReplayReply {
+    pub caller: freemix.ingress.CallerContext
+    pub result: freemix.protocol.CommandResult
+}
+
+pub service ReplayHost default ReplayHost.Unavailable {
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> ReplaySubmission
+    fn completed(now_ms: u64) -> Vec<ReplayReply>
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage>
+}
+
+pub layer ReplayHost.Unavailable: ReplayHost {
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+        -> ReplaySubmission { .Unavailable }
+    fn completed(now_ms: u64) -> Vec<ReplayReply> { [] }
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> { .None }
+}
+
+priv fn dispatch_replay(
+    mut core: ServerCore, index: u64, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
+) -> SubmitReport needs { ReplayHost } {
+    let allowed = match cmd.payload {
+        .Replay { operation: .Configure { .. } } | .Reel { operation: .Set { .. } | .Delete { .. } } => caller.role.allows_edit(),
+        .Replay { operation: .Return { .. } } => caller.role.allows_transition(),
+        .Replay { .. } | .Reel { .. } => caller.role.allows_replay(),
+        _ => false,
+    }
+    let revision = core.sessions[index].current_revision
+    let result = if !allowed {
+        rejected_command_result(cmd.id, "forbidden", "not authorized for this replay action",
+            revision, false, .Some(.PermissionDenied))
+    } else {
+        match ReplayHost.execute(caller, cmd, now_ms) {
+            .Pending => return dispatch_report(core, caller.session_id, .Handled, true),
+            .Answer(result) => result,
+            .Unavailable => rejected_command_result(cmd.id, "unavailable", "replay is not enabled",
+                revision, false, .Some(.Unavailable)),
+        }
+    }
+    note_result_revision(mut core, index, result)
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, caller.session_id, .Handled, allowed)
+}
+
+priv fn deliver_replay(mut core: ServerCore, replies: [ReplayReply], now_ms: u64) {
+    for reply in replies {
+        let .Some(i) = find_session_index(core, reply.caller.session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || core.sessions[i].caller != .Some(reply.caller) { continue }
+        note_result_revision(mut core, i, reply.result)
+        let _ = enqueue_command_result_at(mut core, i, reply.result, now_ms)
+    }
+}
+
+priv fn dispatch_replay_status(
+    mut core: ServerCore, index: u64, session: u64, id: str, reels: bool, now_ms: u64,
+) -> SubmitReport needs { ReplayHost } {
+    if charge_request(mut core, index, id, now_ms) is .Some(report) { return dispatch_report(core, session, report, false) }
+    let .Some(message) = ReplayHost.status(id, reels) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "replay is not enabled", now_ms)
+    }
+    let valid = match message {
+        .ReplayStatus(status) => !reels && status.request_id == .Some(id.clone()) && status.root == "replay" &&
+            status.settings.storage_root.is_none() &&
+            core.sessions[index].server == .Some(status.server.clone()),
+        .ReelStatus(status) => reels && status.request_id == .Some(id.clone()) &&
+            core.sessions[index].server == .Some(status.server.clone()),
+        _ => false,
+    }
+    if !valid || enqueue_server_message_at(mut core, index, message, now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid replay status", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}

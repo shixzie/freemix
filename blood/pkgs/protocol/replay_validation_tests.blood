@@ -1,0 +1,24 @@
+namespace freemix.protocol
+
+test "replay bounds include the minimum signed step and reject zero identifiers" {
+    let input = WireInputId { value: 1 }
+    assert !replay_step_is_valid(std.i32.MIN)
+    assert !replay_step_is_valid(0) && !replay_step_is_valid(601)
+    assert replay_step_is_valid(-600) && replay_step_is_valid(600)
+    assert !ReplayOperation.Step { input, frames: std.i32.MIN }.is_valid()
+    assert !ReplayOperation.Link { input, linked: .Some(input) }.is_valid()
+    assert !ReplayOperation.Cue { input, event: 1, angle: .Some(WireInputId { value: 0 }) }.is_valid()
+    assert !ReplayOperation.CaptureLast { seconds: 21 }.is_valid()
+    assert ReplayOperation.CaptureLast { seconds: 20 }.is_valid()
+    assert !ReelOperation.Export { reel: 1, job: 0, destination: "/exports/hello.mp4" }.is_valid()
+    assert !ReelOperation.Export { reel: 1, job: 1, destination: "relative" }.is_valid()
+    let entries: Vec<ReplayPlaylistEntry> = []
+    for _ in 0..MAX_REPLAY_PLAYLIST_ENTRIES { entries.push(ReplayPlaylistEntry { event: 1, angle: .None, speed: .Full }) }
+    assert ReplayOperation.PlaylistSet { input, entries: entries.clone() }.is_valid()
+    entries.push(ReplayPlaylistEntry { event: 2, angle: .None, speed: .Half })
+    let cmd = CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION, id: "cue", idempotency_key: "cue", expected_revision: .None,
+        deadline_ms: .None, payload: .Replay { operation: .PlaylistSet { input, entries } },
+    }
+    assert (try cmd.validate()) is .Err(.InvalidField { field: "replay", .. })
+}

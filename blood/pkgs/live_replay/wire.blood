@@ -104,8 +104,7 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
         .Pause { input } => .Pause { deck: wire_deck(w, input)? },
         .Step { input, frames } => {
             let deck = wire_deck(w, input)?
-            // Checked before the protocol's own test, which negates the number.
-            if frames < -600 || !freemix.protocol.replay_step_is_valid(frames) { refuse("a step is 1 to 600 frames either way")? }
+            if !freemix.protocol.replay_step_is_valid(frames) { refuse("a step is 1 to 600 frames either way")? }
             .Jog { deck, frames: frames.to_i64() }
         }
         .Link { input, linked } => {
