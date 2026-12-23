@@ -58,6 +58,24 @@ test "fractional frames carry exact phase and persistent loudness across blocks"
     assert measured
 }
 
+test "replay records pre-fader audio at the generator's exact fractional sample phase" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_2997
+    let a = LiveAudio.new(tone_project(), show)?
+    let id = show.inputs[0].id
+    show.inputs[0].strip.muted = true
+    for i in 0..8 {
+        let block = a.source_samples(id, [])?
+        let reported = a.render(show, [])?
+        let expected = std.f64.sin(6.283185307179586 * (reported.first_sample % 48).to_f64() / 48.0).to_f32() * 0.125
+        assert block.len() == 2 * reported.frames && std.f32.abs(block[0] - expected) < 0.00001
+        assert stereo_peaks(a.master()).left == 0.0 && stereo_peaks(block.view_of()).right > 0.12
+        let silence = a.source_samples(show.inputs[1].id, [])?
+        let external = [SourceBlock { input: id, samples: silence.clone() }]
+        assert a.source_samples(id, external)? == silence
+    }
+}
+
 test "changing strip order keeps the encoder sample clock at fractional frame rates" {
     let show = freemix.engine.ShowState.demo()
     show.frame_rate = freemix.types.FPS_2997

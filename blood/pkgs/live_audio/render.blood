@@ -16,6 +16,28 @@ priv fn synth(mut block: [f32], tone: u64, first: u64) {
     }
 }
 
+/// Pre-fader stereo for the upcoming video frame. A replay camera records
+/// its own decoder (or the exact generator phase the mixer will use), even
+/// if the director has muted that strip on the master bus.
+pub fn LiveAudio.source_samples(a: LiveAudio, input: freemix.types.InputId, sources: [SourceBlock]) -> Vec<f32>
+    fails { RenderError } {
+    let n = a.next_frames() * 2
+    for block in sources {
+        if block.input == input {
+            if block.samples.len() != n { fail RenderError.Source { input } }
+            return block.samples.clone()
+        }
+    }
+    for ch in a.channels {
+        if ch.id == input {
+            let samples = zeros(n)
+            synth(mut samples[0..n], ch.tone, a.position)
+            return move samples
+        }
+    }
+    fail RenderError.Source { input }
+}
+
 priv fn observe(m: freemix.audio.MeterState, block: [f32]) -> freemix.audio.MeterState {
     let peak = freemix.audio.peak_abs_simd(block)
     let rms = std.f32.sqrt(freemix.audio.sum_squares_simd(block) / block.len().to_f32())
