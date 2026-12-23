@@ -52,6 +52,7 @@ pub struct MediaState {
     displays: Vec<ScreenStatus> = []
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
+    replay: Option<freemix.live_replay.ReplaySession> = .None
 }
 
 priv fn new_media() -> MediaState {

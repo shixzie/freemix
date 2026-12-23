@@ -35,7 +35,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     match command {
         .Help => write_stdout(daemon_help_text()),
         .Version => write_stdout(freemix.daemon_arguments.version_text()),
-        .Serve { options } => provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys,
+        .Serve { options } => provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.tasks.PoolTasks,
             freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_sink.VolumeSys } {
             provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } {
                 provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
@@ -63,7 +63,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
 /// One device and buffer pool per process. Only opening the layer can fail;
 /// a serve error must never lead to running the whole show a second time.
 priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
-    std.os.Libc, freemix.live_sink.Volume,
+    std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.presenter.Presenter, DisplayProbe,
 } {
@@ -80,7 +81,8 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
-    std.os.Libc, freemix.live_sink.Volume,
+    std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
 } {
@@ -93,7 +95,8 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
-    std.os.Libc, freemix.live_sink.Volume,
+    std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
     freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
 } {
@@ -125,7 +128,8 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
-    std.os.Libc, freemix.live_sink.Volume,
+    std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
@@ -156,7 +160,8 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.tasks.Tasks,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
@@ -239,6 +244,21 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
             return 1
         }
     }
+    let recording = replay_config(options, core.project_template) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: replay: ${error.message}")
+            return 1
+        }
+    }
+    let session: Option<freemix.live_replay.ReplaySession> = .None
+    if recording is .Some(c) {
+        session = .Some(freemix.live_replay.ReplaySession.attach(mut core, c) catch {
+            _ => {
+                std.sys.Stdio.eprintln("freemixd: replay grants or settings do not match this project")
+                return 1
+            }
+        })
+    }
     let displays = start_displays(options, core.project_template) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: ${error.message}")
@@ -257,100 +277,117 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         }
     }
     initial.presenting = displays
-    let outcome: DaemonServeOutcome = provide {
-        freemix.persistence.ProjectPersistence.Disk,
-        freemix.auth.AuthGate.Memory,
-        MediaDriver.Connected,
+    initial.replay = move session
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        if recording is .Some(c) {
+            provide { freemix.live_replay.ReplayDesk.Live(c.clone()), MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
+                // Only the worker moves off the main thread. All display,
+                // device, and HTTP effects stay with the foreground reactor.
+                let (started, result, joined) = scope {
+                    let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                    let mounted = replay_ready()
+                    let served = if mounted {
+                        run_reactor(options, core.server, timebase, gateway, delivery, displays)
+                    } else { Result<(), str>.Err("replay store could not be opened") }
+                    freemix.live_replay.ReplayDesk.shutdown()
+                    let drained = drain_media(served)
+                    (mounted, drained, std.tasks.Task.join(move worker))
+                }
+                // Even the last request before a disconnect has a durable
+                // outcome before the project journal is compacted.
+                let _ = freemix.server.ReplayHost.completed(std.sys.Clock.now() / 1_000_000)
+                if joined is .Err(error) {
+                    let message = replay_worker_error(error)
+                    std.sys.Stdio.eprintln("freemixd: replay: ${message}")
+                    if result.is_ok() { result = .Err(message) }
+                }
+                if !started { return 1 }
+                return finish_project(options, result)
+            }
+        }
+        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
+            let served = run_reactor(options, core.server, timebase, gateway, delivery, displays)
+            finish_project(options, drain_media(served))
+        }
+    }
+}
+
+priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
+    timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
+    -> Result<(), str> needs {
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+        freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
+        freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
-        provide {
-            DaemonControlLayer(core, move initial),
-            StaticTokens(options.keys),
-            freemix.web_access.DeviceTokens,
-            freemix.web_access.DeviceManager,
-            freemix.web_access.ClientAddress.Shared,
-            freemix.session_io.BearerRoles,
-            ScreenCatalog(!options.sim_mode, displays),
-            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
-            freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
-        } {
-            let served: Result<(), str> = try {
-                let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-                defer { watcher.close() ?? () }
-                defer freemix.session_io.SessionIo.close()
-                start_sockets(options.sessions)?
-                announce_delivery(delivery)
-                defer { let _ = try freemix.server.SessionServer.begin_draining() }
-                let started_ms = std.sys.Clock.now() / 1_000_000
-                provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-                    DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
-                    provide { freemix.web_access.PairingApi, SessionTicker(core.server) } {
-                        provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
-                            provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
-                                provide { WebBoundary(gateway, options.port) } {
-                                    provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                                        serve_web(options, gateway, watcher)?
-                                    }
+    provide {
+        StaticTokens(options.keys),
+        freemix.web_access.DeviceTokens,
+        freemix.web_access.DeviceManager,
+        freemix.web_access.ClientAddress.Shared,
+        freemix.session_io.BearerRoles,
+        ScreenCatalog(!options.sim_mode, displays),
+        freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+        freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
+    } {
+        try {
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            defer { watcher.close() ?? () }
+            defer freemix.session_io.SessionIo.close()
+            start_sockets(options.sessions)?
+            announce_delivery(delivery)
+            defer { let _ = try freemix.server.SessionServer.begin_draining() }
+            let started_ms = std.sys.Clock.now() / 1_000_000
+            provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+                DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
+                provide { freemix.web_access.PairingApi, SessionTicker(server) } {
+                    provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                        provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
+                            provide { WebBoundary(gateway, options.port) } {
+                                provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                    serve_web(options, gateway, watcher)?
                                 }
                             }
                         }
                     }
                 }
-                Result.Ok(())
-            } catch {
-                WebError { message } => Result.Err(message),
-                std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
-                freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
-                freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),
-                freemix.session_io.OpenError.Socket => Result.Err("could not initialize a socket"),
-                freemix.server.StatusTransitionError { .. } => Result.Err("session server could not become ready"),
-                http.RouteConflict.Duplicate { .. }
-                    | http.RouteConflict.AmbiguousParam { .. }
-                    | http.RouteConflict.AmbiguousAffix { .. }
-                    | http.RouteConflict.DuplicateRouteId { .. }
-                    | http.RouteConflict.InvalidPattern { .. }
-                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result.Err("ControlApi route conflict"),
             }
-            let serve_error: Option<str> = match served {
-                .Ok(()) => Option.None,
-                .Err(message) => Option.Some(message),
-            }
-            if !DaemonMaintenance.service_media(true) && serve_error is .None {
-                serve_error = .Some("media shutdown reported an incomplete recording or a provider fault")
-            }
-            if !options.sim_mode { report_disk(DaemonMaintenance.media_status()) }
-            let save_error: Option<str> = Option.None
-            let saved_revision: u64 = 0u64
-            let checkpoint_result: Result<u64, freemix.ingress.AuthorityError> = try {
-                Result.Ok(DaemonMaintenance.checkpoint()?)
-            } catch {
-                error => Result.Err(error)
-            }
-            match checkpoint_result {
-                .Ok(revision) => {
-                    saved_revision = revision
-                    std.sys.Stdio.eprintln("freemixd: checkpoint saved `${ready.root}` at revision ${revision}")
-                },
-                .Err(error) => {
-                    save_error = Option.Some(authority_error_message(error))
-                },
-            }
-            DaemonServeOutcome { serve_error, save_error, saved_revision }
+            Result.Ok(())
+        } catch {
+            WebError { message } => Result.Err(message),
+            std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
+            freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
+            freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),
+            freemix.session_io.OpenError.Socket => Result.Err("could not initialize a socket"),
+            freemix.server.StatusTransitionError { .. } => Result.Err("session server could not become ready"),
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => Result.Err("ControlApi route conflict"),
         }
     }
-    match outcome.serve_error.clone() {
-        .Some(message) => {
-            std.sys.Stdio.eprintln("freemixd: server error: ${message}")
-            return 1u8
-        },
-        .None => (),
+}
+
+priv fn drain_media(result: Result<(), str>) -> Result<(), str> needs { DaemonMaintenance } {
+    if !DaemonMaintenance.service_media(true) && result.is_ok() {
+        return .Err("media shutdown reported an incomplete recording or a provider fault")
     }
-    match outcome.save_error.clone() {
-        .Some(message) => {
-            std.sys.Stdio.eprintln("freemixd: checkpoint failed: ${message}")
-            return 1u8
-        },
-        .None => (),
+    result.clone()
+}
+
+priv fn finish_project(options: DaemonRuntimeOptions, served: Result<(), str>) -> u8
+    needs { DaemonMaintenance, std.sys.Stdio } {
+    if !options.sim_mode { report_disk(DaemonMaintenance.media_status()) }
+    if served is .Err(message) { std.sys.Stdio.eprintln("freemixd: server error: ${message}") }
+    let revision = DaemonMaintenance.checkpoint() catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: checkpoint failed: ${authority_error_message(error)}")
+            return 1
+        }
     }
-    std.sys.Stdio.eprintln("freemixd: graceful shutdown complete at revision ${outcome.saved_revision}")
+    std.sys.Stdio.eprintln("freemixd: checkpoint saved `${options.bundle}` at revision ${revision}")
+    if served.is_err() { return 1 }
+    std.sys.Stdio.eprintln("freemixd: graceful shutdown complete at revision ${revision}")
     0u8
 }

@@ -7,6 +7,7 @@ priv bundle NativeTestHost = {
     freemix.presenter.Presenter.Off, DisplayProbe.Off,
     std.sys.Random.Live, std.sys.Net.Live,
     freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix,
+    freemix.live_replay.ReplayDesk.Off,
 }
 
 test "native: capture and network grants cover only matching rows and all must pass before preparation" {

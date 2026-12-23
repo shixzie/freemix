@@ -36,7 +36,7 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config.clone(), "show.freemix")?
             provide {
-                MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                 StaticTokens(opts.keys), PublicTokens,
                 freemix.api.ControlApiLive,
                 freemix.api.ControlApi.App,
@@ -190,7 +190,7 @@ test "daemon: restart separates anonymous HTTP commands and replays explicit ret
             for generation in 0..2 {
                 let core = freemix.control.recover_control_core(config, root)?
                 provide {
-                    MediaDriver.Generated, DaemonControlLayer(core, new_media()),
+                    freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()),
                     StaticTokens(options.keys), PublicTokens,
                     freemix.api.ControlApiLive, freemix.api.ControlApi.App,
                 } {
@@ -232,7 +232,8 @@ test "daemon: serving ticker settles a fade and publishes live overlay state wit
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config, ready.root)?
             provide {
-                MediaDriver.Generated, DaemonControlLayer(core, new_media()), DaemonTicker(timebase, 5000, 300),
+                freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                DaemonControlLayer(core, new_media()), DaemonTicker(timebase, 5000, 300),
                     StaticTokens(options.keys), PublicTokens,
                 freemix.api.ControlApiLive,
             } {

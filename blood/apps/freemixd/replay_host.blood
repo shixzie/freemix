@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+// Always acquire the project authority before borrowing the media state.
+// The disk worker only sees the bounded mailbox; it never owns either lock.
+priv fn replay_submit(
+    media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
+) -> freemix.server.ReplaySubmission needs {
+    freemix.live_replay.ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate,
+} {
+    media.with { mut live =>
+        let .Some(session) = live.replay.take() else { return freemix.server.ReplaySubmission.Unavailable }
+        let result = session.execute(mut core, caller, cmd, now_ms)
+        live.replay = .Some(move session)
+        move result
+    }
+}
+
+priv fn replay_results(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, now_ms: u64)
+    -> Vec<freemix.server.ReplayReply> needs { freemix.live_replay.ReplayDesk, freemix.persistence.ProjectPersistence } {
+    media.with { mut live =>
+        let .Some(session) = live.replay.take() else { return Vec<freemix.server.ReplayReply>.new() }
+        let results = session.completed(mut core, now_ms)
+        live.replay = .Some(move session)
+        move results
+    }
+}
+
+priv fn replay_message(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: Option<str>, reels: bool)
+    -> Option<freemix.protocol.ServerMessage> needs { freemix.live_replay.ReplayDesk } {
+    media.with { mut live =>
+        let .Some(session) = live.replay.take() else { return Option<freemix.protocol.ServerMessage>.None }
+        let message = session.message(freemix.engine.authority_show_view(core.engine), request, reels)
+        live.replay = .Some(move session)
+        .Some(move message)
+    }
+}
+
+priv fn replay_return(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore)
+    -> freemix.control.ReturnOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    media.with { mut live =>
+        let .Some(session) = live.replay.take() else { return freemix.control.ReturnOutcome.Cancelled }
+        let outcome = session.return_if_due(mut core)
+        live.replay = .Some(move session)
+        outcome
+    }
+}

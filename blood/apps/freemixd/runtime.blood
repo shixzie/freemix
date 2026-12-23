@@ -26,6 +26,7 @@ pub service DaemonMaintenance {
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
+    fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
 }
 
@@ -33,8 +34,8 @@ pub service DaemonMaintenance {
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
-    freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost
-    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver } {
+    freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
 
@@ -94,6 +95,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             let result = freemix.control.tick_control(mut core, frame, now_ms)
             let delivered = update_media(media, result.show, core.project_template, now_ms)
             let failures = commit_media_steps(mut core, media, delivered.view_of())
+            if replay_return(media, mut core) == .Waiting { failures += 1 }
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)
@@ -117,12 +119,33 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => read_wall(media, core, request) }
     }
 
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+        -> freemix.server.ReplaySubmission {
+        state.with { mut core => replay_submit(media, mut core, caller, cmd, now_ms) }
+    }
+
+    fn completed(now_ms: u64) -> Vec<freemix.server.ReplayReply> {
+        state.with { mut core => replay_results(media, mut core, now_ms) }
+    }
+
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        state.with { core => replay_message(media, core, .Some(request_id.clone()), reels) }
+    }
+
+    fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        state.with { core => replay_message(media, core, .None, reels) }
+    }
+
     fn meters() -> AudioStatus {
         media.with { live => live.meters.clone() }
     }
 
     fn media_status() -> MediaStatus {
-        media.with { live => describe_media(live) }
+        media.with { live =>
+            let status = describe_media(live)
+            if live.replay is .Some(session) { status.replay = .Some(session.diagnostics()) }
+            move status
+        }
     }
 
     fn service_media(draining: bool) -> bool {
@@ -217,6 +240,13 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
             if due {
                 let media = DaemonMaintenance.media_status()
                 publish_outputs(server, media, now_ms)
+                if media.replay.is_some() {
+                    for reels in [false, true] {
+                        if DaemonMaintenance.replay_sample(reels) is .Some(sample) {
+                            freemix.session_io.SessionIo.publish_status(sample, now_ms)
+                        }
+                    }
+                }
                 let status = media.live_lan
                 let active = status.state != .Off
                 let previous = reporting.with { mut old =>
@@ -279,12 +309,4 @@ pub layer DaemonTicker(
 /// otherwise stops once elapsed monotonic milliseconds reach the bound.
 pub fn tick_should_stop(elapsed_ms: u64, stop_after_ms: u64) -> bool {
     stop_after_ms != 0u64 && elapsed_ms >= stop_after_ms
-}
-
-/// Result of one daemon serve block, including the post-serve checkpoint.
-@derive(Eq, Show)
-pub struct DaemonServeOutcome {
-    pub serve_error: Option<str>
-    pub save_error: Option<str>
-    pub saved_revision: u64
 }

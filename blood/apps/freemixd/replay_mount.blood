@@ -1,0 +1,114 @@
+namespace freemixd_main
+
+/// A store is local to the daemon. The manifest records desired cameras,
+/// never permission to create a directory or to open capture devices.
+priv fn replay_directory(path: str, create: bool) -> str needs { std.sys.Fs } fails { MediaError } {
+    let error = MediaError { message: "replay needs a dedicated directory with a stable filesystem identity" }
+    if path.trim().is_empty() { fail error }
+    if create && (try std.sys.Fs.make_dir_all(path)).is_err() { fail error }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail error }
+    if stat.kind != .Dir || stat.file_id().is_none() { fail error }
+    let resolved = std.sys.Fs.resolve(path) catch { _ => fail error }
+    if !resolved.starts_with("/") || resolved == "/" || resolved.len() > 599 { fail error }
+    resolved
+}
+
+priv fn overlapping_dirs(a: str, b: str) -> bool {
+    a == b || a.starts_with("${b}/") || b.starts_with("${a}/")
+}
+
+priv fn replay_camera(id: u64) -> freemix.replay.CameraId { freemix.replay.CameraId { value: id } }
+
+priv fn recording_cameras(settings: freemix.protocol.ReplaySettings) -> Vec<freemix.replay.CameraId> {
+    settings.sources.map { id => replay_camera(id.value) }
+}
+
+priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Project)
+    -> Option<freemix.live_replay.LiveReplayConfig> needs { std.sys.Fs } fails { MediaError } {
+    let .Some(c) = options.native else { return .None }
+    let .Some(path) = c.replay_dir else { return .None }
+    let canvas = native_canvas(project)?
+    if canvas.width % 2 != 0 || canvas.height % 2 != 0 || canvas.rate.den > 1001 {
+        fail MediaError { message: "replay requires an even canvas and a frame rate denominator of at most 1001" }
+    }
+    let cameras: Vec<freemix.replay.CameraId> = []
+    for number in c.replay_inputs {
+        let id = freemix.types.InputId { value: number }
+        let .Some(row) = project.input(id) else { fail input_error(id, "unknown replay camera grant") }
+        match row.kind {
+            .Color | .Simulated { .. } | .Image { .. } | .Media { .. } | .Device { .. }
+            | .ScreenCapture { .. } | .NetworkStream { .. } => (),
+            _ => fail input_error(id, "replay requires a direct video source"),
+        }
+        cameras.push(replay_camera(number))
+    }
+    if cameras.is_empty() { fail MediaError { message: "no replay cameras authorized" } }
+    for id in project.replay.sources {
+        if !c.replay_inputs.contains(id.value) {
+            fail input_error(id, "recording for replay requires --allow-replay ${id.value}")
+        }
+    }
+    let max_bytes = (c.replay_max_mib ?? 4096) * 1_048_576
+    let segment = std.num.min<u64>(536_870_912, max_bytes / (2 * cameras.len()))
+    let audio = (48_000 * canvas.rate.den + canvas.rate.num - 1) / canvas.rate.num
+    if segment < canvas.width * canvas.height * 4 + audio * 8 + 256 {
+        fail MediaError { message: "increase --replay-max-mib to hold two frames per camera" }
+    }
+    let exports = replay_directory(c.replay_export_dir ?? "", false)?
+    let bundle = std.sys.Fs.resolve(options.bundle) catch { _ => fail MediaError { message: "missing project directory" } }
+    let dir = replay_directory(path, true)?
+    if overlapping_dirs(dir, exports) || overlapping_dirs(dir, bundle) || overlapping_dirs(exports, bundle) {
+        fail MediaError { message: "replay store, exports and project need separate directories" }
+    }
+    let settings = freemix.control.public_replay_settings(project.replay)
+    let config = freemix.live_replay.LiveReplayConfig {
+        store: freemix.replay_io.ReplayStoreConfig {
+            dir, cameras, max_bytes, segment_bytes: segment,
+            max_age_ns: settings.retention_seconds.to_u64() * 1_000_000_000,
+        },
+        export: freemix.replay_io.ReplayExportSettings {
+            width: canvas.width, height: canvas.height, encoder: if c.video_toolbox { .VideoToolbox } else { .X264 },
+            audio: freemix.replay.AudioPolicy { source: .FollowAngle, variable_speed: .Resample, gain_milli_db: 0 },
+        },
+        recording: .Some(recording_cameras(settings)), export_dir: exports, minimum_free_bytes: SPACE_FLOOR,
+        fps_num: canvas.rate.num, fps_den: canvas.rate.den, resample_audio: true,
+    }
+    if (try freemix.live_replay.check_live_replay_config(config)).is_err() {
+        fail MediaError { message: "invalid replay grants, storage budget or frame rate" }
+    }
+    .Some(move config)
+}
+
+/// The worker has to acquire its exclusive store lock, validate the grants
+/// and recover the catalog before a socket can report the show as ready.
+priv fn replay_ready() -> bool needs { freemix.live_replay.ReplayDesk, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        match freemix.live_replay.ReplayDesk.health().phase {
+            .Running => return true,
+            .Starting => (),
+            _ => return false,
+        }
+        if std.sys.Clock.now().saturating_sub(start) >= 60_000_000_000 { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn replay_worker_error(e: freemix.live_replay.LiveReplayError) -> str {
+    match e {
+        .Store { error: .Busy } => "another writer owns the replay directory",
+        .Store { error: .State { .. } } => "the saved replay catalog could not be loaded or saved",
+        _ => freemix.live_replay.replay_error_text(e),
+    }
+}
+
+/// Only the filesystem, monotonic clock and mailbox are shared with the
+/// reactor. An export has its own subprocess table and encoder pump.
+priv fn disk_worker() needs { freemix.live_replay.ReplayFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.sys.ProcSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
+    provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            freemix.live_replay.run_live_replay()?
+        }
+    }
+}

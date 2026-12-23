@@ -22,6 +22,9 @@ Package {
         Dep { name: "freemix.presenter", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.live_source", allow_ffi: true }
+        Dep { name: "freemix.replay" }
+        Dep { name: "freemix.replay_io", allow_ffi: true }
+        Dep { name: "freemix.live_replay", allow_ffi: true, caps: [.Fs] }
         Dep { name: "freemix.live_sink", allow_ffi: true }
         Dep { name: "freemix.live_web", allow_ffi: true }
         Dep { name: "freemix.live_video", allow_ffi: true }

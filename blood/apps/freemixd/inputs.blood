@@ -286,6 +286,7 @@ priv fn prepare_inputs(
         let paused = lifecycle.paused
         match row.kind {
             .Color | .Simulated { .. } | .Scene { .. } => (),
+            .Replay => put_picture(mut live.frames, id.value, freemix.live_replay.blank_deck(p.settings.video)),
             .Media { asset_uri, playback } => {
                 if show.media_list_index(id) is .Some(i) {
                     open_list(mut live, root, mut show.media_lists[i], paused, canvas)?

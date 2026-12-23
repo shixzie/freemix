@@ -1,0 +1,110 @@
+namespace freemixd_main
+
+priv fn replay_options(root: str, store: str, export: str) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    opt_serve(["serve", root.clone(), "--port", "8151", "--native-media", "--allow-replay", "1", "--allow-replay", "2",
+        "--replay-dir", store.clone(), "--replay-export-dir", export.clone(), "--replay-max-mib", "32"])?
+}
+
+test "replay: saved intent cannot grant cameras, store access or an overlapping export directory" {
+    provide { NativeTestHost } {
+        let tmp = std.test.TempDir.with_prefix("fmreplaygrants")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = "${dir}/show.freemix"
+        let p = ensure_daemon_bundle(root)?.project
+        p.inputs[2].kind = .Replay
+        p.replay.sources = [p.inputs[1].id]
+        p.replay.storage_root = .Some("${dir}/private")
+        let native = opt_serve(["serve", root.clone(), "--native-media", "--port", "8151"])?
+        assert replay_config(native, p)?.is_none() && !std.sys.Fs.exists("${dir}/private")?
+        let exports = "${dir}/out"
+        let store = "${dir}/store"
+        let opt = replay_options(root, store, exports)?
+        assert (try replay_config(opt, p)).is_err()
+        std.sys.Fs.make_dir_all(exports)?
+        let .Some(c) = replay_config(opt, p)? else { assert false; return }
+        assert c.store.cameras == [replay_camera(1), replay_camera(2)].to_vec()
+        assert c.recording == .Some([replay_camera(2)].to_vec()) && c.minimum_free_bytes == SPACE_FLOOR
+        assert c.store.dir == std.sys.Fs.resolve(store)? && c.store.max_bytes == 33_554_432
+        assert c.store.segment_bytes == 8_388_608 && c.store.max_age_ns == 600_000_000_000
+        assert !std.sys.Fs.exists("${dir}/private")?
+        assert (try replay_config(replay_options(root, store, root)?, p)).is_err()
+        assert (try replay_config(replay_options(root, store, dir)?, p)).is_err()
+        assert (try replay_config(replay_options(root, root, exports)?, p)).is_err()
+        p.replay.sources = [p.inputs[3].id]
+        assert (try replay_config(opt, p)).is_err()
+        p.replay.sources = []
+        assert replay_config(opt, p)? is .Some(s) && s.recording is .Some(ids) && ids.is_empty()
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 3840, height: 2160 }
+        assert (try replay_config(opt, p)).is_err()
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 320, height: 180 }
+        p.inputs[1].kind = .Replay
+        assert (try replay_config(opt, p)).is_err()
+    }
+}
+
+priv fn replay_call(id: str, operation: freemix.protocol.ReplayOperation) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None, payload: .Replay { operation: operation.clone() },
+    }
+}
+
+test "replay: the daemon drains a disconnected operator's disk command before checkpointing" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let tmp = std.test.TempDir.with_prefix("fmreplayhost")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = "${dir}/show.freemix"
+        let exports = "${dir}/exports"
+        std.sys.Fs.make_dir_all(exports)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+        p.inputs[2].kind = .Replay
+        p.inputs[3].kind = .Replay
+        p.replay.sources = [p.inputs[0].id, p.inputs[1].id]
+        let options = replay_options(root, "${dir}/worker", exports)?
+        let cfg = control_config_for(options, p)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let .Some(c) = replay_config(options, p)? else { assert false; return }
+        let session = freemix.live_replay.ReplaySession.attach(mut core, c)?
+        let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+        let mark = replay_call("replay-in", .MarkIn)
+        provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+                freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
+                let live = prepare_media(mut core, options)?
+                live.replay = .Some(move session)
+                provide { MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                    let end = scope {
+                        let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                        assert replay_ready()
+                        let now = std.sys.Clock.now() / 1_000_000
+                        for i in 1..=6 { let _ = DaemonMaintenance.tick(i, now + i * 33) }
+                        assert freemix.server.ReplayHost.execute(op, mark, now + 201) is .Pending
+                        freemix.live_replay.ReplayDesk.shutdown()
+                        assert DaemonMaintenance.service_media(true)
+                        std.tasks.Task.join(move worker)
+                    }
+                    assert end.is_ok()
+                    let replies = freemix.server.ReplayHost.completed(std.sys.Clock.now() / 1_000_000)
+                    assert replies.len() == 1 && replies[0].caller == op && replies[0].result is .Accepted { revision: 0, .. }
+                    let status = DaemonMaintenance.media_status()
+                    assert status.replay is .Some(info) && info.stored_frames == 12 && info.pending_commands == 0 && info.phase == "stopped"
+                    assert !std.json.encode(status).contains(dir)
+                    let report = freemix.server.ReplayHost.status("after", false)
+                    assert report is .Some(.ReplayStatus(r)) && r.request_id == .Some("after") && r.mark_in.is_some() && r.storage.is_some()
+                    assert DaemonMaintenance.replay_sample(true) is .Some(.ReelStatus(r)) && r.request_id.is_none()
+                    assert DaemonMaintenance.checkpoint()? == 0
+                }
+            }
+        }
+        let restored = freemix.control.recover_control_core(cfg, root)?
+        assert restored.journal_sequence == 2 && restored.revision() == 0
+        let _ = freemix.live_replay.ReplaySession.attach(mut restored, c)?
+        assert freemix.control.reserve_replay_action(mut restored, op, mark, 0) is .Err(.Accepted { revision: 0, .. })
+        assert freemix.replay_io.mount_replay(c.store)?.report.recovered_frames == 12
+    }
+}

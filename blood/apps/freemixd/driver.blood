@@ -15,6 +15,7 @@ pub struct MediaStatus {
     pub hls_bytes: u64
     pub disk_alert: str
     pub disk_free_bytes: Option<u64>
+    pub replay: Option<freemix.live_replay.ReplayDiagnostics> = .None
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -272,8 +273,8 @@ priv fn receive(
     }
 }
 
-priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
-    -> Vec<MediaStep> needs { freemix.live_source.Sources } {
+priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
+    -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk } {
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []
@@ -282,12 +283,19 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
             source_state(mut feed.status, .Failed { error })
         }
     }
+    if live.replay.take() is .Some(session) {
+        if live.audio is .Some(mixer) {
+            session.frame(show, project, mut live.video, mixer, mut live.frames, mut blocks, now_ms)
+        }
+        live.replay = .Some(move session)
+    }
     advance_media(mut live, show, project, blocks.view_of())
     move delivered
 }
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+    freemix.live_replay.ReplayDesk,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
@@ -299,7 +307,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
 
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
-        let delivered = source_tick(mut live, show, project)
+        let delivered = source_tick(mut live, show, project, now_ms)
         if !project.multiviews.is_empty() {
             let seconds = std.sys.Clock.wall().ns / 1_000_000_000
             if seconds >= 0 { live.clock = .Some(freemix.live_video.multiview_clock(seconds.to_u64())) }

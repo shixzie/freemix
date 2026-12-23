@@ -795,7 +795,7 @@ pub fn help_text() -> str {
     out.push("  --allow-capture INPUT          grant camera, microphone or screen access for one input\n")
     out.push("  --allow-network-input INPUT    allow one project URL source to connect\n")
     out.push("  --allow-stream TARGET          arm one project streaming destination\n")
-    out.push("  --allow-replay INPUT           record this input for replay (repeat up to 8)\n")
+    out.push("  --allow-replay INPUT           allow this replay camera (repeat up to 8)\n")
     out.push("  --replay-dir DIR               dedicated replay store; --native-media required\n")
     out.push("  --replay-export-dir DIR        existing separate export directory for /exports/\n")
     out.push("  --replay-max-mib N             replay media budget in MiB (default 4096)\n")
