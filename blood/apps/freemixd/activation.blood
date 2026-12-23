@@ -188,13 +188,15 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             install_list(mut live, show.media_lists[k], move clips, paused, canvas)?
             .Some(.List { ticket })
         },
-        .Image(frame) => {
+        .Image { frame, stamp } => {
             let bytes = canvas.width * canvas.height * 4
-            if !(row.kind is .Image { .. }) || frame.format.dims != project.settings.video.dims ||
+            if !(row.kind is .Image { config } && config.asset_uri == stamp.uri) ||
+                frame.format.dims != project.settings.video.dims ||
                 frame.format.pixel != .Rgba8 || frame.data.len() != bytes ||
                 bytes * (live.roster.stills.len() + 1) > 268_435_456 {
                 fail input_error(id, "invalid still layout or capacity")
             }
+            check_asset(live.roster.root, stamp, id)?
             live.roster.stills.push(id)
             put_picture(mut live.frames, id.value, move frame)
             .None

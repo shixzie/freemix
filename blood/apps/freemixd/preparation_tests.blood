@@ -142,6 +142,38 @@ test "input preparation: an old still queued before close or undo cannot reappea
     }
 }
 
+test "input preparation: a queued still never publishes pixels from a superseded file or a linked parent" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        let input = p.inputs[2].id
+        p.inputs[2].kind = .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://logos/a.png" } }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [210, 0, 0, 255] })?
+        std.sys.Fs.make_dir_all("show/assets/logos")?
+        std.sys.Fs.write_atomic("show/assets/logos/a.png", png.view_of())?
+        for link in [false, true] {
+            show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+            show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+            admit_edits(mut live, mut show, p)
+            let ready = complete_preparation(pending_request()?)
+            assert ready.result.is_ok()
+            if link {
+                std.sys.Fs.rename("show/assets/logos", "show/assets/other")?
+                std.sys.Fs.symlink("other", "show/assets/logos")?
+            } else {
+                // Same encoded bytes and length; the file identity changed.
+                std.sys.Fs.write_atomic("show/assets/logos/a.png", png.view_of())?
+            }
+            assert InputQueue.finish(move ready)
+            admit_edits(mut live, mut show, p)
+            assert live.frames.is_empty() && live.roster.stills.is_empty()
+            assert live.inactive_inputs.len() == 1 && live.inactive_inputs[0].offline == .Some(.SourceChanged)
+        }
+    }
+}
+
 test "input preparation: an asynchronous list installs both bounded readers and removes both on close" {
     provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
         let p = test_list_project()?

@@ -25,7 +25,7 @@ pub struct InputRequest {
 pub enum PreparedInput {
     Movie { binding: MovieBinding, info: freemix.codec.MediaProbe }
     List(Vec<freemix.live_source.Clip>)
-    Image(freemix.types.RawVideo)
+    Image { frame: freemix.types.RawVideo, stamp: AssetStamp }
     Title { title: freemix.engine.ShowTitle, assets: AssetSet }
     Capture { device: freemix.devices.Device, mic: Option<freemix.devices.Device> }
 }
@@ -123,7 +123,10 @@ priv fn prepare_one(request: InputRequest) -> PreparedInput
             }
             inspect_movie(request.root, id, asset_uri, request.canvas)?
         },
-        .Image { config } => .Image(read_still(request.root, config, id, request.format)?),
+        .Image { config } => {
+            let (frame, stamp) = read_still(request.root, config, id, request.format)?
+            .Image { frame: move frame, stamp: move stamp }
+        },
         .Title { title } => {
             let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
             let loaded = load_title(mut assets, request.root, id, title, id.value)?

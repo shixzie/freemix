@@ -49,16 +49,47 @@ priv fn asset_path(root: str, uri: str, id: freemix.types.InputId) -> str
     path
 }
 
-priv fn asset_bytes(root: str, uri: str, id: freemix.types.InputId, limit: u64) -> std.bytes.Bytes
+/// A decoded picture can wait in the preparation queue. Reuse its pixels
+/// only while the bundle name still designates the file that supplied them.
+priv struct AssetStamp {
+    uri: str
+    original: std.sys.Stat
+}
+
+priv fn check_asset(root: str, stamp: AssetStamp, id: freemix.types.InputId)
+    needs { std.sys.Fs } fails { MediaError } {
+    let path = asset_path(root, stamp.uri, id)?
+    if (try std.sys.Fs.lstat(path)) != .Ok(stamp.original) {
+        fail decoder_error(id, "image", .Replaced)
+    }
+}
+
+priv fn stamped_asset(root: str, uri: str, id: freemix.types.InputId, limit: u64) -> (std.bytes.Bytes, AssetStamp)
     needs { std.sys.Fs } fails { MediaError } {
     let path = asset_path(root, uri, id)?
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
-        _ => fail input_error(id, "asset is unreadable or too large")
+    let original = std.sys.Fs.lstat(path) catch { e => fail unavailable_asset(id, e) }
+    if original.kind != .File || original.file_id().is_none() { fail unsafe_asset(id) }
+    if original.len > limit || original.len == 0 { fail input_error(id, "asset is empty or too large") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail unavailable_asset(id, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(original) { fail decoder_error(id, "image", .Replaced) }
+    let bytes = std.bytes.Bytes.with_capacity(original.len)
+    let count = std.sys.Fs.read_at(fd, 0, original.len, mut bytes) catch { e => fail unavailable_asset(id, e) }
+    if count != original.len || bytes.len() != count || (try std.sys.Fs.stat_fd(fd)) != .Ok(original) {
+        fail decoder_error(id, "image", .Replaced)
     }
+    let stamp = AssetStamp { uri: uri.clone(), original }
+    check_asset(root, stamp, id)?
     let leaf = freemix.persistence.path_leaf(path)
     if freemix.persistence.is_sha256_hex(leaf) && freemix.persistence.asset_digest(bytes.view_of()) != leaf {
         fail unsafe_asset(id)
     }
+    (move bytes, move stamp)
+}
+
+priv fn asset_bytes(root: str, uri: str, id: freemix.types.InputId, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { MediaError } {
+    let (bytes, _) = stamped_asset(root, uri, id, limit)?
     move bytes
 }
 
@@ -74,13 +105,14 @@ priv fn picture_limits() -> freemix.video.StillDecodeLimits {
 priv fn read_still(
     root: str, config: freemix.model.ImageInputConfig, id: freemix.types.InputId,
     format: freemix.types.VideoFormat,
-) -> freemix.types.RawVideo needs { std.sys.Fs } fails { MediaError } {
+) -> (freemix.types.RawVideo, AssetStamp) needs { std.sys.Fs } fails { MediaError } {
     let limits = picture_limits()
-    let bytes = asset_bytes(root, config.asset_uri, id, limits.max_encoded_bytes)?
+    let (bytes, stamp) = stamped_asset(root, config.asset_uri, id, limits.max_encoded_bytes)?
     let decoded = freemix.video.decode_still_for_output(bytes.view_of(), limits, format.dims, config.fit) catch {
         _ => fail input_error(id, "could not decode still image")
     }
-    decoded.frame.to_rgba8_raw(format, 0, format.rate.frame_ns()) catch { _ => fail input_error(id, "invalid still layout") }
+    let frame = decoded.frame.to_rgba8_raw(format, 0, format.rate.frame_ns()) catch { _ => fail input_error(id, "invalid still layout") }
+    (move frame, move stamp)
 }
 
 @derive(std.Json)

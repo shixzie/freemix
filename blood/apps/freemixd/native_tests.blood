@@ -42,7 +42,8 @@ test "native: bundle-only stills and title fields use real asset pixels and veri
         let format = freemix.model.default_video_format()
         format.dims = freemix.types.VideoDimensions { width: 64, height: 64 }
         let config = freemix.model.ImageInputConfig { asset_uri: ref.uri.clone() }
-        let still = read_still(root, config, id, format)?
+        let (still, stamp) = read_still(root, config, id, format)?
+        check_asset(root, stamp, id)?
         assert still.data.len() == 64 * 64 * 4 && still.data[0] == 123
         let field = freemix.titles.FieldId.new(1)
         let template = freemix.titles.TitleTemplate {
