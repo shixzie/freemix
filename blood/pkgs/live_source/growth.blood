@@ -1,0 +1,231 @@
+namespace freemix.live_source
+
+/// How soon a run at the edge looks again for a finished measurement.
+priv const EDGE_POLL_NS: u64 = 5_000_000
+/// Each measurement rereads this much before the last known packet.
+priv const REREAD_US: i64 = 1_000_000
+priv const MAX_STREAMS: u64 = 64
+
+/// How far one stream's packets reach, on the container's clock.
+@derive(Copy)
+priv struct Reach {
+    stream: u64
+    /// Every frame shown before this has been written completely.
+    settled: i64
+    end: i64
+}
+
+/// Repeated `ffprobe` runs over a growing file, beside the decoder.
+priv struct Watch {
+    child: Option<u64> = .None
+    next: u64 = 0
+    moved_at: u64 = 0
+    /// The unfinished last line of output, and the lines that describe no packet.
+    tail: Vec<u8> = []
+    about: str = ""
+    at: Option<u64> = .None
+    pts: i64 = 0
+    reaches: Vec<Reach> = []
+    bytes: u64 = 0
+    refreshes: u64 = 0
+    idle: u32 = 0
+    complete: bool = false
+    edge_us: u64 = 0
+}
+
+priv fn micros(s: str) -> Option<i64> {
+    let .Ok(v) = (try std.num.parse_f64(s)) else { return .None }
+    if v > -1.0e9 && v < 1.0e9 { .Some(std.f64.to_i64(std.f64.round(v * 1_000_000.0))) } else { .None }
+}
+
+priv fn drop_watch(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if s.watch.child is .Some(id) {
+        try { freemix.process.Processes.abort(id)? } catch { _ => dead.push(id) }
+    }
+    s.watch.child = .None
+}
+
+/// Takes one line of `watch_args` output.
+priv fn note_line(mut w: Watch, line: view str) fails { SourceError } {
+    if line.starts_with("stream_index=") {
+        w.at = .None
+        let parsed: Option<u64> = try std.num.parse_u64(line[13..])
+        let .Some(stream) = parsed else { return }
+        for i in 0..w.reaches.len() { if w.reaches[i].stream == stream { w.at = .Some(i) } }
+        if w.at is .None && w.reaches.len() < MAX_STREAMS {
+            w.at = .Some(w.reaches.len())
+            w.reaches.push(Reach { stream, settled: std.i64.MIN, end: std.i64.MIN })
+        }
+        return
+    }
+    let pts = line.starts_with("pts_time=")
+    let dts = line.starts_with("dts_time=")
+    let length = line.starts_with("duration_time=")
+    if !pts && !dts && !length {
+        w.about.push(line)
+        w.about.push("\n")
+        if w.about.len() > MAX_PROBE { fail SourceError.UnsupportedMedia }
+        return
+    }
+    let .Some(i) = w.at else { return }
+    let skip: u64 = if length { 14 } else { 9 }
+    let .Some(us) = micros(line[skip..]) else {
+        // A packet without a time says nothing, and neither does its length.
+        if pts { w.at = .None }
+        return
+    }
+    if pts {
+        w.pts = us
+        w.reaches[i].end = std.num.max<i64>(w.reaches[i].end, us)
+        // Without decode times, assume frames are reordered by less than a second.
+        w.reaches[i].settled = std.num.max<i64>(w.reaches[i].settled, us - 1_000_000)
+    } else if dts {
+        w.reaches[i].settled = std.num.max<i64>(w.reaches[i].settled, std.num.min<i64>(us, w.pts))
+    } else {
+        w.reaches[i].end = std.num.max<i64>(w.reaches[i].end, w.pts + us)
+    }
+}
+
+priv fn note_output(mut w: Watch, data: [u8]) fails { SourceError } {
+    w.tail.push_bytes(data)
+    let end = w.tail.len()
+    while end > 0 && w.tail[end - 1] != 10 { end -= 1 }
+    if end == 0 {
+        if w.tail.len() > MAX_PROBE { fail SourceError.UnsupportedMedia }
+        return
+    }
+    let text = std.text.from_utf8_lossy(w.tail[0..end])
+    w.tail.consume(end)
+    for line in text.split("\n") {
+        if line.len() > 0 { note_line(mut w, line)? }
+    }
+}
+
+/// Playable microseconds from the container's start: what every wanted stream has settled, or
+/// once complete where the longest one ends.
+priv fn edge_of(w: Watch, found: Streams, video: bool, audio: bool) -> u64 {
+    let edge: Option<i64> = .None
+    let streams: Vec<Option<u64>> = []
+    if video { streams.push(found.video_index) }
+    if audio { streams.push(found.audio_index) }
+    for wanted in streams {
+        let .Some(stream) = wanted else { continue }
+        let at = found.start_us
+        for r in w.reaches {
+            if r.stream == stream { at = if w.complete { r.end } else { r.settled } }
+        }
+        edge = .Some(if edge is .Some(e) {
+            if w.complete { std.num.max<i64>(e, at) } else { std.num.min<i64>(e, at) }
+        } else { at })
+    }
+    let e = edge ?? found.start_us
+    if e > found.start_us { (e - found.start_us).to_u64() } else { 0 }
+}
+
+/// Applies one finished measurement.
+priv fn measured(mut w: Watch, found: Streams, g: Growth, video: bool, audio: bool) fails { SourceError } {
+    let .Some(bytes) = found.bytes else { fail SourceError.UnsupportedMedia }
+    if bytes < w.bytes { fail SourceError.Truncated }
+    w.idle = if w.refreshes > 0 && bytes == w.bytes { w.idle + 1 } else { 0 }
+    w.bytes = bytes
+    w.refreshes += 1
+    w.complete = g.idle_refreshes > 0 && w.idle >= g.idle_refreshes
+    // A stream that appears late must not take back what was already offered.
+    w.edge_us = std.num.max<u64>(w.edge_us, edge_of(w, found, video, audio))
+}
+
+/// Measures the file again when due, independently of decoding. One nonblocking pass.
+priv fn pump_watch(mut s: Source, now: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let .Some(g) = s.spec.growth else { return false }
+    let .Some(child) = s.watch.child else {
+        if s.stage == .Stopped || s.watch.complete || now < s.watch.next { return false }
+        let .Clips { clips, .. } = s.spec.input else { return false }
+        let from: Option<i64> = .None
+        for r in s.watch.reaches { from = .Some(std.num.min<i64>(from ?? r.settled, r.settled)) }
+        let after = (from ?? 0) - REREAD_US
+        s.watch.tail = []
+        s.watch.about = ""
+        s.watch.at = .None
+        s.watch.moved_at = now
+        s.watch.next = now + g.refresh_ms * NS_PER_MS
+        s.watch.child = .Some(spawn("ffprobe", watch_args(clips[0], if after > 0 { after.to_u64() } else { 0 }), true, false)?)
+        return true
+    }
+    let buf: [u8; 32768] = [0u8; 32768]
+    let status = check_child(child)?
+    match read_port(child, .Stdout, mut buf)? {
+        .Blocked => {
+            if now > s.watch.moved_at + s.spec.stall_ms * NS_PER_MS { fail SourceError.Stalled }
+            return false
+        }
+        .Moved { bytes } => {
+            s.watch.moved_at = now
+            note_output(mut s.watch, buf[0..bytes])?
+            return true
+        }
+        .Closed => (),
+    }
+    let .Exited { exit } = status.phase else { return false }
+    if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail child_error(child, exit)? }
+    release_child(child)?
+    s.watch.child = .None
+    let found = parse_probe(s.watch.about, s.spec.audio_stream)
+    measured(mut s.watch, found, g, has_video(s), s.spec.audio)?
+    s.probes.insert(0, found)
+    true
+}
+
+/// Whether the rest of the trimmed clip can be decoded in one last run.
+priv fn whole_file(s: Source, g: Growth, clip: Clip) -> bool {
+    if s.watch.complete { return true }
+    if clip.end_ms is .Some(end) { s.watch.edge_us >= (end + g.edge_offset_ms) * 1000 } else { false }
+}
+
+/// Source time after `n` output frames, or samples without video, rounded up so that a frame
+/// which starts between two microseconds is not started early.
+priv fn media_us(s: Source, n: u64) -> u64 {
+    let speed = s.spec.speed_basis_points.to_u64()
+    if s.spec.video is .Some(c) {
+        let n = n * c.rate.den
+        return n / c.rate.num * speed * 100 + (n % c.rate.num * speed * 100 + c.rate.num - 1) / c.rate.num
+    }
+    (n * speed + 479) / 480
+}
+
+/// What to decode next of a growing clip. None when the reader's side already has everything up
+/// to the edge; an empty span when it has the whole trimmed clip.
+priv fn growing_span(s: Source, g: Growth, clip: Clip, streams: bool) -> Option<Span> {
+    let video = has_video(s)
+    let done = if video { frames_in(s) } else { samples_in(s) }
+    let from = media_us(s, done)
+    let span = whole_span(s.spec, 0, s.base_ms)
+    if whole_file(s, g, clip) {
+        span.at_us += from
+        if span.len_us is .Some(len) { span.len_us = .Some(if len > from { len - from } else { 0 }) }
+        if span.frames is .Some(n) { span.frames = .Some(if n > done { n - done } else { 0 }) }
+        return .Some(span)
+    }
+    let edge = s.watch.edge_us / 1000
+    let start = clip.start_ms + s.base_ms + g.edge_offset_ms
+    if !streams || edge <= start { return .None }
+    let speed = s.spec.speed_basis_points
+    let target = (edge - start) * 480_000 / speed.to_u64()
+    if s.spec.video is .Some(c) {
+        let (part, whole) = frame_ratio(c, speed, edge - start)
+        target = part / whole
+    }
+    if target <= done { return .None }
+    span.at_us += from
+    span.len_us = .Some(media_us(s, target) - from)
+    span.frames = if video { .Some(target - done) } else { .None }
+    .Some(span)
+}
+
+priv fn growth_status(s: Source) -> Option<GrowthStatus> {
+    if s.spec.growth is .None { return .None }
+    let w = s.watch
+    .Some(GrowthStatus {
+        available_us: w.edge_us, complete: w.complete, idle_refreshes: w.idle, refreshes: w.refreshes, file_bytes: w.bytes
+    })
+}

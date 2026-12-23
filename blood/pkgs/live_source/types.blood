@@ -32,6 +32,8 @@ pub enum SourceError {
     UnsupportedMedia
     /// A whole pass through the playlist produced nothing.
     Empty
+    /// A growing file became shorter.
+    Truncated
     /// No data for `stall_ms`.
     Stalled
     /// A live input ended, or one of its streams did.
@@ -69,6 +71,19 @@ pub struct Canvas {
 @derive(Copy, Eq, Show)
 pub enum RtspTransport { Auto, Tcp, Udp }
 
+/// Follows one clip whose file is still being written. The file is measured again every
+/// `refresh_ms` by a child process, and playback resumes where the last pass ended.
+@derive(Copy, Eq, Show)
+pub struct Growth {
+    /// Media withheld behind the newest timestamp, 0..=600_000. The last packet never plays
+    /// before completion, because it may be half written.
+    pub edge_offset_ms: u64 = 0
+    /// Complete after this many consecutive refreshes see no growth, 0..=100_000; zero never does.
+    pub idle_refreshes: u32 = 0
+    /// 50..=60_000.
+    pub refresh_ms: u64 = 500
+}
+
 /// Request video, audio or both. A clip lacking one of two requested streams supplies
 /// transparent frames or silence for it; a URL lacking one fails with MissingStream.
 pub struct SourceSpec {
@@ -76,6 +91,10 @@ pub struct SourceSpec {
     pub video: Option<Canvas> = .None
     pub audio: bool = false
     pub paused: bool = false
+    /// False ends playback after each clip, whatever `repeat` says; `seek` starts another.
+    pub auto_next: bool = true
+    /// Needs exactly one clip without repeat.
+    pub growth: Option<Growth> = .None
     /// Clip speed, 2500..40000. Seek and status stay in source time.
     pub speed_basis_points: u32 = 10_000
     pub mute_at_speed: bool = true
@@ -121,6 +140,20 @@ pub struct Block {
     pub generation: u64 = 0
 }
 
+/// What is known of a growing file. `available_us` never falls while the file is followed.
+@derive(Copy, Eq, Show)
+pub struct GrowthStatus {
+    /// Playable media from the start of the untrimmed file, before `edge_offset_ms`.
+    pub available_us: u64
+    /// Nothing more is expected: the remainder plays out and the source ends.
+    pub complete: bool
+    /// Consecutive refreshes without growth.
+    pub idle_refreshes: u32
+    /// Finished measurements; `available_us` means nothing before the first.
+    pub refreshes: u64
+    pub file_bytes: u64
+}
+
 @derive(Copy, Eq, Show)
 pub struct SourceStatus {
     pub id: u64
@@ -129,8 +162,9 @@ pub struct SourceStatus {
     pub generation: u64
     pub clip: u64
     pub position_ms: u64
-    /// The current clip's trimmed length, once known.
+    /// The current clip's trimmed length, once known. Grows with a growing file.
     pub duration_ms: Option<u64>
+    pub growth: Option<GrowthStatus>
     pub buffered_frames: u64
     pub buffered_samples: u64
     /// Ticks discarded because a live source was read too slowly.
@@ -157,12 +191,18 @@ pub service Sources {
     fn read(id: u64, frames: u64) -> Block fails { SourceError }
     fn pause(id: u64) fails { SourceError }
     fn resume(id: u64) fails { SourceError }
-    /// Continues at `at_ms` into the trimmed clip, also after Ended or Failed.
+    /// Continues at `at_ms` into the trimmed clip, also after Ended or Failed. Past the edge of a
+    /// growing file it waits there. After Failed a growing file is measured afresh.
     fn seek(id: u64, clip: u64, at_ms: u64) fails { SourceError }
+    /// Replaces a clip source's whole spec under the same ID and continues at `at_ms` into `clip`,
+    /// paused as the new spec says. Held media is dropped and the generation rises. The new spec
+    /// is budgeted in place of the old one. On failure nothing changes.
+    fn reconfigure(id: u64, spec: SourceSpec, clip: u64, at_ms: u64) fails { SourceError }
     /// Changes speed at the reader position, invalidating prefetched media.
     fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError }
     fn set_repeat(id: u64, repeat: bool) fails { SourceError }
-    /// Reopens a clip at its last position or a URL at once, with fresh retries.
+    /// Reopens a clip at its last position or a URL at once, with fresh retries. An ended playlist
+    /// starts over, or repeats its clip without `auto_next`. A growing file is measured afresh.
     fn restart(id: u64) fails { SourceError }
     fn status(id: u64) -> SourceStatus fails { SourceError }
     fn list() -> Vec<u64>

@@ -1,0 +1,256 @@
+namespace freemix.live_source
+
+priv struct Heard {
+    pictures: Vec<Vec<u8>> = []
+    sound: Vec<f32> = []
+    state: SourceState = .Buffering
+    clips: Vec<u64> = []
+}
+
+/// Reads until `limit` ticks, a terminal state, or `idle_ms` without media.
+priv fn listen(id: u64, limit: u64, idle_ms: u64) -> Heard needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Heard {}
+    let ticks: u64 = 0
+    let moved = std.sys.Clock.now()
+    while ticks < limit && std.sys.Clock.now() < moved + idle_ms * NS_PER_MS {
+        Sources.poll(5)
+        let b = Sources.read(id, 1920)?
+        out.state = b.state
+        if b.state is .Ended || b.state is .Failed { .. } { break }
+        if b.state != .Playing {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        ticks += 1
+        moved = std.sys.Clock.now()
+        if out.clips.len() == 0 || out.clips[out.clips.len() - 1] != b.clip { out.clips.push(b.clip) }
+        if b.image.take() is .Some(f) { out.pictures.push(f.data.clone()) }
+        if b.audio.take() is .Some(xs) { for x in xs { out.sound.push(x) } }
+    }
+    out
+}
+
+/// Appends 1 KiB blocks `from..to` of `whole` to `path` in place, as a recorder would.
+priv fn append(whole: str, path: str, from: u64, to: u64) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    run("dd", ["if=${whole}", "of=${path}", "bs=1024", "skip=${from}", "seek=${from}", "count=${to - from}", "conv=notrunc"])?
+}
+
+priv fn make_long(path: str, seconds: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=${seconds}",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=${seconds}",
+        "-c:v", "mpeg2video", "-g", "10", "-b:v", "2M", "-c:a", "mp2", path.clone()])?
+}
+
+priv fn skip_without_ffmpeg() needs { std.sys.Env } fails { SourceError } {
+    if std.sys.Env.var("FM_REQUIRE_FFMPEG") == .Some("1") { fail SourceError.MissingTool }
+}
+
+test "measurements track settled packets, idle refreshes, completion and truncation" {
+    let g = Growth { idle_refreshes: 2 }
+    let w = Watch {}
+    note_output(mut w, std.bytes.of_str("stream_index=0\npts_time=1.480000\ndts_time=1.400000\nduration_time=0.040000\nstream_ind"))?
+    note_output(mut w, std.bytes.of_str("ex=1\npts_time=1.460000\ndts_time=1.460000\nduration_time=0.024000\nindex=0\ncodec_type=video\nDISPOSITION:attached_pic=0\n"))?
+    note_output(mut w, std.bytes.of_str("index=1\ncodec_type=audio\nDISPOSITION:attached_pic=0\nformat_name=mpegts\nstart_time=1.000000\nsize=900\n"))?
+    let found = parse_probe(w.about, .None)
+    assert found.unindexed && found.start_us == 1_000_000 && found.bytes == .Some(900)
+    assert found.video_index == .Some(0) && found.audio_index == .Some(1)
+    measured(mut w, found, g, true, true)?
+    assert w.edge_us == 400_000 && w.idle == 0 && !w.complete
+    measured(mut w, found, g, true, true)?
+    assert w.idle == 1 && !w.complete
+    let bigger = found
+    bigger.bytes = .Some(901)
+    measured(mut w, bigger, g, true, true)?
+    assert w.idle == 0
+    assert (try measured(mut w, found, g, true, true)) is .Err(.Truncated)
+    measured(mut w, bigger, g, true, true)?
+    measured(mut w, bigger, g, true, true)?
+    assert w.complete && w.edge_us == 520_000 && w.refreshes == 5
+}
+
+test "growth needs one unrepeated clip and sane limits" {
+    let base = SourceSpec { input: clips(["a.ts"], false), audio: true, growth: .Some(Growth {}) }
+    check_spec(base)?
+    let bad: Vec<SourceSpec> = [
+        SourceSpec { input: clips(["a.ts"], true), audio: true, growth: .Some(Growth {}) },
+        SourceSpec { input: clips(["a.ts", "b.ts"], false), audio: true, growth: .Some(Growth {}) },
+        SourceSpec { input: .Url("http://h/a.ts"), audio: true, growth: .Some(Growth {}) },
+        SourceSpec { input: clips(["a.ts"], false), audio: true, growth: .Some(Growth { refresh_ms: 49 }) },
+        SourceSpec { input: clips(["a.ts"], false), audio: true, growth: .Some(Growth { edge_offset_ms: 600_001 }) },
+        SourceSpec { input: clips(["a.ts"], false), audio: true, growth: .Some(Growth { idle_refreshes: 100_001 }) },
+    ]
+    for spec in bad { assert (try check_spec(spec)).is_err() }
+}
+
+test "a growing file plays every frame once, waits at its edge, completes and refuses truncation" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmgrow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let whole = std.path.join(std.test.TempDir.path(dir), "whole.ts")
+        let path = std.path.join(std.test.TempDir.path(dir), "growing.ts")
+        if !make_long(whole, "4")? {
+            skip_without_ffmpeg()?
+            return
+        }
+        let size = std.sys.Fs.read(whole)?.len()
+        let blocks = (size + 1023) / 1024
+        let plain = Sources.open(SourceSpec { input: clips([whole.clone()], false), video: .Some(SMALL), audio: true })?
+        let want = listen(plain, 1000, 5000)?
+        assert want.state == .Ended && want.pictures.len() >= 100
+        Sources.close(plain)?
+
+        assert append(whole, path, 0, blocks / 3)?
+        let growth = Growth { idle_refreshes: 10, refresh_ms: 100 }
+        let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL), audio: true, growth: .Some(growth) })?
+        let got = listen(id, 1000, 400)?
+        let first = Sources.status(id)?
+        assert got.state == .Buffering && first.state == .Buffering
+        assert got.pictures.len() > 15 && got.pictures.len() < 50
+        let .Some(before) = first.growth else { fail SourceError.InvalidSpec }
+        assert !before.complete && before.refreshes > 0 && before.file_bytes == blocks / 3 * 1024
+        assert first.duration_ms == .Some(before.available_us / 1000)
+
+        // Growth resumes in the same generation, and resets the idle count.
+        assert append(whole, path, blocks / 3, blocks * 2 / 3)?
+        let more = listen(id, 1000, 400)?
+        assert more.pictures.len() > 15
+        let .Some(after) = Sources.status(id)?.growth else { fail SourceError.InvalidSpec }
+        assert after.available_us > before.available_us && !after.complete
+        assert append(whole, path, blocks * 2 / 3, blocks)?
+        let rest = listen(id, 1000, 5000)?
+        assert rest.state == .Ended
+        let end = Sources.status(id)?
+        assert end.generation == first.generation && end.position_ms >= 4000
+        let .Some(done) = end.growth else { fail SourceError.InvalidSpec }
+        assert done.complete && done.idle_refreshes == 10 && done.available_us >= 4_000_000
+        for p in more.pictures { got.pictures.push(p.clone()) }
+        for p in rest.pictures { got.pictures.push(p.clone()) }
+        for x in more.sound { got.sound.push(x) }
+        for x in rest.sound { got.sound.push(x) }
+        assert got.pictures.len() == want.pictures.len()
+        for i in 0..want.pictures.len() { assert got.pictures[i] == want.pictures[i] }
+        // Joins neither drop nor repeat sound.
+        assert got.sound.len() == want.sound.len()
+        for i in 9600..got.sound.len() - 19_200 {
+            let d = got.sound[i] - want.sound[i]
+            assert d < 0.02 && d > -0.02
+        }
+
+        // A completed file can be replayed; a shortened one is refused until restarted.
+        Sources.seek(id, 0, 3000)?
+        assert listen(id, 1000, 3000)?.pictures.len() == want.pictures.len() - 75
+        Sources.restart(id)?
+        assert listen(id, 2, 3000)?.pictures.len() == 2
+        std.sys.Fs.write_atomic(path, std.sys.Fs.read(whole)?[0..size / 2])?
+        assert listen(id, 1000, 3000)?.state == .Failed { error: .Truncated }
+        assert Sources.status(id)?.last_error == .Some(.Truncated)
+        Sources.seek(id, 0, 0)?
+        assert listen(id, 5, 3000)?.pictures.len() == 5
+    } } }
+}
+
+test "a file being recorded is followed live, behind the edge offset and up to its trim" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmlive")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "take.ts")
+        if !run("ffmpeg", ["-version"])? {
+            skip_without_ffmpeg()?
+            return
+        }
+        let writer = freemix.process.Processes.start(freemix.process.ProcSpec {
+            program: "ffmpeg"
+            args: ["-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=5",
+                "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5", "-c:v", "mpeg2video",
+                "-c:a", "mp2", "-flush_packets", "1", path.clone()]
+        })?
+        for _ in 0..500 {
+            if std.sys.Fs.exists(path)? && std.sys.Fs.read(path)?.len() > 60_000 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let id = Sources.open(SourceSpec {
+            input: .Clips { clips: [Clip { path: path.clone(), start_ms: 200, end_ms: .Some(3200) }], repeat: false }
+            video: .Some(SMALL), audio: true, growth: .Some(Growth { edge_offset_ms: 400, refresh_ms: 100 })
+        })?
+        let ticks: u64 = 0
+        let ended = false
+        for _ in 0..20_000 {
+            Sources.poll(5)
+            let b = Sources.read(id, 1920)?
+            if b.state is .Ended {
+                ended = true
+                break
+            }
+            assert !(b.state is .Failed { .. })
+            if b.state == .Playing {
+                ticks += 1
+                let .Some(g) = Sources.status(id)?.growth else { fail SourceError.InvalidSpec }
+                assert (b.position_ms + 200 + 400) * 1000 <= g.available_us
+                assert !g.complete
+            } else { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        assert ended && ticks == 75
+        Sources.close(id)?
+        freemix.process.Processes.abort(writer)?
+    } } }
+}
+
+test "manual stepping stops after each clip and reconfigure swaps a playlist in place" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmstep")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = std.path.join(std.test.TempDir.path(dir), "a.mkv")
+        let b = std.path.join(std.test.TempDir.path(dir), "b.mkv")
+        if !make_clip(a, "0.4", "0.4")? {
+            skip_without_ffmpeg()?
+            return
+        }
+        assert make_clip(b, "0.8", "0.8")?
+        let id = Sources.open(SourceSpec { input: clips([a.clone(), b.clone()], true), video: .Some(SMALL), audio: true, auto_next: false })?
+        let one = listen(id, 1000, 3000)?
+        assert one.state == .Ended && one.pictures.len() == 10 && one.clips == [0]
+        Sources.seek(id, 1, 0)?
+        let two = listen(id, 1000, 3000)?
+        assert two.state == .Ended && two.pictures.len() == 20 && two.clips == [1]
+        Sources.restart(id)?
+        assert listen(id, 1000, 3000)?.clips == [1]
+
+        // Refusals leave position, generation and media as they were.
+        Sources.seek(id, 1, 0)?
+        assert listen(id, 3, 3000)?.pictures.len() == 3
+        let before = Sources.status(id)?
+        let next = SourceSpec {
+            input: .Clips { clips: [Clip { path: b.clone(), start_ms: 200, end_ms: .Some(600) }, Clip { path: a.clone() }], repeat: false }
+            video: .Some(SMALL), audio: true, speed_basis_points: 20_000, mute_at_speed: false
+        }
+        assert (try Sources.reconfigure(id, next, 2, 0)) is .Err(.InvalidSpec)
+        assert (try Sources.reconfigure(id, next, 0, 400)) is .Err(.InvalidSpec)
+        assert (try Sources.reconfigure(id, SourceSpec { input: .Url("http://h/a"), audio: true }, 0, 0)) is .Err(.NotSupported)
+        assert (try Sources.reconfigure(id + 1, next, 0, 0)) is .Err(.UnknownSource { .. })
+        assert Sources.status(id)? == before
+        assert listen(id, 1000, 3000)?.pictures.len() == 17
+
+        Sources.reconfigure(id, next, 0, 200)?
+        assert Sources.status(id)?.generation > before.generation && Sources.status(id)?.position_ms == 200
+        let swapped = listen(id, 1000, 3000)?
+        // 200 ms and 400 ms of media at double speed.
+        assert swapped.state == .Ended && swapped.pictures.len() == 8 && swapped.clips == [0, 1]
+        assert Sources.list() == [id]
+    } } }
+}
+
+test "reconfigure budgets the new spec in place of the old" {
+    provide { Host } { provide { freemix.process.Processes.Posix } {
+        let t = Table {}
+        let large = SourceSpec { input: clips(["a"], false), buffer_frames: 40
+            video: .Some(Canvas { width: 3840, height: 2160, rate: freemix.types.FPS_25 }) }
+        let id = open_source(mut t, large)?
+        assert (try open_source(mut t, large)) is .Err(.Capacity)
+        reconfigure_source(mut t, id, large, 0, 500)?
+        assert t.sources[0].base_ms == 500 && t.sources[0].generation == 2
+        large.buffer_frames = 64
+        assert (try reconfigure_source(mut t, id, large, 0, 0)) is .Err(.Capacity)
+        assert t.sources[0].spec.buffer_frames == 40 && t.sources[0].generation == 2
+    } }
+}

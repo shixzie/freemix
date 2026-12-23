@@ -35,19 +35,53 @@ priv fn protocols(url: str) -> Option<str> {
     .None
 }
 
-priv fn seconds(ms: u64) -> str {
-    let part = ms % 1000
-    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
-    "${ms / 1000}.${zeros}${part}"
+priv fn seconds(us: u64) -> str {
+    let digits = std.text.show(1_000_000 + us % 1_000_000)
+    let part = digits[1..]
+    "${us / 1_000_000}.${part}"
 }
 
-priv fn clip_input(mut args: Vec<str>, clip: Clip, at_ms: u64) {
+/// The part of a clip one run decodes.
+@derive(Copy)
+priv struct Span {
+    /// Microseconds into the trimmed clip.
+    at_us: u64
+    len_us: Option<u64> = .None
+    frames: Option<u64> = .None
+    /// Picture decoded and discarded first, for containers that seek to undecodable places.
+    lead_us: u64 = 0
+}
+
+/// How far back MPEG streams start decoding to find a key frame.
+priv const LEAD_US: u64 = 5_000_000
+
+priv fn clip_input(mut args: Vec<str>, path: str, start_us: u64, len_us: Option<u64>) {
     pair(mut args, "-protocol_whitelist", "file")
     pair(mut args, "-format_whitelist", FILE_FORMATS)
-    let start = clip.start_ms + at_ms
-    if start > 0 { pair(mut args, "-ss", seconds(start)) }
-    if clip.end_ms is .Some(end) { pair(mut args, "-t", seconds(end - start)) }
-    pair(mut args, "-i", "file:${clip.path}")
+    if start_us > 0 { pair(mut args, "-ss", seconds(start_us)) }
+    if len_us is .Some(len) { pair(mut args, "-t", seconds(len)) }
+    pair(mut args, "-i", "file:${path}")
+}
+
+/// Output frames in `ms` of source time, before rounding: numerator and denominator.
+priv fn frame_ratio(c: Canvas, speed: u32, ms: u64) -> (u64, u64) {
+    (ms * c.rate.num * 10, speed.to_u64() * c.rate.den)
+}
+
+/// From `at_ms` to the end of the clip.
+priv fn whole_span(spec: SourceSpec, clip: u64, at_ms: u64) -> Span {
+    let span = Span { at_us: at_ms * 1000 }
+    if spec.input is .Clips { clips, .. } {
+        if clips[clip].end_ms is .Some(end) {
+            let ms = end - clips[clip].start_ms - at_ms
+            span.len_us = .Some(ms * 1000)
+            if spec.video is .Some(c) {
+                let (part, whole) = frame_ratio(c, spec.speed_basis_points, ms)
+                span.frames = .Some((part + whole - 1) / whole)
+            }
+        }
+    }
+    span
 }
 
 priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
@@ -60,16 +94,22 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
 }
 
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes.
-priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
+priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
-            clip_input(mut args, clips[clip], at_ms)
+            let start = clips[clip].start_ms * 1000 + span.at_us
+            // Containers round picture times to a millisecond, so do not start past the frame.
+            if video {
+                let len: Option<u64> = .None
+                if span.len_us is .Some(us) { len = .Some(us + span.lead_us) }
+                clip_input(mut args, clips[clip].path, start / 1000 * 1000 - span.lead_us, len)
+            }
             // A second demuxer lets either stream run ahead however the file interleaves them.
-            if video && audio {
-                clip_input(mut args, clips[clip], at_ms)
-                audio_input = 1
+            if audio {
+                clip_input(mut args, clips[clip].path, start, span.len_us)
+                if video { audio_input = 1 }
             }
         }
         .Device(d) => {
@@ -99,16 +139,14 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
         let size = "${c.width}:${c.height}"
         let speed = spec.speed_basis_points
         let clock = if speed == 10000 { "" } else { "settb=AVTB,setpts=PTS*10000/${speed}," }
-        pair(mut args, "-vf", "${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
-        pair(mut args, "-fps_mode", "passthrough")
-        if spec.input is .Clips { clips, .. } {
-            if clips[clip].end_ms is .Some(end) {
-                // The last source frame may outlast the trim, which `-t` does not cut.
-                let part = (end - clips[clip].start_ms - at_ms) * c.rate.num * 10
-                let whole = speed.to_u64() * c.rate.den
-                pair(mut args, "-frames:v", "${(part + whole - 1) / whole}")
-            }
+        let lead = if span.lead_us == 0 { "" } else {
+            let s = seconds(span.lead_us)
+            "trim=start=${s},setpts=PTS-${s}/TB,"
         }
+        pair(mut args, "-vf", "${lead}${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+        pair(mut args, "-fps_mode", "passthrough")
+        // The last source frame may outlast the trim, which `-t` does not cut.
+        if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
         pair(mut args, "-c:v", "rawvideo")
         pair(mut args, "-f", "rawvideo")
         args.push("pipe:1")
@@ -136,9 +174,19 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration",
+        "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration,format_name",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
+}
+
+/// Also lists packet times from `from_us` on the container's own clock.
+priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
+    if from_us > 0 { pair(mut args, "-read_intervals", seconds(from_us)) }
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type:stream_disposition=attached_pic:format=start_time,size,format_name")
+    pair(mut args, "-of", "default=nw=1")
+    args.push("file:${clip.path}")
+    args
 }
 
 /// Metadata needed to bind frame-based transport to the original file clock.
@@ -169,21 +217,39 @@ priv struct Streams {
     video: bool = false
     audio: bool = false
     duration_ms: Option<u64> = .None
+    video_index: Option<u64> = .None
+    audio_index: Option<u64> = .None
+    /// An MPEG stream, where seeking ignores key frames.
+    unindexed: bool = false
+    start_us: i64 = 0
+    bytes: Option<u64> = .None
 }
 
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
     let pending = false
     let selected = stream is .None
+    let index: Option<u64> = .None
     for raw in text.split("\n") {
         let line = raw.trim()
         if line.starts_with("index=") {
-            if stream is .Some(index) { selected = line == "index=${index}" }
+            index = try std.num.parse_u64(line[6..])
+            if stream is .Some(wanted) { selected = line == "index=${wanted}" }
         } else if line.starts_with("codec_type=") {
             pending = line == "codec_type=video"
-            if selected && line == "codec_type=audio" { out.audio = true }
+            if selected && line == "codec_type=audio" && !out.audio {
+                out.audio = true
+                out.audio_index = index
+            }
         } else if line == "DISPOSITION:attached_pic=0" && pending {
+            if !out.video { out.video_index = index }
             out.video = true
+        } else if line.starts_with("format_name=mpeg") {
+            out.unindexed = true
+        } else if line.starts_with("start_time=") {
+            out.start_us = micros(line[11..]) ?? 0
+        } else if line.starts_with("size=") {
+            out.bytes = try std.num.parse_u64(line[5..])
         } else if line.starts_with("duration=") {
             let s = std.num.parse_f64(line[9..]) ?? -1.0
             if s >= 0.0 && s < 1.0e9 { out.duration_ms = .Some((s * 1000.0).to_u64()) }
@@ -235,6 +301,11 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         // Each frame must fit one read, so the slowest rate is 12 frames per second.
         if r.den == 0 || r.den > 100_000 || r.num < r.den * 12 || r.num > r.den * 240 { fail SourceError.InvalidSpec }
     }
+    if spec.growth is .Some(g) {
+        let .Clips { clips, repeat } = spec.input else { fail SourceError.InvalidSpec }
+        if clips.len() != 1 || repeat || g.edge_offset_ms > 600_000 || g.idle_refreshes > 100_000 ||
+            g.refresh_ms < 50 || g.refresh_ms > 60_000 { fail SourceError.InvalidSpec }
+    }
     match spec.input {
         .Clips { clips, .. } => {
             if clips.len() == 0 || clips.len() > MAX_CLIPS { fail SourceError.InvalidSpec }
@@ -249,7 +320,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         .Device(_) => {
             // A device carries pictures or sound, never both. Open two sources instead.
             if spec.video is .Some(_) && spec.audio { fail SourceError.InvalidSpec }
-            let _ = decode_args(spec, 0, 0, !spec.audio, spec.audio)?
+            let _ = decode_args(spec, 0, Span { at_us: 0 }, !spec.audio, spec.audio)?
         }
     }
 }

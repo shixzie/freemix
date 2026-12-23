@@ -110,9 +110,9 @@ test "urls, paths and shapes are validated without opening anything" {
 }
 
 test "a leading dash or protocol in a path stays a file name" {
-    let args = decode_args(SourceSpec { input: clips(["-y http://x"], false), audio: true }, 0, 1500, false, true)?
+    let args = decode_args(SourceSpec { input: clips(["-y http://x"], false), audio: true }, 0, Span { at_us: 1_500_000 }, false, true)?
     assert args.contains("file:-y http://x")
-    assert args.contains("1.500")
+    assert args.contains("1.500000")
     assert !args.contains("-map 0:V:0")
 }
 

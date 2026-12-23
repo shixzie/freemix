@@ -14,11 +14,17 @@ priv fn index_of(t: Table, id: u64) -> u64 fails { SourceError } {
 
 priv fn reserved(spec: SourceSpec) -> u64 { frame_bytes(spec) * (spec.buffer_frames + 2) }
 
+/// Whether `spec` fits beside every source except `replaced`.
+priv fn check_budget(t: Table, spec: SourceSpec, replaced: u64) fails { SourceError } {
+    let total = reserved(spec)
+    for s in t.sources { if s.id != replaced { total += reserved(s.spec) } }
+    if total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
+}
+
 priv fn open_source(mut t: Table, spec: SourceSpec) -> u64 fails { SourceError } {
     check_spec(spec)?
-    let total = reserved(spec)
-    for s in t.sources { total += reserved(s.spec) }
-    if t.sources.len() >= MAX_SOURCES || total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
+    if t.sources.len() >= MAX_SOURCES { fail SourceError.Capacity }
+    check_budget(t, spec, 0)?
     let id = t.next
     t.next += 1
     let repeat = if spec.input is .Clips { repeat, .. } { repeat } else { false }
@@ -36,15 +42,51 @@ priv fn move_to(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64) needs 
     s.stage = .Waiting { until: 0 }
 }
 
-priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
-    needs { freemix.process.Processes } fails { SourceError } {
-    let .Clips { clips, .. } = s.spec.input else { fail SourceError.NotSupported }
+priv fn check_position(spec: SourceSpec, clip: u64, at_ms: u64) fails { SourceError } {
+    let .Clips { clips, .. } = spec.input else { fail SourceError.NotSupported }
     if clip >= clips.len() || at_ms > 1_000_000_000 { fail SourceError.InvalidSpec }
     if clips[clip].end_ms is .Some(end) {
         if clips[clip].start_ms + at_ms >= end { fail SourceError.InvalidSpec }
     }
-    // The file may have been replaced since it was probed.
-    let _ = s.probes.remove(clip)
+}
+
+priv fn forget_growth(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    drop_watch(mut s, mut dead)
+    s.watch = Watch {}
+    let _ = s.probes.remove(0)
+}
+
+priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
+    needs { freemix.process.Processes } fails { SourceError } {
+    let i = index_of(t, id)?
+    if is_live(t.sources[i]) || !(spec.input is .Clips { .. }) { fail SourceError.NotSupported }
+    check_spec(spec)?
+    check_position(spec, clip, at_ms)?
+    check_budget(t, spec, id)?
+    // Nothing below can fail.
+    let same = false
+    if t.sources[i].spec.input is .Clips { clips: old, .. } && spec.input is .Clips { clips: new, .. } {
+        same = t.sources[i].spec.growth is .Some(_) && spec.growth is .Some(_) && old[0].path == new[0].path &&
+            t.sources[i].spec.audio == spec.audio && t.sources[i].spec.audio_stream == spec.audio_stream &&
+            t.sources[i].spec.video is .Some(_) == (spec.video is .Some(_)) && t.sources[i].fault is .None
+    }
+    if !same {
+        forget_growth(mut t.sources[i], mut t.dead)
+        t.sources[i].probes = Map.new()
+    }
+    move_to(mut t.sources[i], mut t.dead, clip, at_ms)
+    t.sources[i].spec = spec.clone()
+    t.sources[i].paused = spec.paused
+    t.sources[i].repeat = if spec.input is .Clips { repeat, .. } { repeat } else { false }
+}
+
+priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
+    needs { freemix.process.Processes } fails { SourceError } {
+    check_position(s.spec, clip, at_ms)?
+    if s.spec.growth is .None {
+        // The file may have been replaced since it was probed.
+        let _ = s.probes.remove(clip)
+    } else if s.fault is .Some(_) { forget_growth(mut s, mut dead) }
     move_to(mut s, mut dead, clip, at_ms)
 }
 
@@ -56,11 +98,12 @@ priv fn restart_source(mut s: Source, mut dead: Vec<u64>)
         return
     }
     if s.stage == .Stopped && s.fault is .None {
-        seek_source(mut s, mut dead, 0, 0)?
+        seek_source(mut s, mut dead, if s.spec.auto_next { 0 } else { s.clip }, 0)?
     } else {
         let at = position(s)
         seek_source(mut s, mut dead, at.clip, at.base_ms)?
     }
+    if s.spec.growth is .Some(_) { forget_growth(mut s, mut dead) }
 }
 
 priv fn status_of(s: Source) -> SourceStatus {
@@ -70,7 +113,8 @@ priv fn status_of(s: Source) -> SourceStatus {
         let clip = clips[at.clip]
         let end = clip.end_ms
         if s.probes.lookup(at.clip) is .Some(found) {
-            if found.duration_ms is .Some(whole) { end = .Some(std.num.min<u64>(whole, end ?? whole)) }
+            let known: Option<u64> = if s.spec.growth is .Some(_) { .Some(s.watch.edge_us / 1000) } else { found.duration_ms }
+            if known is .Some(whole) { end = .Some(std.num.min<u64>(whole, end ?? whole)) }
         }
         if end is .Some(e) { duration = .Some(if e > clip.start_ms { e - clip.start_ms } else { 0 }) }
     }
@@ -80,7 +124,7 @@ priv fn status_of(s: Source) -> SourceStatus {
     else if tick_ready(s) || (s.stage == .Stopped && more) { state = .Playing }
     SourceStatus {
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
-        duration_ms: duration, buffered_frames: s.frames.len(), buffered_samples: held(s), dropped: s.dropped,
+        duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), buffered_samples: held(s), dropped: s.dropped,
         underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages
     }
 }
@@ -101,7 +145,9 @@ priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Process
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
         if hungry(t.sources[i]) {
             pass.hungry = true
-            if pass.child is .None && !backed_up(t.sources[i]) { pass.child = t.sources[i].child }
+            if pass.child is .None && !backed_up(t.sources[i]) {
+                pass.child = if t.sources[i].child is .Some(_) { t.sources[i].child } else { t.sources[i].watch.child }
+            }
         }
     }
     pass
@@ -109,7 +155,10 @@ priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Process
 
 priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processes } {
     state.with { mut t =>
-        for i in 0..t.sources.len() { drop_child(mut t.sources[i], mut t.dead) }
+        for i in 0..t.sources.len() {
+            drop_child(mut t.sources[i], mut t.dead)
+            drop_watch(mut t.sources[i], mut t.dead)
+        }
         t.sources = []
     }
 }
@@ -171,6 +220,10 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         }
     }
 
+    fn reconfigure(id: u64, spec: SourceSpec, clip: u64, at_ms: u64) fails { SourceError } {
+        state.with_try { mut t => reconfigure_source(mut t, id, spec, clip, at_ms)? }
+    }
+
     fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError } {
         if basis_points < 2500 || basis_points > 40000 { fail SourceError.InvalidSpec }
         state.with_try { mut t =>
@@ -188,7 +241,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
     fn set_repeat(id: u64, repeat: bool) fails { SourceError } {
         state.with_try { mut t =>
             let i = index_of(t, id)?
-            if is_live(t.sources[i]) { fail SourceError.NotSupported }
+            if is_live(t.sources[i]) || (repeat && t.sources[i].spec.growth is .Some(_)) { fail SourceError.NotSupported }
             t.sources[i].repeat = repeat
         }
     }
@@ -215,6 +268,7 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         state.with_try { mut t =>
             let i = index_of(t, id)?
             drop_child(mut t.sources[i], mut t.dead)
+            drop_watch(mut t.sources[i], mut t.dead)
             let _ = t.sources.try_remove(i)
         }
     }

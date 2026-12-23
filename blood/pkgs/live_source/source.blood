@@ -37,6 +37,9 @@ priv struct Source {
     base_ms: u64 = 0
     probes: Map<u64, Streams>
     probe: Vec<u8> = []
+    watch: Watch = Watch {}
+    /// This run reads a growing file only up to its edge.
+    partway: bool = false
     video_on: bool = false
     audio_on: bool = false
     video_done: bool = true
@@ -158,6 +161,7 @@ priv fn retryable(e: SourceError) -> bool {
 
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
     drop_child(mut s, mut dead)
+    drop_watch(mut s, mut dead)
     s.fault = .Some(e)
     s.last_error = .Some(e)
     s.stage = .Stopped
@@ -214,8 +218,14 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.messages = 0
     let video = has_video(s)
     let audio = s.spec.audio
+    let span = whole_span(s.spec, s.clip, s.base_ms)
+    s.partway = false
     if s.spec.input is .Clips { clips, .. } {
         let .Some(found) = s.probes.lookup(s.clip) else {
+            if s.spec.growth is .Some(_) {
+                s.stage = .Waiting { until: now + EDGE_POLL_NS }
+                return
+            }
             s.probe = []
             s.child = .Some(spawn("ffprobe", probe_args(clips[s.clip]), true, false)?)
             s.stage = .Probing
@@ -223,10 +233,23 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
         video = video && found.video
         audio = audio && found.audio
+        if s.spec.growth is .Some(g) {
+            let .Some(next) = growing_span(s, g, clips[0], video || audio) else {
+                s.stage = .Waiting { until: now + EDGE_POLL_NS }
+                return
+            }
+            if next.len_us == .Some(0) || next.frames == .Some(0) {
+                s.stage = .Stopped
+                return
+            }
+            span = next
+            s.partway = !whole_file(s, g, clips[0])
+        }
+        if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, (clips[s.clip].start_ms * 1000 + span.at_us) / 1000 * 1000) }
         if s.spec.audio_stream is .Some(_) && !audio { fail SourceError.MissingStream }
         if !video && !audio { fail SourceError.MissingStream }
     }
-    s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, s.base_ms, video, audio)?, video, audio)?)
+    s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio)?, video, audio)?)
     s.stage = .Running
     s.video_on = video
     s.audio_on = audio
@@ -236,6 +259,8 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.run_frames = frames_in(s)
     s.run_samples = samples_in(s)
     s.last = if has_video(s) && !video { Vec.zeroed_u8(frame_bytes(s.spec)) } else { [] }
+    // A resumed growing clip stays on the mark it began with, so rounding never adds up.
+    if s.spec.growth is .Some(_) && s.marks.len() > 0 { return }
     let at = if has_video(s) { tick_start(s, s.run_frames) } else { s.run_samples }
     // Marks behind the reader are no longer needed; keep the one it is inside.
     let here = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
@@ -363,11 +388,19 @@ priv fn align(mut s: Source) -> bool {
 /// Moves on after a clip has played out: to the next clip, the first again, or the end.
 priv fn advance(mut s: Source, now: u64) fails { SourceError } {
     let .Clips { clips, .. } = s.spec.input else { fail SourceError.Disconnected }
+    if s.partway {
+        s.stage = .Waiting { until: now }
+        return
+    }
     let count = clips.len()
     let empty = frames_in(s) == s.run_frames && samples_in(s) == s.run_samples
     s.barren = if empty { s.barren + 1 } else { 0 }
     let nothing = frames_in(s) == 0 && samples_in(s) == 0 && s.base_ms == 0
-    if s.barren > count || (nothing && s.clip + 1 >= count && !s.repeat) { fail SourceError.Empty }
+    if s.barren > count || (nothing && (!s.spec.auto_next || s.clip + 1 >= count && !s.repeat)) { fail SourceError.Empty }
+    if !s.spec.auto_next {
+        s.stage = .Stopped
+        return
+    }
     if s.clip + 1 < count {
         s.clip += 1
     } else if s.repeat {
@@ -441,10 +474,11 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
 /// One nonblocking pass. True when something moved.
 priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemix.process.Processes, std.sys.Env } {
     try {
+        let watched = pump_watch(mut s, now)?
         match s.stage {
-            .Stopped => return false,
+            .Stopped => return watched,
             .Waiting { until } => {
-                if now < until { return false }
+                if now < until { return watched }
                 begin(mut s, now)?
                 return true
             }
@@ -455,7 +489,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
         else if now > s.moved_at + s.spec.stall_ms * NS_PER_MS { fail SourceError.Stalled }
-        moved
+        moved || watched
     } catch {
         e => {
             give_up(mut s, mut dead, e, now)
@@ -467,6 +501,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
 /// Whether waiting inside this poll would serve the reader.
 priv fn hungry(s: Source) -> bool {
     if s.stage == .Probing { return true }
+    if s.watch.child is .Some(_) && s.stage is .Waiting { .. } && !tick_ready(s) { return true }
     if s.stage != .Running { return false }
     if !tick_ready(s) { return true }
     if is_live(s) { return false }
@@ -534,7 +569,9 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     // Once nothing more will come, a short remainder is played out with silence.
     let rest = s.stage == .Stopped && (if has_video(s) { s.frames.len() > 0 } else { held(s) > 0 })
     if !available(s, n) && !rest {
-        if block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) { s.underruns += 1 }
+        // Waiting for a file to grow is not a shortfall.
+        let edge = s.spec.growth is .Some(_) && s.stage is .Waiting { .. }
+        if !edge && block.state == .Buffering && (s.frames_out > 0 || s.samples_out > 0) { s.underruns += 1 }
         return block
     }
     block.state = .Playing
