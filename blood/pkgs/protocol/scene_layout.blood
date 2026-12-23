@@ -1,0 +1,320 @@
+namespace freemix.protocol
+
+// Live scene design (SW-006, IN-020, SW-018). An edit names one property in
+// plain JSON. A whole layout travels packed, because 192 layers written out
+// as JSON would not fit one 64 KiB record.
+
+pub const MAX_SCENE_LAYERS: u64 = 192
+pub const MAX_SCENE_LAYER_NAME_BYTES: u64 = 80
+/// Largest project canvas side and unscaled layer side.
+pub const MAX_SCENE_SIDE: u32 = 8_192
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSceneFlatten { Auto, Precompose }
+
+pub fn WireSceneFlatten.token(mode: WireSceneFlatten) -> str {
+    match mode { .Auto => "auto", .Precompose => "precompose" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireLayerSource {
+    Input { input: WireInputId }
+    Scene { scene: WireSceneId }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireKeyDespill {
+    Off
+    Green { strength: u8 }
+    Blue { strength: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireKeyRefinement {
+    pub clip_black: u8
+    pub clip_white: u8
+    pub choke: i32
+    pub edge_softness: u8
+    pub despill: WireKeyDespill
+    pub light_wrap: u8
+    pub light_wrap_width: u8
+}
+
+pub fn WireKeyRefinement.identity() -> WireKeyRefinement {
+    WireKeyRefinement { clip_black: 0, clip_white: 255, choke: 0, edge_softness: 0, despill: .Off,
+        light_wrap: 0, light_wrap_width: 0 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireMatteChannel { Luma, Alpha }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireLayerKey {
+    Chroma { red: u8, green: u8, blue: u8, similarity: u8, smoothness: u8, spill: u8, refinement: WireKeyRefinement }
+    Luma { low: u8, high: u8, softness: u8, invert: bool, refinement: WireKeyRefinement }
+    Fill { input: WireInputId, channel: WireMatteChannel, low: u8, high: u8, softness: u8, invert: bool,
+        refinement: WireKeyRefinement }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireSceneLayer {
+    pub id: WireSceneLayerId
+    pub name: str
+    pub source: WireLayerSource
+    pub enabled: bool
+    pub opacity: u8
+    pub z_order: i32
+    pub geometry: WireLayerGeometry
+    pub crop: Option<WireLayerCrop>
+    pub mask: Option<WireLayerMask>
+    pub key: Option<WireLayerKey>
+    pub effects: Vec<WireLayerEffect>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireLayerChange {
+    Geometry { geometry: WireLayerGeometry }
+    Appearance { enabled: bool, opacity: u8 }
+    Crop { crop: Option<WireLayerCrop> }
+    Mask { mask: Option<WireLayerMask> }
+    ZOrder { z_order: i32 }
+    Move { index: u32 }
+    Add { index: u32, layer: WireSceneLayer }
+    Remove
+    Key { key: Option<WireLayerKey> }
+    Effects { effects: Vec<WireLayerEffect> }
+}
+
+/// `gesture` is a nonzero token picked once per drag, or 0. `continues` folds
+/// the edit into the undo step the same gesture opened.
+@derive(Eq, Show, std.Json)
+pub enum SceneOperation {
+    Flatten { mode: WireSceneFlatten }
+    Layer { layer: WireSceneLayerId, change: WireLayerChange, continues: bool, gesture: u64 }
+}
+
+/// One project edit of one scene, addressed whether or not an input shows it.
+@derive(Eq, Show, std.Json)
+pub struct SceneEdit {
+    pub scene: WireSceneId
+    pub operation: SceneOperation
+}
+
+pub fn SceneEdit.token(edit: SceneEdit) -> str {
+    match edit.operation {
+        .Flatten { .. } => "scene_flatten_set",
+        .Layer { change, .. } => match change {
+            .Geometry { .. } => "scene_layer_geometry_set",
+            .Appearance { .. } => "scene_layer_appearance_set",
+            .Crop { crop } => if crop.is_some() { "scene_layer_crop_set" } else { "scene_layer_crop_clear" },
+            .Mask { mask } => if mask.is_some() { "scene_layer_mask_set" } else { "scene_layer_mask_clear" },
+            .ZOrder { .. } => "scene_layer_z_order_set",
+            .Move { .. } => "scene_layer_move",
+            .Add { .. } => "scene_layer_add",
+            .Remove => "scene_layer_remove",
+            .Key { key } => if key.is_some() { "scene_layer_key_set" } else { "scene_layer_key_clear" },
+            .Effects { .. } => "scene_layer_effects_set",
+        },
+    }
+}
+
+pub fn SceneEdit.layer(edit: SceneEdit) -> Option<WireSceneLayerId> {
+    if edit.operation is .Layer { layer, .. } { .Some(layer) } else { .None }
+}
+
+/// Never repeats the offending value: a layer name may be private text.
+priv fn bad_scene(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid scene layout" }
+}
+
+/// Subtracts from the checked limit, so a hostile origin cannot overflow.
+priv fn scene_rect_fits(x: u32, y: u32, width: u32, height: u32, limit_width: u32, limit_height: u32) -> bool {
+    width != 0 && height != 0 && width <= limit_width && height <= limit_height &&
+        x <= limit_width - width && y <= limit_height - height
+}
+
+priv fn check_scene_geometry(g: WireLayerGeometry) fails { WireError } {
+    if !g.is_valid() || g.width > MAX_SCENE_SIDE || g.height > MAX_SCENE_SIDE { fail bad_scene("geometry") }
+}
+
+priv fn check_scene_key(key: WireLayerKey) fails { WireError } {
+    let (band, r) = match key {
+        .Chroma { refinement, .. } => (true, refinement),
+        .Luma { low, high, refinement, .. } => (low < high, refinement),
+        .Fill { input, low, high, refinement, .. } => (input.value != 0 && low < high, refinement),
+    }
+    if !band || r.clip_black >= r.clip_white || r.choke < -8 || r.choke > 8 ||
+        r.edge_softness > MAX_KEY_EDGE_SOFTNESS || r.light_wrap_width > MAX_KEY_LIGHT_WRAP_WIDTH ||
+        (r.light_wrap == 0) != (r.light_wrap_width == 0) { fail bad_scene("key") }
+}
+
+/// Kinds in wire order. `None` when the name is unknown.
+priv fn scene_effect_kind(name: str) -> Option<u8> {
+    match name {
+        "levels" => .Some(0), "brightness_contrast" => .Some(1), "saturation" => .Some(2), "sharpen" => .Some(3),
+        "flip" => .Some(4), "deinterlace" => .Some(5), "blur" => .Some(6),
+        _ => .None,
+    }
+}
+
+/// Name, parameter count, minimum and maximum of one effect kind.
+priv fn scene_effect_shape(kind: u8) -> Option<(str, u64, i32, i32)> {
+    match kind {
+        0 => .Some(("levels", 2, 0, 255)),
+        1 => .Some(("brightness_contrast", 2, -100, 100)),
+        2 => .Some(("saturation", 1, -100, 100)),
+        3 => .Some(("sharpen", 1, 0, 1000)),
+        4 => .Some(("flip", 2, 0, 1)),
+        5 => .Some(("deinterlace", 1, 0, 3)),
+        6 => .Some(("blur", 1, 0, 16)),
+        _ => .None,
+    }
+}
+
+priv fn check_scene_effects(effects: [WireLayerEffect]) fails { WireError } {
+    if effects.len() > MAX_SCENE_LAYER_EFFECTS { fail bad_scene("effects") }
+    for effect in effects {
+        let .Some(kind) = scene_effect_kind(effect.name) else { fail bad_scene("effects") }
+        let .Some(shape) = scene_effect_shape(kind) else { fail bad_scene("effects") }
+        if effect.parameters.len() != shape.1 { fail bad_scene("effects") }
+        for value in effect.parameters { if value < shape.2 || value > shape.3 { fail bad_scene("effects") } }
+        if kind == 0 && effect.parameters[0] >= effect.parameters[1] { fail bad_scene("effects") }
+    }
+}
+
+priv fn check_wire_layer(layer: WireSceneLayer, width: u32, height: u32) fails { WireError } {
+    if layer.id.value == 0 { fail bad_scene("layer") }
+    if !valid_label(layer.name, MAX_SCENE_LAYER_NAME_BYTES) { fail bad_scene("name") }
+    match layer.source {
+        .Input { input } => if input.value == 0 { fail bad_scene("source") },
+        .Scene { scene } => if scene.value == 0 { fail bad_scene("source") },
+    }
+    check_scene_geometry(layer.geometry)?
+    let source_width = width
+    let source_height = height
+    if layer.crop is .Some(c) {
+        if !scene_rect_fits(c.x, c.y, c.width, c.height, width, height) { fail bad_scene("crop") }
+        source_width = c.width
+        source_height = c.height
+    }
+    if layer.mask is .Some(m) && !scene_rect_fits(m.x, m.y, m.width, m.height, source_width, source_height) {
+        fail bad_scene("mask")
+    }
+    if layer.key is .Some(key) { check_scene_key(key)? }
+    check_scene_effects(layer.effects)?
+}
+
+/// The project canvas is unknown here; the engine applies the exact bound.
+pub fn SceneEdit.validate(edit: SceneEdit) fails { WireError } {
+    if edit.scene.value == 0 { fail bad_scene("scene") }
+    let .Layer { layer: id, change, .. } = edit.operation else { return }
+    if id.value == 0 { fail bad_scene("layer") }
+    match change {
+        .Geometry { geometry } => check_scene_geometry(geometry)?,
+        .Crop { crop: .Some(c) } =>
+            if !scene_rect_fits(c.x, c.y, c.width, c.height, MAX_SCENE_SIDE, MAX_SCENE_SIDE) { fail bad_scene("crop") },
+        .Mask { mask: .Some(m) } =>
+            if !scene_rect_fits(m.x, m.y, m.width, m.height, MAX_SCENE_SIDE, MAX_SCENE_SIDE) { fail bad_scene("mask") },
+        .Move { index } => if index.to_u64() >= MAX_SCENE_LAYERS { fail bad_scene("index") },
+        .Add { index, layer } => {
+            if index.to_u64() >= MAX_SCENE_LAYERS { fail bad_scene("index") }
+            if layer.id != id { fail bad_scene("spec") }
+            check_wire_layer(layer, MAX_SCENE_SIDE, MAX_SCENE_SIDE)?
+        },
+        .Key { key: .Some(key) } => check_scene_key(key)?,
+        .Effects { effects } => check_scene_effects(effects)?,
+        _ => {},
+    }
+}
+
+/// A scene's whole design. `packed` holds the layers in scene order; read
+/// them with `layers()` and build it with `SceneLayout.pack`.
+@derive(Eq, Show, std.Json)
+pub struct SceneLayout {
+    pub scene: WireSceneId
+    pub width: u32
+    pub height: u32
+    pub flatten: WireSceneFlatten
+    pub packed: str
+}
+
+priv fn check_scene_canvas(scene: WireSceneId, width: u32, height: u32) fails { WireError } {
+    if scene.value == 0 { fail bad_scene("scene") }
+    if width == 0 || height == 0 || width > MAX_SCENE_SIDE || height > MAX_SCENE_SIDE { fail bad_scene("canvas") }
+}
+
+priv fn check_wire_layers(layers: [WireSceneLayer], width: u32, height: u32) fails { WireError } {
+    if layers.len() > MAX_SCENE_LAYERS {
+        fail WireError.TooManyItems { field: "layers", count: layers.len(), maximum: MAX_SCENE_LAYERS }
+    }
+    for i in 0..layers.len() {
+        check_wire_layer(layers[i], width, height)?
+        for j in 0..i { if layers[j].id == layers[i].id { fail bad_scene("layers") } }
+    }
+}
+
+pub fn SceneLayout.pack(scene: WireSceneId, width: u32, height: u32, flatten: WireSceneFlatten,
+    layers: [WireSceneLayer]) -> SceneLayout fails { WireError } {
+    check_scene_canvas(scene, width, height)?
+    check_wire_layers(layers, width, height)?
+    SceneLayout { scene, width, height, flatten, packed: pack_scene_layers(layers) }
+}
+
+/// Decodes and checks every layer.
+pub fn SceneLayout.layers(layout: SceneLayout) -> Vec<WireSceneLayer> fails { WireError } {
+    check_scene_canvas(layout.scene, layout.width, layout.height)?
+    let layers = unpack_scene_layers(layout.packed)?
+    check_wire_layers(layers, layout.width, layout.height)?
+    move layers
+}
+
+pub fn SceneLayout.validate(layout: SceneLayout) fails { WireError } { let _ = layout.layers()? }
+
+/// What one accepted edit, or its undo or redo, did. `edit` is absent when a
+/// whole layer was replaced. Without `layout`, the scene changed but its
+/// layout is not in this record: drop the old one and query the scene.
+@derive(Eq, Show, std.Json)
+pub struct SceneLayoutChange {
+    pub scene: WireSceneId
+    pub layer: Option<WireSceneLayerId>
+    pub edit: Option<SceneEdit>
+    pub layout: Option<SceneLayout>
+}
+
+/// Whether `layout` can be the result of `edit`.
+priv fn scene_edit_shows(edit: SceneEdit, layout: SceneLayout, layers: [WireSceneLayer]) -> bool {
+    let (id, change) = match edit.operation {
+        .Flatten { mode } => return mode == layout.flatten,
+        .Layer { layer, change, .. } => (layer, change.clone()),
+    }
+    let at = layers.len()
+    for i in 0..layers.len() { if layers[i].id == id { at = i } }
+    if at == layers.len() { return change is .Remove }
+    let now = layers[at]
+    match change {
+        .Geometry { geometry } => now.geometry == geometry,
+        .Appearance { enabled, opacity } => now.enabled == enabled && now.opacity == opacity,
+        .Crop { crop } => now.crop == crop,
+        .Mask { mask } => now.mask == mask,
+        .ZOrder { z_order } => now.z_order == z_order,
+        .Move { index } => at == index.to_u64(),
+        .Add { index, layer } => at == index.to_u64() && now == layer,
+        .Remove => false,
+        .Key { key } => now.key == key,
+        .Effects { effects } => now.effects == effects,
+    }
+}
+
+pub fn SceneLayoutChange.validate(change: SceneLayoutChange) fails { WireError } {
+    if change.scene.value == 0 { fail bad_scene("scene") }
+    if change.layer is .Some(id) && id.value == 0 { fail bad_scene("layer") }
+    if change.edit is .Some(edit) {
+        edit.validate()?
+        if edit.scene != change.scene || edit.layer() != change.layer { fail bad_scene("edit") }
+    }
+    if change.layout is .Some(layout) {
+        if layout.scene != change.scene { fail bad_scene("layout") }
+        let layers = layout.layers()?
+        if change.edit is .Some(edit) && !scene_edit_shows(edit, layout, layers) { fail bad_scene("layout") }
+    }
+}

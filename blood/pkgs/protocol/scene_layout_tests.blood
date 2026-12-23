@@ -1,0 +1,284 @@
+namespace freemix.protocol
+
+priv fn sl_server() -> ServerIdentity {
+    ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn sl_scene() -> WireSceneId { WireSceneId { value: 7 } }
+
+priv fn sl_layer(id: u32) -> WireSceneLayer {
+    WireSceneLayer {
+        id: WireSceneLayerId { value: id }, name: "Guest 入場", source: .Input { input: WireInputId { value: 3 } },
+        enabled: true, opacity: 200, z_order: -4, crop: .None, mask: .None, key: .None, effects: [],
+        geometry: WireLayerGeometry { x: -90, y: 41, width: 640, height: 360, quarter_turns: 1, tilt_millidegrees: -45_000,
+            anchor_x: 0, anchor_y: 10_000 },
+    }
+}
+
+/// Every field at its longest encoding.
+priv fn sl_worst(id: u32) -> WireSceneLayer {
+    let big: u64 = 18_446_744_073_709_551_615
+    let name = ""
+    for _ in 0..80 { name.push("\"") }
+    let effects: Vec<WireLayerEffect> = []
+    for _ in 0..8 { effects.push(WireLayerEffect { name: "brightness_contrast", parameters: [-100, 100] }) }
+    WireSceneLayer {
+        id: WireSceneLayerId { value: 4_294_967_295 - id }, name, source: .Scene { scene: WireSceneId { value: big } },
+        enabled: true, opacity: 255, z_order: -2_147_483_648, effects,
+        geometry: WireLayerGeometry { x: -2_147_483_648, y: 2_147_483_647, width: 8192, height: 8192, quarter_turns: 3,
+            tilt_millidegrees: -45_000, anchor_x: 10_000, anchor_y: 10_000 },
+        crop: .Some(WireLayerCrop { x: 4096, y: 4096, width: 4096, height: 4096 }),
+        mask: .Some(WireLayerMask { x: 2048, y: 2048, width: 2048, height: 2048, invert: true }),
+        key: .Some(.Fill { input: WireInputId { value: big }, channel: .Alpha, low: 254, high: 255, softness: 255, invert: true,
+            refinement: WireKeyRefinement { clip_black: 254, clip_white: 255, choke: -8, edge_softness: 8,
+                despill: .Blue { strength: 255 }, light_wrap: 255, light_wrap_width: 8 } }),
+    }
+}
+
+priv fn sl_pack(layers: [WireSceneLayer]) -> SceneLayout fails { WireError } {
+    SceneLayout.pack(sl_scene(), 1920, 1080, .Auto, layers)?
+}
+
+priv fn sl_edit(layer: u32, change: WireLayerChange) -> SceneEdit {
+    SceneEdit { scene: sl_scene(), operation: .Layer { layer: WireSceneLayerId { value: layer }, change: change.clone(),
+        continues: false, gesture: 0 } }
+}
+
+/// The refused field, or "" when the edit is valid.
+priv fn sl_field(edit: SceneEdit) -> str {
+    match (try edit.validate()) { .Err(.InvalidField { field, .. }) => field.clone(), .Err(_) => "other", .Ok(_) => "" }
+}
+
+test "layer wire: every layer field survives packing and JSON" {
+    let refinement = WireKeyRefinement { clip_black: 3, choke: -8, despill: .Green { strength: 9 }, light_wrap: 1,
+        light_wrap_width: 2, ..WireKeyRefinement.identity() }
+    let keys: Vec<WireLayerKey> = [
+        .Chroma { red: 1, green: 2, blue: 3, similarity: 4, smoothness: 5, spill: 6, refinement },
+        .Luma { low: 1, high: 255, softness: 9, invert: true, refinement: WireKeyRefinement.identity() },
+        .Fill { input: WireInputId { value: 300 }, channel: .Luma, low: 0, high: 1, softness: 0, invert: false, refinement },
+    ]
+    let layers: Vec<WireSceneLayer> = [sl_layer(1), sl_worst(0)]
+    layers[1].geometry.width = 1
+    layers[1].crop = .None
+    layers[1].mask = .Some(WireLayerMask { x: 1919, y: 0, width: 1, height: 1080, invert: false })
+    for i in 0..keys.len() {
+        let layer = sl_layer(i.to_u32() + 5)
+        layer.key = .Some(keys[i])
+        layer.enabled = i == 1
+        layers.push(layer)
+    }
+    let effects: Vec<WireLayerEffect> = [
+        WireLayerEffect { name: "levels", parameters: [0, 255] }, WireLayerEffect { name: "saturation", parameters: [-100] },
+        WireLayerEffect { name: "sharpen", parameters: [1000] }, WireLayerEffect { name: "flip", parameters: [1, 0] },
+        WireLayerEffect { name: "deinterlace", parameters: [3] }, WireLayerEffect { name: "blur", parameters: [16] },
+    ]
+    layers[0].effects = effects
+    let layout = SceneLayout.pack(sl_scene(), 1920, 1080, .Precompose, layers)?
+    assert layout.layers()? == layers
+    assert std.json.decode<SceneLayout>(std.json.encode(layout))? == layout
+    let empty = sl_pack([])?
+    assert empty.packed == "AA" && empty.layers()?.is_empty()
+    let add = sl_edit(1, .Add { index: 0, layer: layers[0].clone() })
+    add.validate()?
+    assert std.json.decode<SceneEdit>(std.json.encode(add))? == add
+}
+
+test "layer wire: the largest layout fits one record as an answer and as an undo batch" {
+    let layers: Vec<WireSceneLayer> = []
+    for i in 0..192u32 { layers.push(sl_worst(i)) }
+    let layout = SceneLayout.pack(sl_scene(), 8192, 8192, .Precompose, layers)?
+    assert layout.layers()? == layers
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(layout.packed), .UrlNoPad)?
+    assert raw.len() == 192 * 207 + 2 && raw.len() <= MAX_SCENE_LAYOUT_BYTES
+    let request_id = ""
+    for _ in 0..128 { request_id.push("r") }
+    let answer = SceneLayoutMessage { request_id, server: sl_server(), revision: 18_446_744_073_709_551_615,
+        reply: .Layout { layout: layout.clone() } }
+    answer.validate()?
+    assert std.json.encode(answer).len() < 56 * 1024
+    let change = SceneLayoutChange { scene: sl_scene(), layer: .Some(layers[0].id), layout: .Some(layout),
+        edit: .Some(sl_edit(layers[0].id.value, .Add { index: 0, layer: layers[0].clone() })) }
+    change.validate()?
+    let batch = DurableEventBatch { cursor: ResumeCursor { server: sl_server(), revision: 9 }, events: [
+        DurableEvent { sequence: 0, event_type: "scene_layout_changed", payload: std.json.encode(change) },
+        DurableEvent { sequence: 1, event_type: "undo", payload: "{\"edit\":8}" },
+    ] }
+    // The message envelope around the batch is far below the 4 KiB left over.
+    let line = std.json.encode(batch)
+    assert line.len() < 60 * 1024 && MAX_LINE_BYTES >= 64 * 1024
+    let back = std.json.decode<DurableEventBatch>(line)?
+    assert std.json.decode<SceneLayoutChange>(back.events[0].payload)? == change
+    layers.push(sl_layer(1))
+    assert (try SceneLayout.pack(sl_scene(), 8192, 8192, .Auto, layers)) is .Err(.TooManyItems { .. })
+}
+
+test "layer wire: malformed, truncated and alternate packings are refused" {
+    let layout = sl_pack([sl_layer(1), sl_layer(2)])?
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(layout.packed), .UrlNoPad)?
+    for n in 0..raw.len() {
+        let cut = SceneLayout { packed: std.enc.base64_str(raw[0..n], .UrlNoPad), ..layout.clone() }
+        assert (try cut.validate()).is_err()
+    }
+    let long = raw.clone()
+    long.push(0)
+    let flags = raw.clone()
+    flags[2] = 32
+    let inverted = raw.clone()
+    inverted[2] = 9
+    // Two bytes spelling the count 2.
+    let wide: Vec<u8> = [130, 0]
+    for i in 1..raw.len() { wide.push(raw[i]) }
+    let endless: Vec<u8> = []
+    for _ in 0..12 { endless.push(255) }
+    for bytes in [long, flags, inverted, wide, endless] {
+        assert (try SceneLayout { packed: std.enc.base64_str(bytes, .UrlNoPad), ..layout.clone() }.validate()).is_err()
+    }
+    for packed in ["", "A", "AB", "AA==", "A A", "\u{e9}"] {
+        assert (try SceneLayout { packed: packed.clone(), ..layout.clone() }.validate()).is_err()
+    }
+    let huge = ""
+    for _ in 0..5400 { huge.push("AAAAAAAAAA") }
+    assert (try SceneLayout { packed: huge, ..layout.clone() }.validate()) is .Err(.FieldValueTooLong { .. })
+    assert (try SceneLayout { width: 0, ..layout.clone() }.validate()).is_err()
+    assert (try SceneLayout { height: 8193, ..layout.clone() }.validate()).is_err()
+    assert (try sl_pack([sl_layer(1), sl_layer(1)])).is_err()
+}
+
+test "layer wire: random bytes never trap the decoder" (seed: u64, mut t: std.Tape) {
+    let good = std.enc.base64_decode_vec(std.bytes.of_str(sl_pack([sl_worst_small(), sl_layer(2)])?.packed), .UrlNoPad)?
+    for _ in 0..200 {
+        let bytes = good.clone()
+        for _ in 0..t.uint_span(1, 4) { bytes[t.uint_span(0, bytes.len() - 1)] = t.uint_span(0, 255).to_u8() }
+        let layout = SceneLayout { scene: sl_scene(), width: 1920, height: 1080, flatten: .Auto,
+            packed: std.enc.base64_str(bytes, .UrlNoPad) }
+        // Whatever is accepted has exactly one spelling.
+        if (try layout.layers()) is .Ok(layers) { assert sl_pack(layers)? == layout }
+    }
+}
+
+priv fn sl_worst_small() -> WireSceneLayer {
+    let layer = sl_worst(0)
+    layer.crop = .Some(WireLayerCrop { x: 900, y: 500, width: 900, height: 500 })
+    layer.mask = .Some(WireLayerMask { x: 100, y: 100, width: 800, height: 400, invert: true })
+    layer
+}
+
+test "layer wire: each edit has its token and invalid fields are named without their value" {
+    let big: u32 = 4_294_967_295
+    let crop = WireLayerCrop { x: 0, y: 0, width: 5, height: 5 }
+    let mask = WireLayerMask { x: 0, y: 0, width: 5, height: 5, invert: false }
+    let key: WireLayerKey = .Luma { low: 1, high: 2, softness: 0, invert: false, refinement: WireKeyRefinement.identity() }
+    let tokens: Vec<(WireLayerChange, str)> = [
+        (.Geometry { geometry: sl_layer(1).geometry }, "scene_layer_geometry_set"),
+        (.Appearance { enabled: false, opacity: 0 }, "scene_layer_appearance_set"),
+        (.Crop { crop: .Some(crop) }, "scene_layer_crop_set"), (.Crop { crop: .None }, "scene_layer_crop_clear"),
+        (.Mask { mask: .Some(mask) }, "scene_layer_mask_set"), (.Mask { mask: .None }, "scene_layer_mask_clear"),
+        (.ZOrder { z_order: -1 }, "scene_layer_z_order_set"), (.Move { index: 191 }, "scene_layer_move"),
+        (.Add { index: 191, layer: sl_layer(1) }, "scene_layer_add"), (.Remove, "scene_layer_remove"),
+        (.Key { key: .Some(key) }, "scene_layer_key_set"), (.Key { key: .None }, "scene_layer_key_clear"),
+        (.Effects { effects: [] }, "scene_layer_effects_set"),
+    ]
+    for row in tokens {
+        let edit = sl_edit(1, row.0)
+        assert edit.token() == row.1 && sl_field(edit) == ""
+        assert std.json.decode<SceneEdit>(std.json.encode(edit))? == edit
+    }
+    let flatten = SceneEdit { scene: sl_scene(), operation: .Flatten { mode: .Precompose } }
+    assert flatten.token() == "scene_flatten_set" && sl_field(flatten) == ""
+    assert sl_field(SceneEdit { scene: WireSceneId { value: 0 }, ..flatten }) == "scene"
+    assert sl_field(sl_edit(0, .Remove)) == "layer"
+    let g = sl_layer(1).geometry
+    for bad in [WireLayerGeometry { width: 8193, ..g }, WireLayerGeometry { height: 0, ..g }, WireLayerGeometry { quarter_turns: 4, ..g },
+        WireLayerGeometry { tilt_millidegrees: 45_000, ..g }, WireLayerGeometry { anchor_x: 10_001, ..g }] {
+        assert sl_field(sl_edit(1, .Geometry { geometry: bad })) == "geometry"
+    }
+    assert sl_field(sl_edit(1, .Crop { crop: .Some(WireLayerCrop { x: big, y: big, width: big, height: big }) })) == "crop"
+    assert sl_field(sl_edit(1, .Mask { mask: .Some(WireLayerMask { x: big, y: 0, width: 2, height: 1, invert: false }) })) == "mask"
+    assert sl_field(sl_edit(1, .Move { index: 192 })) == "index"
+    assert sl_field(sl_edit(2, .Add { index: 0, layer: sl_layer(1) })) == "spec"
+    let r = WireKeyRefinement.identity()
+    for bad in [WireKeyRefinement { choke: 9, ..r }, WireKeyRefinement { clip_black: 255, ..r }, WireKeyRefinement { edge_softness: 9, ..r },
+        WireKeyRefinement { light_wrap: 1, ..r }, WireKeyRefinement { light_wrap_width: 1, ..r }] {
+        assert sl_field(sl_edit(1, .Key { key: .Some(.Luma { low: 1, high: 2, softness: 0, invert: false, refinement: bad }) })) == "key"
+    }
+    for bad in [WireLayerEffect { name: "/private/look", parameters: [1] }, WireLayerEffect { name: "blur", parameters: [17] },
+        WireLayerEffect { name: "blur", parameters: [] }, WireLayerEffect { name: "levels", parameters: [9, 9] }] {
+        let edit = sl_edit(1, .Effects { effects: [bad.clone()] })
+        assert sl_field(edit) == "effects"
+        assert (try edit.validate()) is .Err(why) && !std.text.show(why).contains("private")
+    }
+    let named = sl_layer(1)
+    for name in ["", "  ", "a\nb"] {
+        named.name = name.clone()
+        assert sl_field(sl_edit(1, .Add { index: 0, layer: named.clone() })) == "name"
+    }
+}
+
+test "layer wire: a change must agree with the layout it carries" {
+    let layout = sl_pack([sl_layer(1), sl_layer(2)])?
+    let id = WireSceneLayerId { value: 2 }
+    let edits: Vec<(WireLayerChange, bool)> = [
+        (.Appearance { enabled: true, opacity: 200 }, true), (.Appearance { enabled: true, opacity: 1 }, false),
+        (.Move { index: 1 }, true), (.Move { index: 0 }, false), (.Remove, false),
+        (.Add { index: 1, layer: sl_layer(2) }, true), (.Add { index: 0, layer: sl_layer(2) }, false),
+        (.ZOrder { z_order: -4 }, true), (.Crop { crop: .None }, true), (.Effects { effects: [] }, true),
+        (.Key { key: .Some(.Luma { low: 1, high: 2, softness: 0, invert: false, refinement: WireKeyRefinement.identity() }) }, false),
+    ]
+    for row in edits {
+        let change = SceneLayoutChange { scene: sl_scene(), layer: .Some(id), edit: .Some(sl_edit(2, row.0)), layout: .Some(layout.clone()) }
+        assert (try change.validate()).is_ok() == row.1
+        assert (try SceneLayoutChange { layout: .None, ..change.clone() }.validate()).is_ok()
+        assert (try SceneLayoutChange { layer: .None, ..change.clone() }.validate()).is_err()
+        assert (try SceneLayoutChange { scene: WireSceneId { value: 8 }, ..change }.validate()).is_err()
+    }
+    let gone = SceneLayoutChange { scene: sl_scene(), layer: .Some(WireSceneLayerId { value: 3 }), edit: .Some(sl_edit(3, .Remove)),
+        layout: .Some(layout.clone()) }
+    gone.validate()?
+    let flat = SceneLayoutChange { scene: sl_scene(), layer: .None, layout: .Some(layout),
+        edit: .Some(SceneEdit { scene: sl_scene(), operation: .Flatten { mode: .Precompose } }) }
+    assert (try flat.validate()).is_err()
+}
+
+test "layer wire: a view never shows an older, foreign or invalidated layout" {
+    let first = sl_pack([sl_layer(1)])?
+    let second = sl_pack([sl_layer(1), sl_layer(2)])?
+    let view = SceneLayoutView.new(sl_server(), sl_scene(), 5)
+    assert view.needs_query()
+    let answer = SceneLayoutMessage { request_id: "a", server: sl_server(), revision: 5, reply: .Layout { layout: first.clone() } }
+    assert view.install(answer)? && !view.needs_query()
+    let change = SceneLayoutChange { scene: sl_scene(), layer: .None, edit: .None, layout: .Some(second.clone()) }
+    assert view.observe(sl_server(), 7, change)? && view.layout == .Some(second.clone())
+    let slow = SceneLayoutMessage { revision: 6, ..answer.clone() }
+    assert !view.install(slow)? && view.layout == .Some(second.clone())
+    assert !view.observe(sl_server(), 6, SceneLayoutChange { layout: .Some(first.clone()), ..change.clone() })?
+    let restarted = ServerIdentity { state_epoch: 2, ..sl_server() }
+    assert !view.observe(restarted, 9, change)? && !view.install(SceneLayoutMessage { server: restarted, revision: 9, ..answer.clone() })?
+    assert !view.observe(sl_server(), 9, SceneLayoutChange { scene: WireSceneId { value: 8 }, layout: .None, ..change.clone() })?
+    assert view.observe(sl_server(), 8, SceneLayoutChange { layout: .None, ..change })? && view.needs_query()
+    assert !view.install(SceneLayoutMessage { revision: 7, ..answer.clone() })? && view.needs_query()
+    let gone = SceneLayoutMessage { revision: 8, reply: .Unavailable { scene: sl_scene(), fault: .UnknownScene }, ..answer.clone() }
+    assert view.install(gone)? && !view.needs_query() && view.fault == .Some(.UnknownScene)
+    assert view.install(SceneLayoutMessage { revision: 9, ..answer })? && view.layout == .Some(first)
+}
+
+test "layer wire: queries and scene lists are bounded" {
+    assert (try SceneLayoutRequest { request_id: "", query: .Index { offset: 0 } }.validate()).is_err()
+    assert (try SceneLayoutRequest { request_id: "a", query: .Layout { scene: WireSceneId { value: 0 } } }.validate()).is_err()
+    let name = ""
+    for _ in 0..80 { name.push("\"") }
+    let rows: Vec<SceneSummary> = []
+    let big: u64 = 18_446_744_073_709_551_615
+    for i in 0..64u64 { rows.push(SceneSummary { scene: WireSceneId { value: big - i }, name: name.clone(), layers: 192, inputs: [] }) }
+    for i in 0..256u64 { rows[0].inputs.push(WireInputId { value: big - i }) }
+    let page = SceneLayoutMessage { request_id: "a", server: sl_server(), revision: 1,
+        reply: .Index { offset: 0, total: 64, scenes: rows.clone() } }
+    page.validate()?
+    assert std.json.encode(page).len() < 32 * 1024
+    assert std.json.decode<SceneLayoutMessage>(std.json.encode(page))? == page
+    assert (try SceneLayoutMessage { reply: .Index { offset: 1, total: 64, scenes: rows.clone() }, ..page.clone() }.validate()).is_err()
+    rows[1].inputs = [WireInputId { value: big }]
+    assert (try SceneLayoutMessage { reply: .Index { offset: 0, total: 64, scenes: rows.clone() }, ..page.clone() }.validate()).is_err()
+    rows[1].inputs = []
+    rows[1].scene = rows[0].scene
+    assert (try SceneLayoutMessage { reply: .Index { offset: 0, total: 64, scenes: rows }, ..page }.validate()).is_err()
+}

@@ -1,0 +1,312 @@
+namespace freemix.control
+
+// Scene design between the wire and the engine. Text and ids that the wire
+// cannot carry make a layout unavailable; they are never sent another way.
+
+priv fn saved_scene_id(id: freemix.protocol.WireSceneId) -> freemix.types.SceneId { freemix.types.SceneId { value: id.value } }
+
+priv fn saved_scene_layer_id(id: freemix.protocol.WireSceneLayerId) -> freemix.types.LayerId {
+    freemix.types.LayerId { value: id.value.to_u64() }
+}
+
+priv fn public_scene_id(id: freemix.types.SceneId) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value: id.value } }
+
+priv fn public_scene_layer_id(id: freemix.types.LayerId) -> Option<freemix.protocol.WireSceneLayerId> {
+    if id.value > 4_294_967_295 { return .None }
+    freemix.protocol.WireSceneLayerId.new(id.value.to_u32())
+}
+
+// ------------------------------- to engine -------------------------------
+
+priv fn saved_scene_geometry(g: freemix.protocol.WireLayerGeometry) -> freemix.model.LayerGeometry {
+    freemix.model.LayerGeometry {
+        translation_x: g.x, translation_y: g.y, width: g.width, height: g.height,
+        rotation: match g.quarter_turns { 0 => .Deg0, 1 => .Deg90, 2 => .Deg180, _ => .Deg270 },
+        tilt_millidegrees: g.tilt_millidegrees,
+        anchor: freemix.model.LayerAnchor { x: g.anchor_x.to_u32(), y: g.anchor_y.to_u32() },
+    }
+}
+
+priv fn saved_scene_crop(crop: Option<freemix.protocol.WireLayerCrop>) -> Option<freemix.model.CropRect> {
+    let .Some(c) = crop else { return .None }
+    .Some(freemix.model.CropRect { x: c.x, y: c.y, width: c.width, height: c.height })
+}
+
+priv fn saved_scene_mask(mask: Option<freemix.protocol.WireLayerMask>) -> Option<freemix.model.RectMask> {
+    let .Some(m) = mask else { return .None }
+    .Some(freemix.model.RectMask { x: m.x, y: m.y, width: m.width, height: m.height, invert: m.invert })
+}
+
+priv fn saved_scene_refinement(r: freemix.protocol.WireKeyRefinement) -> freemix.model.KeyRefinement {
+    freemix.model.KeyRefinement {
+        clip_black: r.clip_black, clip_white: r.clip_white, choke: r.choke, edge_softness: r.edge_softness,
+        despill: match r.despill {
+            .Off => .Off, .Green { strength } => .Green { strength }, .Blue { strength } => .Blue { strength },
+        },
+        light_wrap: r.light_wrap, light_wrap_width: r.light_wrap_width,
+    }
+}
+
+priv fn saved_scene_key(key: Option<freemix.protocol.WireLayerKey>) -> Option<freemix.model.LayerKey> {
+    let .Some(k) = key else { return .None }
+    .Some(match k {
+        .Chroma { red, green, blue, similarity, smoothness, spill, refinement } => .Chroma(freemix.model.ChromaLayerKey {
+            red, green, blue, similarity, smoothness, spill, refinement: saved_scene_refinement(refinement),
+        }),
+        .Luma { low, high, softness, invert, refinement } => .Luma(freemix.model.LumaLayerKey {
+            low, high, softness, invert, refinement: saved_scene_refinement(refinement),
+        }),
+        .Fill { input, channel, low, high, softness, invert, refinement } => .Fill(freemix.model.FillLayerKey {
+            key_input: freemix.types.InputId { value: input.value },
+            channel: match channel { .Luma => .Luma, .Alpha => .Alpha },
+            low, high, softness, invert, refinement: saved_scene_refinement(refinement),
+        }),
+    })
+}
+
+priv fn saved_scene_effects(effects: Vec<freemix.protocol.WireLayerEffect>) -> Vec<freemix.model.LayerEffect> {
+    effects.map { e => freemix.model.LayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
+}
+
+priv fn saved_scene_layer(l: freemix.protocol.WireSceneLayer) -> freemix.model.Layer {
+    freemix.model.Layer {
+        id: saved_scene_layer_id(l.id), name: l.name.clone(), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
+        source: match l.source {
+            .Input { input } => .Input { id: freemix.types.InputId { value: input.value } },
+            .Scene { scene } => .Scene { id: saved_scene_id(scene) },
+        },
+        geometry: saved_scene_geometry(l.geometry), crop: saved_scene_crop(l.crop), mask: saved_scene_mask(l.mask), key: saved_scene_key(l.key),
+        effects: saved_scene_effects(l.effects),
+    }
+}
+
+/// Maps an edit to its one engine command. The engine still checks the
+/// canvas, references, cycles, locks and limits against the live show.
+pub fn scene_plan(edit: freemix.protocol.SceneEdit) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try edit.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "scene" }
+        return .Err(ControlRefusal.invalid(field, "invalid_scene_edit", "the scene edit has an invalid ${field}"))
+    }
+    let scene = saved_scene_id(edit.scene)
+    let command: freemix.engine.EngineCommand = match edit.operation {
+        .Flatten { mode } => .SetSceneFlatten { scene, mode: match mode { .Auto => .Auto, .Precompose => .Precompose } },
+        .Layer { layer, change, continues, gesture } => {
+            let change: freemix.model.SceneLayerChange = match change {
+                .Geometry { geometry } => .Geometry { geometry: saved_scene_geometry(geometry) },
+                .Appearance { enabled, opacity } => .Appearance { enabled, opacity },
+                .Crop { crop } => .Crop { crop: saved_scene_crop(crop) },
+                .Mask { mask } => .Mask { mask: saved_scene_mask(mask) },
+                .ZOrder { z_order } => .ZOrder { z_order },
+                .Move { index } => .Move { index: index.to_u64() },
+                .Add { index, layer: added } => .Add { index: index.to_u64(), layer: saved_scene_layer(added) },
+                .Remove => .Remove,
+                .Key { key } => .Key { key: saved_scene_key(key) },
+                .Effects { effects } => .Effects { effects: saved_scene_effects(effects) },
+            }
+            .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: saved_scene_layer_id(layer), change, continues, gesture } }
+        },
+    }
+    .Ok(ControlCommandPlan { commands: [move command] })
+}
+
+// ------------------------------- to the wire -------------------------------
+
+/// Saved names may be longer than the wire allows or hold control characters.
+priv fn public_scene_name(name: str, fallback: str) -> str {
+    let end = std.num.min(name.len(), freemix.protocol.MAX_SCENE_LAYER_NAME_BYTES)
+    while !name.is_char_boundary(end) { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = name.byte(i)
+        out.push_byte(if b < 32 || b == 127 { 32 } else { b })
+    }
+    let text = out.to_str() ?? ""
+    if text.trim().is_empty() { fallback.clone() } else { text }
+}
+
+priv fn public_scene_geometry(g: freemix.model.LayerGeometry) -> Option<freemix.protocol.WireLayerGeometry> {
+    if !g.anchor.is_valid() { return .None }
+    .Some(freemix.protocol.WireLayerGeometry {
+        x: g.translation_x, y: g.translation_y, width: g.width, height: g.height,
+        quarter_turns: g.rotation.quarter_turns().to_u8(), tilt_millidegrees: g.tilt_millidegrees,
+        anchor_x: g.anchor.x.to_u16(), anchor_y: g.anchor.y.to_u16(),
+    })
+}
+
+priv fn public_scene_crop(crop: Option<freemix.model.CropRect>) -> Option<freemix.protocol.WireLayerCrop> {
+    let .Some(c) = crop else { return .None }
+    .Some(freemix.protocol.WireLayerCrop { x: c.x, y: c.y, width: c.width, height: c.height })
+}
+
+priv fn public_scene_mask(mask: Option<freemix.model.RectMask>) -> Option<freemix.protocol.WireLayerMask> {
+    let .Some(m) = mask else { return .None }
+    .Some(freemix.protocol.WireLayerMask { x: m.x, y: m.y, width: m.width, height: m.height, invert: m.invert })
+}
+
+priv fn public_scene_refinement(r: freemix.model.KeyRefinement) -> freemix.protocol.WireKeyRefinement {
+    freemix.protocol.WireKeyRefinement {
+        clip_black: r.clip_black, clip_white: r.clip_white, choke: r.choke, edge_softness: r.edge_softness,
+        despill: match r.despill {
+            .Off => .Off, .Green { strength } => .Green { strength }, .Blue { strength } => .Blue { strength },
+        },
+        light_wrap: r.light_wrap, light_wrap_width: r.light_wrap_width,
+    }
+}
+
+priv fn public_scene_key(key: Option<freemix.model.LayerKey>) -> Option<freemix.protocol.WireLayerKey> {
+    let .Some(k) = key else { return .None }
+    .Some(match k {
+        .Chroma(c) => .Chroma { red: c.red, green: c.green, blue: c.blue, similarity: c.similarity,
+            smoothness: c.smoothness, spill: c.spill, refinement: public_scene_refinement(c.refinement) },
+        .Luma(l) => .Luma { low: l.low, high: l.high, softness: l.softness, invert: l.invert,
+            refinement: public_scene_refinement(l.refinement) },
+        .Fill(f) => .Fill { input: snapshot_wire_input(f.key_input),
+            channel: match f.channel { .Luma => .Luma, .Alpha => .Alpha },
+            low: f.low, high: f.high, softness: f.softness, invert: f.invert, refinement: public_scene_refinement(f.refinement) },
+    })
+}
+
+priv fn public_scene_effects(effects: Vec<freemix.model.LayerEffect>) -> Vec<freemix.protocol.WireLayerEffect> {
+    effects.map { e => freemix.protocol.WireLayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
+}
+
+priv fn public_scene_layer(l: freemix.model.Layer) -> Option<freemix.protocol.WireSceneLayer> {
+    let id = public_scene_layer_id(l.id)?
+    let geometry = public_scene_geometry(l.geometry)?
+    .Some(freemix.protocol.WireSceneLayer {
+        id, name: public_scene_name(l.name, "Layer"), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
+        source: match l.source {
+            .Input { id: input } => .Input { input: snapshot_wire_input(input) },
+            .Scene { id: scene } => .Scene { scene: public_scene_id(scene) },
+        },
+        geometry, crop: public_scene_crop(l.crop), mask: public_scene_mask(l.mask), key: public_scene_key(l.key), effects: public_scene_effects(l.effects),
+    })
+}
+
+priv fn public_scene_flatten(mode: freemix.model.SceneFlattenMode) -> freemix.protocol.WireSceneFlatten {
+    match mode { .Auto => .Auto, .Precompose => .Precompose }
+}
+
+/// `None` when a saved value does not fit the wire.
+pub fn scene_layout_from_engine(scene: freemix.types.SceneId, layout: freemix.engine.SceneLayout)
+    -> Option<freemix.protocol.SceneLayout> {
+    let side = freemix.protocol.MAX_SCENE_SIDE.to_u64()
+    if layout.width > side || layout.height > side { return .None }
+    let layers: Vec<freemix.protocol.WireSceneLayer> = []
+    for layer in layout.layers { layers.push(public_scene_layer(layer)?) }
+    try {
+        .Some(freemix.protocol.SceneLayout.pack(public_scene_id(scene), layout.width.to_u32(), layout.height.to_u32(),
+            public_scene_flatten(layout.flatten), layers)?)
+    } catch { _ => .None }
+}
+
+pub fn scene_layout_from_show(show: freemix.engine.ShowState, scene: freemix.types.SceneId)
+    -> Option<freemix.protocol.SceneLayout> {
+    scene_layout_from_engine(scene, show.scene_layout(scene)?)
+}
+
+/// The inverse of `scene_plan`, except that names are made fit for the wire.
+pub fn scene_edit_from_engine(edit: freemix.engine.SceneLayerEdit) -> Option<freemix.protocol.SceneEdit> {
+    let layer = public_scene_layer_id(edit.layer)?
+    let change: freemix.protocol.WireLayerChange = match edit.change {
+        .Geometry { geometry } => .Geometry { geometry: public_scene_geometry(geometry)? },
+        .Appearance { enabled, opacity } => .Appearance { enabled, opacity },
+        .Crop { crop } => .Crop { crop: public_scene_crop(crop) },
+        .Mask { mask } => .Mask { mask: public_scene_mask(mask) },
+        .ZOrder { z_order } => .ZOrder { z_order },
+        .Move { index } => .Move { index: std.num.min(index, 4_294_967_295).to_u32() },
+        .Add { index, layer: added } =>
+            .Add { index: std.num.min(index, 4_294_967_295).to_u32(), layer: public_scene_layer(added)? },
+        .Remove => .Remove,
+        .Key { key } => .Key { key: public_scene_key(key) },
+        .Effects { effects } => .Effects { effects: public_scene_effects(effects) },
+    }
+    let out = freemix.protocol.SceneEdit { scene: public_scene_id(edit.scene),
+        operation: .Layer { layer, change, continues: edit.continues, gesture: edit.gesture } }
+    if (try out.validate()).is_err() { return .None }
+    .Some(move out)
+}
+
+/// The public record of a layer or flatten event; `None` for other events.
+/// `show` is the show right after the commit. Anything the wire cannot carry
+/// is left out, which tells clients to query the scene.
+pub fn scene_change_from_event(show: freemix.engine.ShowState, event: freemix.engine.EngineEvent)
+    -> Option<freemix.protocol.SceneLayoutChange> {
+    match event {
+        .SceneLayerChanged { scene, layer, edit, layout } => {
+            let public = scene_layout_from_engine(scene, layout)
+            // Naming half of an edit the layout cannot show would mislead.
+            let named: Option<freemix.protocol.SceneEdit> = .None
+            if public.is_some() && edit is .Some(e) { named = scene_edit_from_engine(e) }
+            .Some(freemix.protocol.SceneLayoutChange {
+                scene: public_scene_id(scene), layer: public_scene_layer_id(layer), edit: move named, layout: move public,
+            })
+        },
+        .SceneFlattenChanged { scene } => {
+            let public = scene_layout_from_show(show, scene)
+            let named: Option<freemix.protocol.SceneEdit> = .None
+            if public is .Some(layout) {
+                named = .Some(freemix.protocol.SceneEdit { scene: layout.scene, operation: .Flatten { mode: layout.flatten } })
+            }
+            .Some(freemix.protocol.SceneLayoutChange { scene: public_scene_id(scene), layer: .None, edit: move named, layout: move public })
+        },
+        _ => .None,
+    }
+}
+
+/// One entry per event of a single revision, in order. Only the last change
+/// of each scene carries its layout, and only while all of them still fit one
+/// record; clients query the rest.
+pub fn scene_changes_from_events(show: freemix.engine.ShowState, events: Vec<freemix.engine.EngineEvent>)
+    -> Vec<Option<freemix.protocol.SceneLayoutChange>> {
+    let out: Vec<Option<freemix.protocol.SceneLayoutChange>> = events.map { e => scene_change_from_event(show, e) }
+    let settled: Vec<freemix.protocol.WireSceneId> = []
+    let room = (freemix.protocol.MAX_SCENE_LAYOUT_BYTES * 4 + 2) / 3
+    let at = out.len()
+    while at > 0 {
+        at -= 1
+        let .Some(change) = out[at].clone() else { continue }
+        let last = !settled.contains(change.scene)
+        if last { settled.push(change.scene) }
+        let size = if change.layout is .Some(layout) { layout.packed.len() } else { 0 }
+        if last && size <= room { room -= size } else {
+            change.layout = .None
+            out[at] = .Some(change)
+        }
+    }
+    move out
+}
+
+priv fn scene_index_reply(show: freemix.engine.ShowState, offset: u32) -> freemix.protocol.SceneReply {
+    let total = show.scenes.len()
+    let first = std.num.min(offset.to_u64(), total)
+    let scenes: Vec<freemix.protocol.SceneSummary> = []
+    for i in first..std.num.min(total, first + freemix.protocol.MAX_SCENE_INDEX_ROWS) {
+        let inputs: Vec<freemix.protocol.WireInputId> = []
+        for row in show.inputs {
+            if row.source is .Scene { scene } && scene == show.scenes[i].id { inputs.push(snapshot_wire_input(row.id)) }
+        }
+        scenes.push(freemix.protocol.SceneSummary {
+            scene: public_scene_id(show.scenes[i].id), name: public_scene_name(show.scenes[i].name, "Scene"),
+            layers: std.num.min(show.scenes[i].layers.len(), freemix.protocol.MAX_SCENE_LAYERS).to_u32(), inputs: move inputs,
+        })
+    }
+    .Index { offset: first.to_u32(), total: total.to_u32(), scenes: move scenes }
+}
+
+/// Answers a scene query from one consistent show at `revision`.
+pub fn scene_query_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    request: freemix.protocol.SceneLayoutRequest) -> Result<freemix.protocol.SceneLayoutMessage, ControlRefusal> {
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("scene", "invalid_scene_query", "the scene query is invalid"))
+    }
+    let reply: freemix.protocol.SceneReply = match request.query {
+        .Index { offset } => scene_index_reply(show, offset),
+        .Layout { scene } => match scene_layout_from_show(show, saved_scene_id(scene)) {
+            .Some(layout) => .Layout { layout },
+            .None => .Unavailable { scene,
+                fault: if show.scene_index(saved_scene_id(scene)).is_some() { .Unsupported } else { .UnknownScene } },
+        },
+    }
+    .Ok(freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply })
+}

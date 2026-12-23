@@ -1,0 +1,130 @@
+namespace freemix.protocol
+
+// Layouts are not part of the snapshot, which has room for only one of them.
+// A client lists the scenes, asks for the one it edits, and then follows the
+// durable changes.
+
+pub const MAX_SCENE_INDEX_ROWS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SceneQuery {
+    Index { offset: u32 }
+    Layout { scene: WireSceneId }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SceneLayoutRequest {
+    pub request_id: str
+    pub query: SceneQuery
+}
+
+/// `inputs` are the Scene inputs showing the scene. Any one of their
+/// padlocks refuses an edit.
+@derive(Eq, Show, std.Json)
+pub struct SceneSummary {
+    pub scene: WireSceneId
+    pub name: str
+    pub layers: u32
+    pub inputs: Vec<WireInputId>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SceneLayoutFault {
+    UnknownScene
+    /// The saved scene has a value this protocol cannot carry.
+    Unsupported
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SceneReply {
+    Index { offset: u32, total: u32, scenes: Vec<SceneSummary> }
+    Layout { layout: SceneLayout }
+    Unavailable { scene: WireSceneId, fault: SceneLayoutFault }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SceneLayoutMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: SceneReply
+}
+
+pub fn SceneLayoutRequest.validate(req: SceneLayoutRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query is .Layout { scene } && scene.value == 0 { fail bad_scene("scene") }
+}
+
+pub fn SceneLayoutMessage.validate(msg: SceneLayoutMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Layout { layout } => layout.validate()?,
+        .Unavailable { scene, .. } => if scene.value == 0 { fail bad_scene("scene") },
+        .Index { offset, total, scenes } => {
+            if scenes.len() > MAX_SCENE_INDEX_ROWS {
+                fail WireError.TooManyItems { field: "scenes", count: scenes.len(), maximum: MAX_SCENE_INDEX_ROWS }
+            }
+            if offset > total || scenes.len() > (total - offset).to_u64() { fail bad_scene("scenes") }
+            let shown: Vec<WireInputId> = []
+            for i in 0..scenes.len() {
+                let row = scenes[i]
+                if row.scene.value == 0 || !valid_label(row.name, MAX_SCENE_LAYER_NAME_BYTES) ||
+                    row.layers.to_u64() > MAX_SCENE_LAYERS { fail bad_scene("scenes") }
+                for j in 0..i { if scenes[j].scene == row.scene { fail bad_scene("scenes") } }
+                for input in row.inputs {
+                    // An input shows one scene.
+                    if input.value == 0 || shown.contains(input) || shown.len() >= MAX_LIST_ITEMS { fail bad_scene("scenes") }
+                    shown.push(input)
+                }
+            }
+        },
+    }
+}
+
+/// One open designer's copy of a scene. It never moves back to an older
+/// revision, and it holds no layout rather than an outdated one.
+@derive(Eq, Show)
+pub struct SceneLayoutView {
+    pub server: ServerIdentity
+    pub scene: WireSceneId
+    pub revision: u64
+    pub layout: Option<SceneLayout> = .None
+    pub fault: Option<SceneLayoutFault> = .None
+}
+
+/// Start one when a designer opens, and again after every new snapshot.
+pub fn SceneLayoutView.new(server: ServerIdentity, scene: WireSceneId, revision: u64) -> SceneLayoutView {
+    SceneLayoutView { server: server.clone(), scene, revision }
+}
+
+pub fn SceneLayoutView.needs_query(view: SceneLayoutView) -> bool { view.layout.is_none() && view.fault.is_none() }
+
+/// Applies one durable change. Returns whether the view changed.
+pub fn SceneLayoutView.observe(mut view: SceneLayoutView, server: ServerIdentity, revision: u64, change: SceneLayoutChange)
+    -> bool fails { WireError } {
+    if server != view.server || change.scene != view.scene || revision < view.revision { return false }
+    change.validate()?
+    view.revision = revision
+    view.layout = change.layout.clone()
+    view.fault = .None
+    true
+}
+
+/// Installs a query's answer unless a newer change overtook it.
+pub fn SceneLayoutView.install(mut view: SceneLayoutView, message: SceneLayoutMessage) -> bool fails { WireError } {
+    if message.server != view.server || message.revision < view.revision { return false }
+    message.validate()?
+    match message.reply {
+        .Layout { layout } if layout.scene == view.scene => {
+            view.layout = .Some(layout.clone())
+            view.fault = .None
+        },
+        .Unavailable { scene, fault } if scene == view.scene => {
+            view.layout = .None
+            view.fault = .Some(fault)
+        },
+        _ => return false,
+    }
+    view.revision = message.revision
+    true
+}

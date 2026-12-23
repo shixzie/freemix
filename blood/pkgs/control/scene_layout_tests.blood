@@ -1,0 +1,205 @@
+namespace freemix.control
+
+priv fn sw_layer(id: u64, source: u64) -> freemix.model.Layer {
+    freemix.model.Layer { id: freemix.types.LayerId { value: id }, name: "L${id}",
+        source: .Input { id: freemix.types.InputId { value: source } } }
+}
+
+priv fn sw_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    show.scenes = [
+        freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, name: "Main", layers: [sw_layer(1, 1), sw_layer(2, 3)] },
+        freemix.model.Scene { id: freemix.types.SceneId { value: 2 }, name: "Inner" },
+    ]
+    move show
+}
+
+priv fn sw_edit(layer: u32, change: freemix.protocol.WireLayerChange) -> freemix.protocol.SceneEdit {
+    freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Layer {
+        layer: freemix.protocol.WireSceneLayerId { value: layer }, change: change.clone(), continues: false, gesture: 0 } }
+}
+
+/// Runs an engine command and returns the show with its first public change.
+priv fn sw_step(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand)
+    -> (freemix.engine.ShowState, freemix.protocol.SceneLayoutChange) {
+    let out = freemix.engine.step(show, command)
+    assert out.accepted()
+    let .Some(change) = scene_change_from_event(out.show, out.events[0]) else {
+        assert false
+        return (out.show, freemix.protocol.SceneLayoutChange { scene: freemix.protocol.WireSceneId { value: 0 },
+            layer: .None, edit: .None, layout: .None })
+    }
+    assert (try change.validate()).is_ok()
+    (out.show, change)
+}
+
+priv fn sw_apply(show: freemix.engine.ShowState, edit: freemix.protocol.SceneEdit)
+    -> (freemix.engine.ShowState, freemix.protocol.SceneLayoutChange) {
+    let .Ok(plan) = scene_plan(edit) else { assert false; return sw_step(show, .Cut) }
+    assert plan.commands.len() == 1
+    sw_step(show, plan.commands[0])
+}
+
+test "layer wire: every edit reaches the engine and comes back exactly, with undo and redo" {
+    let id = freemix.protocol.WireInputId { value: 4 }
+    let refinement = freemix.protocol.WireKeyRefinement { clip_black: 9, clip_white: 200, choke: -3, edge_softness: 2,
+        despill: .Blue { strength: 77 }, light_wrap: 8, light_wrap_width: 4 }
+    let geometry = freemix.protocol.WireLayerGeometry { x: -5, y: 6, width: 700, height: 300, quarter_turns: 3,
+        tilt_millidegrees: 44_999, anchor_x: 1, anchor_y: 9_999 }
+    let added = freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: 4_294_967_295 }, name: "Inset", enabled: false, opacity: 3, z_order: 9,
+        source: .Scene { scene: freemix.protocol.WireSceneId { value: 2 } }, geometry,
+        crop: .Some(freemix.protocol.WireLayerCrop { x: 10, y: 20, width: 100, height: 50 }),
+        mask: .Some(freemix.protocol.WireLayerMask { x: 1, y: 2, width: 99, height: 48, invert: true }),
+        key: .Some(.Chroma { red: 1, green: 2, blue: 3, similarity: 4, smoothness: 5, spill: 6, refinement }),
+        effects: [freemix.protocol.WireLayerEffect { name: "flip", parameters: [1, 0] }],
+    }
+    let edits: Vec<freemix.protocol.SceneEdit> = [
+        sw_edit(1, .Geometry { geometry }),
+        sw_edit(1, .Appearance { enabled: false, opacity: 40 }),
+        sw_edit(1, .Crop { crop: .Some(freemix.protocol.WireLayerCrop { x: 5, y: 5, width: 50, height: 60 }) }),
+        sw_edit(1, .Mask { mask: .Some(freemix.protocol.WireLayerMask { x: 0, y: 0, width: 50, height: 9, invert: false }) }),
+        sw_edit(1, .ZOrder { z_order: -7 }),
+        sw_edit(1, .Key { key: .Some(.Luma { low: 3, high: 90, softness: 4, invert: true, refinement }) }),
+        sw_edit(1, .Key { key: .Some(.Fill { input: id, channel: .Alpha, low: 0, high: 9, softness: 1, invert: false, refinement }) }),
+        sw_edit(1, .Effects { effects: [freemix.protocol.WireLayerEffect { name: "blur", parameters: [4] }] }),
+        sw_edit(1, .Move { index: 1 }),
+        sw_edit(4_294_967_295, .Add { index: 1, layer: added }),
+        freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Flatten { mode: .Precompose } },
+        sw_edit(2, .Remove),
+        sw_edit(1, .Mask { mask: .None }),
+        sw_edit(1, .Crop { crop: .None }),
+        sw_edit(1, .Key { key: .None }),
+    ]
+    let show = sw_show()
+    let scene = freemix.types.SceneId { value: 1 }
+    let states = [scene_layout_from_show(show, scene)].to_vec()
+    for edit in edits {
+        let (next, change) = sw_apply(show, edit)
+        assert change.edit == .Some(edit.clone()) && change.layout == scene_layout_from_show(next, scene)
+        states.push(change.layout.clone())
+        show = next
+    }
+    for i in 0..edits.len() {
+        let (next, change) = sw_step(show, .Undo { expected_edit: .None })
+        assert change.layout == states[edits.len() - 1 - i] && change.edit.is_some()
+        show = next
+    }
+    for i in 0..edits.len() {
+        let (next, change) = sw_step(show, .Redo { expected_edit: .None })
+        assert change.edit == .Some(edits[i].clone()) && change.layout == states[i + 1]
+        show = next
+    }
+}
+
+test "layer wire: gestures fold, and a designer view follows them and refuses late answers" {
+    let show = sw_show()
+    let server = pc_server()
+    let scene = freemix.protocol.WireSceneId { value: 1 }
+    let view = freemix.protocol.SceneLayoutView.new(server, scene, 1)
+    let ask = freemix.protocol.SceneLayoutRequest { request_id: "q", query: .Layout { scene } }
+    let .Ok(early) = scene_query_reply(show, server, 1, ask) else { assert false; return }
+    for i in 0..3u64 {
+        let edit = freemix.protocol.SceneEdit { scene, operation: .Layer { layer: freemix.protocol.WireSceneLayerId { value: 1 },
+            change: .ZOrder { z_order: 5 + i.to_i32() }, continues: i > 0, gesture: 99 } }
+        let (next, change) = sw_apply(show, edit)
+        assert view.observe(server, 2 + i, change)?
+        show = next
+    }
+    assert show.history.undo.len() == 1 && view.layout == scene_layout_from_show(show, freemix.types.SceneId { value: 1 })
+    assert !view.install(early)?
+    let .Ok(late) = scene_query_reply(show, server, 5, ask) else { assert false; return }
+    assert view.install(late)? && view.revision == 5
+}
+
+test "layer wire: invalid edits are refused before the engine and never echo their text" {
+    let effect = freemix.protocol.WireLayerEffect { name: "/Users/private/look.cube", parameters: [1] }
+    let .Err(why) = scene_plan(sw_edit(1, .Effects { effects: [effect] })) else { assert false; return }
+    assert why.code == "invalid_command" && why.field == "effects" && why.issue == "invalid_scene_edit"
+    assert !std.text.show(why).contains("private")
+    assert scene_plan(sw_edit(0, .Remove)).is_err()
+    // The canvas bound belongs to the engine.
+    let .Ok(plan) = scene_plan(sw_edit(1, .Crop { crop: .Some(freemix.protocol.WireLayerCrop { x: 0, y: 0, width: 1921, height: 1 }) }))
+        else { assert false; return }
+    assert !freemix.engine.step(sw_show(), plan.commands[0]).accepted()
+}
+
+test "layer wire: names are made safe and values the wire cannot carry only invalidate" {
+    let show = sw_show()
+    let long = ""
+    for _ in 0..79 { long.push("a") }
+    long.push("入場")
+    show.scenes[0].layers[0].name = long
+    show.scenes[0].layers[1].name = "a\n\tb"
+    let .Some(layout) = scene_layout_from_show(show, show.scenes[0].id) else { assert false; return }
+    let layers = layout.layers()?
+    assert layers[0].name.len() == 79 && layers[1].name == "a  b"
+    show.scenes[0].layers[0].name = "\n"
+    let .Some(blank) = scene_layout_from_show(show, show.scenes[0].id) else { assert false; return }
+    assert blank.layers()?[0].name == "Layer"
+    show.scenes[0].layers[1].id = freemix.types.LayerId { value: 4_294_967_296 }
+    let (after, change) = sw_apply(show, sw_edit(1, .ZOrder { z_order: 3 }))
+    assert change.layout.is_none() && change.edit.is_none() && change.scene.value == 1
+    let ask = freemix.protocol.SceneLayoutRequest { request_id: "q", query: .Layout { scene: change.scene } }
+    let .Ok(answer) = scene_query_reply(after, pc_server(), 2, ask) else { assert false; return }
+    assert answer.reply == .Unavailable { scene: change.scene, fault: .Unsupported }
+    assert scene_change_from_event(after, .MasterChanged).is_none()
+    let whole = freemix.model.Layer { name: "New", ..sw_layer(1, 1) }
+    let (_, replaced) = sw_step(sw_show(), .UpdateSceneLayer { scene: freemix.types.SceneId { value: 1 }, layer: whole })
+    assert replaced.edit.is_none() && replaced.layout.is_some() && replaced.layer is .Some(id) && id.value == 1
+}
+
+test "layer wire: a revision carries each scene's final layout once and only while it fits" {
+    let show = sw_show()
+    let events: Vec<freemix.engine.EngineEvent> = []
+    for z in [1i32, 2] {
+        let .Ok(plan) = scene_plan(sw_edit(1, .ZOrder { z_order: z })) else { assert false; return }
+        let out = freemix.engine.step(show, plan.commands[0])
+        events.push(out.events[0].clone())
+        events.push(.MasterChanged)
+        show = out.show
+    }
+    let changes = scene_changes_from_events(show, events)
+    assert changes.len() == 4 && changes[1].is_none() && changes[3].is_none()
+    assert changes[0] is .Some(a) && a.layout.is_none() && a.edit.is_some()
+    assert changes[2] is .Some(b) && b.layout == scene_layout_from_show(show, show.scenes[0].id)
+    // Two scenes of 192 long-named layers do not fit one record together.
+    let name = ""
+    for _ in 0..80 { name.push("n") }
+    let busy: Vec<freemix.engine.EngineEvent> = []
+    for s in 0..2u64 {
+        show.scenes[s].layers = []
+        for i in 1..=192u64 { show.scenes[s].layers.push(freemix.model.Layer { name: name.clone(), enabled: false,
+            crop: .Some(freemix.model.CropRect { x: 200, y: 200, width: 800, height: 800 }), ..sw_layer(i, 1) }) }
+        busy.push(.SceneFlattenChanged { scene: show.scenes[s].id })
+        busy.push(.SceneFlattenChanged { scene: show.scenes[s].id })
+    }
+    let kept = scene_changes_from_events(show, busy)
+    let total: u64 = 0
+    for item in kept { if item is .Some(c) && c.layout is .Some(l) { total += l.packed.len() } }
+    assert total <= 53_334 && total > 20_000
+    assert kept[3] is .Some(last) && last.layout.is_some()
+}
+
+test "layer wire: the scene list pages through every scene and names its inputs" {
+    let show = sw_show()
+    for i in 3..=130u64 { show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: i }, name: "S${i}" }) }
+    let seen: Vec<u64> = []
+    let offset: u32 = 0
+    while seen.len() < 130 {
+        let ask = freemix.protocol.SceneLayoutRequest { request_id: "q", query: .Index { offset } }
+        let .Ok(message) = scene_query_reply(show, pc_server(), 1, ask) else { assert false; return }
+        message.validate()?
+        let .Index { scenes, total, .. } = message.reply else { assert false; return }
+        assert total == 130 && !scenes.is_empty()
+        if offset == 0 { assert scenes[0].inputs == [pc_id(2)] && scenes[0].layers == 2 && scenes[1].inputs.is_empty() }
+        for row in scenes { seen.push(row.scene.value) }
+        offset += scenes.len().to_u32()
+    }
+    assert seen == show.scenes.map { s => s.id.value }
+    let past = freemix.protocol.SceneLayoutRequest { request_id: "q", query: .Index { offset: 900 } }
+    let .Ok(end) = scene_query_reply(show, pc_server(), 1, past) else { assert false; return }
+    assert end.reply == .Index { offset: 130, total: 130, scenes: [] }
+    end.validate()?
+}

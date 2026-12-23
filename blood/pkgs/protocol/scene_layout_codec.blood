@@ -1,0 +1,256 @@
+namespace freemix.protocol
+
+// Packed layers: `count layer*` in unpadded base64url. Integers are minimal
+// LEB128 varints and signed ones are zigzag, so a layout has one spelling.
+// layer = id flags turns name source x y width height opacity tilt anchor_x
+//         anchor_y z_order [crop] [mask] [key] effect_count effect*
+// flags = 1 enabled, 2 crop, 4 mask, 8 mask inverted, 16 key
+
+/// Upper bound of a valid layout: 192 layers of at most 207 bytes.
+pub const MAX_SCENE_LAYOUT_BYTES: u64 = 40_000
+
+priv struct SceneReader {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn put_scene_uint(mut out: std.bytes.Bytes, value: u64) {
+    let left = value
+    while left >= 128 {
+        out.push_byte((left % 128 + 128).to_u8())
+        left /= 128
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn put_scene_int(mut out: std.bytes.Bytes, value: i32) {
+    let wide = value.to_i64()
+    put_scene_uint(mut out, (if wide < 0 { -wide * 2 - 1 } else { wide * 2 }).to_u64())
+}
+
+priv fn put_scene_flag(mut out: std.bytes.Bytes, value: bool) { out.push_byte(if value { 1 } else { 0 }) }
+
+priv fn take_scene_byte(mut r: SceneReader) -> u8 fails { WireError } {
+    if r.at >= r.bytes.len() { fail bad_scene("layers") }
+    let value = r.bytes[r.at]
+    r.at += 1
+    value
+}
+
+priv fn take_scene_uint(mut r: SceneReader, maximum: u64) -> u64 fails { WireError } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let byte = take_scene_byte(mut r)?.to_u64()
+        let part = byte % 128
+        // The tenth byte holds the last bit of a u64. A trailing zero byte
+        // would spell the same number twice.
+        if shift == 63 && byte > 1 { fail bad_scene("layers") }
+        if shift > 0 && byte == 0 { fail bad_scene("layers") }
+        value |= part << shift.to_u32()
+        if byte < 128 { break }
+        shift += 7
+    }
+    if value > maximum { fail bad_scene("layers") }
+    value
+}
+
+priv fn take_scene_u32(mut r: SceneReader) -> u32 fails { WireError } { take_scene_uint(mut r, 4_294_967_295)?.to_u32() }
+priv fn take_scene_u16(mut r: SceneReader) -> u16 fails { WireError } { take_scene_uint(mut r, 65_535)?.to_u16() }
+
+priv fn take_scene_int(mut r: SceneReader) -> i32 fails { WireError } {
+    let raw = take_scene_uint(mut r, 4_294_967_295)?.to_i64()
+    (if raw % 2 == 1 { -(raw + 1) / 2 } else { raw / 2 }).to_i32()
+}
+
+priv fn take_scene_flag(mut r: SceneReader) -> bool fails { WireError } {
+    match take_scene_byte(mut r)? { 0 => false, 1 => true, _ => fail bad_scene("layers") }
+}
+
+priv fn put_scene_refinement(mut out: std.bytes.Bytes, r: WireKeyRefinement) {
+    out.push_byte(r.clip_black)
+    out.push_byte(r.clip_white)
+    put_scene_int(mut out, r.choke)
+    out.push_byte(r.edge_softness)
+    let (kind, strength): (u8, u8) = match r.despill {
+        .Off => (0, 0), .Green { strength } => (1, strength), .Blue { strength } => (2, strength),
+    }
+    out.push_byte(kind)
+    out.push_byte(strength)
+    out.push_byte(r.light_wrap)
+    out.push_byte(r.light_wrap_width)
+}
+
+priv fn take_scene_refinement(mut r: SceneReader) -> WireKeyRefinement fails { WireError } {
+    let clip_black = take_scene_byte(mut r)?
+    let clip_white = take_scene_byte(mut r)?
+    let choke = take_scene_int(mut r)?
+    let edge_softness = take_scene_byte(mut r)?
+    let kind = take_scene_byte(mut r)?
+    let strength = take_scene_byte(mut r)?
+    let despill: WireKeyDespill = match kind {
+        0 if strength == 0 => .Off,
+        1 => .Green { strength },
+        2 => .Blue { strength },
+        _ => fail bad_scene("key"),
+    }
+    let light_wrap = take_scene_byte(mut r)?
+    WireKeyRefinement { clip_black, clip_white, choke, edge_softness, despill, light_wrap,
+        light_wrap_width: take_scene_byte(mut r)? }
+}
+
+priv fn put_scene_key(mut out: std.bytes.Bytes, key: WireLayerKey) {
+    match key {
+        .Chroma { red, green, blue, similarity, smoothness, spill, refinement } => {
+            for b in [0u8, red, green, blue, similarity, smoothness, spill] { out.push_byte(b) }
+            put_scene_refinement(mut out, refinement)
+        },
+        .Luma { low, high, softness, invert, refinement } => {
+            for b in [1u8, low, high, softness] { out.push_byte(b) }
+            put_scene_flag(mut out, invert)
+            put_scene_refinement(mut out, refinement)
+        },
+        .Fill { input, channel, low, high, softness, invert, refinement } => {
+            out.push_byte(2)
+            put_scene_uint(mut out, input.value)
+            for b in [(if channel is .Alpha { 1u8 } else { 0u8 }), low, high, softness] { out.push_byte(b) }
+            put_scene_flag(mut out, invert)
+            put_scene_refinement(mut out, refinement)
+        },
+    }
+}
+
+priv fn take_scene_key(mut r: SceneReader) -> WireLayerKey fails { WireError } {
+    let kind = take_scene_byte(mut r)?
+    if kind == 0 {
+        let red = take_scene_byte(mut r)?
+        let green = take_scene_byte(mut r)?
+        let blue = take_scene_byte(mut r)?
+        let similarity = take_scene_byte(mut r)?
+        let smoothness = take_scene_byte(mut r)?
+        let spill = take_scene_byte(mut r)?
+        return .Chroma { red, green, blue, similarity, smoothness, spill, refinement: take_scene_refinement(mut r)? }
+    }
+    if kind > 2 { fail bad_scene("key") }
+    let input = WireInputId { value: if kind == 2 { take_scene_uint(mut r, 18_446_744_073_709_551_615)? } else { 0 } }
+    let alpha = if kind == 2 { take_scene_flag(mut r)? } else { false }
+    let low = take_scene_byte(mut r)?
+    let high = take_scene_byte(mut r)?
+    let softness = take_scene_byte(mut r)?
+    let invert = take_scene_flag(mut r)?
+    let refinement = take_scene_refinement(mut r)?
+    if kind == 1 { return .Luma { low, high, softness, invert, refinement } }
+    .Fill { input, channel: if alpha { .Alpha } else { .Luma }, low, high, softness, invert, refinement }
+}
+
+priv fn put_scene_layer(mut out: std.bytes.Bytes, layer: WireSceneLayer) {
+    put_scene_uint(mut out, layer.id.value.to_u64())
+    let flags: u8 = if layer.enabled { 1 } else { 0 }
+    if layer.crop.is_some() { flags += 2 }
+    if layer.mask is .Some(m) { flags += if m.invert { 12 } else { 4 } }
+    if layer.key.is_some() { flags += 16 }
+    out.push_byte(flags)
+    let g = layer.geometry
+    out.push_byte(g.quarter_turns)
+    put_scene_uint(mut out, layer.name.len())
+    out.push_str(layer.name)
+    match layer.source {
+        .Input { input } => { out.push_byte(0); put_scene_uint(mut out, input.value) },
+        .Scene { scene } => { out.push_byte(1); put_scene_uint(mut out, scene.value) },
+    }
+    put_scene_int(mut out, g.x)
+    put_scene_int(mut out, g.y)
+    put_scene_uint(mut out, g.width.to_u64())
+    put_scene_uint(mut out, g.height.to_u64())
+    out.push_byte(layer.opacity)
+    put_scene_int(mut out, g.tilt_millidegrees)
+    put_scene_uint(mut out, g.anchor_x.to_u64())
+    put_scene_uint(mut out, g.anchor_y.to_u64())
+    put_scene_int(mut out, layer.z_order)
+    if layer.crop is .Some(c) { for v in [c.x, c.y, c.width, c.height] { put_scene_uint(mut out, v.to_u64()) } }
+    if layer.mask is .Some(m) { for v in [m.x, m.y, m.width, m.height] { put_scene_uint(mut out, v.to_u64()) } }
+    if layer.key is .Some(key) { put_scene_key(mut out, key) }
+    out.push_byte(layer.effects.len().to_u8())
+    for effect in layer.effects {
+        out.push_byte(scene_effect_kind(effect.name) ?? 255)
+        for value in effect.parameters { put_scene_int(mut out, value) }
+    }
+}
+
+priv fn take_scene_layer(mut r: SceneReader) -> WireSceneLayer fails { WireError } {
+    let id = WireSceneLayerId { value: take_scene_u32(mut r)? }
+    let flags = take_scene_byte(mut r)?
+    let masked = flags & 4u8 != 0
+    let invert = flags & 8u8 != 0
+    if flags > 31 || (invert && !masked) { fail bad_scene("layers") }
+    let quarter_turns = take_scene_byte(mut r)?
+    let length = take_scene_uint(mut r, MAX_SCENE_LAYER_NAME_BYTES)?
+    if length > r.bytes.len() - r.at { fail bad_scene("layers") }
+    let raw = r.bytes[r.at..r.at + length].to_vec()
+    r.at += length
+    let name = try { std.bytes.Bytes.from_vec(move raw).to_str()? } catch { _ => fail bad_scene("name") }
+    let nested = take_scene_flag(mut r)?
+    let target = take_scene_uint(mut r, 18_446_744_073_709_551_615)?
+    let x = take_scene_int(mut r)?
+    let y = take_scene_int(mut r)?
+    let width = take_scene_u32(mut r)?
+    let height = take_scene_u32(mut r)?
+    let opacity = take_scene_byte(mut r)?
+    let tilt_millidegrees = take_scene_int(mut r)?
+    let anchor_x = take_scene_u16(mut r)?
+    let anchor_y = take_scene_u16(mut r)?
+    let z_order = take_scene_int(mut r)?
+    let crop: Option<WireLayerCrop> = .None
+    if flags & 2u8 != 0 {
+        let left = take_scene_u32(mut r)?
+        let top = take_scene_u32(mut r)?
+        let across = take_scene_u32(mut r)?
+        crop = .Some(WireLayerCrop { x: left, y: top, width: across, height: take_scene_u32(mut r)? })
+    }
+    let mask: Option<WireLayerMask> = .None
+    if masked {
+        let left = take_scene_u32(mut r)?
+        let top = take_scene_u32(mut r)?
+        let across = take_scene_u32(mut r)?
+        mask = .Some(WireLayerMask { x: left, y: top, width: across, height: take_scene_u32(mut r)?, invert })
+    }
+    let key: Option<WireLayerKey> = .None
+    if flags & 16u8 != 0 { key = .Some(take_scene_key(mut r)?) }
+    let effects: Vec<WireLayerEffect> = []
+    let count = take_scene_byte(mut r)?
+    if count.to_u64() > MAX_SCENE_LAYER_EFFECTS { fail bad_scene("effects") }
+    for _ in 0..count.to_u64() {
+        let .Some(shape) = scene_effect_shape(take_scene_byte(mut r)?) else { fail bad_scene("effects") }
+        let parameters: Vec<i32> = []
+        for _ in 0..shape.1 { parameters.push(take_scene_int(mut r)?) }
+        effects.push(WireLayerEffect { name: shape.0.clone(), parameters: move parameters })
+    }
+    WireSceneLayer {
+        id, name, enabled: flags & 1u8 != 0, opacity, z_order, crop, mask, key, effects: move effects,
+        source: if nested { .Scene { scene: WireSceneId { value: target } } } else { .Input { input: WireInputId { value: target } } },
+        geometry: WireLayerGeometry { x, y, width, height, quarter_turns, tilt_millidegrees, anchor_x, anchor_y },
+    }
+}
+
+priv fn pack_scene_layers(layers: [WireSceneLayer]) -> str {
+    let out = std.bytes.Bytes.with_capacity(layers.len() * 64 + 2)
+    put_scene_uint(mut out, layers.len())
+    for layer in layers { put_scene_layer(mut out, layer) }
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+priv fn unpack_scene_layers(packed: str) -> Vec<WireSceneLayer> fails { WireError } {
+    let limit = (MAX_SCENE_LAYOUT_BYTES * 4 + 2) / 3
+    if packed.len() > limit {
+        fail WireError.FieldValueTooLong { field: "layers", bytes: packed.len(), maximum: limit }
+    }
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(packed), .UrlNoPad)? } catch { _ => fail bad_scene("layers") }
+    // Spare bits and padding would give one layout several spellings.
+    if std.enc.base64_str(bytes, .UrlNoPad) != packed { fail bad_scene("layers") }
+    let r = SceneReader { bytes: move bytes }
+    let count = take_scene_uint(mut r, MAX_SCENE_LAYERS)?
+    let layers: Vec<WireSceneLayer> = []
+    for _ in 0..count { layers.push(take_scene_layer(mut r)?) }
+    if r.at != r.bytes.len() { fail bad_scene("layers") }
+    move layers
+}
