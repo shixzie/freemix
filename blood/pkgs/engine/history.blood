@@ -66,13 +66,9 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .RenameInput { input: id, .. }
         | .SetMediaPlayback { input: id, .. }
         | .SetInputVideoDelay { input: id, .. } => id == input,
-        .SetInputLifecycle { edit } => match edit {
-            .SetCategory { input: target, .. }
-            | .SetColor { input: target, .. }
-            | .SetPaused { input: target, .. }
-            | .SetClosed { input: target, .. } => target == input,
-            .SetCategories { .. } => false,
-        },
+        .SetInputLifecycle { edit } => edit.names_input(input),
+        .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
+        .SetShortcut { shortcut } => shortcut_names_input(shortcut, input),
         .AddTitle { input: id, .. } => id == input,
         .SetMultiview { definition: .Some(d), .. } => d.uses_input(input),
         .SetSecondaryMix { config: .Some(c), .. } => mix_names(c, input),
@@ -175,7 +171,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 }),
                 .None => .None,
             },
-            .SetClosed { input, .. } => match show.input_by_id(input) {
+            .SetClosed { input, .. } | .ReopenPaused { input } => match show.input_by_id(input) {
+                .Some(existing) if existing.lifecycle.paused => .Some(.SetInputLifecycle { edit: .ReopenPaused { input } }),
                 .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
                     edit: .SetClosed { input, closed: existing.lifecycle.closed },
                 }),

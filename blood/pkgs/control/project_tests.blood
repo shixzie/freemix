@@ -100,6 +100,25 @@ test "project round-trip preserves generator alpha, audio, rate and source requi
     assert next.inputs[1] == saved.inputs[1]
 }
 
+test "catalogue: a reused input ID never inherits a template's device, requirements, strip metadata or list" {
+    let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
+    let id = p.inputs[3].id
+    p.inputs[3].kind = .Device { stable_key: "private-camera", capture: freemix.model.CaptureConfig {} }
+    p.inputs[3].required_capabilities = ["video.capture"]
+    p.input_audio_strips[3].label = "Old microphone"
+    let show = freemix.engine.from_project(p)?
+    assert project_from_show(p, show).inputs[3] == p.inputs[3]
+    let gone = pt_step(show, .RemoveInput { input: id })
+    let reused = pt_step(gone, .AddInput { input: id, name: "New", source: .Bars })
+    let saved = project_from_show(p, reused)
+    assert saved.inputs[3].kind is .Simulated { video: .Bars, .. }
+    assert saved.inputs[3].required_capabilities.is_empty()
+    assert saved.input_audio_strips[3].label == ""
+    assert saved.validate().is_valid()
+    p.media_lists.push(freemix.model.MediaListEntry { input: id })
+    assert project_from_show(p, reused).media_lists.is_empty()
+}
+
 test "logical outputs round trip forward cell references, sparse slots, overlay subsets and bus IDs" {
     let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
     p.scenes = [freemix.model.Scene {}]

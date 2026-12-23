@@ -457,6 +457,12 @@ pub fn Project.remove_input(mut project: Project, id: freemix.types.InputId) -> 
     if project.input_is_referenced(id) {
         fail ModelError.Locked { what: "input_referenced" }
     }
+    project.set_input_video_delay(id, 0)?
+    let m = 0
+    while m < project.media_lists.len() {
+        if project.media_lists[m].input == id { let _ = project.media_lists.try_remove(m) }
+        else { m += 1 }
+    }
     try { let _ = project.inputs.remove(index)? } catch { std.NotFound { .. } => {} }
     let s = 0
     while s < project.input_audio_strips.len() {

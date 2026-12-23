@@ -310,9 +310,11 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     for model_input in project.inputs {
         ids.push(model_input.id)
         let strip: EngineStrip = EngineStrip.default()
+        let saved_strip: Option<freemix.model.InputAudioStrip> = .None
         for candidate in project.input_audio_strips {
             if candidate.input == model_input.id {
                 strip = engine_strip_from_model(candidate.state.clone())
+                saved_strip = .Some(candidate.clone())
             }
         }
         let lifecycle: freemix.model.InputLifecycle = freemix.model.InputLifecycle {}
@@ -333,6 +335,9 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
             id: model_input.id
             name: model_input.name.clone()
             source: source_from_kind(model_input.kind.clone())
+            saved_kind: .Some(model_input.kind.clone())
+            required_capabilities: model_input.required_capabilities.clone()
+            saved_strip
             lifecycle
             strip
             video_delay_frames: delay
@@ -412,7 +417,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     for entry in project.scene_flatten {
         scene_flatten.push(entry)
     }
-    ShowState {
+    let show = ShowState {
         name: project.name.clone()
         frame_rate: project.settings.frame_rate
         inputs
@@ -453,6 +458,8 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         next_edit: 1
         action_budget_used: 0
     }
+    if !air_sources_open(show) { fail EngineLoadError.SwitcherRefused { token: "input_closed" } }
+    move show
 }
 
 fn project_has_input(project: freemix.model.Project, id: freemix.types.InputId) -> bool {

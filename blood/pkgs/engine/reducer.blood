@@ -158,24 +158,13 @@ pub fn apply_switcher(
     }
 }
 
-fn check_input_open(show: ShowState, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
-    match show.input_by_id(input) {
-        .Some(found) => if found.lifecycle.closed {
-            .Err(reject_conflict("input", "input_closed", "input ${input.value} is closed; reopen it first"))
-        } else {
-            .Ok(())
-        },
-        .None => .Err(reject_unknown_input(input)),
-    }
-}
-
-fn input_on_air(show: ShowState, input: freemix.types.InputId) -> bool {
+fn direct_air_source(show: ShowState, input: freemix.types.InputId) -> bool {
     // A live cut can temporarily take a saved Program source off air. The
     // bundle must still be able to restore that bank with its input open.
     for config in show.secondary_mixes {
         if config.program is .Input { input: id } && id == input { return true }
     }
-    match freemix.switcher.input_usage_of(show.switcher.clone(), input) {
+    match freemix.switcher.input_usage_of(show.switcher, input) {
         .Some(.Program) | .Some(.Transition) | .Some(.ManualTransition) | .Some(.Overlay(_))
         | .Some(.OverlayQueue(_)) | .Some(.Stinger(_)) | .Some(.LogicalOutput(_)) => true,
         _ => false,
@@ -343,6 +332,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.name = source.name.clone()
     target.frame_rate = source.frame_rate
     target.inputs = source.inputs.clone()
+    target.input_generation = target.input_generation.wrapping_add(1)
+    for row in mut target.inputs { row.generation = target.input_generation }
     target.categories = source.categories.clone()
     target.switcher = source.switcher.clone()
     target.secondary_mixes = source.secondary_mixes.clone()
@@ -732,6 +723,9 @@ fn apply_command_body(
         }
         .RemoveInput { input } => {
             let index = require_input_index(show, input)?
+            if input_referenced(show, input) {
+                return .Err(reject_conflict("input", "input_referenced", "remove this input from its scene, alias, shortcut or grade first"))
+            }
             for entry in show.playlist.entries {
                 if entry.input == input {
                     return .Err(reject_invalid("input", "playlist_reference", "input is used by playlist entry ${entry.id}"))
@@ -1139,7 +1133,7 @@ fn apply_command_body(
             .Ok(.Some(frame))
         }
         .MediaConfigure { input, config } => {
-            require_input_index(show, input)?
+            check_input_open(show, input)?
             let playback = try {
                 freemix.playback.MediaPlayback.new(config.clone())?
             } catch {
@@ -1396,7 +1390,7 @@ fn add_input_impl(
     }
     validate_input_name(show, name.clone(), .None)?
     apply_switcher(mut show, freemix.switcher.SwitcherCommand.AddInput { input }, mut events)?
-    show.inputs.push(ShowInput.initial(input, name, source))
+    append_row(mut show, ShowInput.initial(input, name, source))
     events.push(EngineEvent.InputAdded { input })
     .Ok(())
 }
@@ -1478,25 +1472,8 @@ fn apply_lifecycle_edit(
                 closed: next.closed
             })
         }
-        .SetClosed { input, closed } => {
-            let index = lifecycle_for_index(show, input)?
-            if closed && input_on_air(show, input) {
-                return .Err(reject_conflict("input", "input_on_air", "an input on air cannot be closed"))
-            }
-            let lifecycle = show.inputs[index].lifecycle
-            let action: freemix.model.LifecycleAction = if closed { .Close } else { .Reopen }
-            let next = try {
-                lifecycle.apply(action)?
-            } catch {
-                _ => return .Err(reject_conflict("closed", "invalid_lifecycle_transition", "input cannot change closed state from its current lifecycle"))
-            }
-            show.inputs[index].lifecycle = next
-            events.push(EngineEvent.InputLifecycleChanged {
-                input
-                paused: next.paused
-                closed: next.closed
-            })
-        }
+        .SetClosed { input, closed } => change_closed(mut show, input, closed, false, mut events)?,
+        .ReopenPaused { input } => change_closed(mut show, input, false, true, mut events)?,
         .SetCategories { categories } => {
             try {
                 freemix.model.validate_input_categories(categories.view_of())?
@@ -1564,6 +1541,7 @@ fn apply_scene_layer_add(
         _ => return .Err(reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"))
     }
     show.scenes[scene_index] = updated
+    check_layer_air(show)?
     events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
     .Ok(())
 }
@@ -1590,6 +1568,7 @@ fn apply_scene_layer_update(
         }
         .None => return .Err(reject_not_found("layer", "unknown_layer", "scene has no such layer"))
     }
+    check_layer_air(show)?
     events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
     .Ok(())
 }
@@ -1873,7 +1852,7 @@ fn add_title_impl(
     }
     let template_id = template.id.value
     apply_switcher(mut show, freemix.switcher.SwitcherCommand.AddInput { input }, mut events)?
-    show.inputs.push(ShowInput.initial(input, name, EngineInputSource.Title))
+    append_row(mut show, ShowInput.initial(input, name, EngineInputSource.Title))
     show.titles.push(ShowTitle {
         input
         runtime: freemix.titles.TitleRuntime.from_scene(scene)

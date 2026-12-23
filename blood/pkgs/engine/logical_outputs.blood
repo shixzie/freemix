@@ -116,8 +116,10 @@ priv fn check_output_edit(show: ShowState, command: freemix.switcher.SwitcherCom
             if !show.has_output(config.output) {
                 return .Err(reject_invalid("output", "unknown_output", "choose an existing project output"))
             }
+            check_route_open(show, config.source)?
             config.audio
         },
+        .SetLogicalOutputSource { source, .. } => return check_route_open(show, source),
         .SetLogicalOutputAudio { audio, .. } => audio,
         _ => return .Ok(()),
     }

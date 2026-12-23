@@ -120,21 +120,6 @@ fn model_input_kind_from_engine(
     }
 }
 
-fn template_strip_base(
-    template: freemix.model.Project,
-    id: freemix.types.InputId,
-) -> freemix.model.InputAudioStrip {
-    for strip in template.input_audio_strips {
-        if strip.input == id {
-            return strip.clone()
-        }
-    }
-    freemix.model.InputAudioStrip {
-        input: id
-        ..freemix.model.InputAudioStrip {}
-    }
-}
-
 fn template_bus(template: freemix.model.Project, id: freemix.types.BusId, name: str) -> freemix.model.AudioBus {
     for bus in template.audio_buses {
         if bus.id == id {
@@ -217,15 +202,9 @@ pub fn project_from_show(
         frame_rate: show.frame_rate
     }
     for input in show.inputs {
-        let kind = model_input_kind_from_engine(input.source, format)
-        let required_capabilities: Vec<str> = []
-        for existing in template.inputs {
-            if existing.id == input.id {
-                kind = existing.kind.clone()
-                required_capabilities = existing.required_capabilities.clone()
-                break
-            }
-        }
+        // Numeric IDs can be reused before a checkpoint. Preserve settings
+        // from this generation only, including private capture configuration.
+        let kind = input.saved_kind.clone() ?? model_input_kind_from_engine(input.source, format)
         if kind is .Media { asset_uri, playback } {
             let uri = asset_uri.clone()
             if show.media_list_index(input.id) is .Some(i) {
@@ -237,9 +216,9 @@ pub fn project_from_show(
             id: input.id
             name: input.name.clone()
             kind
-            required_capabilities
+            required_capabilities: input.required_capabilities.clone()
         })
-        let base = template_strip_base(template, input.id)
+        let base = input.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: input.id }
         strips.push(freemix.model.InputAudioStrip {
             input: input.id
             state: model_strip_state_from_engine(input.strip)
@@ -295,14 +274,9 @@ pub fn project_from_show(
             target.running = stream.running || show.deferred_streams.contains(target.id)
         }
     }
-    let lists: Vec<freemix.model.MediaListEntry> = []
-    for entry in template.media_lists {
-        if !show.has_input(entry.input) { continue }
-        let saved = entry.clone()
-        if show.media_list_index(entry.input) is .Some(i) { saved.list = show.media_lists[i].list.clone() }
-        lists.push(saved)
+    project.media_lists = show.media_lists.map { entry =>
+        freemix.model.MediaListEntry { input: entry.input, list: entry.list.clone() }
     }
-    project.media_lists = lists
     project.main_mix = project_main_mix(show)
     project
 }

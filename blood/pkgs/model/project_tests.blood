@@ -376,7 +376,10 @@ test "add and remove inputs preserve strip invariants and references" {
     assert (try { p.add_input(color_input(1, "Dup Id"))?; false } catch { ModelError.DuplicateId { .. } => true, _ => false })
     assert (try { p.add_input(color_input(3, "Two"))?; false } catch { ModelError.DuplicateInputName { .. } => true, _ => false })
     assert (try { p.remove_input(iid(9))?; false } catch { ModelError.UnknownInput { .. } => true, _ => false })
+    p.set_input_video_delay(iid(2), 18)?
+    p.media_lists.push(MediaListEntry { input: iid(2) })
     p.remove_input(iid(2))?
+    assert p.input_video_delays.is_empty() && p.media_lists.is_empty()
     assert p.inputs.len() == 1 && p.input_audio_strips.len() == 1
     assert p.input_audio_strips[0].input == iid(1)
 }

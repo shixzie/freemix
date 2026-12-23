@@ -1,0 +1,76 @@
+namespace freemix.engine
+
+priv fn close_row(input: freemix.types.InputId) -> EngineCommand {
+    .SetInputLifecycle { edit: .SetClosed { input, closed: true } }
+}
+
+test "lifecycle: a held movie does not tick, close drops transport and undo reopens held with a fresh generation" {
+    let show = movie()
+    let input = input5()
+    show.media[0].provider_clock = false
+    let running = ok(show, .MediaControl { input, operation: .Play }).show
+    let first = tick_frame(running, EngineRuntime.new(), 1, 33).show
+    assert first.media[0].playback.position().value == 1
+    let held = ok(first, .SetInputLifecycle { edit: .SetPaused { input, paused: true } }).show
+    let later = tick_frame(held, EngineRuntime.new(), 2, 66).show
+    assert later.media == held.media && later.media[0].playback.state == .Playing
+    let closed = ok(later, close_row(input))
+    assert closed.show.media.is_empty() && closed.events.len() == 2
+    assert closed.events[0] == EngineEvent.MediaStateChanged { input, state: "closed" }
+    assert closed.show.inputs[4].generation > held.inputs[4].generation
+    let back = ok(closed.show, .Undo { expected_edit: .None }).show
+    assert back.inputs[4].lifecycle == held.inputs[4].lifecycle && back.media.is_empty()
+    assert back.inputs[4].generation > closed.show.inputs[4].generation
+    let redone = ok(back, .Redo { expected_edit: .None }).show
+    assert redone.inputs[4].lifecycle == closed.show.inputs[4].lifecycle
+    let reopened = ok(redone, .SetInputLifecycle { edit: .SetClosed { input, closed: false } }).show
+    assert !reopened.input_held(input)
+    let removed = ok(reopened, .RemoveInput { input }).show
+    let reused = ok(removed, .AddInput { input, name: "Movie", source: .Bars }).show
+    assert reused.inputs[4].generation > reopened.inputs[4].generation
+}
+
+test "lifecycle: nested scene sources and key inputs cannot disappear from air or get taken while closed" {
+    let show = ShowState.demo()
+    let outer = freemix.types.SceneId { value: 7 }
+    let inner = freemix.types.SceneId { value: 9 }
+    show.inputs[1].source = .Scene { scene: outer }
+    let fill = freemix.model.Layer { source: .Input { id: input3() },
+        key: .Some(.Fill(freemix.model.FillLayerKey { key_input: input4() })) }
+    show.scenes = [
+        freemix.model.Scene { id: outer, layers: [freemix.model.Layer { source: .Scene { id: inner } }] },
+        freemix.model.Scene { id: inner, layers: [fill.clone()] },
+    ]
+    let air = ok(show, .Cut).show
+    for id in [input3(), input4()] {
+        let _ = refused(air, close_row(id))
+        let _ = refused(show, .RemoveInput { input: id })
+        let closed = ok(show, close_row(id)).show
+        for cmd in [EngineCommand.Cut, .StartManualTransition { kind: .Fade }, .SelectPreview { input: input2() },
+            .TakeInput { input: input2() }, .ApplyMixEffect { targets: [1],
+                effect: .Overlay { channel: 2, source: .Some(.Input(input2())), duration_frames: 0 } }] {
+            let out = refused(closed, cmd)
+            assert out.show == closed
+        }
+    }
+    air.scenes[1].layers[0].enabled = false
+    let hidden = ok(air, close_row(input4())).show
+    let _ = refused(hidden, .UpdateSceneLayer { scene: inner, layer: fill })
+    let _ = refused(hidden, .RemoveInput { input: input4() })
+}
+
+test "lifecycle: aliases and scene audio follow their underlying sources, even through repeated branches" {
+    let show = ShowState.demo()
+    let scene = freemix.types.SceneId { value: 77 }
+    show.inputs[0].source = .Scene { scene }
+    show.inputs[0].saved_kind = .Some(.Scene { scene_id: scene, audio_source: .Some(input2()) })
+    show.inputs[2].saved_kind = .Some(.Alias { target: input4() })
+    show.scenes = [freemix.model.Scene { id: scene, layers: [
+        freemix.model.Layer { source: .Input { id: input3() } },
+        freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, source: .Input { id: input3() } },
+    ] }]
+    for id in [input2(), input3(), input4()] { let _ = refused(show, close_row(id)) }
+    assert active_sources(show, input1()).len() == 5
+    show.inputs[3].saved_kind = .Some(.Alias { target: input1() })
+    assert active_sources(show, input1()).len() == 5
+}

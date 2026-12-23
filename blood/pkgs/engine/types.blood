@@ -277,6 +277,13 @@ pub struct ShowInput {
     pub id: freemix.types.InputId
     pub name: str
     pub source: EngineInputSource
+    /// Private settings not represented by the render source. Retain them
+    /// with the row so neither duplication nor undo needs a stale template.
+    pub saved_kind: Option<freemix.model.InputKind> = .None
+    pub required_capabilities: Vec<str> = []
+    pub saved_strip: Option<freemix.model.InputAudioStrip> = .None
+    /// A reader may outlive a close and reopen between successive frames.
+    pub generation: u64 = 0
     pub lifecycle: freemix.model.InputLifecycle
     pub strip: EngineStrip
     pub video_delay_frames: u32
@@ -432,13 +439,14 @@ pub fn ShowHistory.empty() -> ShowHistory {
 // Command payloads.
 // ---------------------------------------------------------------------------
 
-/// Input lifecycle edits (IN-026 subset with exact inverses).
+/// Input lifecycle edits. ReopenPaused is the inverse of closing a held input.
 @derive(Eq, Show, std.Json)
 pub enum EngineInputLifecycleEdit {
     SetCategory { input: freemix.types.InputId, category: Option<u64> }
     SetColor { input: freemix.types.InputId, color: Option<freemix.model.InputColorLabel> }
     SetPaused { input: freemix.types.InputId, paused: bool }
     SetClosed { input: freemix.types.InputId, closed: bool }
+    ReopenPaused { input: freemix.types.InputId }
     SetCategories { categories: Vec<freemix.model.InputCategory> }
 }
 
@@ -447,6 +455,7 @@ pub fn EngineInputLifecycleEdit.names_input(edit: EngineInputLifecycleEdit, inpu
         .SetCategory { input: target, .. }
         | .SetColor { input: target, .. }
         | .SetPaused { input: target, .. }
+        | .ReopenPaused { input: target }
         | .SetClosed { input: target, .. } => target == input,
         .SetCategories { .. } => false,
     }
@@ -792,6 +801,7 @@ pub struct ShowState {
     pub name: str
     pub frame_rate: freemix.types.FrameRate
     pub inputs: Vec<ShowInput>
+    pub input_generation: u64 = 0
     pub categories: Vec<freemix.model.InputCategory>
     pub switcher: freemix.switcher.SwitcherState
     /// Configured home positions. Live takes never overwrite the saved buses.

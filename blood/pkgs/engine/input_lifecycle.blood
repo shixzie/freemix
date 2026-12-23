@@ -1,0 +1,153 @@
+namespace freemix.engine
+
+priv fn append_row(mut show: ShowState, move row: ShowInput) {
+    show.input_generation = show.input_generation.wrapping_add(1)
+    row.generation = show.input_generation
+    show.inputs.push(move row)
+}
+
+pub fn ShowState.input_held(show: ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(i) = show.input_index(input) else { return true }
+    show.inputs[i].lifecycle.state() != .Active
+}
+
+priv fn layer_names_input(layer: freemix.model.Layer, input: freemix.types.InputId) -> bool {
+    if layer.source is .Input { id } && id == input { return true }
+    layer.key is .Some(key) && key.key_input() == .Some(input)
+}
+
+priv fn shortcut_names_input(shortcut: freemix.model.Shortcut, input: freemix.types.InputId) -> bool {
+    let .Actions { actions } = shortcut.action else { return false }
+    actions.any { action => action.input() == .Some(input) }
+}
+
+/// Removal must also preserve disabled layers and inactive shortcuts. Closing
+/// is less restrictive: it only checks enabled paths to a protected bus.
+priv fn input_referenced(show: ShowState, input: freemix.types.InputId) -> bool {
+    for scene in show.scenes {
+        for layer in scene.layers { if layer_names_input(layer, input) { return true } }
+    }
+    for row in show.inputs {
+        match row.saved_kind {
+            .Some(.Alias { target, .. }) if target == input => return true,
+            .Some(.Scene { audio_source: .Some(id), .. }) if id == input => return true,
+            _ => {},
+        }
+    }
+    for row in show.shortcuts { if shortcut_names_input(row, input) { return true } }
+    for grade in show.grading.inputs { if grade.input == input { return true } }
+    false
+}
+
+priv fn visit_source(mut sources: Vec<freemix.model.SourceRef>, source: freemix.model.SourceRef) {
+    if !sources.contains(source) { sources.push(source) }
+}
+
+/// Iterate each reachable scene/input once, including indirect Scene inputs,
+/// alias targets, key/fill mattes and scene audio. Shared subgraphs never
+/// expand exponentially and even an invalid cycle terminates.
+priv fn active_sources(show: ShowState, input: freemix.types.InputId) -> Vec<freemix.model.SourceRef> {
+    let work = [freemix.model.SourceRef.Input { id: input }].to_vec()
+    let at = 0
+    while at < work.len() {
+        let source = work[at]
+        at += 1
+        match source {
+            .Input { id } => {
+                let .Some(i) = show.input_index(id) else { continue }
+                if show.inputs[i].source is .Scene { scene } { visit_source(mut work, .Scene { id: scene }) }
+                match show.inputs[i].saved_kind {
+                    .Some(.Alias { target, .. }) => visit_source(mut work, .Input { id: target }),
+                    .Some(.Scene { audio_source: .Some(audio), .. }) => visit_source(mut work, .Input { id: audio }),
+                    _ => {},
+                }
+            },
+            .Scene { id } => {
+                let .Some(i) = show.scene_index(id) else { continue }
+                for layer in show.scenes[i].layers {
+                    if !layer.enabled { continue }
+                    visit_source(mut work, layer.source)
+                    if layer.key is .Some(key) && key.key_input() is .Some(matte) {
+                        visit_source(mut work, .Input { id: matte })
+                    }
+                }
+            },
+        }
+    }
+    move work
+}
+
+priv fn check_input_open(show: ShowState, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
+    for source in active_sources(show, input) {
+        let .Input { id } = source else { continue }
+        let i = require_input_index(show, id)?
+        if show.inputs[i].lifecycle.closed {
+            return .Err(reject_conflict("input", "input_closed", "input ${id.value} is closed; reopen it first"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_route_open(show: ShowState, source: freemix.switcher.OutputSource) -> Result<(), freemix.command.Rejection> {
+    if source is .Input(id) { check_input_open(show, id)? }
+    if source is .MultiView(cells) {
+        for cell in cells { if cell is .Input(id) { check_input_open(show, id)? } }
+    }
+    .Ok(())
+}
+
+priv fn input_on_air(show: ShowState, input: freemix.types.InputId) -> bool {
+    if direct_air_source(show, input) || show.replay_settings.sources.contains(input) ||
+        show.playlist.followed_movie() == .Some(input) { return true }
+    for row in show.inputs {
+        if !(row.source is .Scene { .. }) && !(row.saved_kind is .Some(.Alias { .. })) { continue }
+        if direct_air_source(show, row.id) && active_sources(show, row.id).contains(.Input { id: input }) { return true }
+    }
+    false
+}
+
+priv fn air_sources_open(show: ShowState) -> bool {
+    for row in show.inputs {
+        if row.lifecycle.closed && input_on_air(show, row.id) { return false }
+    }
+    true
+}
+
+priv fn check_layer_air(show: ShowState) -> Result<(), freemix.command.Rejection> {
+    if !air_sources_open(show) {
+        return .Err(reject_conflict("layer", "input_closed", "reopen the source before adding it to an on-air scene"))
+    }
+    .Ok(())
+}
+
+priv fn drop_transport(mut show: ShowState, input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+    if show.media_index(input) is .Some(i) {
+        let _ = show.media.try_remove(i)
+        events.push(.MediaStateChanged { input, state: "closed" })
+    }
+    if show.media_list_index(input) is .Some(i) {
+        show.media_lists[i].provider = false
+        show.media_lists[i].ended = false
+        show.media_lists[i].cue_generation = show.media_lists[i].cue_generation.wrapping_add(1)
+        events.push(.MediaStateChanged { input, state: "closed" })
+    }
+}
+
+priv fn change_closed(mut show: ShowState, input: freemix.types.InputId, closed: bool, paused: bool,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let index = require_input_index(show, input)?
+    if closed && input_on_air(show, input) {
+        return .Err(reject_conflict("input", "input_in_use", "an input in use by a live bus or recorder cannot be closed"))
+    }
+    let action: freemix.model.LifecycleAction = if closed { .Close } else { .Reopen }
+    let next = try { show.inputs[index].lifecycle.apply(action)? } catch {
+        _ => return .Err(reject_conflict("closed", "invalid_lifecycle_transition", "input cannot change closed state from its current lifecycle"))
+    }
+    next.paused = paused
+    if closed { drop_transport(mut show, input, mut events) }
+    show.input_generation = show.input_generation.wrapping_add(1)
+    show.inputs[index].generation = show.input_generation
+    show.inputs[index].lifecycle = next
+    events.push(.InputLifecycleChanged { input, paused, closed })
+    .Ok(())
+}
