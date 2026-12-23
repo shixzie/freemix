@@ -1,0 +1,544 @@
+namespace freemix.titles
+
+// Every document is built in memory, section by section, as Photoshop lays it out.
+
+priv fn put_be(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0..size { out.push(((value >> ((size - 1 - i) * 8)) & 0xff).to_u8()) }
+}
+
+priv fn put_signed(mut out: Vec<u8>, value: i64) {
+    put_be(mut out, (if value < 0 { value + 4_294_967_296 } else { value }).to_u64(), 4)
+}
+
+priv fn put_text(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(std.text.byte(text, i)) }
+}
+
+priv fn put_all(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// Length-prefixed UTF-16, ASCII only.
+priv fn put_wide(mut out: Vec<u8>, text: str) {
+    put_be(mut out, text.len() + 1, 4)
+    for i in 0..text.len() { put_be(mut out, std.text.byte(text, i).to_u64(), 2) }
+    put_be(mut out, 0, 2)
+}
+
+priv fn put_double(mut out: Vec<u8>, value: f64) { put_be(mut out, std.f64.to_bits(value), 8) }
+
+priv fn fake_block(key: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_text(mut out, "8BIM${key}")
+    put_be(mut out, body.len(), 4)
+    put_all(mut out, body)
+    if body.len() % 2 == 1 { out.push(0) }
+    out
+}
+
+priv fn psd_numbers(values: [u64], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { put_be(mut out, v, size) }
+    out
+}
+
+priv struct FakeLayer {
+    name: str
+    left: i64
+    top: i64
+    width: u64
+    height: u64
+    /// Straight RGBA.
+    pixels: Vec<u8>
+    alpha: bool
+    rle: bool
+    opacity: u64
+    clipped: bool
+    hidden: bool
+    blend: str
+    blocks: Vec<u8>
+    /// The record's mask section and the mask channel, compression included.
+    mask: Vec<u8>
+    mask_channel: Vec<u8>
+}
+
+priv fn fake_layer(name: str, left: i64, top: i64, width: u64, height: u64, color: [u8; 4]) -> FakeLayer {
+    let pixels: Vec<u8> = []
+    for _ in 0..width * height { put_all(mut pixels, color) }
+    FakeLayer {
+        name: name.clone(), left, top, width, height, pixels, alpha: true, rle: true, opacity: 255,
+        clipped: false, hidden: false, blend: "norm", blocks: [], mask: [], mask_channel: [],
+    }
+}
+
+priv fn fake_marker(name: str, kind: u64, blend: str) -> FakeLayer {
+    let body = psd_numbers([kind], 4)
+    put_text(mut body, "8BIM${blend}")
+    let layer = fake_layer(name, 0, 0, 0, 0, [0u8, 0, 0, 0])
+    layer.blocks = fake_block("lsct", body)
+    layer
+}
+
+/// Runs of three or more repeat; everything else is stored one literal at a time.
+priv fn pack_row(row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < row.len() {
+        let run: u64 = 1
+        while i + run < row.len() && run < 128 && row[i + run] == row[i] { run += 1 }
+        if run >= 3 { out.push((257 - run).to_u8()) } else {
+            run = 1
+            out.push(0)
+        }
+        out.push(row[i])
+        i += run
+    }
+    out
+}
+
+/// Planes `slots` of RGBA `pixels`: the code, all row lengths, then all rows.
+priv fn fake_planes(pixels: [u8], width: u64, slots: [u64], rle: bool) -> Vec<u8> {
+    let sizes: Vec<u8> = psd_numbers([if rle { 1u64 } else { 0u64 }], 2)
+    let rows: Vec<u8> = []
+    let height = if width == 0 { 0u64 } else { pixels.len() / 4 / width }
+    for slot in slots {
+        for y in 0..height {
+            let row: Vec<u8> = []
+            for x in 0..width { row.push(pixels[(y * width + x) * 4 + slot]) }
+            if rle {
+                let packed = pack_row(row)
+                put_be(mut sizes, packed.len(), 2)
+                put_all(mut rows, packed)
+            } else { put_all(mut rows, row) }
+        }
+    }
+    put_all(mut sizes, rows)
+    sizes
+}
+
+priv fn put_section(mut out: Vec<u8>, body: [u8]) {
+    put_be(mut out, body.len(), 4)
+    put_all(mut out, body)
+}
+
+priv fn fake_layers(layers: [FakeLayer]) -> Vec<u8> {
+    let info: Vec<u8> = []
+    let channels: Vec<u8> = []
+    // A negative count says the merged picture has transparency.
+    put_be(mut info, 65_536 - layers.len(), 2)
+    for l in layers {
+        for edge in [l.top, l.left, l.top + l.height.to_i64(), l.left + l.width.to_i64()] { put_signed(mut info, edge) }
+        let ids: Vec<u64> = if l.alpha { [65_535u64, 0, 1, 2] } else { [0u64, 1, 2] }
+        let masked = l.mask_channel.len() > 0
+        put_be(mut info, ids.len() + if masked { 1u64 } else { 0u64 }, 2)
+        for id in ids {
+            let body = fake_planes(l.pixels, l.width, [if id == 65_535 { 3u64 } else { id }], l.rle)
+            put_be(mut info, id, 2)
+            put_be(mut info, body.len(), 4)
+            put_all(mut channels, body)
+        }
+        if masked {
+            put_be(mut info, 65_534, 2)
+            put_be(mut info, l.mask_channel.len(), 4)
+            put_all(mut channels, l.mask_channel)
+        }
+        put_text(mut info, "8BIM${l.blend}")
+        info.push(l.opacity.to_u8())
+        info.push(if l.clipped { 1 } else { 0 })
+        info.push(if l.hidden { 2 } else { 0 })
+        info.push(0)
+        let extra: Vec<u8> = []
+        put_section(mut extra, l.mask)
+        put_section(mut extra, [])
+        extra.push(l.name.len().to_u8())
+        put_text(mut extra, l.name)
+        while extra.len() % 4 != 0 { extra.push(0) }
+        put_all(mut extra, l.blocks)
+        put_section(mut info, extra)
+    }
+    put_all(mut info, channels)
+    if info.len() % 2 == 1 { info.push(0) }
+    let out: Vec<u8> = []
+    put_section(mut out, info)
+    put_be(mut out, 0, 4)
+    out
+}
+
+/// A document with a resolution resource and a merged picture of `merged` RGBA.
+priv fn fake_psd(width: u64, height: u64, layers: [FakeLayer], merged: [u8; 4], rle: bool) -> Vec<u8> {
+    let has_alpha = layers.len() > 0
+    let out: Vec<u8> = []
+    put_text(mut out, "8BPS")
+    put_be(mut out, 1, 2)
+    put_be(mut out, 0, 6)
+    put_be(mut out, if has_alpha { 4 } else { 3 }, 2)
+    put_be(mut out, height, 4)
+    put_be(mut out, width, 4)
+    put_be(mut out, 8, 2)
+    put_be(mut out, 3, 2)
+    put_be(mut out, 0, 4)
+    let resources: Vec<u8> = []
+    put_text(mut resources, "8BIM")
+    put_be(mut resources, 1005, 2)
+    put_be(mut resources, 0, 2)
+    put_section(mut resources, psd_numbers([72u64, 1, 72, 1], 4))
+    put_section(mut out, resources)
+    let body: Vec<u8> = if has_alpha { fake_layers(layers) } else { [] }
+    put_section(mut out, body)
+    let pixels: Vec<u8> = []
+    for _ in 0..width * height { put_all(mut pixels, merged) }
+    let slots: Vec<u64> = if has_alpha { [0u64, 1, 2, 3] } else { [0u64, 1, 2] }
+    put_all(mut out, fake_planes(pixels, width, slots, rle))
+    out
+}
+
+priv fn psd_plain() -> PsdOptions { PsdOptions { id: TemplateId.new(9), name: "Artwork" } }
+
+priv fn psd_kinds(title: PsdTitle, layer: str) -> Vec<PsdLossKind> {
+    let out: Vec<PsdLossKind> = []
+    for loss in title.losses { if (loss.layer ?? "") == layer { out.push(loss.kind.clone()) } }
+    out
+}
+
+/// Decodes the pictures as the daemon would and draws the title.
+priv fn psd_drawn(title: PsdTitle) -> freemix.types.RawVideo fails { PsdError, TitleAssetError, InstantiateError, RenderError, image.Error } {
+    let uris: Vec<str> = []
+    let assets = TitleAssets.empty()
+    for picture in title.pictures {
+        let uri = "asset://psd/${picture.field.value}.png"
+        let decoded = image.decode(picture.png, image.Caps.default())?
+        assert decoded.w == picture.width && decoded.h == picture.height
+        assets.add_image(uri, TitleImage.new(decoded.w, decoded.h, move decoded.pixels)?)?
+        uris.push(uri)
+    }
+    let scene = title.bind_assets(uris)?.instantiate(TitleId.new(1))?
+    let frame = render_scene_with(scene, assets, RenderOptions.hold(0))?
+    assert !(frame.diagnostics.any { d => d is .MissingImage { .. } })
+    frame.video
+}
+
+priv fn psd_refusal(data: [u8]) -> str {
+    try {
+        let _ = import_psd(data, psd_plain())?
+        "accepted"
+    } catch {
+        PsdError.Malformed { .. } => "malformed",
+        PsdError.Unsupported { .. } => "unsupported",
+        PsdError.Limit { .. } => "limit",
+    }
+}
+
+priv fn small_layers() -> Vec<FakeLayer> {
+    let back = fake_layer("Background", 0, 0, 8, 4, [10u8, 20, 30, 255])
+    back.alpha = false
+    let bar = fake_layer("Bar", 2, 1, 4, 2, [200u8, 100, 50, 255])
+    bar.rle = false
+    bar.pixels[3] = 0
+    bar.opacity = 128
+    bar.blocks = fake_block("luni", { let b: Vec<u8> = []; put_wide(mut b, "Lower bar"); b })
+    let hidden = fake_layer("Alt", -2, 0, 4, 2, [1u8, 2, 3, 255])
+    hidden.hidden = true
+    [move back, move bar, move hidden]
+}
+
+test "psd import: raw and packed layers keep order, place, name, opacity and visibility" {
+    let title = import_psd(fake_psd(8, 4, small_layers(), [9u8, 9, 9, 255], true), psd_plain())?
+    let t = title.template
+    assert t.width == 8 && t.height == 4 && t.name == "Artwork" && t.background == COLOR_TRANSPARENT
+    assert t.elements.len() == 3 && title.pictures.len() == 3 && title.losses.is_empty()
+    assert t.elements[0].name == "Background" && t.elements[1].name == "Lower bar" && t.elements[2].name == "Alt"
+    assert t.elements[1].bounds == Bounds.new(2, 1, 4, 2) && t.elements[2].bounds == Bounds.new(-2, 0, 4, 2)
+    assert t.elements[1].opacity == 128 && t.elements[1].visible && !t.elements[2].visible
+    assert t.elements[0].z_index < t.elements[1].z_index && t.elements[1].z_index < t.elements[2].z_index
+    assert t.field_by_name("Lower bar") == .Some(title.pictures[1].field)
+
+    let video = psd_drawn(title)?
+    assert rgba_at(video, 0, 0) == Color.rgb(10, 20, 30)
+    // The bar's first pixel is clear, and the hidden layer draws nothing.
+    assert rgba_at(video, 2, 1) == Color.rgb(10, 20, 30)
+    let mixed = rgba_at(video, 3, 1)
+    assert mixed == Color.rgb(105, 60, 40)
+}
+
+test "psd import: the bound template survives JSON and refuses the wrong assets" {
+    let title = import_psd(fake_psd(8, 4, small_layers(), [9u8, 9, 9, 255], false), psd_plain())?
+    let bound = title.bind_assets(["asset://a", "asset://b", "asset://c"])?
+    assert bound.fields[2].default == FieldValue.Image("asset://c")
+    assert std.json.decode<TitleTemplate>(std.json.encode(bound))? == bound
+    assert (try title.bind_assets(["asset://a"])).is_err()
+    assert (try title.bind_assets(["asset://a", " ", "asset://c"])).is_err()
+}
+
+/// A mask section: rectangle, default color, flags, padding.
+priv fn fake_mask(top: u64, left: u64, bottom: u64, right: u64, outside: u8, flags: u8) -> Vec<u8> {
+    let out = psd_numbers([top, left, bottom, right], 4)
+    out.push(outside)
+    out.push(flags)
+    put_be(mut out, 0, 2)
+    out
+}
+
+test "psd import: groups, masks and clipping are baked and reported" {
+    let shape = fake_layer("Shape", 0, 0, 4, 2, [255u8, 0, 0, 255])
+    shape.mask = fake_mask(0, 0, 1, 2, 0, 0)
+    // One raw row: full, then half.
+    shape.mask_channel = [0u8, 0, 255, 128]
+    let photo = fake_layer("Photo", 0, 0, 4, 2, [0u8, 255, 0, 255])
+    photo.clipped = true
+    let top = fake_marker("Panel", 1, "pass")
+    top.opacity = 128
+    let title = import_psd(fake_psd(4, 2, [
+        fake_marker("</Layer group>", 3, "norm"), move shape, move photo, move top,
+    ], [0u8, 0, 0, 0], true), psd_plain())?
+    assert title.template.elements.len() == 2
+    assert title.template.elements[0].name == "Panel / Shape" && title.template.elements[1].name == "Panel / Photo"
+    assert title.template.elements[0].opacity == 128
+    assert psd_kinds(title, "Panel") == [PsdLossKind.GroupOpacityApplied]
+    assert psd_kinds(title, "Panel / Shape") == [PsdLossKind.MaskApplied]
+    assert psd_kinds(title, "Panel / Photo") == [PsdLossKind.ClippingApplied]
+    for picture in title.pictures {
+        let pixels = image.decode(picture.png, image.Caps.default())?.pixels
+        assert pixels[3] == 255 && pixels[7] == 128 && pixels[11] == 0 && pixels[19] == 0
+    }
+}
+
+test "psd import: a group mask reaches its layers and hiding a group hides them" {
+    let top = fake_marker("G", 2, "mul ")
+    top.mask = fake_mask(0, 0, 0, 0, 0, 0)
+    top.mask_channel = [0u8, 0]
+    top.hidden = true
+    let title = import_psd(fake_psd(4, 2, [
+        fake_marker("</Layer group>", 3, "norm"), fake_layer("A", 0, 0, 2, 2, [1u8, 2, 3, 255]), move top,
+        fake_layer("A", 0, 0, 1, 1, [1u8, 2, 3, 255]), fake_layer("A", 0, 0, 1, 1, [1u8, 2, 3, 255]),
+    ], [0u8, 0, 0, 0], true), psd_plain())?
+    assert !title.template.elements[0].visible
+    assert title.template.elements[1].name == "A" && title.template.elements[2].name == "A 2"
+    assert psd_kinds(title, "G") == [PsdLossKind.BlendModeIgnored { mode: "mul" }, PsdLossKind.MaskApplied]
+    assert image.decode(title.pictures[0].png, image.Caps.default())?.pixels[3] == 0
+}
+
+/// An unnamed descriptor of class `null` with `count` already encoded items.
+priv fn fake_descriptor(count: u64, items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_wide(mut out, "")
+    put_be(mut out, 0, 4)
+    put_text(mut out, "null")
+    put_be(mut out, count, 4)
+    put_all(mut out, items)
+    out
+}
+
+priv fn put_item(mut out: Vec<u8>, key: str, kind: str) {
+    put_be(mut out, if key.len() == 4 { 0 } else { key.len() }, 4)
+    put_text(mut out, "${key}${kind}")
+}
+
+/// The type block of a 40-unit centered yellow line, scaled by `scale`.
+priv fn fake_type(scale: f64, skew: f64) -> Vec<u8> {
+    let engine: Vec<u8> = []
+    put_text(mut engine, "\n\n<<\n\t/EngineDict\n\t<<\n\t\t/ParagraphRun << /RunArray [ << /ParagraphSheet << /Properties << /Justification 2 >> >> >> ] >>\n")
+    put_text(mut engine, "/StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /Font 1 /FontSize 40.0 /Tracking 50 /AutoLeading true ")
+    put_text(mut engine, "/FillColor << /Type 1 /Values [ 1.0 1.0 .5 0.0 ] >> >> >> >> ] /RunLengthArray [ 10 ] >> >>\n")
+    put_text(mut engine, "/ResourceDict << /FontSet [ << /Name (Other) >> << /Name (")
+    put_all(mut engine, [0xfeu8, 0xff])
+    let font = "Open(Sans-Bold"
+    for i in 0..font.len() {
+        engine.push(0)
+        if std.text.byte(font, i) == '(' { engine.push('\\') }
+        engine.push(std.text.byte(font, i))
+    }
+    put_text(mut engine, ") >> ] >> >>")
+
+    let items: Vec<u8> = []
+    put_item(mut items, "Txt ", "TEXT")
+    put_wide(mut items, "Jane\rDoe\r")
+    put_item(mut items, "Ornt", "enum")
+    put_be(mut items, 0, 4)
+    put_text(mut items, "Ornt")
+    put_be(mut items, 0, 4)
+    put_text(mut items, "Hrzn")
+    put_item(mut items, "EngineData", "tdta")
+    put_section(mut items, engine)
+
+    let out = psd_numbers([1u64], 2)
+    for v in [scale, skew, 0.0, scale, 10.0, 60.0] { put_double(mut out, v) }
+    put_be(mut out, 50, 2)
+    put_be(mut out, 16, 4)
+    put_all(mut out, fake_descriptor(3, items))
+    put_be(mut out, 1, 2)
+    put_be(mut out, 16, 4)
+    let warp: Vec<u8> = []
+    put_item(mut warp, "warpStyle", "enum")
+    put_be(mut warp, 9, 4)
+    put_text(mut warp, "warpStyle")
+    put_be(mut warp, 8, 4)
+    put_text(mut warp, "warpNone")
+    put_all(mut out, fake_descriptor(1, warp))
+    put_all(mut out, psd_numbers([0u64, 0, 0, 0], 4))
+    out
+}
+
+priv fn text_document(scale: f64, skew: f64) -> Vec<u8> {
+    let name = fake_layer("Name", 10, 20, 60, 30, [255u8, 128, 0, 255])
+    name.blocks = fake_block("TySh", fake_type(scale, skew))
+    fake_psd(100, 80, [move name], [0u8, 0, 0, 0], true)
+}
+
+test "psd import: text stays a picture unless editable text is asked for" {
+    let title = import_psd(text_document(0.5, 0.0), psd_plain())?
+    assert title.pictures.len() == 1 && title.fonts.is_empty()
+    assert psd_kinds(title, "Name") == [PsdLossKind.TextAsPicture]
+
+    let editable = PsdOptions { text: .Editable, ..psd_plain() }
+    let live = import_psd(text_document(0.5, 0.0), editable)?
+    assert live.pictures.is_empty() && psd_kinds(live, "Name") == [PsdLossKind.TextRestyled]
+    assert live.template.fields[0].default == FieldValue.Text("Jane\nDoe")
+    let style = live.template.elements[0].style
+    assert style.size_px == 20 && style.weight == .Bold && style.font_family == "Open(Sans"
+    assert style.color == Color.rgb(255, 128, 0) && style.letter_spacing_px == 1 && style.alignment.horizontal == .Center
+    assert live.fonts == [PsdFont { family: "Open(Sans", weight: .Bold, postscript_name: "Open(Sans-Bold" }]
+    assert live.template.elements[0].bounds == Bounds.new(5, 15, 70, 40)
+    let _ = live.template.instantiate(TitleId.new(1))?
+
+    // Turned text cannot be a text field, so its pixels are kept.
+    let turned = import_psd(text_document(0.5, 0.2), editable)?
+    assert turned.pictures.len() == 1 && psd_kinds(turned, "Name") == [PsdLossKind.TextAsPicture]
+}
+
+priv fn fake_fill() -> Vec<u8> {
+    let color: Vec<u8> = []
+    for (key, value) in [("Rd  ", 255.0f64), ("Grn ", 0.0f64), ("Bl  ", 51.0f64)] {
+        put_item(mut color, key, "doub")
+        put_double(mut color, value)
+    }
+    let items: Vec<u8> = []
+    put_item(mut items, "Clr ", "Objc")
+    put_all(mut items, fake_descriptor(3, color))
+    let out = psd_numbers([16u64], 4)
+    put_all(mut out, fake_descriptor(1, items))
+    out
+}
+
+priv fn fake_style(on: u8) -> Vec<u8> {
+    let shadow: Vec<u8> = []
+    put_item(mut shadow, "enab", "bool")
+    shadow.push(1)
+    let items: Vec<u8> = []
+    put_item(mut items, "masterFXSwitch", "bool")
+    items.push(on)
+    put_item(mut items, "DrSh", "Objc")
+    put_all(mut items, fake_descriptor(1, shadow))
+    let out = psd_numbers([0u64, 16], 4)
+    put_all(mut out, fake_descriptor(2, items))
+    out
+}
+
+test "psd import: solid fills become shapes and everything lost is listed" {
+    let fill = fake_layer("Fill", 0, 0, 0, 0, [0u8, 0, 0, 0])
+    fill.blocks = fake_block("SoCo", fake_fill())
+    let curves = fake_layer("Curves", 0, 0, 0, 0, [0u8, 0, 0, 0])
+    curves.blocks = fake_block("curv", [0u8, 0])
+    let styled = fake_layer("Styled", 0, 0, 2, 2, [5u8, 5, 5, 255])
+    styled.blend = "scrn"
+    styled.blocks = fake_block("lfx2", fake_style(1))
+    put_all(mut styled.blocks, fake_block("iOpa", [128u8, 0, 0, 0]))
+    let quiet = fake_layer("Quiet", 0, 0, 2, 2, [5u8, 5, 5, 255])
+    quiet.blocks = fake_block("lfx2", fake_style(0))
+    put_all(mut quiet.blocks, fake_block("lrFX", [0u8, 0]))
+    let title = import_psd(fake_psd(4, 4, [
+        move fill, move curves, move styled, move quiet, fake_layer("Blank", 0, 0, 0, 0, [0u8, 0, 0, 0]),
+    ], [0u8, 0, 0, 0], true), psd_plain())?
+    assert title.template.elements.len() == 3
+    assert title.template.elements[0].kind == ElementKind.Shape { shape: ShapeStyle.rect(Color.rgb(255, 0, 51)) }
+    assert title.template.elements[0].bounds == Bounds.new(0, 0, 4, 4) && psd_kinds(title, "Fill").is_empty()
+    assert psd_kinds(title, "Curves") == [PsdLossKind.AdjustmentOmitted]
+    assert psd_kinds(title, "Styled") == [PsdLossKind.EffectsIgnored, PsdLossKind.BlendModeIgnored { mode: "scrn" }]
+    assert title.template.elements[1].opacity == 128
+    assert psd_kinds(title, "Quiet").is_empty() && psd_kinds(title, "Blank") == [PsdLossKind.EmptyLayerOmitted]
+    assert title.losses[0].message() == "Curves: adjustment layer was left out"
+    assert rgba_at(psd_drawn(title)?, 3, 3) == Color.rgb(255, 0, 51)
+}
+
+test "psd import: a flat document becomes one picture and says so" {
+    for rle in [true, false] {
+        let title = import_psd(fake_psd(3, 2, [], [7u8, 8, 9, 255], rle), psd_plain())?
+        assert title.losses == [PsdLoss { layer: .None, kind: .NoLayers }]
+        assert title.pictures.len() == 1 && rgba_at(psd_drawn(title)?, 2, 1) == Color.rgb(7, 8, 9)
+    }
+}
+
+test "psd import: long and unreadable layer names stay valid" {
+    let long: str = ""
+    for _ in 0..300 { long.push("n") }
+    let first = fake_layer("x", 0, 0, 1, 1, [1u8, 2, 3, 255])
+    first.blocks = fake_block("luni", { let b: Vec<u8> = []; put_wide(mut b, long); b })
+    let second = fake_layer("x", 0, 0, 1, 1, [1u8, 2, 3, 255])
+    second.blocks = fake_block("luni", { let b: Vec<u8> = []; put_wide(mut b, " \n\t"); b })
+    let title = import_psd(fake_psd(1, 1, [move first, move second], [0u8, 0, 0, 0], true), psd_plain())?
+    assert title.template.elements[0].name == long[0..128] && title.template.elements[1].name == "Layer 2"
+}
+
+test "psd import: oversized layers are cropped and far ones left out" {
+    let title = import_psd(fake_psd(4, 2, [
+        fake_layer("Wide", -10, 0, 9_000, 1, [1u8, 2, 3, 255]), fake_layer("Far", 5_000, 0, 9_000, 1, [1u8, 2, 3, 255]),
+    ], [0u8, 0, 0, 0], true), psd_plain())?
+    assert title.template.elements.len() == 1 && title.template.elements[0].bounds == Bounds.new(0, 0, 4, 1)
+    assert psd_kinds(title, "Wide") == [PsdLossKind.CroppedToCanvas]
+    assert psd_kinds(title, "Far") == [PsdLossKind.OffCanvasLayerOmitted]
+}
+
+priv fn psd_changed(source: [u8], at: u64, bytes: [u8]) -> Vec<u8> {
+    let out = source.to_vec()
+    for i in 0..bytes.len() { out[at + i] = bytes[i] }
+    out
+}
+
+test "psd import: unsupported and oversized documents are refused by name" {
+    let good = fake_psd(8, 4, small_layers(), [9u8, 9, 9, 255], true)
+    assert psd_refusal(good) == "accepted"
+    assert psd_refusal([]) == "malformed" && psd_refusal(b"GIF89a and more") == "unsupported"
+    assert psd_refusal(psd_changed(good, 5, [2u8])) == "unsupported"
+    assert psd_refusal(psd_changed(good, 23, [16u8])) == "unsupported"
+    assert psd_refusal(psd_changed(good, 25, [4u8])) == "unsupported"
+    assert psd_refusal(psd_changed(good, 18, [0u8, 0, 0, 0])) == "malformed"
+    assert psd_refusal(psd_changed(good, 18, [0u8, 0, 0x20, 1])) == "limit"
+    assert psd_refusal(psd_changed(good, 18, [0xffu8, 0xff, 0xff, 0xff])) == "malformed"
+    // A ZIP compressed channel.
+    let zipped = fake_layer("Z", 0, 0, 2, 1, [1u8, 2, 3, 255])
+    zipped.mask = fake_mask(0, 0, 1, 1, 0, 0)
+    zipped.mask_channel = [0u8, 2, 1, 1]
+    assert psd_refusal(fake_psd(4, 2, [move zipped], [0u8, 0, 0, 0], true)) == "unsupported"
+    let many: Vec<FakeLayer> = []
+    for _ in 0..129 { many.push(fake_layer("L", 0, 0, 1, 1, [1u8, 2, 3, 255])) }
+    assert psd_refusal(fake_psd(1, 1, many, [0u8, 0, 0, 0], true)) == "limit"
+}
+
+test "psd import: damaged groups and masks are refused" {
+    let dot = fake_layer("Dot", 0, 0, 1, 1, [1u8, 2, 3, 255])
+    assert psd_refusal(fake_psd(1, 1, [dot.clone(), fake_marker("G", 1, "pass")], [0u8, 0, 0, 0], true)) == "malformed"
+    assert psd_refusal(fake_psd(1, 1, [fake_marker("E", 3, "norm"), dot.clone()], [0u8, 0, 0, 0], true)) == "malformed"
+    dot.mask = fake_mask(0, 0, 1, 1, 0, 0)
+    assert psd_refusal(fake_psd(1, 1, [dot.clone()], [0u8, 0, 0, 0], true)) == "malformed"
+    // A mask switched off in Photoshop changes nothing.
+    dot.mask = fake_mask(0, 0, 1, 1, 0, 2)
+    dot.mask_channel = [0u8, 0, 0]
+    let title = import_psd(fake_psd(1, 1, [dot.clone()], [0u8, 0, 0, 0], true), psd_plain())?
+    assert title.losses.is_empty() && image.decode(title.pictures[0].png, image.Caps.default())?.pixels[3] == 255
+}
+
+test "psd import: every cut is refused and no changed byte traps" {
+    let named = fake_layer("Name", 1, 0, 6, 2, [255u8, 128, 0, 255])
+    named.blocks = fake_block("TySh", fake_type(0.5, 0.0))
+    let layers = small_layers()
+    layers.push(move named)
+    layers.push(fake_marker("</Layer group>", 3, "norm"))
+    layers.push(fake_marker("Group", 1, "pass"))
+    let good = fake_psd(8, 4, layers, [9u8, 9, 9, 255], true)
+    let editable = PsdOptions { text: .Editable, ..psd_plain() }
+    assert psd_refusal(good) == "accepted"
+    for size in 0..good.len() { assert psd_refusal(good[0..size]) == "malformed" }
+    for at in 0..good.len() {
+        for value in [0u8, 1, 127, 128, 255] {
+            let damaged = psd_changed(good, at, [value])
+            let _ = try import_psd(damaged, editable)
+        }
+    }
+}

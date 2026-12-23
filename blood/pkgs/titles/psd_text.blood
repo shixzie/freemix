@@ -1,0 +1,362 @@
+namespace freemix.titles
+
+// Photoshop's two nested value formats: descriptors, and the "engine data"
+// inside a text layer's descriptor. Both are read into flat lists, so nesting
+// costs no recursion on the way out and every list has one size limit.
+// Callers treat a failure here as "keep the layer's picture".
+
+const MAX_PSD_VALUES: u64 = 4_096
+const MAX_PSD_ENGINE_VALUES: u64 = 32_768
+const MAX_PSD_NESTING: u64 = 32
+
+/// One descriptor value. `text` holds strings and enum values, `number` holds
+/// numbers and booleans, and `bytes` holds raw data.
+struct PsdValue {
+    depth: u64
+    key: str
+    number: f64
+    text: str
+    bytes: PsdCursor
+}
+
+/// A key is a length and text, or a zero and a four-byte code.
+fn PsdCursor.name(mut c: PsdCursor, data: [u8]) -> str fails { PsdError } {
+    let size = c.uint(data, 4)?
+    if size == 0 { return psd_key(data, c.take(4)?) }
+    if size > 1_024 { fail psd_bad("a descriptor key is too long") }
+    let at = c.take(size)?
+    psd_ascii(data, at, size)
+}
+
+fn PsdCursor.unicode(mut c: PsdCursor, data: [u8]) -> str fails { PsdError } {
+    let units = c.uint(data, 4)?
+    if units > c.left() / 2 { fail psd_bad("descriptor text ends early") }
+    let at = c.take(units * 2)?
+    psd_utf16(data, at, units)
+}
+
+fn psd_descriptor(data: [u8], mut c: PsdCursor, depth: u64, mut out: Vec<PsdValue>) fails { PsdError } {
+    if depth > MAX_PSD_NESTING { fail psd_big("a descriptor is nested too deeply") }
+    let _ = c.unicode(data)?
+    let _ = c.name(data)?
+    let count = c.uint(data, 4)?
+    for _ in 0..count {
+        let key = c.name(data)?
+        psd_value(data, mut c, key, depth, mut out)?
+    }
+}
+
+fn psd_value(data: [u8], mut c: PsdCursor, key: str, depth: u64, mut out: Vec<PsdValue>) fails { PsdError } {
+    if out.len() >= MAX_PSD_VALUES { fail psd_big("a descriptor has too many values") }
+    let kind = psd_key(data, c.take(4)?)
+    let value = PsdValue { depth, key: key.clone(), number: 0.0, text: "", bytes: PsdCursor { at: 0, end: 0 } }
+    match kind {
+        "Objc" | "GlbO" => {
+            out.push(move value)
+            psd_descriptor(data, mut c, depth + 1, mut out)?
+            return
+        }
+        "VlLs" => {
+            if depth >= MAX_PSD_NESTING { fail psd_big("a descriptor is nested too deeply") }
+            let count = c.uint(data, 4)?
+            out.push(move value)
+            for _ in 0..count { psd_value(data, mut c, key, depth + 1, mut out)? }
+            return
+        }
+        "doub" => value.number = c.float(data)?
+        "UntF" => {
+            let _ = c.take(4)?
+            value.number = c.float(data)?
+        }
+        "TEXT" => value.text = c.unicode(data)?
+        "enum" => {
+            let _ = c.name(data)?
+            value.text = c.name(data)?
+        }
+        "long" => value.number = c.int32(data)?.to_f64()
+        "comp" => { let _ = c.take(8)? }
+        "bool" => value.number = c.uint(data, 1)?.to_f64()
+        "type" | "GlbC" => {
+            let _ = c.unicode(data)?
+            value.text = c.name(data)?
+        }
+        "tdta" | "alis" => {
+            let size = c.uint(data, 4)?
+            value.bytes = c.section(size)?
+        }
+        _ => fail psd_no("a descriptor value of type ${kind}")
+    }
+    out.push(move value)
+}
+
+/// Whether a layer style draws anything. An unreadable one is assumed to.
+fn psd_effects_on(data: [u8], section: PsdCursor) -> bool {
+    let c = section
+    let values: Vec<PsdValue> = []
+    try {
+        let _ = c.take(8)?
+        psd_descriptor(data, mut c, 0, mut values)?
+    } catch { _ => return true }
+    let any = false
+    for value in values {
+        if value.key == "masterFXSwitch" && value.number == 0.0 { return false }
+        if value.key == "enab" && value.number != 0.0 { any = true }
+    }
+    any
+}
+
+/// The color of a solid fill layer.
+fn psd_fill_color(data: [u8], section: PsdCursor) -> Option<Color> {
+    let c = section
+    let values: Vec<PsdValue> = []
+    try {
+        if c.uint(data, 4)? != 16 { return .None }
+        psd_descriptor(data, mut c, 0, mut values)?
+    } catch { _ => return .None }
+    let parts: [Option<u8>; 3] = [.None, .None, .None]
+    for value in values {
+        let level = opacity_byte(value.number / 255.0)
+        match value.key {
+            "Rd  " => parts[0] = .Some(level)
+            "Grn " => parts[1] = .Some(level)
+            "Bl  " => parts[2] = .Some(level)
+            _ => {}
+        }
+    }
+    .Some(Color.rgb(parts[0]?, parts[1]?, parts[2]?))
+}
+
+struct PsdEngineValue { path: str, number: f64, text: str }
+
+struct PsdEngineLevel { path: str, list: bool, next: u64, key: str }
+
+/// Where the next value of this level lives.
+fn PsdEngineLevel.slot(mut l: PsdEngineLevel) -> str {
+    let key = l.key.clone()
+    if l.list {
+        key = "${l.next}"
+        l.next += 1
+    }
+    if l.path.is_empty() { key } else { "${l.path}/${key}" }
+}
+
+fn psd_engine_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0 }
+
+fn psd_engine_ends(b: u8) -> bool {
+    psd_engine_space(b) || b == '/' || b == '(' || b == '[' || b == ']' || b == '<' || b == '>'
+}
+
+/// Decimal text such as `-.5` or `48.0`. Anything else is zero.
+fn psd_engine_number(data: [u8], from: u64, end: u64) -> f64 {
+    let at = from
+    let negative = at < end && data[at] == '-'
+    if negative { at += 1 }
+    let value: f64 = 0.0
+    let unit: f64 = 0.0
+    while at < end {
+        let b = data[at]
+        if b == '.' && unit == 0.0 { unit = 1.0 }
+        else if b >= '0' && b <= '9' {
+            let digit = (b - '0').to_f64()
+            if unit == 0.0 { value = value * 10.0 + digit } else {
+                unit = unit / 10.0
+                value += digit * unit
+            }
+        } else { return 0.0 }
+        at += 1
+    }
+    if negative { 0.0 - value } else { value }
+}
+
+/// Reads engine data, which resembles a PDF dictionary, into paths such as
+/// `EngineDict/StyleRun/RunArray/0/StyleSheet`.
+fn psd_engine(data: [u8], section: PsdCursor) -> Vec<PsdEngineValue> fails { PsdError } {
+    let out: Vec<PsdEngineValue> = []
+    let levels: Vec<PsdEngineLevel> = []
+    let at = section.at
+    let end = section.end
+    while at < end {
+        let b = data[at]
+        if psd_engine_space(b) {
+            at += 1
+            continue
+        }
+        if (b == '<' || b == '>') && (at + 1 >= end || data[at + 1] != b) { fail psd_bad("text settings are damaged") }
+        if b == '<' || b == '[' {
+            let path = ""
+            let depth = levels.len()
+            if depth > 0 { path = levels[depth - 1].slot() }
+            if depth >= MAX_PSD_NESTING { fail psd_big("text settings are nested too deeply") }
+            levels.push(PsdEngineLevel { path: move path, list: b == '[', next: 0, key: "" })
+            at += if b == '<' { 2u64 } else { 1u64 }
+            continue
+        }
+        let depth = levels.len()
+        if depth == 0 { fail psd_bad("text settings are damaged") }
+        if b == '>' || b == ']' {
+            if levels[depth - 1].list != (b == ']') { fail psd_bad("text settings are damaged") }
+            levels.truncate(depth - 1)
+            at += if b == '>' { 2u64 } else { 1u64 }
+            continue
+        }
+        if b == '/' {
+            let from = at + 1
+            at = from
+            while at < end && !psd_engine_ends(data[at]) { at += 1 }
+            if at - from > 128 { fail psd_bad("text settings are damaged") }
+            levels[depth - 1].key = psd_ascii(data, from, at - from)
+            continue
+        }
+        if out.len() >= MAX_PSD_ENGINE_VALUES { fail psd_big("there are too many text settings") }
+        let value = PsdEngineValue { path: levels[depth - 1].slot(), number: 0.0, text: "" }
+        if b == '(' {
+            let raw: Vec<u8> = []
+            at += 1
+            while at < end && data[at] != ')' {
+                if data[at] == '\\' { at += 1 }
+                if at >= end { break }
+                raw.push(data[at])
+                at += 1
+            }
+            if at >= end { fail psd_bad("text settings end early") }
+            at += 1
+            value.text = if raw.len() >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
+                psd_utf16(raw, 2, (raw.len() - 2) / 2)
+            } else { psd_ascii(raw, 0, raw.len()) }
+        } else {
+            let from = at
+            while at < end && !psd_engine_ends(data[at]) { at += 1 }
+            if at - from == 4 && psd_tag(data, from, "true") { value.number = 1.0 }
+            else { value.number = psd_engine_number(data, from, at) }
+        }
+        out.push(move value)
+    }
+    if levels.len() > 0 { fail psd_bad("text settings end early") }
+    out
+}
+
+fn psd_engine_find(values: [PsdEngineValue], path: str) -> Option<u64> {
+    for i in 0..values.len() { if values[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// A setting of the first run, or the document's normal style.
+fn psd_text_setting(values: [PsdEngineValue], name: str) -> Option<f64> {
+    let own = psd_engine_find(values, "EngineDict/StyleRun/RunArray/0/StyleSheet/StyleSheetData/${name}")
+    let found = if own is .Some(_) { own } else {
+        psd_engine_find(values, "ResourceDict/StyleSheetSet/0/StyleSheetData/${name}")
+    }
+    .Some(values[found?].number)
+}
+
+/// What a text layer says, and how its first run looks.
+struct PsdText {
+    text: str
+    font: str
+    family: str
+    weight: FontWeight
+    size_px: u32
+    color: Color
+    letter_spacing_px: i32
+    line_height_px: u32
+    align: HorizontalAlignment
+    /// Later runs look different.
+    mixed: bool
+}
+
+fn psd_font_weight(name: str, faux_bold: bool) -> FontWeight {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("black") || lower.contains("heavy") { return .Black }
+    if lower.contains("bold") || faux_bold { return .Bold }
+    if lower.contains("medium") { return .Medium }
+    if lower.contains("light") || lower.contains("thin") { return .Light }
+    .Regular
+}
+
+/// Photoshop ends paragraphs with CR and soft lines with ETX.
+fn psd_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for ch: u32 in text.chars() {
+        if ch == 13 || ch == 10 || ch == 3 { out.push_byte('\n') }
+        else if ch >= 32 || ch == 9 { let _ = out.push_scalar(ch) }
+    }
+    while out.len() > 0 && out.byte(out.len() - 1) == '\n' { out.truncate(out.len() - 1) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Fails when the layer uses something a title's text cannot show at all, such
+/// as rotation or warping.
+fn psd_text(data: [u8], section: PsdCursor) -> PsdText fails { PsdError } {
+    let c = section
+    if c.uint(data, 2)? != 1 { fail psd_no("this text layer version") }
+    let xx = c.float(data)?
+    let xy = c.float(data)?
+    let yx = c.float(data)?
+    let yy = c.float(data)?
+    let _ = c.take(16)?
+    let upright = std.f64.abs(xy) < 0.001 && std.f64.abs(yx) < 0.001 && yy > 0.0 && std.f64.abs(xx - yy) < 0.01 * yy
+    if !upright { fail psd_no("turned or stretched text") }
+    if c.uint(data, 2)? != 50 || c.uint(data, 4)? != 16 { fail psd_no("this text layer version") }
+    let values: Vec<PsdValue> = []
+    psd_descriptor(data, mut c, 0, mut values)?
+    if c.uint(data, 2)? != 1 || c.uint(data, 4)? != 16 { fail psd_no("this text layer version") }
+    let warp: Vec<PsdValue> = []
+    psd_descriptor(data, mut c, 0, mut warp)?
+    for value in warp {
+        if value.key == "warpStyle" && value.text != "warpNone" { fail psd_no("warped text") }
+    }
+    let text = ""
+    let engine = PsdCursor { at: 0, end: 0 }
+    for value in values {
+        if value.depth > 0 { continue }
+        if value.key == "Txt " { text = psd_lines(value.text) }
+        if value.key == "EngineData" { engine = value.bytes }
+        if value.key == "Ornt" && value.text != "Hrzn" { fail psd_no("vertical text") }
+    }
+    if text.trim().is_empty() { fail psd_no("empty text") }
+    if char_count(text) > MAX_TITLE_TEXT_CHARS { fail psd_big("the text is too long") }
+
+    let settings = psd_engine(data, engine)?
+    let size = (psd_text_setting(settings, "FontSize") ?? 12.0) * yy
+    if !(size >= 1.0 && size <= MAX_FONT_SIZE_PX.to_f64()) { fail psd_big("the font size is out of range") }
+    let font_index = (psd_text_setting(settings, "Font") ?? 0.0).to_u64()
+    let font = "Sans"
+    if psd_engine_find(settings, "ResourceDict/FontSet/${font_index}/Name") is .Some(i) {
+        if !settings[i].text.trim().is_empty() { font = settings[i].text.clone() }
+    }
+    let dash = font.len()
+    for i in 1..std.num.max(font.len(), 1) {
+        if std.text.byte(font, i) == '-' { dash = std.num.min(dash, i) }
+    }
+    let color = COLOR_BLACK
+    let red = psd_text_setting(settings, "FillColor/Values/1")
+    let green = psd_text_setting(settings, "FillColor/Values/2")
+    let blue = psd_text_setting(settings, "FillColor/Values/3")
+    if red is .Some(r) && green is .Some(g) && blue is .Some(b) {
+        color = Color.new(opacity_byte(r), opacity_byte(g), opacity_byte(b),
+            opacity_byte(psd_text_setting(settings, "FillColor/Values/0") ?? 1.0))
+    }
+    let spacing = std.f64.clamp((psd_text_setting(settings, "Tracking") ?? 0.0) * size / 1000.0,
+        0.0 - MAX_LETTER_SPACING_PX.to_f64(), MAX_LETTER_SPACING_PX.to_f64())
+    let leading = 0.0
+    if psd_text_setting(settings, "AutoLeading") == .Some(0.0) {
+        leading = std.f64.clamp((psd_text_setting(settings, "Leading") ?? 0.0) * yy, 0.0, MAX_LINE_HEIGHT_PX.to_f64())
+    }
+    let align: HorizontalAlignment = .Start
+    if psd_engine_find(settings, "EngineDict/ParagraphRun/RunArray/0/ParagraphSheet/Properties/Justification") is .Some(i) {
+        if settings[i].number == 1.0 { align = .End }
+        if settings[i].number == 2.0 { align = .Center }
+    }
+    PsdText {
+        text: move text,
+        family: font[0..dash].clone(),
+        weight: psd_font_weight(font[dash..font.len()].clone(), psd_text_setting(settings, "FauxBold") == .Some(1.0)),
+        font: move font,
+        size_px: std.num.max(round_dim(size), 1),
+        color,
+        letter_spacing_px: round_i64(spacing).to_i32(),
+        line_height_px: round_dim(leading),
+        align,
+        mixed: psd_engine_find(settings, "EngineDict/StyleRun/RunLengthArray/1") is .Some(_),
+    }
+}

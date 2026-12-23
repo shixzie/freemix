@@ -1,0 +1,474 @@
+namespace freemix.titles
+
+// Turns a layered Photoshop document into a title template: one element per
+// layer, bottom to top, with a PNG and an image field for each picture.
+// Whatever a title cannot express is either baked into the picture or left
+// out, and every such case is listed in `PsdTitle.losses`.
+
+/// Longest imported layer name, in characters.
+const MAX_PSD_NAME_CHARS: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum PsdTextMode {
+    /// Text layers keep Photoshop's exact pixels and become pictures.
+    Picture
+    /// Plain upright text layers become text fields, drawn with a title font.
+    /// The rest stay pictures.
+    Editable
+}
+
+@derive(Eq, Show)
+pub struct PsdOptions {
+    pub id: TemplateId
+    pub name: str
+    pub text: PsdTextMode = .Picture
+}
+
+/// How an imported title differs from the document.
+@derive(Eq, Show)
+pub enum PsdLossKind {
+    // Baked into the picture: it looks the same but can no longer be edited.
+    TextAsPicture
+    SmartObjectAsPicture
+    FillAsPicture
+    MaskApplied
+    ClippingApplied
+    GroupOpacityApplied
+    // Drawn differently than in Photoshop.
+    TextRestyled
+    BlendModeIgnored { mode: str }
+    EffectsIgnored
+    VectorMaskIgnored
+    MaskFeatherIgnored
+    ClippingIgnored
+    ArtboardIgnored
+    ProfileIgnored
+    ExtraChannelsIgnored
+    // Not imported, or only in part.
+    CroppedToCanvas
+    AdjustmentOmitted
+    FillOmitted
+    EmptyLayerOmitted
+    OffCanvasLayerOmitted
+    /// The file holds only its merged picture, imported as one layer.
+    NoLayers
+}
+
+/// `layer` is `None` when the whole document is affected.
+@derive(Eq, Show)
+pub struct PsdLoss {
+    pub layer: Option<str>
+    pub kind: PsdLossKind
+}
+
+/// One line for an operator.
+pub fn PsdLoss.message(loss: PsdLoss) -> str {
+    let what = match loss.kind {
+        .TextAsPicture => "text was imported as a picture"
+        .SmartObjectAsPicture => "smart object was imported as a picture"
+        .FillAsPicture => "fill was imported as a picture"
+        .MaskApplied => "mask was applied permanently"
+        .ClippingApplied => "clipping to the layer below was applied permanently"
+        .GroupOpacityApplied => "group opacity was applied to each layer, so overlaps may differ"
+        .TextRestyled => "text is editable, but its font, spacing and position are approximate"
+        .BlendModeIgnored { mode } => "blend mode '${mode}' was replaced by normal"
+        .EffectsIgnored => "layer effects were not imported"
+        .VectorMaskIgnored => "vector mask was not applied"
+        .MaskFeatherIgnored => "mask feathering was not applied"
+        .ClippingIgnored => "clipping to the layer below was not applied"
+        .ArtboardIgnored => "artboard background and clipping were not imported"
+        .ProfileIgnored => "color profile was ignored; colors are treated as sRGB"
+        .ExtraChannelsIgnored => "extra channels were not imported"
+        .CroppedToCanvas => "picture was cropped to the canvas"
+        .AdjustmentOmitted => "adjustment layer was left out"
+        .FillOmitted => "fill layer without pixels was left out"
+        .EmptyLayerOmitted => "empty layer was left out"
+        .OffCanvasLayerOmitted => "oversized layer outside the canvas was left out"
+        .NoLayers => "document has no layers; its merged picture was imported"
+    }
+    if loss.layer is .Some(name) { "${name}: ${what}" } else { what }
+}
+
+/// Encoded pixels for one image field.
+@derive(Eq, Show)
+pub struct PsdPicture {
+    pub element: ElementId
+    pub field: FieldId
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub png: Vec<u8>
+}
+
+/// A font that editable text asks for. Register a face under `family`.
+@derive(Eq, Show)
+pub struct PsdFont {
+    pub family: str
+    pub weight: FontWeight
+    pub postscript_name: str
+}
+
+@derive(Eq, Show)
+pub struct PsdTitle {
+    /// Valid, but its image fields hold placeholders until `bind_assets`.
+    pub template: TitleTemplate
+    /// In layer order, bottom to top.
+    pub pictures: Vec<PsdPicture>
+    pub fonts: Vec<PsdFont>
+    pub losses: Vec<PsdLoss>
+}
+
+/// The template with `uris[i]` as the asset of `pictures[i]`.
+pub fn PsdTitle.bind_assets(title: PsdTitle, uris: [str]) -> TitleTemplate fails { PsdError } {
+    if uris.len() != title.pictures.len() { fail psd_bad("${uris.len()} assets for ${title.pictures.len()} pictures") }
+    let template = title.template.clone()
+    for i in 0..uris.len() {
+        for field in mut template.fields {
+            if field.id == title.pictures[i].field { field.default = FieldValue.Image(uris[i].clone()) }
+        }
+    }
+    psd_check(template)?
+    template
+}
+
+fn psd_check(template: TitleTemplate) fails { PsdError } {
+    let errors = validate_template_structure(template)
+    if errors.len() > 0 { fail psd_big("the title is not valid: ${std.text.show(errors[0])}") }
+}
+
+/// The alpha of a layer that others are clipped to.
+struct PsdBase {
+    parent: Option<u64>
+    rect: PsdRect
+    alpha: Vec<u8>
+    opacity: f64
+    visible: bool
+}
+
+struct PsdImport {
+    out: PsdTitle
+    names: Vec<str>
+    bytes: u64
+    /// Mask samples read, since a group's mask is read once per layer.
+    work: u64
+}
+
+fn PsdImport.lose(mut s: PsdImport, layer: str, kind: PsdLossKind) {
+    s.out.losses.push(PsdLoss { layer: .Some(layer.clone()), kind: kind.clone() })
+}
+
+fn PsdImport.lose_all(mut s: PsdImport, kind: PsdLossKind) {
+    s.out.losses.push(PsdLoss { layer: .None, kind: kind.clone() })
+}
+
+/// A readable name no other element has, so fields can be found by name.
+fn PsdImport.unique(mut s: PsdImport, name: str) -> str {
+    let chosen = name.clone()
+    let n: u64 = 2
+    while s.names.contains(chosen) {
+        chosen = "${name} ${n}"
+        n += 1
+    }
+    s.names.push(chosen.clone())
+    chosen
+}
+
+fn PsdImport.next_id(s: PsdImport) -> u64 { s.out.template.elements.len() + 1 }
+
+fn PsdImport.field(mut s: PsdImport, name: str, value: FieldValue) -> FieldId fails { PsdError } {
+    if s.out.template.fields.len() >= MAX_TITLE_FIELDS {
+        fail psd_big("more than ${MAX_TITLE_FIELDS} layers; merge some in Photoshop first")
+    }
+    let id = FieldId.new(s.next_id())
+    s.out.template.fields.push(FieldDefinition.new(id, name, value))
+    id
+}
+
+fn PsdImport.element(mut s: PsdImport, element: Element, visible: bool, opacity: f64) {
+    let z = s.out.template.elements.len().to_i32()
+    s.out.template.elements.push(Element { z_index: z, visible, opacity: opacity_byte(opacity), ..element.clone() })
+}
+
+fn PsdImport.picture(mut s: PsdImport, name: str, rect: PsdRect, move rgba: Vec<u8>, visible: bool, opacity: f64) fails { PsdError } {
+    let width = rect.width().to_u32()
+    let height = rect.height().to_u32()
+    let png = image.png_encode(image.Image { w: width, h: height, pixels: move rgba }) catch {
+        _ => fail psd_big("a layer could not be encoded")
+    }
+    if png.len() > MAX_PSD_PICTURE_BYTES { fail psd_big("a layer's picture is too large to store") }
+    let id = ElementId.new(s.next_id())
+    let field = s.field(name, FieldValue.Image("psd-layer-${id.value}.png"))?
+    let bounds = Bounds.new(rect.left.to_i32(), rect.top.to_i32(), width, height)
+    s.element(Element.new_image(id, name, bounds, field, COLOR_TRANSPARENT), visible, opacity)
+    s.out.pictures.push(PsdPicture { element: id, field, name: name.clone(), width, height, png: move png })
+}
+
+fn PsdImport.text(mut s: PsdImport, name: str, rect: PsdRect, text: PsdText, visible: bool, opacity: f64) fails { PsdError } {
+    let id = ElementId.new(s.next_id())
+    let field = s.field(name, FieldValue.Text(text.text.clone()))?
+    // The record's rectangle hugs the ink; leave room for another font.
+    let room = std.num.max(text.size_px.to_i64() / 4, 1)
+    let bounds = Bounds.new((rect.left - room).to_i32(), (rect.top - room).to_i32(),
+        (rect.width().to_i64() + 2 * room).to_u32(), (rect.height().to_i64() + 2 * room).to_u32())
+    let style = TextStyle {
+        font_family: text.family.clone(), weight: text.weight, size_px: text.size_px, color: text.color,
+        letter_spacing_px: text.letter_spacing_px, line_height_px: text.line_height_px,
+        alignment: Alignment { horizontal: text.align, vertical: .Center },
+        auto_fit_min_px: std.num.max(text.size_px / 2, 1),
+        ..TextStyle.default()
+    }
+    s.element(Element.new_text(id, name, bounds, field, style), visible, opacity)
+    let known = s.out.fonts.any { f => f.postscript_name == text.font && f.weight == text.weight }
+    if !known {
+        s.out.fonts.push(PsdFont { family: text.family.clone(), weight: text.weight, postscript_name: text.font.clone() })
+    }
+}
+
+fn PsdMask.is_active(m: PsdMask) -> bool {
+    m.present && !m.disabled && (m.plane is .Some(_) || m.outside != 255)
+}
+
+/// Unpacks a layer's `window`, straight alpha.
+fn psd_unpack(data: [u8], planes: [Option<PsdPlane>], rect: PsdRect, window: PsdRect) -> Vec<u8> fails { PsdError } {
+    let width = window.width()
+    let rgba: Vec<u8> = Vec.filled(width * window.height() * 4, 255u8)
+    let row: Vec<u8> = Vec.filled(rect.width(), 0u8)
+    let skip = (window.left - rect.left).to_u64()
+    for slot in 0..planes.len() {
+        let .Some(plane) = planes[slot] else { continue }
+        let at = plane.body
+        for y in 0..plane.height {
+            plane.row(data, y, mut at, mut row)?
+            let line = rect.top + y.to_i64()
+            if line < window.top || line >= window.bottom { continue }
+            let to = (line - window.top).to_u64() * width * 4 + slot
+            for x in 0..width { rgba[to + x * 4] = row[skip + x] }
+        }
+    }
+    rgba
+}
+
+fn psd_scale(value: u8, by: u64) -> u8 { ((value.to_u64() * by + 127) / 255).to_u8() }
+
+/// Multiplies the alpha of `rgba`, which covers `window`, by the mask.
+fn psd_apply_mask(data: [u8], mask: PsdMask, window: PsdRect, mut rgba: Vec<u8>) fails { PsdError } {
+    let keep = 255 - mask.density.to_u64()
+    let outside = keep + (mask.outside.to_u64() * mask.density.to_u64() + 127) / 255
+    let width = window.width()
+    let inside = mask.rect.meet(window)
+    if mask.plane is .None || inside.is_empty() {
+        for i in 0..width * window.height() { rgba[i * 4 + 3] = psd_scale(rgba[i * 4 + 3], outside) }
+        return
+    }
+    let .Some(plane) = mask.plane else { return }
+    for y in window.top..window.bottom {
+        if y >= inside.top && y < inside.bottom { continue }
+        let line = (y - window.top).to_u64() * width * 4 + 3
+        for x in 0..width { rgba[line + x * 4] = psd_scale(rgba[line + x * 4], outside) }
+    }
+    let row: Vec<u8> = Vec.filled(plane.width, 0u8)
+    let at = plane.body
+    for y in 0..plane.height {
+        plane.row(data, y, mut at, mut row)?
+        let line = mask.rect.top + y.to_i64()
+        if line < inside.top || line >= inside.bottom { continue }
+        let to = (line - window.top).to_u64() * width * 4 + 3
+        for x in 0..width {
+            let column = window.left + x.to_i64()
+            let by = outside
+            if column >= inside.left && column < inside.right {
+                by = keep + (row[(column - mask.rect.left).to_u64()].to_u64() * mask.density.to_u64() + 127) / 255
+            }
+            rgba[to + x * 4] = psd_scale(rgba[to + x * 4], by)
+        }
+    }
+}
+
+fn psd_apply_base(base: PsdBase, window: PsdRect, mut rgba: Vec<u8>) {
+    let width = window.width()
+    for y in 0..window.height() {
+        for x in 0..width {
+            let column = window.left + x.to_i64()
+            let line = window.top + y.to_i64()
+            let by: u64 = 0
+            if column >= base.rect.left && column < base.rect.right && line >= base.rect.top && line < base.rect.bottom {
+                by = base.alpha[(line - base.rect.top).to_u64() * base.rect.width() + (column - base.rect.left).to_u64()].to_u64()
+            }
+            let to = (y * width + x) * 4 + 3
+            rgba[to] = psd_scale(rgba[to], by)
+        }
+    }
+}
+
+/// The part of `rect` that one title picture can hold, preferring all of it so
+/// that pixels beyond the canvas can still be moved into view.
+fn psd_window(rect: PsdRect, canvas: PsdRect) -> PsdRect {
+    let side = MAX_TITLE_IMAGE_DIMENSION.to_u64()
+    let fits = rect.width() <= side && rect.height() <= side && rect.width() * rect.height() <= MAX_PSD_LAYER_PIXELS
+    let near = rect.left >= -16_384 && rect.top >= -16_384 && rect.right <= 24_576 && rect.bottom <= 24_576
+    if fits && near { rect } else { rect.meet(canvas) }
+}
+
+/// One line of at most `MAX_PSD_NAME_CHARS`, empty when nothing is readable.
+fn psd_clean_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for ch: u32 in name.trim().chars() {
+        if ch < 32 || ch == 127 { continue }
+        if count == MAX_PSD_NAME_CHARS { break }
+        let _ = out.push_scalar(ch)
+        count += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim().clone()
+}
+
+/// The layer's own name behind the names of its groups.
+fn psd_layer_name(records: [PsdRecord], index: u64) -> str {
+    let full = ""
+    let next: Option<u64> = .Some(index)
+    while next is .Some(i) {
+        let own = psd_clean_name(records[i].name)
+        if own.is_empty() { own = if records[i].role == .Layer { "Layer ${i + 1}" } else { "Group" } }
+        full = if full.is_empty() { own } else { "${own} / ${full}" }
+        next = records[i].parent
+    }
+    psd_clean_name(full)
+}
+
+/// Imports the layers of an 8-bit RGB PSD. Allocates nothing for pixels until
+/// the whole structure has been checked, and returns nothing partial.
+pub fn import_psd(data: [u8], options: PsdOptions) -> PsdTitle fails { PsdError } {
+    let doc = psd_document(data)?
+    let s = PsdImport {
+        out: PsdTitle {
+            template: TitleTemplate.new(options.id, options.name, doc.width.to_u32(), doc.height.to_u32(), COLOR_TRANSPARENT),
+            pictures: [], fonts: [], losses: [],
+        },
+        names: [], bytes: 0, work: 0,
+    }
+    let canvas = PsdRect { left: 0, top: 0, right: doc.width.to_i64(), bottom: doc.height.to_i64() }
+    if doc.foreign_profile { s.lose_all(.ProfileIgnored) }
+    if doc.extra_channels { s.lose_all(.ExtraChannelsIgnored) }
+    if doc.records.len() == 0 {
+        s.lose_all(.NoLayers)
+        if doc.width * doc.height > MAX_PSD_LAYER_PIXELS { fail psd_big("the merged picture is too large") }
+        let planes = [Option.Some(doc.merged[0]), Option.Some(doc.merged[1]), Option.Some(doc.merged[2])]
+        let name = s.unique("Background")
+        s.picture(name, canvas, psd_unpack(data, planes, canvas, canvas)?, true, 1.0)?
+    }
+    let base: Option<PsdBase> = .None
+    for i in 0..doc.records.len() {
+        let has_clipped = i + 1 < doc.records.len() && doc.records[i + 1].role == .Layer && doc.records[i + 1].clipped
+        s.record(data, doc.records, i, options.text, canvas, has_clipped, mut base)?
+    }
+    if s.out.template.elements.is_empty() { fail psd_no("a document whose layers all lack pixels") }
+    psd_check(s.out.template)?
+    s.out
+}
+
+fn PsdImport.record(
+    mut s: PsdImport, data: [u8], records: [PsdRecord], index: u64, mode: PsdTextMode, canvas: PsdRect,
+    has_clipped: bool, mut base: Option<PsdBase>,
+) fails { PsdError } {
+    let r = records[index]
+    if r.role == .GroupEnd { return }
+    let name = psd_layer_name(records, index)
+    if !r.clipped { base = .None }
+    if r.artboard { s.lose(name, .ArtboardIgnored) }
+    if r.content == .Adjustment {
+        s.lose(name, .AdjustmentOmitted)
+        return
+    }
+    if r.effects { s.lose(name, .EffectsIgnored) }
+    if r.blend != "norm" && !(r.role == .GroupTop && r.blend == "pass") {
+        s.lose(name, .BlendModeIgnored { mode: r.blend.trim().clone() })
+    }
+    let own_mask = if r.mask is .Some(mask) { mask.is_active() } else { false }
+    let shown_vector = if r.mask is .Some(mask) { mask.is_active() && mask.has_vector } else { false }
+    let filled = r.content == .SolidFill || r.content == .Fill
+    // Photoshop stores a shape's pixels already cut to its outline.
+    if r.vector_mask && !shown_vector && !(filled && !r.rect.is_empty()) { s.lose(name, .VectorMaskIgnored) }
+    if own_mask {
+        s.lose(name, .MaskApplied)
+        if r.mask is .Some(mask) && mask.feathered { s.lose(name, .MaskFeatherIgnored) }
+    }
+    if r.role == .GroupTop {
+        if r.opacity != 255 { s.lose(name, .GroupOpacityApplied) }
+        if r.clipped { s.lose(name, .ClippingIgnored) }
+        base = .None
+        return
+    }
+
+    let masks: Vec<PsdMask> = []
+    let own_opacity = r.opacity.to_f64() * r.fill_opacity.to_f64() / 65_025.0
+    let opacity = own_opacity
+    let visible = r.visible
+    if own_mask { if r.mask is .Some(mask) { masks.push(mask) } }
+    let next = r.parent
+    while next is .Some(group) {
+        opacity = opacity * records[group].opacity.to_f64() / 255.0
+        if !records[group].visible { visible = false }
+        if records[group].mask is .Some(mask) && mask.is_active() { masks.push(mask) }
+        next = records[group].parent
+    }
+
+    if r.content == .SolidFill && masks.is_empty() && !r.vector_mask && !r.clipped && !has_clipped {
+        if psd_fill_color(data, r.detail) is .Some(color) {
+            let id = ElementId.new(s.next_id())
+            let bounds = Bounds.new(0, 0, canvas.width().to_u32(), canvas.height().to_u32())
+            let title = s.unique(name)
+            s.element(Element.new_shape(id, title, bounds, ShapeStyle.rect(color)), visible, opacity)
+            return
+        }
+    }
+    if r.rect.is_empty() {
+        s.lose(name, if filled { .FillOmitted } else { .EmptyLayerOmitted })
+        return
+    }
+    let title = s.unique(name)
+    if mode == .Editable && r.content == .Text && masks.is_empty() && !r.clipped && !has_clipped {
+        let found: Option<PsdText> = try { .Some(psd_text(data, r.detail)?) } catch { _ => .None }
+        if found is .Some(text) && psd_window(r.rect, canvas) == r.rect {
+            s.lose(title, .TextRestyled)
+            s.text(title, r.rect, text, visible, opacity)?
+            return
+        }
+    }
+    let window = psd_window(r.rect, canvas)
+    if window.is_empty() {
+        s.lose(title, .OffCanvasLayerOmitted)
+        return
+    }
+    if window != r.rect { s.lose(title, .CroppedToCanvas) }
+    match r.content {
+        .Text => s.lose(title, .TextAsPicture)
+        .SmartObject => s.lose(title, .SmartObjectAsPicture)
+        .SolidFill | .Fill => s.lose(title, .FillAsPicture)
+        .Pixels | .Adjustment => {}
+    }
+    let pixels = window.width() * window.height()
+    if pixels > MAX_PSD_LAYER_PIXELS { fail psd_big("a layer has more than ${MAX_PSD_LAYER_PIXELS} pixels") }
+    s.bytes += pixels * 4
+    if s.bytes > MAX_TITLE_IMAGE_BYTES { fail psd_big("the layers together are too large") }
+    let rgba = psd_unpack(data, r.planes, r.rect, window)?
+    for mask in masks {
+        s.work += mask.rect.width() * mask.rect.height() + pixels
+        if s.work > MAX_PSD_SAMPLES { fail psd_big("the masks hold too many pixels") }
+        psd_apply_mask(data, mask, window, mut rgba)?
+    }
+    if r.clipped {
+        let applied = false
+        if base is .Some(below) && below.parent == r.parent {
+            psd_apply_base(below, window, mut rgba)
+            opacity = opacity * below.opacity
+            visible = visible && below.visible
+            applied = true
+        }
+        s.lose(title, if applied { .ClippingApplied } else { .ClippingIgnored })
+    } else if has_clipped {
+        let alpha: Vec<u8> = Vec.with_capacity<u8>(pixels)
+        for p in 0..pixels { alpha.push(rgba[p * 4 + 3]) }
+        base = .Some(PsdBase { parent: r.parent, rect: window, alpha: move alpha, opacity: own_opacity, visible: r.visible })
+    }
+    s.picture(title, window, move rgba, visible, opacity)?
+}

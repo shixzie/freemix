@@ -1,0 +1,590 @@
+namespace freemix.titles
+
+// Reads the structure of a Photoshop document: header, resources, layer
+// records and channel planes. Nothing here draws; `psd_import.blood` turns the
+// result into a title. Every length is checked against its enclosing section
+// before it is used, and no pixel buffer is allocated here beyond one row.
+
+/// Largest accepted PSD file.
+pub const MAX_PSD_BYTES: u64 = 268_435_456
+/// Largest number of layer records, group markers included.
+pub const MAX_PSD_RECORDS: u64 = 1_024
+/// Largest decoded picture: the still decoder refuses more pixels.
+pub const MAX_PSD_LAYER_PIXELS: u64 = 32_000_000
+/// Largest encoded picture: the bundle's asset store refuses more bytes.
+pub const MAX_PSD_PICTURE_BYTES: u64 = 33_554_432
+/// Largest number of 8-bit samples unpacked for one import.
+const MAX_PSD_SAMPLES: u64 = 1_073_741_824
+const MAX_PSD_SIDE: u64 = 30_000
+const MAX_PSD_CHANNELS: u64 = 56
+const MAX_PSD_COORDINATE: i64 = 1_048_576
+
+@derive(Eq, Show)
+pub enum PsdError {
+    /// The file breaks the format or ends early.
+    Malformed { detail: str }
+    /// A valid document this importer does not read.
+    Unsupported { detail: str }
+    /// The document is larger than the importer or a title allows.
+    Limit { detail: str }
+}
+
+fn psd_bad(detail: str) -> PsdError { PsdError.Malformed { detail: detail.clone() } }
+
+fn psd_no(detail: str) -> PsdError { PsdError.Unsupported { detail: detail.clone() } }
+
+fn psd_big(detail: str) -> PsdError { PsdError.Limit { detail: detail.clone() } }
+
+/// Half-open rectangle in document pixels.
+@derive(Copy, Eq, Show)
+struct PsdRect { left: i64, top: i64, right: i64, bottom: i64 }
+
+fn PsdRect.width(r: PsdRect) -> u64 { (r.right - r.left).to_u64() }
+
+fn PsdRect.height(r: PsdRect) -> u64 { (r.bottom - r.top).to_u64() }
+
+fn PsdRect.is_empty(r: PsdRect) -> bool { r.right <= r.left || r.bottom <= r.top }
+
+fn PsdRect.meet(a: PsdRect, b: PsdRect) -> PsdRect {
+    PsdRect {
+        left: std.num.max(a.left, b.left), top: std.num.max(a.top, b.top),
+        right: std.num.min(a.right, b.right), bottom: std.num.min(a.bottom, b.bottom),
+    }
+}
+
+/// The part of the file that one section may read.
+@derive(Copy)
+struct PsdCursor { at: u64, end: u64 }
+
+fn PsdCursor.left(c: PsdCursor) -> u64 { c.end - c.at }
+
+/// Reserves `count` bytes and returns where they start.
+fn PsdCursor.take(mut c: PsdCursor, count: u64) -> u64 fails { PsdError } {
+    if count > c.end - c.at { fail psd_bad("a section ends early") }
+    let at = c.at
+    c.at += count
+    at
+}
+
+fn PsdCursor.uint(mut c: PsdCursor, data: [u8], size: u64) -> u64 fails { PsdError } {
+    let at = c.take(size)?
+    let value: u64 = 0
+    for i in 0..size { value = (value << 8) | data[at + i].to_u64() }
+    value
+}
+
+fn PsdCursor.int32(mut c: PsdCursor, data: [u8]) -> i64 fails { PsdError } {
+    let value = c.uint(data, 4)?.to_i64()
+    if value >= 2_147_483_648 { value - 4_294_967_296 } else { value }
+}
+
+fn PsdCursor.int16(mut c: PsdCursor, data: [u8]) -> i64 fails { PsdError } {
+    let value = c.uint(data, 2)?.to_i64()
+    if value >= 32_768 { value - 65_536 } else { value }
+}
+
+fn PsdCursor.float(mut c: PsdCursor, data: [u8]) -> f64 fails { PsdError } {
+    std.f64.from_bits(c.uint(data, 8)?)
+}
+
+/// A nested section of `count` bytes.
+fn PsdCursor.section(mut c: PsdCursor, count: u64) -> PsdCursor fails { PsdError } {
+    let at = c.take(count)?
+    PsdCursor { at, end: at + count }
+}
+
+fn PsdCursor.rect(mut c: PsdCursor, data: [u8]) -> PsdRect fails { PsdError } {
+    let top = c.int32(data)?
+    let left = c.int32(data)?
+    let bottom = c.int32(data)?
+    let right = c.int32(data)?
+    if bottom < top || right < left { fail psd_bad("a layer rectangle is inverted") }
+    for edge in [top, left, bottom, right] {
+        if edge > MAX_PSD_COORDINATE || edge < -MAX_PSD_COORDINATE { fail psd_big("a layer is too far from the canvas") }
+    }
+    let r = PsdRect { left, top, right, bottom }
+    if r.width() > MAX_PSD_SIDE || r.height() > MAX_PSD_SIDE { fail psd_big("a layer is too large") }
+    r
+}
+
+/// Whether the four bytes at `at` spell `tag`. The caller checked the range.
+fn psd_tag(data: [u8], at: u64, tag: str) -> bool {
+    for i in 0..4 {
+        if data[at + i] != std.text.byte(tag, i) { return false }
+    }
+    true
+}
+
+/// Four-byte key as text; bytes that are not printable become `?`.
+fn psd_key(data: [u8], at: u64) -> str {
+    let out: str = ""
+    for i in 0..4 {
+        let b = data[at + i]
+        out.push(std.text.from_scalar(if b >= 0x20 && b < 0x7f { b.to_u32() } else { 63u32 }))
+    }
+    out
+}
+
+/// UTF-16BE text. Unpaired surrogates become U+FFFD and NULs are dropped.
+fn psd_utf16(data: [u8], at: u64, units: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(units)
+    let i: u64 = 0
+    while i < units {
+        let unit = data[at + i * 2].to_u32() * 256 + data[at + i * 2 + 1].to_u32()
+        i += 1
+        if unit == 0 { continue }
+        if unit >= 0xd800 && unit < 0xdc00 && i < units {
+            let low = data[at + i * 2].to_u32() * 256 + data[at + i * 2 + 1].to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                let _ = out.push_scalar(0x10000 + (unit - 0xd800) * 0x400 + (low - 0xdc00))
+                i += 1
+                continue
+            }
+        }
+        let _ = out.push_scalar(unit)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Pascal names carry no encoding, so only their ASCII part is trusted. Every
+/// current writer adds a Unicode name that replaces them.
+fn psd_ascii(data: [u8], at: u64, count: u64) -> str {
+    let out: str = ""
+    for i in 0..count {
+        let b = data[at + i]
+        out.push(std.text.from_scalar(if b >= 0x20 && b < 0x7f { b.to_u32() } else { 63u32 }))
+    }
+    out
+}
+
+/// One channel of a layer, a mask, or the merged picture, checked but packed.
+@derive(Copy)
+struct PsdPlane {
+    rle: bool
+    /// Row lengths, only for RLE.
+    table: u64
+    body: u64
+    width: u64
+    height: u64
+}
+
+/// Finds the plane in a channel's bytes: a compression code, then the rows.
+fn psd_plane(data: [u8], section: PsdCursor, width: u64, height: u64) -> PsdPlane fails { PsdError } {
+    let c = section
+    let compression = c.uint(data, 2)?
+    if compression == 2 || compression == 3 { fail psd_no("ZIP compressed channels") }
+    if compression > 3 { fail psd_bad("a channel has an unknown compression") }
+    psd_rows(data, mut c, compression == 1, width, height)?
+}
+
+fn psd_rows(data: [u8], mut c: PsdCursor, rle: bool, width: u64, height: u64) -> PsdPlane fails { PsdError } {
+    if !rle {
+        let body = c.take(width * height)?
+        return PsdPlane { rle, table: body, body, width, height }
+    }
+    let table = c.take(height * 2)?
+    let total: u64 = 0
+    for y in 0..height { total += psd_row_size(data, table, y) }
+    let body = c.take(total)?
+    PsdPlane { rle, table, body, width, height }
+}
+
+fn psd_row_size(data: [u8], table: u64, y: u64) -> u64 {
+    data[table + y * 2].to_u64() * 256 + data[table + y * 2 + 1].to_u64()
+}
+
+/// Unpacks row `y`, whose bytes start at `at`, and moves `at` to the next row.
+fn PsdPlane.row(p: PsdPlane, data: [u8], y: u64, mut at: u64, mut out: [u8]) fails { PsdError } {
+    if !p.rle {
+        for x in 0..p.width { out[x] = data[at + x] }
+        at += p.width
+        return
+    }
+    let end = at + psd_row_size(data, p.table, y)
+    let to: u64 = 0
+    while at < end {
+        let code = data[at].to_u64()
+        at += 1
+        if code == 128 { continue }
+        let run = if code < 128 { code + 1 } else { 257 - code }
+        if run > p.width - to { fail psd_bad("a packed row is too long") }
+        let stored: u64 = if code < 128 { run } else { 1 }
+        if stored > end - at { fail psd_bad("a packed row ends early") }
+        if code < 128 {
+            for i in 0..run { out[to + i] = data[at + i] }
+        } else {
+            let value = data[at]
+            for i in 0..run { out[to + i] = value }
+        }
+        at += stored
+        to += run
+    }
+    if to != p.width { fail psd_bad("a packed row is too short") }
+}
+
+/// A raster mask and what it is worth outside its own rectangle.
+@derive(Copy)
+struct PsdMask {
+    rect: PsdRect
+    outside: u8
+    disabled: bool
+    /// Photoshop rendered the vector mask into this one.
+    has_vector: bool
+    density: u8
+    feathered: bool
+    /// The layer has a mask channel, even if the mask has no pixels.
+    present: bool
+    plane: Option<PsdPlane>
+}
+
+@derive(Copy, Eq, Show)
+enum PsdRole { Layer, GroupTop, GroupEnd }
+
+/// Content other than plain pixels, which decides how a layer is imported.
+@derive(Copy, Eq, Show)
+enum PsdContent { Pixels, Text, SolidFill, Fill, SmartObject, Adjustment }
+
+/// One layer record, bottom to top as stored.
+struct PsdRecord {
+    name: str
+    rect: PsdRect
+    role: PsdRole
+    content: PsdContent
+    /// Red, green, blue and transparency.
+    planes: [Option<PsdPlane>; 4]
+    mask: Option<PsdMask>
+    vector_mask: bool
+    blend: str
+    opacity: u8
+    fill_opacity: u8
+    clipped: bool
+    visible: bool
+    effects: bool
+    artboard: bool
+    /// The block describing text or a solid fill.
+    detail: PsdCursor
+    /// Index of the enclosing group's record.
+    parent: Option<u64>
+}
+
+struct PsdDocument {
+    width: u64
+    height: u64
+    records: Vec<PsdRecord>
+    /// Set only when there are no layers.
+    merged: Vec<PsdPlane>
+    extra_channels: bool
+    foreign_profile: bool
+}
+
+fn psd_adjustment(data: [u8], at: u64) -> bool {
+    for key in ["levl", "curv", "expA", "vibA", "hue ", "hue2", "blnc", "blwh", "phfl", "mixr", "clrL",
+        "nvrt", "post", "thrs", "grdm", "selc", "brit", "CgEd"] {
+        if psd_tag(data, at, key) { return true }
+    }
+    false
+}
+
+fn psd_mask(data: [u8], section: PsdCursor) -> Option<PsdMask> fails { PsdError } {
+    let c = section
+    if c.left() == 0 { return .None }
+    let size = c.left()
+    let rect = c.rect(data)?
+    let outside = c.uint(data, 1)?
+    if outside != 0 && outside != 255 { fail psd_bad("a mask has a bad default") }
+    let flags = c.uint(data, 1)?
+    // The combined mask comes first, then the user's own one, then parameters.
+    if size >= 36 { let _ = c.take(18)? }
+    let density: u64 = 255
+    let feathered = false
+    if flags & 16 != 0 {
+        let has = c.uint(data, 1)?
+        if has & 1 != 0 { density = c.uint(data, 1)? }
+        if has & 2 != 0 { feathered = c.float(data)? > 0.0 }
+    }
+    .Some(PsdMask {
+        rect, outside: outside.to_u8(), disabled: flags & 2 != 0, has_vector: flags & 8 != 0,
+        density: density.to_u8(), feathered, present: false, plane: .None,
+    })
+}
+
+/// Reads the tagged blocks after a layer's name.
+fn PsdRecord.blocks(mut r: PsdRecord, data: [u8], section: PsdCursor) fails { PsdError } {
+    let c = section
+    let old_effects = false
+    let new_effects = false
+    while c.left() >= 12 {
+        let head = c.take(8)?
+        if !psd_tag(data, head, "8BIM") && !psd_tag(data, head, "8B64") { fail psd_bad("a layer block has a bad signature") }
+        let key = head + 4
+        let size = c.uint(data, 4)?
+        let block = c.section(size)?
+        // Sizes are normally already even. Some writers pad odd ones instead.
+        if size % 2 == 1 && c.left() > 0 && data[c.at] == 0 { let _ = c.take(1)? }
+
+        if psd_tag(data, key, "luni") {
+            let units = block.uint(data, 4)?
+            if units > block.left() / 2 { fail psd_bad("a layer name ends early") }
+            // Names are repeated for every layer of a group, so keep them short.
+            r.name = psd_utf16(data, block.at, std.num.min(units, 256))
+        } else if psd_tag(data, key, "lsct") || psd_tag(data, key, "lsdk") {
+            let kind = block.uint(data, 4)?
+            if kind > 3 { fail psd_bad("a group marker is unknown") }
+            if kind == 1 || kind == 2 { r.role = .GroupTop }
+            if kind == 3 { r.role = .GroupEnd }
+            if block.left() >= 8 {
+                let at = block.take(8)?
+                if !psd_tag(data, at, "8BIM") { fail psd_bad("a group has a bad signature") }
+                r.blend = psd_key(data, at + 4)
+            }
+        } else if psd_tag(data, key, "iOpa") {
+            r.fill_opacity = block.uint(data, 1)?.to_u8()
+        } else if psd_tag(data, key, "TySh") {
+            r.content = .Text
+            r.detail = block
+        } else if psd_tag(data, key, "SoCo") {
+            r.content = .SolidFill
+            r.detail = block
+        } else if psd_tag(data, key, "GdFl") || psd_tag(data, key, "PtFl") {
+            r.content = .Fill
+        } else if psd_tag(data, key, "SoLd") || psd_tag(data, key, "SoLE") || psd_tag(data, key, "PlLd") {
+            r.content = .SmartObject
+        } else if psd_tag(data, key, "vmsk") || psd_tag(data, key, "vsms") {
+            let _ = block.uint(data, 4)?
+            if block.uint(data, 4)? & 4 == 0 { r.vector_mask = true }
+        } else if psd_tag(data, key, "lfx2") || psd_tag(data, key, "lmfx") {
+            new_effects = true
+            if psd_effects_on(data, block) { r.effects = true }
+        } else if psd_tag(data, key, "lrFX") {
+            old_effects = true
+        } else if psd_tag(data, key, "artb") || psd_tag(data, key, "artd") || psd_tag(data, key, "abdd") {
+            r.artboard = true
+        } else if psd_adjustment(data, key) {
+            r.content = .Adjustment
+        }
+    }
+    while c.left() > 0 {
+        if c.uint(data, 1)? != 0 { fail psd_bad("a layer record has stray bytes") }
+    }
+    // Only the newer block says whether its effects are switched on.
+    if old_effects && !new_effects { r.effects = true }
+}
+
+@derive(Copy)
+struct PsdChannel { id: i64, size: u64 }
+
+fn psd_record(data: [u8], mut c: PsdCursor, mut channels: Vec<PsdChannel>) -> PsdRecord fails { PsdError } {
+    let rect = c.rect(data)?
+    let count = c.uint(data, 2)?
+    if count > MAX_PSD_CHANNELS { fail psd_bad("a layer has too many channels") }
+    for _ in 0..count {
+        let id = c.int16(data)?
+        for other in channels {
+            if other.id == id { fail psd_bad("a layer repeats a channel") }
+        }
+        channels.push(PsdChannel { id, size: c.uint(data, 4)? })
+    }
+    let tag = c.take(8)?
+    if !psd_tag(data, tag, "8BIM") { fail psd_bad("a layer has a bad signature") }
+    let opacity = c.uint(data, 1)?
+    let clipping = c.uint(data, 1)?
+    if clipping > 1 { fail psd_bad("a layer has a bad clipping value") }
+    let flags = c.uint(data, 1)?
+    let _ = c.uint(data, 1)?
+    let extra_size = c.uint(data, 4)?
+    let extra = c.section(extra_size)?
+    let mask_size = extra.uint(data, 4)?
+    let mask_section = extra.section(mask_size)?
+    let ranges = extra.uint(data, 4)?
+    let _ = extra.take(ranges)?
+    let name_size = extra.uint(data, 1)?
+    let name_at = extra.take((name_size + 4) / 4 * 4 - 1)?
+    let record = PsdRecord {
+        name: psd_ascii(data, name_at, name_size),
+        rect, role: .Layer, content: .Pixels,
+        planes: [.None, .None, .None, .None],
+        mask: psd_mask(data, mask_section)?,
+        vector_mask: false,
+        blend: psd_key(data, tag + 4),
+        opacity: opacity.to_u8(), fill_opacity: 255,
+        clipped: clipping == 1, visible: flags & 2 == 0,
+        effects: false, artboard: false,
+        detail: PsdCursor { at: 0, end: 0 }, parent: .None,
+    }
+    record.blocks(data, extra)?
+    record
+}
+
+/// Attaches each channel's bytes, which follow all the records in order.
+fn PsdRecord.attach(mut r: PsdRecord, data: [u8], mut c: PsdCursor, channels: [PsdChannel], mut samples: u64) fails { PsdError } {
+    for channel in channels {
+        let section = c.section(channel.size)?
+        let rect = r.rect
+        if channel.id == -2 {
+            let .Some(mask) = r.mask else { fail psd_bad("a mask channel has no mask") }
+            rect = mask.rect
+            r.mask = .Some(PsdMask { present: true, ..mask })
+        } else if channel.id < -1 || channel.id > 2 { continue }
+        if rect.is_empty() { continue }
+        samples += rect.width() * rect.height()
+        if samples > MAX_PSD_SAMPLES { fail psd_big("the layers hold too many pixels") }
+        let plane = psd_plane(data, section, rect.width(), rect.height())?
+        if channel.id == -2 {
+            if r.mask is .Some(mask) { r.mask = .Some(PsdMask { plane: .Some(plane), ..mask }) }
+        } else {
+            let slot: u64 = if channel.id == -1 { 3 } else { channel.id.to_u64() }
+            r.planes[slot] = .Some(plane)
+        }
+    }
+    if r.mask is .Some(mask) && !mask.present && !mask.disabled && !mask.rect.is_empty() {
+        fail psd_bad("a mask has no pixels")
+    }
+    if r.role != .Layer || r.rect.is_empty() { return }
+    for slot in 0..3 {
+        if r.planes[slot] is .None { fail psd_bad("a layer lacks a color channel") }
+    }
+}
+
+/// Records run bottom to top, so a group's header comes after its content.
+fn psd_link_groups(mut records: Vec<PsdRecord>) fails { PsdError } {
+    let open: Vec<u64> = []
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        if open.len() > 0 { records[i].parent = .Some(open[open.len() - 1]) }
+        match records[i].role {
+            .Layer => {}
+            .GroupTop => open.push(i)
+            .GroupEnd => {
+                if open.is_empty() { fail psd_bad("a group ends twice") }
+                open.truncate(open.len() - 1)
+            }
+        }
+        if open.len() > 64 { fail psd_big("groups are nested too deeply") }
+    }
+    if open.len() > 0 { fail psd_bad("a group never ends") }
+}
+
+/// Whether the resources hold a color profile that is not some form of sRGB.
+fn psd_resources(data: [u8], section: PsdCursor) -> bool fails { PsdError } {
+    let c = section
+    let foreign = false
+    while c.left() >= 12 {
+        let tag = c.take(4)?
+        if !psd_tag(data, tag, "8BIM") && !psd_tag(data, tag, "MeSa") && !psd_tag(data, tag, "AgHg")
+            && !psd_tag(data, tag, "PHUT") && !psd_tag(data, tag, "DCSR") {
+            fail psd_bad("an image resource has a bad signature")
+        }
+        let id = c.uint(data, 2)?
+        let name = c.uint(data, 1)?
+        // The length byte and the name together take an even number of bytes.
+        let _ = c.take(name / 2 * 2 + 1)?
+        let size = c.uint(data, 4)?
+        let body = c.section(size)?
+        if size % 2 == 1 && c.left() > 0 { let _ = c.take(1)? }
+        if id == 1039 { foreign = !psd_names_srgb(data[body.at..body.end]) }
+    }
+    if c.left() > 0 { fail psd_bad("an image resource ends early") }
+    foreign
+}
+
+/// Profile descriptions are ASCII or UTF-16BE depending on the profile's age.
+fn psd_names_srgb(profile: [u8]) -> bool {
+    let word = "sRGB"
+    for step in [1u64, 2] {
+        let i: u64 = 0
+        while i + 3 * step < profile.len() {
+            let same = true
+            for k in 0..4 { if profile[i + k * step] != std.text.byte(word, k) { same = false } }
+            if same { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Checks every row of the merged picture. It follows the layers directly, so
+/// a damaged one shows that the file was cut short or changed.
+fn psd_merged(data: [u8], mut c: PsdCursor, width: u64, height: u64, channels: u64) -> Vec<PsdPlane> fails { PsdError } {
+    let compression = c.uint(data, 2)?
+    if compression == 2 || compression == 3 { fail psd_no("a ZIP compressed merged picture") }
+    if compression > 3 { fail psd_bad("the merged picture has an unknown compression") }
+    if width * height * channels > MAX_PSD_SAMPLES { fail psd_big("the merged picture is too large") }
+    let planes: Vec<PsdPlane> = []
+    if compression == 0 {
+        for _ in 0..channels { planes.push(psd_rows(data, mut c, false, width, height)?) }
+        return planes
+    }
+    // All the row lengths come first, then all the rows.
+    let table = c.take(channels * height * 2)?
+    let row: Vec<u8> = Vec.filled(width, 0u8)
+    for channel in 0..channels {
+        let first = table + channel * height * 2
+        let total: u64 = 0
+        for y in 0..height { total += psd_row_size(data, first, y) }
+        let plane = PsdPlane { rle: true, table: first, body: c.take(total)?, width, height }
+        let at = plane.body
+        for y in 0..height { plane.row(data, y, mut at, mut row)? }
+        planes.push(plane)
+    }
+    planes
+}
+
+fn psd_document(data: [u8]) -> PsdDocument fails { PsdError } {
+    if data.len() > MAX_PSD_BYTES { fail psd_big("the file is too large") }
+    let c = PsdCursor { at: 0, end: data.len() }
+    let tag = c.take(4)?
+    if !psd_tag(data, tag, "8BPS") { fail psd_no("not a Photoshop document") }
+    let version = c.uint(data, 2)?
+    if version == 2 { fail psd_no("large documents (PSB)") }
+    if version != 1 { fail psd_no("version ${version}") }
+    if c.uint(data, 6)? != 0 { fail psd_bad("the header has stray bytes") }
+    let channels = c.uint(data, 2)?
+    let height = c.uint(data, 4)?
+    let width = c.uint(data, 4)?
+    if channels == 0 || channels > MAX_PSD_CHANNELS { fail psd_bad("the header has a bad channel count") }
+    if width == 0 || height == 0 || width > MAX_PSD_SIDE || height > MAX_PSD_SIDE { fail psd_bad("the header has a bad size") }
+    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION { fail psd_big("the canvas is larger than a title") }
+    let depth = c.uint(data, 2)?
+    if depth != 8 { fail psd_no("${depth}-bit channels") }
+    let mode = c.uint(data, 2)?
+    if mode != 3 { fail psd_no("a color mode other than RGB") }
+    if channels < 3 { fail psd_bad("an RGB document lacks a color channel") }
+
+    let palette = c.uint(data, 4)?
+    let _ = c.take(palette)?
+    let resource_size = c.uint(data, 4)?
+    let foreign_profile = psd_resources(data, c.section(resource_size)?)?
+    let layer_size = c.uint(data, 4)?
+    let layers = c.section(layer_size)?
+
+    let records: Vec<PsdRecord> = []
+    let merged_alpha = false
+    if layers.left() > 0 {
+        let info_size = layers.uint(data, 4)?
+        let info = layers.section(info_size)?
+        if info.left() > 0 {
+            let signed = info.int16(data)?
+            merged_alpha = signed < 0
+            let count = (if signed < 0 { -signed } else { signed }).to_u64()
+            if count > MAX_PSD_RECORDS { fail psd_big("there are too many layers") }
+            let channel_lists: Vec<Vec<PsdChannel>> = []
+            for _ in 0..count {
+                let list: Vec<PsdChannel> = []
+                records.push(psd_record(data, mut info, mut list)?)
+                channel_lists.push(move list)
+            }
+            let samples: u64 = 0
+            for i in 0..count { records[i].attach(data, mut info, channel_lists[i], mut samples)? }
+        }
+        if layers.left() >= 4 {
+            let mask_size = layers.uint(data, 4)?
+            let _ = layers.take(mask_size)?
+        }
+    }
+    psd_link_groups(mut records)?
+    let merged = psd_merged(data, mut c, width, height, channels)?
+    if records.len() > 0 { merged = [] }
+    let used: u64 = if merged_alpha { 4 } else { 3 }
+    PsdDocument { width, height, records: move records, merged: move merged, extra_channels: channels > used, foreign_profile }
+}
