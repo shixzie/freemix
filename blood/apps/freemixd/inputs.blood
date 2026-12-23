@@ -1,0 +1,322 @@
+namespace freemixd_main
+
+@derive(Eq, Show, std.Json)
+pub struct FeedStatus {
+    pub input: u64
+    pub kind: str
+    pub state: str = "buffering"
+    pub fault: Option<str> = .None
+    pub generation: u64 = 0
+    pub clip: u64 = 0
+    pub position_ms: u64 = 0
+    pub duration_ms: Option<u64> = .None
+    pub buffered: u64 = 0
+    pub dropped: u64 = 0
+    pub underruns: u64 = 0
+    pub reconnects: u64 = 0
+}
+
+priv struct Feed {
+    id: freemix.types.InputId
+    handle: u64
+    status: FeedStatus
+    local: bool
+    video: bool
+    paused: bool
+    loss_slate: bool = true
+    cue: u64 = 0
+    speed: u32 = 10_000
+    muted_at_speed: bool = true
+    hold: bool = false
+    closed: bool = false
+    queue: Vec<freemix.types.RawVideo> = []
+    delay: u64 = 0
+}
+
+priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fails { MediaError } {
+    let format = p.settings.video
+    let d = format.dims
+    let rate = p.settings.frame_rate
+    if d.width < 2 || d.height < 2 || d.width > 8192 || d.height > 8192 || d.width * d.height > 4096 * 2160 ||
+        format.scan != .Progressive || format.pixel != .Rgba8 || rate.den == 0 || rate.den > 100_000 ||
+        rate.num < rate.den * 12 || rate.num > rate.den * 240 {
+        fail MediaError { message: "native media requires progressive RGBA8 up to 4096x2160 at 12..240 fps" }
+    }
+    freemix.live_source.Canvas { width: d.width, height: d.height, rate }
+}
+
+priv fn validate_grants(config: freemix.daemon_arguments.DaemonConfig, p: freemix.model.Project)
+    fails { MediaError } {
+    for number in config.capture_inputs {
+        let id = freemix.types.InputId { value: number }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown capture grant") }
+        match row.kind {
+            .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } => (),
+            _ => fail input_error(id, "capture grant does not match this input"),
+        }
+    }
+    for number in config.network_inputs {
+        let id = freemix.types.InputId { value: number }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown network grant") }
+        if !(row.kind is .NetworkStream { .. }) { fail input_error(id, "network grant does not match this input") }
+    }
+    for row in p.inputs {
+        let id = row.id
+        if (p.input_lifecycle.any { e => e.input == id && e.lifecycle.closed }) { continue }
+        match row.kind {
+            .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } => {
+                if !config.capture_inputs.contains(id.value) {
+                    fail input_error(id, "local capture requires --allow-capture ${id.value}")
+                }
+            },
+            .NetworkStream { .. } => {
+                if !config.network_inputs.contains(id.value) {
+                    fail input_error(id, "network access requires --allow-network-input ${id.value}")
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// The decoder accepts millisecond positions. Always round the in point down
+/// to avoid losing the frame on the boundary of a fractional source clock.
+priv fn source_ms(frame: u64, rate: freemix.types.FrameRate) -> u64 fails { MediaError } {
+    if frame > 4_294_967_295 || rate.num == 0 || rate.den == 0 || rate.den > 1_000_000 {
+        fail MediaError { message: "source timestamp is out of range" }
+    }
+    let ms = frame * rate.den * 1000 / rate.num
+    if ms > 1_000_000_000 { fail MediaError { message: "clip exceeds the decoder position limit" } }
+    ms
+}
+
+priv fn clip_range(path: str, rate: freemix.types.FrameRate, start: u64, end: Option<u64>)
+    -> freemix.live_source.Clip fails { MediaError } {
+    let first = source_ms(start, rate)?
+    let last: Option<u64> = .None
+    if end is .Some(out) {
+        let ms = source_ms(out, rate)?
+        if ms <= first { fail MediaError { message: "empty clip after trimming" } }
+        last = .Some(ms)
+    }
+    freemix.live_source.Clip { path: path.clone(), start_ms: first, end_ms: last }
+}
+
+priv fn transport(
+    info: freemix.codec.MediaProbe, settings: freemix.model.MediaPlaybackSettings,
+    output: freemix.types.FrameRate, paused: bool,
+) -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
+    let tracks: Vec<freemix.playback.AudioTrack> = []
+    let rate = output
+    let picture = false
+    let selected: Option<u32> = .None
+    let duration = std.num.parse_f64(info.format.duration ?? "") ?? 0.0
+    for stream in info.streams {
+        if stream.kind == .Video && !stream.attached_picture && !picture {
+            rate = stream.frame_rate ?? output
+            picture = true
+        }
+        if stream.kind == .Audio {
+            let hz = stream.sample_rate ?? 0
+            let channels = stream.channels ?? 0
+            if hz < 1 || hz > 768_000 || channels == 0 || channels > 256 { continue }
+            let index = stream.index.to_u32()
+            tracks.push(freemix.playback.AudioTrack {
+                stream_index: index, sample_rate: hz.to_u32(), channels: channels.to_u16(),
+                language: stream.language.clone(), title: stream.title.clone(), default: stream.default,
+            })
+            if stream.default || selected is .None { selected = .Some(index) }
+        }
+        let seconds = std.num.parse_f64(stream.duration ?? "") ?? 0.0
+        if seconds > duration { duration = seconds }
+    }
+    if settings.audio_stream is .Some(index) { selected = .Some(index) }
+    if !std.f64.is_finite(duration) || duration <= 0.0 || duration > 1.0e6 ||
+        rate.den == 0 || rate.den > 100_000 || rate.num < rate.den || rate.num > rate.den * 1000 ||
+        (!picture && tracks.is_empty()) {
+        fail freemix.playback.MediaControlError.NothingPlayable
+    }
+    let frames = std.num.max<u64>(1, (duration * rate.fps() + 0.5).to_u64())
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: rate, output_rate: output, available_frames: frames,
+        complete: !settings.is_growing(), audio_tracks: move tracks, selected_audio: selected,
+    })?
+    playback.set_rate(freemix.playback.PlaybackRate.from_basis_points(settings.speed_basis_points.to_u64())?)?
+    if playback.denominator > std.u64.MAX / frames { fail freemix.playback.MediaControlError.TimelineOverflow }
+    let last: Option<freemix.playback.FrameIndex> = if settings.trim_out is .Some(end) {
+        .Some(freemix.playback.FrameIndex.new(end))
+    } else { .None }
+    playback.set_trim(freemix.playback.FrameIndex.new(settings.trim_in), last)?
+    playback.set_end_action(match settings.end_action { .Loop => .Loop, .Stop => .Stop, .Hold => .HoldLastFrame })
+    playback.set_audio_policy(if settings.audio_speed_policy == .Mute { .Mute } else { .Resample })
+    if settings.end_trigger_lead_frames > 0 { playback.set_end_trigger_lead(.Some(settings.end_trigger_lead_frames.to_u64())) }
+    if settings.live_edge_offset_frames is .Some(offset) { playback.set_live_edge_offset(offset.to_u64()) }
+    if settings.start_frame > settings.trim_in { playback.seek(freemix.playback.FrameIndex.new(settings.start_frame))? }
+    playback.play()
+    if paused { playback.pause() }
+    move playback
+}
+
+priv fn open_feed(
+    mut live: MediaState, id: freemix.types.InputId, kind: str,
+    spec: freemix.live_source.SourceSpec, loss_slate: bool,
+) -> u64 needs { freemix.live_source.Sources } fails { MediaError } {
+    let handle = freemix.live_source.Sources.open(spec) catch { error => fail input_error(id, std.text.show(error)) }
+    live.feeds.push(Feed {
+        id, handle, status: FeedStatus { input: id.value, kind: kind.clone() },
+        local: spec.input is .Clips { .. }, video: spec.video is .Some(_),
+        paused: spec.paused, loss_slate, speed: spec.speed_basis_points, muted_at_speed: spec.mute_at_speed,
+    })
+    handle
+}
+
+priv fn open_movie(
+    mut live: MediaState, mut show: freemix.engine.ShowState, root: str, id: freemix.types.InputId,
+    uri: str, settings: freemix.model.MediaPlaybackSettings, paused: bool, canvas: freemix.live_source.Canvas,
+) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    if settings.is_growing() { fail input_error(id, "growing-file refresh is unavailable") }
+    let path = asset_path(root, uri, id)?
+    let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
+    let playback = transport(info, settings, canvas.rate, paused) catch { error => fail input_error(id, std.text.show(error)) }
+    let clip = clip_range(path, playback.source_rate, settings.trim_in, settings.trim_out)?
+    let spec = freemix.live_source.SourceSpec {
+        input: .Clips { clips: [clip], repeat: settings.end_action == .Loop },
+        video: .Some(canvas), audio: true, paused, audio_stream: playback.selected_audio,
+        speed_basis_points: settings.speed_basis_points, mute_at_speed: settings.audio_speed_policy == .Mute,
+    }
+    let handle = open_feed(mut live, id, "media", spec, true)?
+    if playback.position().value > settings.trim_in {
+        let initial = source_ms(playback.position().value - settings.trim_in, playback.source_rate)?
+        freemix.live_source.Sources.seek(handle, 0, initial) catch { _ => fail input_error(id, "invalid initial frame") }
+    }
+    show.media.push(freemix.engine.ShowMedia { input: id, playback, provider_clock: true })
+}
+
+priv fn open_list(
+    mut live: MediaState, root: str, id: freemix.types.InputId, list: freemix.model.MediaList,
+    paused: bool, canvas: freemix.live_source.Canvas,
+) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    if list.options.transition.kind != .Cut { fail input_error(id, "list playback requires a cut transition") }
+    let clips: Vec<freemix.live_source.Clip> = []
+    let order = freemix.model.media_list_play_order(list.items.len(), list.options.shuffle_seed, list.cycle)
+    let .Some(active) = list.position() else { fail input_error(id, "missing active list item") }
+    let start = if list.options.auto_first { 0u64 } else { active }
+    let repeat = list.options.loop_list && list.options.auto_next
+    for i in 0..order.len() {
+        if !repeat && i < start { continue }
+        let item = list.items[order[i]]
+        let path = asset_path(root, item.asset_uri, id)?
+        let rate = canvas.rate
+        if item.mark_in > 0 || item.mark_out is .Some(_) {
+            let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
+            for stream in info.streams {
+                if stream.kind == .Video && !stream.attached_picture {
+                    rate = stream.frame_rate ?? rate
+                    break
+                }
+            }
+        }
+        clips.push(clip_range(path, rate, item.mark_in, item.mark_out)?)
+        if !list.options.auto_next { break }
+    }
+    let handle = open_feed(mut live, id, "list", freemix.live_source.SourceSpec {
+        input: .Clips { clips: move clips, repeat }, video: .Some(canvas), audio: true, paused,
+    }, true)?
+    if repeat && start > 0 {
+        freemix.live_source.Sources.seek(handle, start, 0) catch { _ => fail input_error(id, "invalid list position") }
+    }
+}
+
+priv fn open_network(
+    mut live: MediaState, id: freemix.types.InputId, net: freemix.model.NetworkStreamConfig,
+    paused: bool, canvas: freemix.live_source.Canvas,
+) needs { freemix.live_source.Sources } fails { MediaError } {
+    if net.mode != .Caller || net.jitter_ms != 0 { fail input_error(id, "only caller mode with automatic jitter buffering is enabled") }
+    if net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) ||
+        net.url.contains("@") || net.url.contains("?") || net.url.contains("#") {
+        fail input_error(id, "decoder URLs must be public and contain no credentials, query or fragment")
+    }
+    let rtsp: freemix.live_source.RtspTransport = match net.transport {
+        .Tcp | .RtspTcp => .Tcp, .Udp | .RtspUdp => .Udp, .Auto => .Auto,
+    }
+    let _ = open_feed(mut live, id, "network", freemix.live_source.SourceSpec {
+        input: .Url(net.url.clone()), video: .Some(canvas), audio: true, paused, rtsp_transport: rtsp,
+        retries: net.reconnect_attempts.to_u64(), retry_delay_ms: net.reconnect_delay_ms.to_u64(),
+        stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
+    }, net.loss_slate)?
+}
+
+priv fn open_device(
+    mut live: MediaState, id: freemix.types.InputId, kind: freemix.devices.Kind, key: str,
+    canvas: freemix.live_source.Canvas, mode: Option<freemix.devices.VideoMode>, paused: bool, loss_slate: bool,
+) needs { freemix.live_source.Sources, freemix.devices.Displays, std.sys.Process, std.sys.Env } fails { MediaError } {
+    let device = freemix.devices.probe(kind, key) catch { error => fail input_error(id, std.text.show(error)) }
+    let audio = kind == .Microphone || kind == .SystemAudio
+    let _ = open_feed(mut live, id, std.text.show(kind), freemix.live_source.SourceSpec {
+        input: .Device(move device), video: if audio { .None } else { .Some(canvas) }, device_mode: mode, audio, paused,
+    }, loss_slate)?
+}
+
+/// Prepare topology before the reactor starts. A grant never applies to a new
+/// input later reusing the same ID. Child creation is driven by Sources.poll.
+priv fn prepare_inputs(
+    mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    config: freemix.daemon_arguments.DaemonConfig,
+) needs { freemix.live_source.Sources, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { MediaError } {
+    let canvas = native_canvas(p)?
+    let root = config.project
+    let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+    let still_bytes = 0u64
+    for row in p.inputs {
+        let id = row.id
+        let .Some(index) = show.input_index(id) else { fail input_error(id, "input disappeared during preparation") }
+        let lifecycle = show.inputs[index].lifecycle
+        if lifecycle.closed { continue }
+        let paused = lifecycle.paused
+        match row.kind {
+            .Color | .Simulated { .. } | .Scene { .. } => (),
+            .Media { asset_uri, playback } => {
+                let found = false
+                for entry in p.media_lists {
+                    if entry.input == id {
+                        open_list(mut live, root, id, entry.list, paused, canvas)?
+                        found = true
+                        break
+                    }
+                }
+                if !found { open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas)? }
+            },
+            .Image { config: picture } => {
+                still_bytes += canvas.width * canvas.height * 4
+                if still_bytes > 268_435_456 { fail input_error(id, "still image budget exhausted") }
+                let frame = read_still(root, picture, id, p.settings.video)?
+                live.frames.push(freemix.render.SourceFrame { input: id.value, frame: move frame })
+            },
+            .Title { title } => {
+                let loaded = load_title(mut assets, root, id, title, show.next_title_id)?
+                show.titles.push(move loaded)
+                show.next_title_id += 1
+            },
+            .Device { stable_key, capture } => {
+                if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
+                let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
+                open_device(mut live, id, .Camera, stable_key, canvas, .Some(mode), paused, capture.loss_slate)?
+                if capture.audio_device is .Some(key) { open_device(mut live, id, .Microphone, key, canvas, .None, paused, false)? }
+            },
+            .SystemAudio { config: audio } => open_device(mut live, id, .SystemAudio, audio.device, canvas, .None, paused, false)?,
+            .ScreenCapture { config: screen } => {
+                if screen.screen == 0 || screen.crop is .Some(_) || screen.audio || !screen.window.is_empty() {
+                    fail input_error(id, "select one whole display without audio")
+                }
+                let displays = freemix.devices.discover(.Screen) catch { error => fail input_error(id, std.text.show(error)) }
+                if screen.screen > displays.len() { fail input_error(id, "unknown display") }
+                let key = displays[screen.screen - 1].key
+                open_device(mut live, id, .Screen, key, canvas, .None, paused, true)?
+            },
+            .NetworkStream { config: net } => open_network(mut live, id, net, paused, canvas)?,
+            _ => fail input_error(id, "no native provider for this input kind"),
+        }
+    }
+    live.video.replace_assets(move assets.decoded)
+}

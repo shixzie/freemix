@@ -333,6 +333,19 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     } catch {
         _ => fail EngineLoadError.SwitcherRefused { token: "refusal" }
     }
+    if project.stream_targets.len() > freemix.switcher.MAX_STREAM_COUNT {
+        fail EngineLoadError.SwitcherRefused { token: "too_many_streams" }
+    }
+    let deferred_streams: Vec<u64> = []
+    for target in project.stream_targets {
+        if !freemix.switcher.stream_name_valid(target.name) {
+            fail EngineLoadError.SwitcherRefused { token: "invalid_stream_name" }
+        }
+        switcher.streams.push(freemix.switcher.StreamState {
+            target: target.id, name: target.name.clone(), armed: false, running: false,
+        })
+        if target.running { deferred_streams.push(target.id) }
+    }
     let buses: Vec<ShowBus> = []
     let bus_ids = project.bus_ids()
     for bus in bus_ids {
@@ -371,6 +384,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         replay: ShowReplay.default()
         clocks: []
         recording_desired: project.recording_desired.clone()
+        deferred_streams
         project_locked: project.locked
         history: ShowHistory.empty()
         current_frame: 0

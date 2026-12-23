@@ -194,14 +194,17 @@ test "options: zero or invalid listener ports are refused" {
 }
 
 test "options: native media and simulation modes are exclusive" {
-    let native = opt_error(opt_strings([
+    let native = opt_serve(opt_strings([
         "serve",
         "show.freemix",
         "--port",
         "8123",
         "--native-media",
-    ]))
-    assert native == "native media requires native providers not enabled in this pure-Blood build"
+        "--allow-capture", "7",
+    ]))?
+    assert !native.sim_mode && native.native is .Some(config) && config.capture_inputs == [7u64]
+    assert opt_error(opt_strings(["serve", "show.freemix", "--port", "8123", "--native-media",
+        "--fullscreen-program"])).contains("unavailable")
     let sim_conflict = opt_error(opt_strings([
         "serve",
         "show.freemix",

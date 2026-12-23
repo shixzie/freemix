@@ -14,7 +14,8 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
         let config = control_config_for(options, project)
         let core = freemix.control.ControlCore.from_project(config, project)?
         provide {
-            freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DaemonControlLayer(core),
+            freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            MediaDriver.Generated, DaemonControlLayer(core, new_media()),
             freemix.api.TokenAuthenticator.Memory(auth_bindings(options)),
             freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         } {
@@ -25,7 +26,8 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         let pgm = "/api/monitor/program"
                         let pvw = "/api/monitor/preview"
                         let levels = "/api/audio/meters"
-                        for path in [pgm.clone(), pvw.clone(), levels.clone()] {
+                        let media = "/api/media/status"
+                        for path in [pgm.clone(), pvw.clone(), levels.clone(), media.clone()] {
                             assert server.get(path).status == 401
                             assert server.call(http.TestReq.get(path).header("Authorization", "Bearer bad")).status == 401
                         }
@@ -45,6 +47,9 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert after.body == red.body
                         for i in 1..=13 { let _ = DaemonMaintenance.tick(i, i * 33) }
                         let audio = server.call(monitor_request(levels)).json<AudioStatus>()?
+                        let status = server.call(monitor_request(media)).json<MediaStatus>()?
+                        assert !status.native && status.inputs.is_empty() && status.destinations.is_empty()
+                        assert status.frame == audio.frame
                         assert audio.error is .None
                         assert audio.samples_processed == 20_800 && audio.frames == 1600
                         assert audio.peak_dbfs > -30.0 && audio.peak_dbfs < -15.0

@@ -1,0 +1,258 @@
+namespace freemixd_main
+
+priv bundle NativeTestHost = {
+    std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live, std.sys.SystemFs,
+    std.sys.SystemEnv, std.sys.SystemProcess, freemix.devices.Displays,
+}
+
+test "native: capture and network grants cover only matching rows and all must pass before preparation" {
+    let p = default_demo_project()?
+    let c = freemix.daemon_arguments.DaemonConfig.new("local.freemix")
+    c.native_media = true
+    validate_grants(c, p)?
+    c.capture_inputs = [1]
+    assert (try validate_grants(c, p)).is_err()
+    p.inputs[0].kind = .Device { stable_key: "test", capture: freemix.model.CaptureConfig {} }
+    validate_grants(c, p)?
+    p.inputs[1].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "http://127.0.0.1:9999/a" } }
+    assert (try validate_grants(c, p)).is_err()
+    c.network_inputs = [1]
+    assert (try validate_grants(c, p)).is_err()
+    c.network_inputs = [2]
+    validate_grants(c, p)?
+    c.capture_inputs = []
+    assert (try validate_grants(c, p)).is_err()
+    p.input_lifecycle[0].lifecycle.closed = true
+    validate_grants(c, p)?
+    c.capture_inputs = [99]
+    assert (try validate_grants(c, p)).is_err()
+}
+
+test "native: bundle-only stills and title fields use real asset pixels and verify their hash" {
+    provide { std.sys.MemFs } {
+        let root = "title.freemix"
+        let id = freemix.types.InputId { value: 1 }
+        let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [123, 45, 67, 255] })?
+        let ref = freemix.persistence.store_asset(root, png.view_of())?
+        let format = freemix.model.default_video_format()
+        format.dims = freemix.types.VideoDimensions { width: 64, height: 64 }
+        let config = freemix.model.ImageInputConfig { asset_uri: ref.uri.clone() }
+        let still = read_still(root, config, id, format)?
+        assert still.data.len() == 64 * 64 * 4 && still.data[0] == 123
+        let field = freemix.titles.FieldId.new(1)
+        let template = freemix.titles.TitleTemplate {
+            id: freemix.titles.TemplateId.new(7), name: "Network", width: 64, height: 64,
+            background: freemix.titles.COLOR_TRANSPARENT,
+            fields: [freemix.titles.FieldDefinition.new(field, "Logo", .Image("asset://not-used"))],
+            elements: [freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Logo",
+                freemix.titles.Bounds.new(0, 0, 64, 64), field, freemix.titles.COLOR_GREEN)],
+            animation: freemix.titles.TitleAnimation.empty(),
+        }
+        let doc = std.json.encode(template)
+        let design = freemix.persistence.store_asset(root, std.bytes.of_str(doc).view_of())?
+        let input = freemix.model.TitleInput {
+            template_uri: design.uri, field_revision: 3,
+            fields: [freemix.model.TitleFieldEntry { value: .Image { asset_uri: ref.uri.clone() }, revision: 2 }],
+        }
+        let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        let title = load_title(mut assets, root, id, input, 91)?
+        assert title.runtime.scene.fields.revision == 3 && title.runtime.scene.fields.field_revisions[0] == 2
+        let show = freemix.engine.ShowState.demo()
+        show.inputs[0].source = .Title
+        show.titles.push(move title)
+        let cache = freemix.live_video.Cache.new()
+        cache.replace_assets(move assets.decoded)
+        let frame = freemix.live_video.render(mut cache, show, freemix.model.Project {}, [], .Program, 64, 64)?
+        assert frame.data[0] == 123 && frame.data[1] == 45 && frame.data[2] == 67
+        assert cache.title_diagnostics().is_empty()
+        for bad in ["/file", "asset://../secret", "asset://no", "asset://a//b", "https://example.org/a"] {
+            assert (try asset_path(root, bad, id)).is_err()
+        }
+        std.sys.Fs.write_atomic(std.path.join(root, ref.key), b"bad")?
+        assert (try asset_bytes(root, ref.uri, id, 1024)).is_err()
+    }
+}
+
+test "native: output routes, stream grant isolation, backoff and secret-free status" {
+    let p = default_demo_project()?
+    assert (try picture_route(p, .Some(1))).is_err()
+    p.outputs.push(freemix.model.Output {})
+    assert picture_route(p, .Some(1))?.bus == .Scene(freemix.types.SceneId { value: 1 })
+    p.logical_outputs.push(freemix.model.LogicalOutputConfig {
+        slot: freemix.model.LogicalOutputSlot(1), overlays: .Channels { channels: [1, 8] },
+    })
+    let route = picture_route(p, .Some(1))?
+    assert route.bus == .Program && route.overlays == 129
+    let t = freemix.model.StreamTarget {
+        protocol: .Rtmps, endpoint: "rtmps://primary.test/live", key: .Some("sensitive"),
+        backup_endpoint: .Some("rtmps://backup.test/live"),
+    }
+    let target = stream_target(t, t.endpoint)?
+    assert (try stream_target(t, "rtmp://bad.test/live")).is_err()
+    let spec = sink_spec(p, freemix.daemon_arguments.DaemonConfig.new("a.freemix"), target, 5000, 160)
+    let d = Destination {
+        status: DestinationStatus { kind: "stream", id: 1, output: .Some(1), desired: true },
+        spec, route, recorder: false, alternate: .Some(stream_target(t, t.backup_endpoint ?? "")?), retries: 2, delay: 500,
+    }
+    output_failed(mut d, "disconnected", 100)
+    assert d.status.backup && d.retry_at == 600 && !d.latched
+    output_failed(mut d, "disconnected", 700)
+    assert !d.status.backup && d.retry_at == 1700 && d.status.state == "waiting_to_reconnect"
+    output_failed(mut d, "disconnected", 1800)
+    assert d.latched && d.status.state == "failed" && d.status.reconnects == 2
+    let text = std.json.encode(d.status)
+    assert !text.contains("sensitive") && !text.contains("test/live")
+    assert file_target("/output.mkv", true, 2)? == .File {
+        path: "/output-002.mkv", container: .Mkv, wav: .Some("/output-002.wav"),
+    }
+}
+
+priv fn av_tool(program: str, args: Vec<str>, limit: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    std.sys.run_bytes(cmd, limit)?
+}
+
+test "native: an occupied rotation path latches only its recorder and leaves existing data intact" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("freemix-recorders")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let dir = std.test.TempDir.path(tmp)
+                let p = default_demo_project()?
+                p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 64 }
+                p.scenes = [freemix.model.Scene {}]
+                p.outputs = [freemix.model.Output {}]
+                p.stream_targets = [freemix.model.StreamTarget {
+                    protocol: .Hls, endpoint: "hls://${dir}/stream", startup: .ReconcileDesiredState, running: true,
+                }]
+                let options = opt_serve(["serve", "${dir}/test.freemix", "--native-media", "--port", "8151",
+                    "--record-program", "${dir}/first.mkv", "--record-program-2", "${dir}/second.mp4", "--record-on-start"])?
+                let core = freemix.control.ControlCore.from_project(control_config_for(options, p), p)?
+                let live = prepare_media(mut core, options)?
+                let show = freemix.engine.authority_show(core.engine)
+                assert live.destinations.len() == 2 && !show.switcher.streams[0].armed
+                assert show.deferred_streams == [1u64].to_vec()
+                assert !freemix.engine.step(show, .StreamStart { target: 1 }).accepted()
+                assert !std.sys.Fs.exists("${dir}/stream")?
+                live.destinations[0].segment_frames = 4
+                std.sys.Fs.write_atomic("${dir}/first-002.mkv", b"do not replace")?
+                provide { MediaDriver.Connected } {
+                    for i in 1..=12 {
+                        if i == 7 { show = freemix.engine.step(show, .RecordStop { recorder: 2 }).show }
+                        if i == 9 { show = freemix.engine.step(show, .RecordStart { recorder: 2 }).show }
+                        show.current_frame = i
+                        let _ = MediaDriver.service_io(mut live, false)
+                        let _ = MediaDriver.advance(mut live, show, p, i * 33)
+                    }
+                    assert !MediaDriver.service_io(mut live, true)
+                }
+                let status = describe_media(live)
+                let failed = status.destinations[0]
+                assert failed.state == "failed" && failed.accepted == 4 && failed.finalized == 1
+                assert failed.fault == .Some("destination already exists")
+                assert std.sys.Fs.read_text("${dir}/first-002.mkv")? == "do not replace"
+                let other = status.destinations[1]
+                assert other.state == "off" && other.accepted == 10 && other.finalized == 2 && other.fault is .None
+                assert std.sys.Fs.exists("${dir}/second-002.mp4")?
+                assert !std.sys.Fs.exists("${dir}/stream")?
+                assert !std.json.encode(status).contains(dir)
+            }
+        }
+    }
+}
+
+test "native: decode a clip, switch program, rotate paired MP4 and WAV files and drain all encoders" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("freemix-native")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let dir = std.test.TempDir.path(tmp)
+                let root = "${dir}/show.freemix"
+                std.sys.Fs.make_dir_all("${root}/assets")?
+                let source = av_tool("ffmpeg", [
+                    "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=96x64:r=30:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000:duration=2",
+                    "-c:v", "ffv1", "-c:a", "pcm_s16le", "${root}/assets/clip.mkv",
+                ], 4096)?
+                assert source.status == .Code(0)
+                let p = default_demo_project()?
+                p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 64 }
+                p.inputs[0].kind = .Media {
+                    asset_uri: "asset://clip.mkv",
+                    playback: freemix.model.MediaPlaybackSettings { trim_in: 3, trim_out: .Some(53), start_frame: 6 },
+                }
+                let options = opt_serve(["serve", root.clone(), "--native-media", "--port", "8139",
+                    "--record-program", "${dir}/program.mp4", "--record-wav", "--record-on-start",
+                    "--record-segment-seconds", "1"])?
+                let core = freemix.control.ControlCore.from_project(control_config_for(options, p), p)?
+                let live = prepare_media(mut core, options)?
+                let show = freemix.engine.authority_show(core.engine)
+                assert show.media.len() == 1 && show.media[0].playback.position().value == 6
+                assert show.switcher.recorders[0].armed && !show.switcher.recorders[1].armed
+                assert !std.sys.Fs.exists("${dir}/program.mp4")?
+                let handle = live.feeds[0].handle
+                for _ in 0..100 {
+                    freemix.live_source.Sources.poll(10)
+                    if freemix.live_source.Sources.status(handle)?.buffered_frames >= 4 { break }
+                }
+                provide { MediaDriver.Connected } {
+                    for i in 0..40 {
+                        if i == 20 {
+                            let switch = freemix.engine.step(show, .Cut)
+                            assert switch.accepted()
+                            show = switch.show
+                        }
+                        for _ in 0..100 {
+                            let _ = MediaDriver.service_io(mut live, false)
+                            if live.destinations[0].status.queued < 4 && freemix.live_source.Sources.status(handle)?.buffered_frames > 1 {
+                                break
+                            }
+                        }
+                        show.current_frame = i + 1
+                        let delivered = MediaDriver.advance(mut live, show, p, (i + 1) * 33)
+                        assert delivered.len() == 1
+                        let _ = show.media[0].playback.tick()
+                        assert live.meters.error is .None && live.meters.peak_dbfs > -40.0
+                        if i == 0 {
+                            let png = media_image(mut live, show, p, 0, .Program)?
+                            let img = image.decode(png.png, image.Caps.default())?
+                            assert img.pixels[2] > 215
+                        }
+                    }
+                    assert MediaDriver.service_io(mut live, true)
+                }
+                let stats = describe_media(live)
+                assert stats.destinations[0].accepted == 40 && stats.destinations[0].finalized == 2
+                assert stats.destinations[0].encoded == 40 && stats.destinations[0].samples == 64_000
+                assert freemix.live_source.Sources.list().is_empty()
+                for n in 0..2 {
+                    let name = if n == 0 { "program" } else { "program-002" }
+                    let frames = if n == 0 { 30u64 } else { 10u64 }
+                    let decoded = av_tool("ffmpeg", ["-v", "error", "-i", "${dir}/${name}.mp4",
+                        "-map", "0:v", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], 1_000_000)?
+                    assert decoded.status == .Code(0) && decoded.stdout.len() == 96 * 64 * 3 * frames
+                    let pixels = decoded.stdout.view_of()
+                    if n == 0 { assert pixels[2] > 210 && pixels[0] < 30 }
+                    assert pixels[pixels.len() - 3] > 155 && pixels[pixels.len() - 1] < 85
+                    let audio = av_tool("ffmpeg", ["-v", "error", "-i", "${dir}/${name}.wav", "-f", "s16le", "pipe:1"], 500_000)?
+                    assert audio.status == .Code(0) && audio.stdout.len() == frames * 1600 * 4
+                    assert (audio.stdout.view_of().any { byte => byte != 0 })
+                }
+                assert (try prepare_media(mut core, options)).is_err()
+            }
+        }
+    }
+}

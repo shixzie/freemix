@@ -4,8 +4,8 @@ namespace freemix.control
 // ShowState -> model.Project round-trip. Persists the durable project manifest
 // with runtime show state folded in: show name, input order/names/kinds, audio
 // strips, lifecycle, locks, delays, main program/preview, buses, playlist,
-// scripts, scenes, grading, shortcuts, and recording desire. Template fields
-// the engine does not model (outputs, cue lists, stream targets, metadata) are
+// scripts, scenes, grading, shortcuts, recording and stream intent. Template fields
+// the engine does not model (outputs, cue lists, destination settings, metadata) are
 // preserved verbatim from the template project.
 // ---------------------------------------------------------------------------
 
@@ -273,6 +273,11 @@ pub fn project_from_show(
     project.grading = show.grading.clone()
     project.playlist = show.playlist.clone()
     project.recording_desired = show.recording_desired.clone()
+    for target in mut project.stream_targets {
+        if show.switcher.stream_state(target.id) is .Some(stream) {
+            target.running = stream.running || show.deferred_streams.contains(target.id)
+        }
+    }
     project.main_mix = project_main_mix(show)
     project
 }

@@ -2,6 +2,7 @@ Package {
     name: "freemixd"
     src: "."
     entry: "freemixd_main.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.protocol" }
@@ -9,6 +10,17 @@ Package {
         Dep { name: "freemix.persistence" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.engine" }
+        Dep { name: "freemix.command" }
+        Dep { name: "freemix.codec" }
+        Dep { name: "freemix.playback" }
+        Dep { name: "freemix.switcher" }
+        Dep { name: "freemix.render" }
+        Dep { name: "freemix.video", allow_ffi: true }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.live_source", allow_ffi: true }
+        Dep { name: "freemix.live_sink", allow_ffi: true }
         Dep { name: "freemix.live_video", allow_ffi: true }
         Dep { name: "freemix.live_audio", caps: [.Fs] }
         Dep { name: "freemix.gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

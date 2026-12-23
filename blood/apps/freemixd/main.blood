@@ -34,11 +34,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
     match command {
         .Help => write_stdout(daemon_help_text()),
         .Version => write_stdout(freemix.daemon_arguments.version_text()),
-        .Serve { options } => run_serve(options),
+        .Serve { options } => provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, freemix.devices.Displays } {
+            provide { freemix.process.Processes.Posix } {
+                provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                    run_serve(options)
+                }
+            }
+        },
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Env } {
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks } {
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -90,12 +96,19 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             return 1u8
         }
     }
+    let initial = prepare_media(mut core, options) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
+            return 1u8
+        }
+    }
     let outcome: DaemonServeOutcome = provide {
         freemix.persistence.ProjectPersistence.Disk,
         freemix.auth.AuthGate.Memory,
+        MediaDriver.Connected,
     } {
         provide {
-            DaemonControlLayer(core),
+            DaemonControlLayer(core, move initial),
             freemix.api.TokenAuthenticator.Memory(auth_bindings(options.clone())),
             freemix.api.ControlApiLive,
             freemix.api.ControlApi.App,
@@ -137,6 +150,9 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             let serve_error: Option<str> = match served {
                 .Ok(()) => Option.None,
                 .Err(message) => Option.Some(message),
+            }
+            if !DaemonMaintenance.service_media(true) && serve_error is .None {
+                serve_error = .Some("media shutdown reported an incomplete recording or a provider fault")
             }
             let save_error: Option<str> = Option.None
             let saved_revision: u64 = 0u64

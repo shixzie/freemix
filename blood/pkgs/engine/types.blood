@@ -768,6 +768,9 @@ pub struct ShowState {
     pub replay: ShowReplay
     pub clocks: Vec<ShowClock>
     pub recording_desired: Vec<bool>
+    /// Saved requests awaiting a startup policy and an explicit publisher grant.
+    /// The switcher must never run an unarmed destination.
+    pub deferred_streams: Vec<u64> = []
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64

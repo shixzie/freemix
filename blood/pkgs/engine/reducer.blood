@@ -353,6 +353,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.replay = source.replay.clone()
     target.clocks = source.clocks.clone()
     target.recording_desired = source.recording_desired.clone()
+    target.deferred_streams = source.deferred_streams.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -584,6 +585,7 @@ fn apply_command_body(
         }
         .RemoveStream { target } => {
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveStream { target }, mut events)?
+            clear_deferred_stream(mut show, target)
             .Ok(.None)
         }
         .SetStreamArmed { target, armed } => {
@@ -600,14 +602,19 @@ fn apply_command_body(
                 freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: true },
                 mut events,
             )?
+            clear_deferred_stream(mut show, target)
             .Ok(.None)
         }
         .StreamStop { target } => {
+            let prior = events.len()
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: false },
                 mut events,
             )?
+            if clear_deferred_stream(mut show, target) && events.len() == prior {
+                events.push(.Switcher(.StreamRunningChanged { target, running: false }))
+            }
             .Ok(.None)
         }
         .StreamRestart { target } => {
@@ -621,6 +628,7 @@ fn apply_command_body(
                 freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: true },
                 mut events,
             )?
+            clear_deferred_stream(mut show, target)
             .Ok(.None)
         }
         .ArmRecorder { slot, armed } => {
@@ -1975,6 +1983,16 @@ pub fn media_state_token(state: freemix.playback.MediaState) -> str {
         .Waiting => "waiting"
         .Ended => "ended"
     }
+}
+
+priv fn clear_deferred_stream(mut show: ShowState, target: u64) -> bool {
+    for i in 0..show.deferred_streams.len() {
+        if show.deferred_streams[i] == target {
+            let _ = show.deferred_streams.try_remove(i)
+            return true
+        }
+    }
+    false
 }
 
 fn apply_media_operation(

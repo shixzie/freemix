@@ -1,0 +1,265 @@
+namespace freemixd_main
+
+/// Only this summary crosses the HTTP boundary. Encoder options, file names,
+/// child arguments, stream endpoints and credentials stay in the driver.
+@derive(Eq, Show, std.Json)
+pub struct DestinationStatus {
+    pub kind: str
+    pub id: u64
+    pub output: Option<u64>
+    pub state: str = "off"
+    pub desired: bool = false
+    pub fault: Option<str> = .None
+    pub generation: u64 = 0
+    pub backup: bool = false
+    pub reconnects: u64 = 0
+    pub queued: u64 = 0
+    pub accepted: u64 = 0
+    pub encoded: u64 = 0
+    pub dropped: u64 = 0
+    pub samples: u64 = 0
+    pub finalized: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct PictureRoute {
+    bus: freemix.live_video.Bus
+    overlays: u64 = 255
+}
+
+priv struct Destination {
+    status: DestinationStatus
+    spec: freemix.live_sink.SinkSpec
+    route: PictureRoute
+    recorder: bool
+    segment_frames: u64 = 0
+    segment_count: u64 = 0
+    alternate: Option<freemix.live_sink.SinkTarget> = .None
+    delay: u64 = 0
+    retries: u64 = 0
+    retry_at: u64 = 0
+    attempts: u64 = 0
+    latched: bool = false
+    handle: Option<freemix.live_sink.SinkHandle> = .None
+    finishing: Vec<freemix.live_sink.SinkHandle> = []
+    completed_frames: u64 = 0
+}
+
+priv fn destination_error(id: u64, reason: str) -> MediaError {
+    MediaError { message: "destination ${id}: ${reason}" }
+}
+
+priv fn sink_error(error: freemix.live_sink.SinkError) -> str {
+    match error {
+        .InvalidSpec { detail } => detail.clone(),
+        .Missing { what } => "encoder lacks ${what}",
+        .TooManySinks => "encoder capacity exhausted",
+        .Exists { .. } => "destination already exists",
+        .Io { .. } => "destination I/O error",
+        .Process { .. } => "could not start encoder",
+        .BadFrame { .. } => "invalid video frame or sample clock",
+        _ => "encoder unavailable",
+    }
+}
+
+/// An unbound recorder takes the main switcher's final Program. Explicit
+/// output IDs always resolve to the corresponding project's picture and mix.
+priv fn picture_route(p: freemix.model.Project, number: Option<u64>) -> PictureRoute fails { MediaError } {
+    let .Some(id) = number else { return PictureRoute { bus: .Program } }
+    for output in p.outputs {
+        if output.id.value != id { continue }
+        for cfg in p.logical_outputs {
+            if cfg.output != output.id { continue }
+            let bus: freemix.live_video.Bus = match cfg.source {
+                .Program => .Program,
+                .Preview => .Preview,
+                .Input { input } => .Input(input),
+                .Mix { number: mix } if mix == 1 => .Program,
+                _ => fail destination_error(id, "unsupported logical output source"),
+            }
+            let mask: u64 = match cfg.overlays {
+                .All => 255,
+                .Clean => 0,
+                .Channels { channels } => {
+                    let bits = 0u64
+                    for ch in channels {
+                        if ch == 0 || ch > 8 { fail destination_error(id, "invalid overlay channel") }
+                        bits = bits | (1u64 << (ch - 1))
+                    }
+                    bits
+                },
+                .Routed => fail destination_error(id, "per-output overlay routing is unavailable"),
+            }
+            return PictureRoute { bus, overlays: mask }
+        }
+        return PictureRoute { bus: .Scene(output.video_source) }
+    }
+    fail destination_error(id, "unknown project output")
+}
+
+priv fn output_path(path: str, cwd: str) -> str fails { MediaError } {
+    if path.is_empty() || path.ends_with("/") {
+        fail MediaError { message: "expected a recording filename" }
+    }
+    if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+}
+
+priv fn file_target(path: str, wav: bool, n: u64) -> freemix.live_sink.SinkTarget fails { MediaError } {
+    let container: freemix.live_sink.SinkContainer = if path.ends_with(".mkv") { .Mkv }
+        else if path.ends_with(".mp4") { .Mp4 }
+        else { fail MediaError { message: "recording path must end in .mp4 or .mkv" } }
+    let stem = path[0..path.len() - 4].clone()
+    let ext = path[path.len() - 4..].clone()
+    if n > 1 {
+        if n < 10 { stem.push("-00${n}") }
+        else if n < 100 { stem.push("-0${n}") }
+        else { stem.push("-${n}") }
+    }
+    .File { path: "${stem}${ext}", container, wav: if wav { .Some("${stem}.wav") } else { .None } }
+}
+
+priv fn stream_target(t: freemix.model.StreamTarget, endpoint: str) -> freemix.live_sink.SinkTarget
+    fails { MediaError } {
+    let scheme = t.protocol.scheme()
+    if !endpoint.starts_with("${scheme}://") { fail destination_error(t.id, "endpoint scheme mismatch") }
+    let key = freemix.live_sink.SinkSecret.new(t.key ?? "")
+    match t.protocol {
+        .Rtmp | .Rtmps => .Rtmp { url: endpoint.clone(), key, ca_file: .None },
+        .Hls => {
+            if !endpoint.starts_with("hls:///") { fail destination_error(t.id, "HLS requires an absolute directory") }
+            .Hls { dir: endpoint[6..].clone(), seconds: 2, window: 6 }
+        },
+        .Srt => {
+            let address = std.sys.SocketAddr.parse(endpoint[6..]) catch {
+                _ => fail destination_error(t.id, "SRT requires a numeric host and port")
+            }
+            let port = address.port()
+            let suffix = ":${port}"
+            if !endpoint.ends_with(suffix) { fail destination_error(t.id, "invalid SRT port") }
+            let host = endpoint[6..endpoint.len() - suffix.len()].clone()
+            let passphrase: Option<freemix.live_sink.SinkSecret> = if t.srt_passphrase is .Some(secret) {
+                .Some(freemix.live_sink.SinkSecret.new(secret))
+            } else { .None }
+            .Srt { host, port: port.to_u64(), mode: .Caller, latency_ms: (t.srt_latency_ms ?? 200).to_u64(),
+                stream_id: .Some(key), passphrase }
+        },
+        .Omt => fail destination_error(t.id, "no OMT publisher installed"),
+    }
+}
+
+priv fn sink_spec(
+    p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+    target: freemix.live_sink.SinkTarget, kbps: u32, audio: u32,
+) -> freemix.live_sink.SinkSpec {
+    let dims = p.settings.video.dims
+    let rate = p.settings.frame_rate
+    freemix.live_sink.SinkSpec {
+        target: target.clone(), width: dims.width, height: dims.height, fps_num: rate.num, fps_den: rate.den,
+        encoder: if config.video_toolbox { .VideoToolbox } else { .X264 },
+        video_kbps: kbps.to_u64(), audio_kbps: audio.to_u64(),
+    }
+}
+
+priv fn prepare_recorder(
+    mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    config: freemix.daemon_arguments.DaemonConfig, id: u64, cwd: str,
+) fails { MediaError } {
+    let file = if id == 1 { config.record_program.clone() } else { config.record_program_2.clone() }
+    let .Some(path) = file else { return }
+    let output = if id == 1 { config.record_output } else { config.record_output_2 }
+    let seconds = if id == 1 { config.record_segment_seconds } else { config.record_segment_seconds_2 }
+    let video = if id == 1 { config.record_bitrate_kbps } else { config.record_bitrate_kbps_2 }
+    let audio = if id == 1 { config.record_audio_bitrate_kbps } else { config.record_audio_bitrate_kbps_2 }
+    let route = picture_route(p, output)?
+    let target = file_target(output_path(path, cwd)?, config.record_wav, 1)?
+    let spec = sink_spec(p, config, target, video ?? 6000, audio ?? 160)
+    let frames = if seconds is .Some(duration) {
+        (duration.to_u64() * spec.fps_num + spec.fps_den - 1) / spec.fps_den
+    } else { 0u64 }
+    let active = config.record_on_start || show.recording_desired[id - 1]
+    show.switcher.recorders[id - 1].armed = true
+    show.switcher.recorders[id - 1].running = active
+    show.recording_desired[id - 1] = active
+    live.destinations.push(Destination {
+        status: DestinationStatus { kind: "recorder", id, output, desired: active },
+        spec, route, recorder: true, segment_frames: frames,
+    })
+}
+
+priv fn check_new_path(path: str, mut used: Vec<str>, id: u64) needs { std.sys.Fs } fails { MediaError } {
+    if used.contains(path) { fail destination_error(id, "two destinations share an output path") }
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(_) => fail destination_error(id, "could not inspect output path"),
+        .Ok(_) => fail destination_error(id, "destination already exists"),
+    }
+    let parent = freemix.persistence.path_parent(path)
+    let folder = std.sys.Fs.stat(parent) catch { _ => fail destination_error(id, "output directory is missing") }
+    if folder.kind != .Dir { fail destination_error(id, "output parent is not a directory") }
+    used.push(path.clone())
+}
+
+priv fn prepare_destinations(
+    mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    config: freemix.daemon_arguments.DaemonConfig, cwd: str,
+) needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
+    if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
+        fail MediaError { message: "expected two recorder slots" }
+    }
+    for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd)? }
+    for id in config.stream_targets {
+        if !(p.stream_targets.any { target => target.id == id }) {
+            fail destination_error(id, "unknown stream grant")
+        }
+    }
+    let deferred: Vec<u64> = []
+    for t in p.stream_targets {
+        let armed = config.stream_targets.contains(t.id)
+        let active = armed && t.startup == .ReconcileDesiredState && t.running
+        if t.running && !active { deferred.push(t.id) }
+        for stream in mut show.switcher.streams {
+            if stream.target == t.id {
+                stream.armed = armed
+                stream.running = active
+            }
+        }
+        if !armed { continue }
+        let output: Option<u64> = .Some(t.output.value)
+        let route = picture_route(p, output)?
+        let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, t.video_bitrate_kbps, 160)
+        let backup: Option<freemix.live_sink.SinkTarget> = if t.backup_endpoint is .Some(uri) {
+            .Some(stream_target(t, uri)?)
+        } else { .None }
+        live.destinations.push(Destination {
+            status: DestinationStatus { kind: "stream", id: t.id, output, desired: active },
+            spec, route, recorder: false, alternate: backup,
+            delay: t.reconnect_delay_ms.to_u64(), retries: if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() },
+        })
+    }
+    show.deferred_streams = move deferred
+    if live.destinations.is_empty() { return }
+    let caps = freemix.live_sink.Sinks.probe() catch { error => fail MediaError { message: sink_error(error) } }
+    let paths: Vec<str> = []
+    let budget: u64 = 0
+    for slot in live.destinations {
+        let id = slot.status.id
+        caps.require_spec(slot.spec) catch { error => fail destination_error(id, sink_error(error)) }
+        if slot.alternate is .Some(other) {
+            let next = slot.spec.clone()
+            next.target = other.clone()
+            caps.require_spec(next) catch { error => fail destination_error(id, sink_error(error)) }
+        }
+        match slot.spec.target {
+            .File { path, wav, .. } => {
+                check_new_path(path, mut paths, id)?
+                if wav is .Some(sidecar) { check_new_path(sidecar, mut paths, id)? }
+            },
+            .Hls { dir, .. } => check_new_path(dir, mut paths, id)?,
+            _ => (),
+        }
+        budget += slot.spec.width * slot.spec.height * 4 * slot.spec.queue_frames
+        if budget > freemix.live_sink.SINK_MAX_QUEUE_BYTES || live.destinations.len() > freemix.live_sink.SINK_MAX {
+            fail destination_error(id, "encoder queue budget exceeded")
+        }
+    }
+}

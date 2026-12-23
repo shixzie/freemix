@@ -34,12 +34,16 @@ pub struct AudioStatus {
     pub error: Option<str> = .None
 }
 
-priv struct MediaState {
+pub struct MediaState {
     video: freemix.live_video.Cache
     program: Option<MonitorFrame>
     preview: Option<MonitorFrame>
     audio: Option<freemix.live_audio.LiveAudio>
     meters: AudioStatus
+    native: bool = false
+    frames: Vec<freemix.render.SourceFrame> = []
+    feeds: Vec<Feed> = []
+    destinations: Vec<Destination> = []
 }
 
 priv fn new_media() -> MediaState {
@@ -53,8 +57,9 @@ priv fn new_media() -> MediaState {
 // generation of the project without retaining a second project tree.
 priv fn update_media(
     media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project,
-) {
-    media.with { mut live => advance_media(mut live, show, project) }
+    now_ms: u64,
+) -> Vec<freemix.types.InputId> needs { MediaDriver } {
+    media.with { mut live => MediaDriver.advance(mut live, show, project, now_ms) }
 }
 
 priv fn read_monitor(
@@ -72,18 +77,19 @@ priv fn media_image(
     let frame = show.current_frame
     if bus == .Program {
         if live.program is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
-    } else {
+    } else if bus == .Preview {
         if live.preview is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
     }
-    let png = freemix.live_video.monitor_png(mut live.video, show, project, [], bus)?
+    let png = freemix.live_video.monitor_png(mut live.video, show, project, live.frames.view_of(), bus)?
     let image = MonitorFrame { revision, frame, png: move png }
     if bus == .Program { live.program = .Some(image.clone()) }
-    else { live.preview = .Some(image.clone()) }
+    else if bus == .Preview { live.preview = .Some(image.clone()) }
     move image
 }
 
 priv fn render_audio(
     mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.live_audio.SourceBlock],
 ) fails { freemix.live_audio.RenderError } {
     let mixer = match live.audio.take() {
         .Some(current) => current,
@@ -92,11 +98,11 @@ priv fn render_audio(
     // Preserve delay lines, meters and filters across ordinary commands.
     // Only a structural edit requires rebuilding the strip graph.
     let report = try {
-        mixer.render(show, [])?
+        mixer.render(show, sources)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
-            mixer = freemix.live_audio.LiveAudio.new(project, show)?
-            mixer.render(show, [])?
+            mixer = mixer.rebuild(project, show)?
+            mixer.render(show, sources)?
         },
         error => fail error,
     }
@@ -122,12 +128,13 @@ priv fn render_audio(
     live.audio = .Some(move mixer)
 }
 
-priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) {
+priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.live_audio.SourceBlock]) {
     let previous = live.meters.frame
     let gap = show.current_frame.saturating_sub(previous).saturating_sub(1)
     live.meters.skipped_ticks = live.meters.skipped_ticks.saturating_add(gap)
     live.meters.frame = show.current_frame
-    if (try render_audio(mut live, show, project)) is .Err(error) {
+    if (try render_audio(mut live, show, project, sources)) is .Err(error) {
         live.meters = AudioStatus {
             frame: show.current_frame, skipped_ticks: live.meters.skipped_ticks,
             samples_processed: live.meters.samples_processed, error: .Some(std.text.show(error)),
@@ -152,14 +159,15 @@ priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { Daem
 priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters"] {
+        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters", "/api/media/status"] {
             b.add(.Get, path, b.len().to_u32())?
         }
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        if path != "/api/monitor/program" && path != "/api/monitor/preview" && path != "/api/audio/meters" {
+        if path != "/api/monitor/program" && path != "/api/monitor/preview" && path != "/api/audio/meters" &&
+            path != "/api/media/status" {
             return http.App.handle(mut req)
         }
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
@@ -168,6 +176,7 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
         let response = match path {
             "/api/monitor/program" => monitor_image(.Program),
             "/api/monitor/preview" => monitor_image(.Preview),
+            "/api/media/status" => http.Response.json(200, DaemonMaintenance.media_status()),
             _ => http.Response.json(200, DaemonMaintenance.meters()),
         }
         response.with_header("Cache-Control", "private, no-store")

@@ -1,0 +1,264 @@
+namespace freemixd_main
+
+@derive(Eq, Show, std.Json)
+pub struct MediaStatus {
+    pub native: bool
+    pub frame: u64
+    pub inputs: Vec<FeedStatus>
+    pub destinations: Vec<DestinationStatus>
+    pub title_diagnostics: u64
+    pub audio_error: Option<str>
+}
+
+priv fn describe_media(live: MediaState) -> MediaStatus {
+    MediaStatus {
+        native: live.native, frame: live.meters.frame,
+        inputs: live.feeds.map { feed => feed.status.clone() },
+        destinations: live.destinations.map { slot => slot.status.clone() },
+        title_diagnostics: live.video.title_diagnostics().len(),
+        audio_error: live.meters.error.clone(),
+    }
+}
+
+/// Both the raw TCP handshake and the HTTP status projection go through
+/// this correction. An accepted Start only expresses operator intent.
+priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
+    if !status.native { return }
+    for stream in mut snapshot.streams {
+        stream.realized = .Unavailable
+        stream.detail = .Some("missing stream grant")
+        for d in status.destinations {
+            if d.kind != "stream" || d.id != stream.target.value { continue }
+            stream.detail = d.fault.clone()
+            stream.realized = match d.state {
+                "live" => .Live,
+                "congested" => .Congested,
+                "failed" => .Failed,
+                "waiting_to_reconnect" => .WaitingToReconnect,
+                "starting" | "waiting_for_source" => .Starting,
+                _ => if d.desired { .Starting } else { .Stopped },
+            }
+        }
+    }
+}
+
+/// The frame callback alone may consume media. Socket wakes can service the
+/// bounded queues without advancing playback or the mixer's sample clock.
+pub service MediaDriver default MediaDriver.Generated {
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+        now_ms: u64) -> Vec<freemix.types.InputId>
+    fn service_io(mut live: MediaState, draining: bool) -> bool
+}
+
+pub layer MediaDriver.Generated: MediaDriver {
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+        now_ms: u64) -> Vec<freemix.types.InputId> {
+        advance_media(mut live, show, project, [])
+        []
+    }
+
+    fn service_io(mut live: MediaState, draining: bool) -> bool {
+        live.meters.error is .None
+    }
+}
+
+priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions) -> MediaState
+    needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays,
+        std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { MediaError } {
+    let live = new_media()
+    let .Some(config) = options.native else { return move live }
+    let prepared = freemix.engine.authority_show(core.engine)
+    let project = core.project_template
+    live.native = true
+    live.audio = .Some(freemix.live_audio.LiveAudio.new(project, prepared) catch {
+        error => fail MediaError { message: "audio graph: ${std.text.show(error)}" }
+    })
+    let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
+    validate_grants(config, project)?
+    prepare_destinations(mut live, mut prepared, project, config, cwd)?
+    prepare_inputs(mut live, mut prepared, project, config)?
+    core.engine.runtime_update { mut show =>
+        show.media = prepared.media.clone()
+        show.titles = prepared.titles.clone()
+        show.next_title_id = prepared.next_title_id
+        show.recording_desired = prepared.recording_desired.clone()
+        show.switcher.recorders = prepared.switcher.recorders.clone()
+        show.switcher.streams = prepared.switcher.streams.clone()
+        show.deferred_streams = prepared.deferred_streams.clone()
+    }
+    move live
+}
+
+priv fn put_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64, move frame: freemix.types.RawVideo) {
+    for i in 0..frames.len() {
+        if frames[i].input == id {
+            frames[i].frame = move frame
+            return
+        }
+    }
+    frames.push(freemix.render.SourceFrame { input: id, frame: move frame })
+}
+
+priv fn clear_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64) {
+    for i in 0..frames.len() {
+        if frames[i].input == id {
+            let _ = frames.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Cue generations distinguish a repeated seek from uninterrupted playback.
+/// A hold at the out point must retain the last picture actually delivered.
+priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, paused: bool)
+    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let pause = paused
+    if show.media_index(feed.id) is .Some(i) {
+        let slot = show.media[i]
+        let playback = slot.playback
+        let speed = (playback.rate.numerator.saturating_mul(10_000) / playback.rate.denominator).to_u32()
+        let mute = playback.audio_policy == .Mute
+        if speed != feed.speed || mute != feed.muted_at_speed {
+            freemix.live_source.Sources.set_speed(feed.handle, speed, mute)?
+            feed.speed = speed
+            feed.muted_at_speed = mute
+        }
+        if feed.cue != slot.cue_generation || (playback.state == .Stopped && feed.status.state == "playing") {
+            let frame = playback.position().value.saturating_sub(playback.trim_in)
+            let at = source_ms(frame, playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+            freemix.live_source.Sources.seek(feed.handle, 0, at)?
+            feed.cue = slot.cue_generation
+            feed.queue.clear()
+        }
+        feed.hold = playback.state == .Ended
+        pause = pause || playback.state != .Playing
+    }
+    if pause != feed.paused {
+        if pause { freemix.live_source.Sources.pause(feed.handle)? }
+        else { freemix.live_source.Sources.resume(feed.handle)? }
+        feed.paused = pause
+    }
+}
+
+priv fn source_state(mut status: FeedStatus, state: freemix.live_source.SourceState) {
+    status.fault = .None
+    status.state = match state {
+        .Playing => "playing",
+        .Buffering => "buffering",
+        .Paused => "paused",
+        .Ended => "ended",
+        .Recovering { error, .. } => {
+            status.fault = .Some(std.text.show(error))
+            "recovering"
+        },
+        .Failed { error } => {
+            status.fault = .Some(std.text.show(error))
+            "failed"
+        },
+    }
+}
+
+priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
+    if feed.closed { return }
+    let _ = try freemix.live_source.Sources.close(feed.handle)
+    feed.closed = true
+    feed.queue.clear()
+    feed.status.state = "closed"
+    feed.status.buffered = 0
+}
+
+priv fn receive(
+    mut feed: Feed, show: freemix.engine.ShowState, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
+    mut audio: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<freemix.types.InputId>,
+) needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    if feed.closed { return }
+    let id = feed.id
+    let .Some(index) = show.input_index(id) else {
+        close_feed(mut feed)
+        if feed.video { clear_picture(mut frames, id.value) }
+        return
+    }
+    let input = show.inputs[index]
+    if input.lifecycle.closed {
+        close_feed(mut feed)
+        if feed.video { clear_picture(mut frames, id.value) }
+        return
+    }
+    sync_reader(mut feed, show, input.lifecycle.paused)?
+    if feed.hold {
+        feed.status.state = "ended"
+        return
+    }
+    let block = freemix.live_source.Sources.read(feed.handle, samples)?
+    let status = freemix.live_source.Sources.status(feed.handle)?
+    source_state(mut feed.status, block.state)
+    feed.status.generation = block.generation
+    feed.status.position_ms = block.position_ms
+    feed.status.clip = block.clip
+    feed.status.duration_ms = status.duration_ms
+    feed.status.buffered = status.buffered_frames
+    feed.status.underruns = status.underruns
+    feed.status.dropped = status.dropped
+    feed.status.reconnects = status.reconnects
+    if block.state == .Playing && feed.local { delivered.push(id) }
+    if block.audio.take() is .Some(data) {
+        audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })
+    }
+    if !feed.video || input.frozen { return }
+    if block.image.take() is .Some(picture) {
+        let delay = input.video_delay_frames.to_u64()
+        if feed.delay != delay {
+            feed.queue.clear()
+            feed.delay = delay
+        }
+        if delay == 0 {
+            put_picture(mut frames, id.value, move picture)
+        } else {
+            if delay * picture.data.len() > 134_217_728 { fail freemix.live_source.SourceError.Capacity }
+            feed.queue.push(move picture)
+            if feed.queue.len() > delay && feed.queue.try_remove(0) is .Some(ready) {
+                put_picture(mut frames, id.value, move ready)
+            }
+        }
+    } else if feed.loss_slate && feed.status.fault is .Some(_) {
+        feed.queue.clear()
+        clear_picture(mut frames, id.value)
+    }
+}
+
+priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    -> Vec<freemix.types.InputId> needs { freemix.live_source.Sources } {
+    let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    let delivered: Vec<freemix.types.InputId> = []
+    for feed in mut live.feeds {
+        if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
+            source_state(mut feed.status, .Failed { error })
+        }
+    }
+    advance_media(mut live, show, project, blocks.view_of())
+    move delivered
+}
+
+pub layer MediaDriver.Connected: MediaDriver needs { freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock } {
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+        now_ms: u64) -> Vec<freemix.types.InputId> {
+        let delivered = source_tick(mut live, show, project)
+        output_tick(mut live, show, project, now_ms)
+        move delivered
+    }
+
+    fn service_io(mut live: MediaState, draining: bool) -> bool {
+        if !live.native { return true }
+        if draining {
+            let ok = live.meters.error is .None
+            for feed in mut live.feeds {
+                if feed.status.state == "failed" { ok = false }
+                close_feed(mut feed)
+            }
+            return service_outputs(mut live, true) && ok
+        }
+        if !live.feeds.is_empty() { freemix.live_source.Sources.poll(2) }
+        service_outputs(mut live, false)
+    }
+}

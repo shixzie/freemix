@@ -35,6 +35,7 @@ pub struct DaemonRuntimeOptions {
     pub token: str
     pub viewer_token: str
     pub sim_mode: bool
+    pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -174,10 +175,15 @@ priv fn resolve_serve(
             message: "project path must name a .freemix directory bundle (got `${config.project}`)"
         }
     }
-    if config.native_media {
-        fail freemix.daemon_arguments.ArgError {
-            message: "native media requires native providers not enabled in this pure-Blood build"
-        }
+    if config.fullscreen_program || config.display_outputs.len() > 0 || config.display_presenter ||
+        config.display_inventory is .Some(_) || config.capture_inventory is .Some(_) || config.camera_helper is .Some(_) {
+        fail freemix.daemon_arguments.ArgError { message: "display presentation and external inventory overrides are unavailable" }
+    }
+    if config.hls_listen is .Some(_) || config.live_lan_listen is .Some(_) {
+        fail freemix.daemon_arguments.ArgError { message: "separate HLS and LiveLAN listeners are unavailable" }
+    }
+    if config.record_fallback_dir is .Some(_) {
+        fail freemix.daemon_arguments.ArgError { message: "recorder directory failover is unavailable" }
     }
     if config.recover_to_checkpoint {
         fail freemix.daemon_arguments.ArgError {
@@ -287,7 +293,8 @@ priv fn resolve_serve(
         web
         token
         viewer_token
-        sim_mode: true
+        sim_mode: !config.native_media
+        native: if config.native_media { .Some(config.clone()) } else { .None }
         headless: config.headless
         once: config.once
         stop_after_ms

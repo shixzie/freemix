@@ -349,8 +349,8 @@ pub fn snapshot_streams(show: freemix.engine.ShowState) -> Vec<freemix.protocol.
         out.push(freemix.protocol.StreamStatus {
             target: freemix.protocol.WireStreamTargetId { value: stream.target }
             name
-            desired_running: stream.running
-            realized: if stream.running { .Live } else { .Stopped }
+            desired_running: stream.running || show.deferred_streams.contains(stream.target)
+            realized: if !stream.armed { .Unavailable } else if stream.running { .Live } else { .Stopped }
             detail: .None
         })
     }

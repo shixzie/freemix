@@ -100,6 +100,35 @@ test "project round-trip preserves generator alpha, audio, rate and source requi
     assert next.inputs[1] == saved.inputs[1]
 }
 
+test "stream requests survive checkpoints independently of credentials, startup policy and publisher grants" {
+    let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
+    p.scenes = [freemix.model.Scene {}]
+    p.outputs = [freemix.model.Output {}]
+    p.stream_targets = [
+        freemix.model.StreamTarget { id: 8, endpoint: "rtmps://a.example/live", key: .Some("first"),
+            protocol: .Rtmps, startup: .ReconcileDesiredState, running: true },
+        freemix.model.StreamTarget { id: 3, name: "Second", endpoint: "rtmp://localhost/live", key: .Some("second") },
+    ]
+    assert freemix.model.validate_project(p).is_valid()
+    let show = freemix.engine.from_project(p)?
+    assert show.switcher.streams.len() == 2 && !show.switcher.streams[0].armed
+    assert !freemix.engine.step(show, .StreamStart { target: 8 }).accepted()
+    let before = snapshot_streams(show)
+    assert before[0].desired_running && before[0].realized == .Unavailable
+    assert project_from_show(p, pt_step(show, .Cut)).stream_targets == p.stream_targets
+    show = pt_step(show, .StreamStop { target: 8 })
+    show = pt_step(show, .SetStreamArmed { target: 3, armed: true })
+    show = pt_step(show, .StreamStart { target: 3 })
+    let after = project_from_show(p, show)
+    p.stream_targets[0].running = false
+    p.stream_targets[1].running = true
+    assert after.stream_targets == p.stream_targets
+    let restored = freemix.engine.from_project(after)?
+    assert snapshot_streams(restored)[1].desired_running
+    assert !restored.switcher.streams[1].running
+    assert project_from_show(after, restored).stream_targets == after.stream_targets
+}
+
 test "project round-trip preserves scenes playlist grading shortcuts scripts and lifecycle" {
     let show = freemix.engine.ShowState.demo()
     let show = pt_step(show, freemix.engine.EngineCommand.SetEditLock {

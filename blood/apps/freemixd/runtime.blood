@@ -25,20 +25,28 @@ pub service DaemonMaintenance {
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
     fn meters() -> AudioStatus
+    fn media_status() -> MediaStatus
+    fn service_media(draining: bool) -> bool
 }
 
 /// Production single-writer authority layer over a recovered/created
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
-pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress.Authority, DaemonMaintenance needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState): freemix.ingress.Authority, DaemonMaintenance needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
-    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
 
     fn handshake(
         caller: freemix.ingress.CallerContext,
         req: freemix.protocol.HandshakeRequest,
     ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
-        freemix.control.control_handshake(state, caller, req)
+        let reply = freemix.control.control_handshake(state, caller, req)
+        if reply.initial is .Some(.SnapshotData(data)) {
+            let snapshot = data.clone()
+            apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            reply.initial = .Some(.SnapshotData(move snapshot))
+        }
+        move reply
     }
 
     fn submit(
@@ -49,7 +57,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress
     }
 
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
-        freemix.control.control_snapshot(state)
+        let snapshot = freemix.control.control_snapshot(state)
+        apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+        move snapshot
     }
 
     fn events_page(
@@ -74,7 +84,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
             let result = freemix.control.tick_control(mut core, frame, now_ms)
-            update_media(media, result.show, core.project_template)
+            let delivered = update_media(media, result.show, core.project_template, now_ms)
+            if !delivered.is_empty() {
+                core.engine.runtime_update { mut show =>
+                    for slot in mut show.media {
+                        if slot.provider_clock && delivered.contains(slot.input) {
+                            let _ = slot.playback.tick()
+                        }
+                    }
+                }
+            }
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)
@@ -91,6 +110,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress
 
     fn meters() -> AudioStatus {
         media.with { live => live.meters.clone() }
+    }
+
+    fn media_status() -> MediaStatus {
+        media.with { live => describe_media(live) }
+    }
+
+    fn service_media(draining: bool) -> bool {
+        media.with { mut live => MediaDriver.service_io(mut live, draining) }
     }
 }
 
@@ -191,6 +218,7 @@ pub layer DaemonTicker(
 
     fn on_tick(now_ms: u64) -> http.TickAction {
         let elapsed = now_ms.saturating_sub(started_ms)
+        let _ = DaemonMaintenance.service_media(false)
         let (first, last) = cadence.with { mut cursor => cursor.advance(timebase, elapsed) }
         if first != 0 {
             for frame in first..=last {

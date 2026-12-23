@@ -1,0 +1,273 @@
+namespace freemixd_main
+
+/// The switcher records operator intent. The following state machine tracks
+/// what the encoder actually did, including a separate lifetime per segment.
+priv fn wants_output(d: Destination, show: freemix.engine.ShowState) -> bool {
+    if d.recorder {
+        if show.switcher.recorder_state(d.status.id.to_u8()) is .Some(r) { return r.armed && r.running }
+    } else if show.switcher.stream_state(d.status.id) is .Some(s) {
+        return s.armed && s.running
+    }
+    false
+}
+
+priv fn output_failed(mut d: Destination, fault: str, now_ms: u64) {
+    d.status.fault = .Some(fault.clone())
+    if !d.recorder && d.status.desired && d.attempts < d.retries {
+        let delay = d.delay
+        for _ in 0..std.num.min<u64>(d.attempts, 5) { delay = std.num.min<u64>(delay * 2, 300_000) }
+        d.retry_at = now_ms.saturating_add(delay)
+        d.attempts += 1
+        d.status.reconnects += 1
+        if d.alternate is .Some(_) { d.status.backup = !d.status.backup }
+        d.status.state = "waiting_to_reconnect"
+    } else {
+        d.latched = true
+        d.status.state = "failed"
+    }
+}
+
+priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    let spec = d.spec.clone()
+    if spec.target is .File { path, wav, .. } && d.status.generation > 0 {
+        let next = file_target(path, wav is .Some(_), d.status.generation + 1) catch {
+            _ => {
+                output_failed(mut d, "cannot derive the next segment", now_ms)
+                return
+            }
+        }
+        spec.target = move next
+    } else if d.status.backup && d.alternate is .Some(target) {
+        spec.target = target.clone()
+    }
+    match (try freemix.live_sink.Sinks.open(spec)) {
+        .Ok(handle) => {
+            d.handle = .Some(handle)
+            d.status.generation += 1
+            d.status.state = "starting"
+            d.segment_count = 0
+        },
+        .Err(error) => output_failed(mut d, sink_error(error), now_ms),
+    }
+}
+
+/// Finalizers are pumped beside the next segment. The process service and
+/// encoder table both have hard limits, even when storage stops responding.
+priv fn finish_segment(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    let .Some(handle) = d.handle.take() else { return }
+    d.finishing.push(handle)
+    if (try freemix.live_sink.Sinks.stop(handle)) is .Err(error) {
+        let _ = try freemix.live_sink.Sinks.abort(handle)
+        output_failed(mut d, sink_error(error), now_ms)
+    } else if !d.latched {
+        d.status.state = "draining"
+    }
+}
+
+priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    let i = 0u64
+    while i < d.finishing.len() {
+        let handle = d.finishing[i]
+        match (try freemix.live_sink.Sinks.status(handle)) {
+            .Ok(st) if !st.ended => {
+                d.status.queued += st.queued_frames
+                d.status.encoded += st.encoded_frames
+                i += 1
+                continue
+            },
+            .Ok(st) => {
+                let _ = try freemix.live_sink.Sinks.reap(handle)
+                d.status.encoded += st.encoded_frames
+                d.completed_frames += st.encoded_frames
+                if st.phase == .Finished { d.status.finalized += 1 }
+                else { output_failed(mut d, "encoder did not finalize the output", now_ms) }
+            },
+            .Err(error) => output_failed(mut d, sink_error(error), now_ms),
+        }
+        let _ = d.finishing.try_remove(i)
+    }
+}
+
+priv fn refresh_sink(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    d.status.queued = 0
+    d.status.encoded = d.completed_frames
+    finalizers(mut d, now_ms)
+    if d.latched && d.handle is .Some(_) { finish_segment(mut d, now_ms) }
+    let .Some(handle) = d.handle else {
+        if !d.status.desired && !d.latched && d.finishing.is_empty() { d.status.state = "off" }
+        return
+    }
+    let st = freemix.live_sink.Sinks.status(handle) catch {
+        error => {
+            d.handle = .None
+            output_failed(mut d, sink_error(error), now_ms)
+            return
+        }
+    }
+    d.status.queued += st.queued_frames
+    d.status.encoded += st.encoded_frames
+    if st.ended {
+        let _ = try freemix.live_sink.Sinks.reap(handle)
+        d.handle = .None
+        d.completed_frames += st.encoded_frames
+        let fault = if st.phase is .Failed { reason } { std.text.show(reason) } else { "unexpected encoder exit" }
+        output_failed(mut d, fault, now_ms)
+        return
+    }
+    match st.phase {
+        .Starting => d.status.state = "starting",
+        .Running => {
+            d.status.state = if d.recorder { "recording" } else { "live" }
+            d.status.fault = .None
+            d.attempts = 0
+        },
+        .Stalled => d.status.state = "congested",
+        .Failed { .. } => d.status.state = "failed",
+        .Draining | .Finished => d.status.state = "draining",
+    }
+}
+
+priv fn set_desired(mut d: Destination, desired: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if d.status.desired != desired {
+        d.status.desired = desired
+        d.attempts = 0
+        d.retry_at = 0
+        d.status.backup = false
+        if desired {
+            d.latched = false
+            d.status.fault = .None
+        } else { finish_segment(mut d, now_ms) }
+    }
+    if desired && d.segment_frames > 0 && d.segment_count >= d.segment_frames {
+        finish_segment(mut d, now_ms)
+    }
+}
+
+priv fn push_pair(
+    mut d: Destination, rgba: [u8], audio: [f32], now_ms: u64,
+) needs { freemix.live_sink.Sinks } {
+    if d.handle is .None { start_encoder(mut d, now_ms) }
+    let .Some(handle) = d.handle else { return }
+    match (try freemix.live_sink.Sinks.push(handle, rgba, audio)) {
+        .Ok(.Queued) => {
+            d.segment_count += 1
+            d.status.accepted += 1
+            d.status.samples += audio.len() / 2
+        },
+        .Ok(.Dropped) => {
+            d.status.dropped += 1
+            d.status.state = "congested"
+            if d.recorder {
+                finish_segment(mut d, now_ms)
+                output_failed(mut d, "recording queue overflow", now_ms)
+            }
+        },
+        .Ok(.Ended) => refresh_sink(mut d, now_ms),
+        .Err(error) => {
+            finish_segment(mut d, now_ms)
+            output_failed(mut d, sink_error(error), now_ms)
+        },
+    }
+}
+
+priv fn encode_picture(
+    mut d: Destination, rgba: [u8], mixer: freemix.live_audio.LiveAudio, now_ms: u64,
+) needs { freemix.live_sink.Sinks } {
+    if d.status.output is .Some(number) {
+        if mixer.output(freemix.types.OutputId { value: number }) is .Some(samples) {
+            push_pair(mut d, rgba, samples, now_ms)
+        } else {
+            finish_segment(mut d, now_ms)
+            output_failed(mut d, "output has no audio mix", now_ms)
+        }
+    } else { push_pair(mut d, rgba, mixer.master(), now_ms) }
+}
+
+priv fn render_route(
+    mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, p: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], route: PictureRoute,
+) -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+    let dims = p.settings.video.dims
+    if route.bus == .Program && route.overlays != 255 {
+        let clean = show.clone()
+        for i in 0..clean.switcher.overlays.len() {
+            if (route.overlays & (1u64 << i)) == 0 { clean.switcher.overlays[i].source = .None }
+        }
+        return freemix.live_video.render(mut cache, clean, p, frames, route.bus, dims.width, dims.height)?
+    }
+    freemix.live_video.render(mut cache, show, p, frames, route.bus, dims.width, dims.height)?
+}
+
+/// Render each distinct route once, then borrow the same pixels for every
+/// matching encoder. Free the frame before rendering another route.
+priv fn output_tick(
+    mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
+) needs { freemix.live_sink.Sinks } {
+    if live.destinations.is_empty() { return }
+    let routes: Vec<PictureRoute> = []
+    for slot in mut live.destinations {
+        let desired = wants_output(slot, show)
+        set_desired(mut slot, desired, now_ms)
+        if !desired || slot.latched || slot.retry_at > now_ms { continue }
+        if !routes.contains(slot.route) { routes.push(slot.route) }
+    }
+    for route in routes {
+        let result = try render_route(mut live.video, show, p, live.frames.view_of(), route)
+        for slot in mut live.destinations {
+            if slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
+            match result {
+                .Ok(frame) => {
+                    if live.audio is .Some(mixer) {
+                        encode_picture(mut slot, frame.data.view_of(), mixer, now_ms)
+                    } else {
+                        finish_segment(mut slot, now_ms)
+                        output_failed(mut slot, "audio mix unavailable", now_ms)
+                    }
+                },
+                .Err(.ProviderRequired(_)) if slot.handle is .None => slot.status.state = "waiting_for_source",
+                .Err(error) => {
+                    finish_segment(mut slot, now_ms)
+                    output_failed(mut slot, std.text.show(error), now_ms)
+                },
+            }
+        }
+    }
+    let _ = try freemix.live_sink.Sinks.pump(2000)
+}
+
+priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
+    needs { freemix.live_sink.Sinks, std.sys.Clock } {
+    if live.destinations.is_empty() { return true }
+    let start = std.sys.Clock.now() / 1_000_000
+    let ok = true
+    if draining {
+        for slot in mut live.destinations {
+            if slot.status.desired && slot.handle is .None { ok = false }
+            slot.status.desired = false
+            finish_segment(mut slot, start)
+        }
+    }
+    loop {
+        if (try freemix.live_sink.Sinks.pump(if draining { 10_000 } else { 2000 })).is_err() { ok = false }
+        let now = std.sys.Clock.now() / 1_000_000
+        let pending = false
+        for slot in mut live.destinations {
+            refresh_sink(mut slot, now)
+            if !slot.finishing.is_empty() { pending = true }
+            if slot.latched { ok = false }
+        }
+        if !draining || !pending { break }
+        if now.saturating_sub(start) >= 18_000 {
+            for slot in mut live.destinations {
+                for h in slot.finishing {
+                    let _ = try freemix.live_sink.Sinks.abort(h)
+                    let _ = try freemix.live_sink.Sinks.reap(h)
+                }
+                slot.finishing = []
+            }
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ok
+}

@@ -121,7 +121,7 @@ test "bundle: recovered authority checkpoint persists program preview and revisi
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.recover_control_core(config.clone(), "show.freemix")?
             assert freemix.control.ControlCore.revision(core) == 0u64
-            provide { DaemonControlLayer(core) } {
+            provide { MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
                 assert DaemonMaintenance.revision() == 0u64
                 let r1 = freemix.ingress.Authority.submit(
                     bun_operator(),
