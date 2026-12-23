@@ -1,0 +1,52 @@
+namespace freemix.model
+
+priv fn pc_clock(id: u64, name: str, kind: ProductionClockKind = .ShowElapsed) -> ProductionClock {
+    ProductionClock { id, name: name.clone(), kind }
+}
+
+priv fn pc_bad(setup: ProductionClockSetup, kind: ProductionClockKind = .ShowElapsed) -> bool {
+    (try setup.validate(kind)).is_err()
+}
+
+test "production clock: setups fit the kind of their clock" {
+    let base = ProductionClockSetup { clock: 1 }
+    assert !pc_bad(base) && !pc_bad(base, .TimeOfDay) && !pc_bad(base, .MediaRemaining { input: .None })
+    let down = ProductionClockSetup { direction: .Down, preset_ms: 5_000, overrun: true, ..base }
+    assert !pc_bad(down) && down.target() == .Some(0)
+    assert pc_bad(down, .TimeOfDay) && pc_bad(down, .MediaRemaining { input: .None })
+    assert pc_bad(ProductionClockSetup { preset_ms: 0, ..down }) && pc_bad(ProductionClockSetup { limit_ms: .Some(9_000), ..down })
+    assert !pc_bad(ProductionClockSetup { preset_ms: 1_000, limit_ms: .Some(1_001), ..base })
+    assert pc_bad(ProductionClockSetup { preset_ms: 1_000, limit_ms: .Some(1_000), ..base })
+    // Nothing to run past.
+    assert pc_bad(ProductionClockSetup { overrun: true, ..base })
+    assert pc_bad(ProductionClockSetup { preset_ms: -1, ..base })
+    assert pc_bad(ProductionClockSetup { preset_ms: MAX_PRODUCTION_CLOCK_MS + 1, ..base })
+    let zone = ProductionClockSetup { utc_offset_minutes: 345, format: .TwelveHour, ..base }
+    assert !pc_bad(zone, .TimeOfDay) && pc_bad(zone)
+    assert pc_bad(ProductionClockSetup { utc_offset_minutes: 841, ..zone }, .TimeOfDay)
+    assert pc_bad(ProductionClockSetup { utc_offset_minutes: -721, ..zone }, .TimeOfDay)
+    assert pc_bad(ProductionClockSetup { format: .MinutesSeconds, ..base }, .TimeOfDay)
+}
+
+test "production clock: saved lists refuse shared names, loose rows and missing inputs" {
+    let input = freemix.types.InputId { value: 3 }
+    let clocks: Vec<ProductionClock> = [pc_clock(1, "Show Clock"), pc_clock(2, "Clip", .MediaRemaining { input: .Some(input) })]
+    let row = ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 }
+    validate_production_clock_setups(clocks, [row], [input])?
+    assert production_clock_setup([row], 1) == row && production_clock_setup([row], 2) == ProductionClockSetup { clock: 2 }
+    assert (try validate_production_clock_setups(clocks, [], [])) is .Err(.UnknownInput { id: 3 })
+    assert (try validate_production_clock_setups(clocks, [row, row], [input])) is .Err(.DuplicateId { .. })
+    assert (try validate_production_clock_setups(clocks, [ProductionClockSetup { clock: 9 }], [input])) is .Err(.Invalid { .. })
+    clocks[1].name = "Show Clock"
+    assert (try validate_production_clock_setups(clocks, [], [input])) is .Err(.DuplicateName { .. })
+    for name in ["", " Clip", "Cl\nip"] {
+        clocks[1].name = name.clone()
+        assert (try validate_production_clock_setups(clocks, [], [input])).is_err()
+    }
+}
+
+test "production clock: a setup survives its saved form" {
+    let row = ProductionClockSetup { clock: 4, limit_ms: .Some(90_000), overrun: true, format: .MinutesSeconds }
+    assert std.json.decode<ProductionClockSetup>(std.json.encode(row))? == row
+    assert std.json.decode<ProductionClockSetup>("{\"clock\":4}")? == ProductionClockSetup { clock: 4 }
+}

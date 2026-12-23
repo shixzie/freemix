@@ -52,6 +52,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetLogicalOutputAudio { .. }
         | .SetFadeToBlackCurve { .. }
         | .SetCueList { .. }
+        | .EditProductionClock { .. }
         | .SetShortcut { .. }
         | .RemoveShortcut { .. }
         | .SetScript { .. }
@@ -86,6 +87,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .SetLogicalOutput { config, .. } => freemix.switcher.config_source_uses_input(config.source, input),
         .SetLogicalOutputSource { source, .. } => freemix.switcher.config_source_uses_input(source, input),
         .SetReplaySettings { settings } => settings.sources.contains(input),
+        .EditProductionClock { edit: .Put { clock, .. } } => clock.kind is .MediaRemaining { input: id } && id == .Some(input),
         .Grade { target, .. } => match target {
             .Input(id) => id == input,
             _ => false,
@@ -321,6 +323,10 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         },
         .RemoveShortcut { shortcut } => match show.shortcut_index(shortcut) {
             .Some(i) => .Some(EngineCommand.SetShortcut { shortcut: show.shortcuts[i].clone() }),
+            .None => .None,
+        },
+        .EditProductionClock { edit } => match production_clock_inverse(show, edit) {
+            .Some(reverse) => .Some(.EditProductionClock { edit: reverse }),
             .None => .None,
         },
         .SetScript { script, .. } => match show.script_index(script) {

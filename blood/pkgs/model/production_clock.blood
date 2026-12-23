@@ -1,0 +1,129 @@
+namespace freemix.model
+
+// How a production clock counts and reads (SW-013). `ProductionClock` names a
+// clock and says what it follows. Its row here is optional: without one a
+// timer counts up from zero, and a time of day is UTC.
+
+pub const MAX_PRODUCTION_CLOCKS: u64 = 256
+pub const MAX_PRODUCTION_CLOCK_NAME: u64 = 64
+/// One hundred hours either side of zero.
+pub const MAX_PRODUCTION_CLOCK_MS: i64 = 360_000_000
+pub const MIN_CLOCK_UTC_OFFSET_MINUTES: i32 = -720
+pub const MAX_CLOCK_UTC_OFFSET_MINUTES: i32 = 840
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProductionClockDirection { Up, Down }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProductionClockFormat {
+    HoursMinutesSeconds
+    HoursMinutesSecondsTenths
+    MinutesSeconds
+    /// Times of day only.
+    HoursMinutes
+    /// Times of day only, such as `1:05:09 PM`.
+    TwelveHour
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProductionClockSetup {
+    pub clock: u64
+    pub direction: ProductionClockDirection = ProductionClockDirection.Up
+    /// Where a timer starts and what reset returns it to.
+    pub preset_ms: i64 = 0
+    /// Where a timer counting up expires. One counting down expires at zero.
+    pub limit_ms: Option<i64> = .None
+    /// Keep counting past expiry. Otherwise the timer stops there.
+    pub overrun: bool = false
+    /// Fixed offset east of UTC. There is no daylight saving rule.
+    pub utc_offset_minutes: i32 = 0
+    pub format: ProductionClockFormat = ProductionClockFormat.HoursMinutesSeconds
+}
+
+/// Whether a changed setup leaves a running timer's value meaningful.
+pub fn ProductionClockSetup.counts_like(a: ProductionClockSetup, b: ProductionClockSetup) -> bool {
+    a.direction == b.direction && a.preset_ms == b.preset_ms && a.limit_ms == b.limit_ms && a.overrun == b.overrun
+}
+
+/// The value at which the timer expires.
+pub fn ProductionClockSetup.target(s: ProductionClockSetup) -> Option<i64> {
+    if s.direction is .Down { .Some(0) } else { s.limit_ms }
+}
+
+priv fn bad_clock_setup(field: str) -> ModelError { .OutOfRange { field: "production_clock_setups.${field}" } }
+
+pub fn ProductionClockSetup.validate(s: ProductionClockSetup, kind: ProductionClockKind) fails { ModelError } {
+    if s.clock == 0 { fail ModelError.InvalidId { value: 0 } }
+    if kind is .TimeOfDay {
+        if s.utc_offset_minutes < MIN_CLOCK_UTC_OFFSET_MINUTES || s.utc_offset_minutes > MAX_CLOCK_UTC_OFFSET_MINUTES {
+            fail bad_clock_setup("utc_offset_minutes")
+        }
+        if s.format is .MinutesSeconds | .HoursMinutesSecondsTenths { fail bad_clock_setup("format") }
+    } else {
+        if s.utc_offset_minutes != 0 { fail bad_clock_setup("utc_offset_minutes") }
+        if s.format is .HoursMinutes | .TwelveHour { fail bad_clock_setup("format") }
+    }
+    if !(kind is .ShowElapsed) {
+        let plain = ProductionClockSetup { clock: s.clock }
+        if !s.counts_like(plain) { fail bad_clock_setup("timer") }
+        return
+    }
+    if s.preset_ms < 0 || s.preset_ms > MAX_PRODUCTION_CLOCK_MS { fail bad_clock_setup("preset_ms") }
+    if s.direction is .Down {
+        if s.preset_ms == 0 { fail bad_clock_setup("preset_ms") }
+        if s.limit_ms.is_some() { fail bad_clock_setup("limit_ms") }
+    }
+    if s.limit_ms is .Some(limit) && (limit <= s.preset_ms || limit > MAX_PRODUCTION_CLOCK_MS) {
+        fail bad_clock_setup("limit_ms")
+    }
+    if s.overrun && s.target().is_none() { fail bad_clock_setup("overrun") }
+}
+
+/// The saved row, or what a clock without one goes by.
+pub fn production_clock_setup(rows: [ProductionClockSetup], clock: u64) -> ProductionClockSetup {
+    for row in rows { if row.clock == clock { return row } }
+    ProductionClockSetup { clock }
+}
+
+priv fn clock_name_fits(name: str) -> bool {
+    if name.trim() != name { return false }
+    for i in 0..name.len() {
+        let byte = std.text.byte(name, i)
+        if byte < 0x20 || byte == 0x7f { return false }
+    }
+    true
+}
+
+/// Checks both saved lists. Titles, cues and scripts find a clock by its
+/// name, so names are unique.
+pub fn validate_production_clock_setups(
+    clocks: [ProductionClock], setups: [ProductionClockSetup], inputs: [freemix.types.InputId],
+) fails { ModelError } {
+    if clocks.len() > MAX_PRODUCTION_CLOCKS {
+        fail ModelError.TooMany { what: "production_clocks", count: clocks.len(), maximum: MAX_PRODUCTION_CLOCKS }
+    }
+    if setups.len() > MAX_PRODUCTION_CLOCKS {
+        fail ModelError.TooMany { what: "production_clock_setups", count: setups.len(), maximum: MAX_PRODUCTION_CLOCKS }
+    }
+    validate_production_clocks(clocks, inputs)?
+    for i in 0..clocks.len() {
+        if !clock_name_fits(clocks[i].name) {
+            fail ModelError.Invalid { field: "production_clocks.name", detail: "control characters or outer spaces" }
+        }
+        for j in 0..i {
+            if clocks[j].name == clocks[i].name {
+                fail ModelError.DuplicateName { what: "production_clocks.name", name: clocks[i].name.clone() }
+            }
+        }
+        production_clock_setup(setups, clocks[i].id).validate(clocks[i].kind)?
+    }
+    for i in 0..setups.len() {
+        let id = setups[i].clock
+        if !(clocks.any { c => c.id == id }) {
+            fail ModelError.Invalid { field: "production_clock_setups.clock", detail: "no such clock" }
+        }
+        for j in 0..i {
+            if setups[j].clock == id { fail ModelError.DuplicateId { what: "production_clock_setups.clock", id } }
+        }
+    }
+}

@@ -150,6 +150,8 @@ pub fn prepare_title_preview_for(
     let scene = show.titles[index].runtime.scene.clone()
     let checked = try scene.fields.update(base_revision, updates)
     if checked is .Err(why) { fail TitlePreviewError.Update(why) }
+    // A draft cannot write or probe the transient fields used to draw clocks.
+    let _ = freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms)
     let canvas_w = scene.width.to_u64()
     let canvas_h = scene.height.to_u64()
     if canvas_w == 0 || canvas_h == 0 || canvas_w > freemix.titles.MAX_CANVAS_DIMENSION

@@ -1,0 +1,145 @@
+namespace freemix.routing
+
+pub const PRODUCTION_CLOCK_USAGE: str = "clock list | start|pause|reset|remove ID | set|adjust ID TIME | add up|down|day|media NAME [OPTION...] | edit ID up|down|day|media NAME [OPTION...]"
+pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM (day), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
+
+@derive(Eq, Show)
+pub enum ClockDeskAction {
+    List
+    Operate { clock: u64, operation: freemix.protocol.ClockDeskOperation }
+    Remove { clock: u64 }
+    /// Without a clock ID it is a new one.
+    Define { clock: Option<u64>, name: str, kind: freemix.protocol.ClockDeskKind, format: freemix.protocol.ClockDeskFormat }
+}
+
+/// The least role by the console's rules.
+pub fn ClockDeskAction.role(action: ClockDeskAction) -> freemix.protocol.Role {
+    match action { .List => .Viewer, .Operate { .. } => .Operator, _ => .Graphics }
+}
+
+/// What to send, from the clocks just read. `None` for a read. The authority
+/// refuses it when a clock changes in between.
+pub fn ClockDeskAction.command(action: ClockDeskAction, rows: [freemix.protocol.ClockDeskRow])
+    -> Option<freemix.protocol.ClockDeskCommand> fails { Usage } {
+    match action {
+        .List => .None,
+        .Operate { clock, operation } => .Some(.Operate { clock, fingerprint: clock_seen(rows, clock)?, operation }),
+        .Remove { clock } => .Some(.Remove { clock, fingerprint: clock_seen(rows, clock)? }),
+        .Define { clock: .Some(clock), name, kind, format } => .Some(.Replace {
+            fingerprint: clock_seen(rows, clock)?,
+            definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format },
+        }),
+        .Define { clock: .None, name, kind, format } => {
+            let clock: u64 = 1
+            while (rows.any { r => r.definition.clock == clock }) { clock += 1 }
+            .Some(.Create { definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format } })
+        },
+    }
+}
+
+priv fn clock_seen(rows: [freemix.protocol.ClockDeskRow], clock: u64) -> u32 fails { Usage } {
+    for row in rows { if row.definition.clock == clock { return row.fingerprint } }
+    fail problem("no such production clock; see `clock list`")
+}
+
+/// `90`, `1:30`, `1:01:30.5` or a negative one of these, in milliseconds.
+priv fn clock_time(text: str) -> i64 fails { Usage } {
+    let negative = text.starts_with("-")
+    let bare = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let halves = bare.split(".")
+    let parts = halves[0].split(":")
+    if halves.len() > 2 || parts.len() > 3 { fail problem(PRODUCTION_CLOCK_OPTION_USAGE) }
+    let seconds: u64 = 0
+    for i in 0..parts.len() {
+        // Only the first part may be more than an hour's or a minute's worth.
+        seconds = seconds * 60 + bounded(parts[i], "part of a time", 0, if i == 0 { 360_000 } else { 59 })?
+        if seconds > 360_000 { fail problem("a time is at most 100 hours") }
+    }
+    let ms = seconds * 1000
+    if halves.len() == 2 {
+        if halves[1].is_empty() || halves[1].len() > 3 { fail problem(PRODUCTION_CLOCK_OPTION_USAGE) }
+        let part = bounded(halves[1], "decimals of a second", 0, 999)?
+        for _ in halves[1].len()..3 { part *= 10 }
+        ms += part
+    }
+    if ms > 360_000_000 { fail problem("a time is at most 100 hours") }
+    if negative { -ms.to_i64() } else { ms.to_i64() }
+}
+
+priv fn clock_offset(text: str) -> i32 fails { Usage } {
+    let parts = text.split(":")
+    if parts.len() != 2 || !(text.starts_with("+") || text.starts_with("-")) { fail problem("utc must be such as +05:45") }
+    let minutes = (bounded(parts[0][1..].clone(), "hours of an offset", 0, 14)? * 60 + bounded(parts[1], "minutes of an offset", 0, 59)?).to_i32()
+    if text.starts_with("-") { -minutes } else { minutes }
+}
+
+priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails { Usage } {
+    if args.len() < 2 { fail problem(PRODUCTION_CLOCK_USAGE) }
+    let what = args[0].clone()
+    if !(["up", "down", "day", "media"].any { w => w == what }) { fail problem(PRODUCTION_CLOCK_USAGE) }
+    let from: Option<i64> = .None
+    let to: Option<i64> = .None
+    let overrun = false
+    let utc: Option<i32> = .None
+    let input: Option<freemix.protocol.WireInputId> = .None
+    let format: Option<freemix.protocol.ClockDeskFormat> = .None
+    let timer = what == "up" || what == "down"
+    for word in args[2..] {
+        let cut = word.split("=")
+        let value = if cut.len() == 2 { cut[1].clone() } else { "" }
+        match cut[0] {
+            "from" if timer && from.is_none() => from = .Some(clock_time(value)?),
+            "to" if what == "up" && to.is_none() => to = .Some(clock_time(value)?),
+            "overrun" if timer && !overrun && cut.len() == 1 => overrun = true,
+            "utc" if what == "day" && utc.is_none() => utc = .Some(clock_offset(value)?),
+            "input" if what == "media" && input.is_none() => input = .Some(input_id(value)?),
+            "format" if format.is_none() => {
+                format = freemix.protocol.ClockDeskFormat.from_token(value)
+                if format.is_none() { fail problem("format must be hms, hms.t, ms, hm or 12h") }
+            },
+            _ => fail problem(PRODUCTION_CLOCK_OPTION_USAGE),
+        }
+    }
+    let kind: freemix.protocol.ClockDeskKind = match what {
+        "up" => .CountUp { preset_ms: from ?? 0, limit_ms: to, overrun },
+        "down" => .CountDown { preset_ms: from ?? 0, overrun },
+        "day" => .TimeOfDay { utc_offset_minutes: utc ?? 0 },
+        _ => .MediaRemaining { input },
+    }
+    let shape = format ?? freemix.protocol.ClockDeskFormat.HoursMinutesSeconds
+    let whole = freemix.protocol.ClockDeskDefinition { clock: clock ?? 1, name: args[1].clone(), kind, format: shape }
+    if (try whole.validate()).is_err() { fail problem("the clock's name, times or format do not fit; ${PRODUCTION_CLOCK_OPTION_USAGE}") }
+    .Define { clock, name: args[1].clone(), kind, format: shape }
+}
+
+/// Parses a console or CLI command including its first word, `clock`.
+pub fn parse_production_clock(words: [str]) -> ClockDeskAction fails { Usage } {
+    let n = words.len()
+    if n < 2 || words[0] != "clock" { fail problem(PRODUCTION_CLOCK_USAGE) }
+    match words[1] {
+        "list" if n == 2 => .List,
+        "start" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Start },
+        "pause" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Pause },
+        "reset" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Reset },
+        "remove" if n == 3 => .Remove { clock: positive(words[2], "clock ID")? },
+        "set" if n == 4 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Set { value_ms: clock_time(words[3])? } },
+        "adjust" if n == 4 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Adjust { delta_ms: clock_time(words[3])? } },
+        "add" => clock_define(.None, words[2..])?,
+        "edit" if n > 3 => clock_define(.Some(positive(words[2], "clock ID")?), words[3..])?,
+        _ => fail problem(PRODUCTION_CLOCK_USAGE),
+    }
+}
+
+pub fn production_clocks_text(rows: [freemix.protocol.ClockDeskRow]) -> str {
+    if rows.is_empty() { return "No production clocks\n" }
+    let out = ""
+    for row in rows {
+        let d = row.definition.clone()
+        let kind = match d.kind {
+            .CountUp { .. } => "up", .CountDown { .. } => "down", .TimeOfDay { .. } => "day", .MediaRemaining { .. } => "media",
+        }
+        let past = if row.expired && !(row.state is .Expired) { ", past its end" } else { "" }
+        out.push("clock ${d.clock} ${d.name} [${kind}] ${row.text} ${row.state.token()}${past}\n")
+    }
+    out
+}

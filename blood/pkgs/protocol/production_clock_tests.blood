@@ -1,0 +1,49 @@
+namespace freemix.protocol
+
+priv fn pw_def(kind: ClockDeskKind, format: ClockDeskFormat = .HoursMinutesSeconds) -> ClockDeskDefinition {
+    ClockDeskDefinition { clock: 1, name: "Show \"A\"", kind, format }
+}
+
+priv fn pw_ok(d: ClockDeskDefinition) -> bool { (try d.validate()).is_ok() }
+
+test "production clock: definitions are checked and survive the wire" {
+    let good = [pw_def(.CountUp { preset_ms: 0, limit_ms: .Some(5), overrun: true }), pw_def(.CountDown { preset_ms: 1 }, .MinutesSeconds),
+        pw_def(.TimeOfDay { utc_offset_minutes: -210 }, .TwelveHour), pw_def(.MediaRemaining { input: .Some(WireInputId { value: 3 }) })]
+    for d in good {
+        assert pw_ok(d)
+        let command = ClockDeskCommand.Replace { fingerprint: d.fingerprint(), definition: d.clone() }
+        command.validate()?
+        assert std.json.decode<ClockDeskCommand>(std.json.encode(command))? == command
+    }
+    assert good[0].fingerprint() != good[1].fingerprint()
+    assert !pw_ok(pw_def(.CountUp { preset_ms: 5, limit_ms: .Some(5) })) && !pw_ok(pw_def(.CountUp { preset_ms: 0, overrun: true }))
+    assert !pw_ok(pw_def(.CountDown { preset_ms: 0 })) && !pw_ok(pw_def(.CountDown { preset_ms: 1 }, .HoursMinutes))
+    assert !pw_ok(pw_def(.TimeOfDay { utc_offset_minutes: 841 })) && !pw_ok(pw_def(.TimeOfDay { utc_offset_minutes: 0 }, .MinutesSeconds))
+    assert !pw_ok(pw_def(.MediaRemaining { input: .Some(WireInputId { value: 0 }) }))
+    assert !pw_ok(ClockDeskDefinition { name: "a\nb", ..good[0].clone() }) && !pw_ok(ClockDeskDefinition { clock: 0, ..good[0].clone() })
+}
+
+test "production clock: commands and pages are bounded" {
+    let far = ClockDeskCommand.Operate { clock: 1, fingerprint: 0, operation: .Set { value_ms: MAX_CLOCK_DESK_MS + 1 } }
+    assert (try far.validate()).is_err()
+    assert (try ClockDeskCommand.Operate { clock: 1, fingerprint: 0, operation: .Adjust { delta_ms: std.i64.MIN } }.validate()).is_err()
+    assert (try ClockDeskCommand.Remove { clock: 0, fingerprint: 0 }.validate()).is_err()
+    let rows: Vec<ClockDeskRow> = []
+    let name = ""
+    for _ in 0..MAX_CLOCK_DESK_NAME_BYTES { name.push("\"") }
+    for i in 0..MAX_CLOCK_DESK_PAGE {
+        let definition = ClockDeskDefinition {
+            clock: std.u64.MAX - i, name: name.clone(), kind: .CountUp { preset_ms: 359_999_999, limit_ms: .Some(MAX_CLOCK_DESK_MS), overrun: true },
+            format: .HoursMinutesSecondsTenths,
+        }
+        rows.push(ClockDeskRow { fingerprint: definition.fingerprint(), definition, state: .Running, value_ms: .Some(-359_999_999), text: "-100:00:00.0" })
+    }
+    let page = ClockDeskResponse { protocol: CURRENT_PROTOCOL_VERSION, request_id: "r", current_revision: 1, frame: 2, offset: 0, total: 65, clocks: rows }
+    page.validate()?
+    let line = std.json.encode(page)
+    assert line.len() < MAX_LINE_BYTES && std.json.decode<ClockDeskResponse>(line)? == page
+    assert page.next_offset() == .Some(64) && ClockDeskResponse { total: 64, ..page.clone() }.next_offset().is_none()
+    assert (try ClockDeskResponse { total: 63, ..page.clone() }.validate()).is_err()
+    page.clocks[1].definition.name = "changed"
+    assert (try page.validate()).is_err()
+}

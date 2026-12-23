@@ -1,0 +1,198 @@
+namespace freemix.control
+
+// The production clock desk between the wire and the engine (SW-013).
+
+/// What the engine does for one command. `Operate` is live and passes through
+/// the frame's transport rules; `Edit` is a padlocked, undoable project edit.
+@derive(Eq, Show)
+pub enum ClockDeskPlan {
+    Operate { name: str, operation: freemix.engine.ClockOperation }
+    Edit { edit: freemix.engine.ProductionClockEdit }
+}
+
+/// Clocks run with the show, so operating one takes the operator's permission.
+pub fn clock_desk_action(command: freemix.protocol.ClockDeskCommand) -> freemix.auth.Action {
+    match command { .Operate { .. } => .Transition, _ => .EditProject }
+}
+
+priv fn clock_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+priv fn clock_format_to_wire(format: freemix.model.ProductionClockFormat) -> freemix.protocol.ClockDeskFormat {
+    match format {
+        .HoursMinutesSeconds => .HoursMinutesSeconds, .HoursMinutesSecondsTenths => .HoursMinutesSecondsTenths,
+        .MinutesSeconds => .MinutesSeconds, .HoursMinutes => .HoursMinutes, .TwelveHour => .TwelveHour,
+    }
+}
+
+priv fn clock_format_from_wire(format: freemix.protocol.ClockDeskFormat) -> freemix.model.ProductionClockFormat {
+    match format {
+        .HoursMinutesSeconds => .HoursMinutesSeconds, .HoursMinutesSecondsTenths => .HoursMinutesSecondsTenths,
+        .MinutesSeconds => .MinutesSeconds, .HoursMinutes => .HoursMinutes, .TwelveHour => .TwelveHour,
+    }
+}
+
+/// The saved definition of a row, or `None` for a clock an operation made up.
+pub fn clock_desk_definition(row: freemix.engine.ShowClock) -> Option<freemix.protocol.ClockDeskDefinition> {
+    let saved = row.saved.clone()?
+    let setup = row.setup ?? freemix.model.ProductionClockSetup { clock: saved.id }
+    let kind: freemix.protocol.ClockDeskKind = match saved.kind {
+        .ShowElapsed => if setup.direction is .Down {
+            .CountDown { preset_ms: setup.preset_ms, overrun: setup.overrun }
+        } else {
+            .CountUp { preset_ms: setup.preset_ms, limit_ms: setup.limit_ms, overrun: setup.overrun }
+        },
+        .TimeOfDay => .TimeOfDay { utc_offset_minutes: setup.utc_offset_minutes },
+        .MediaRemaining { input } => .MediaRemaining {
+            input: match input { .Some(id) => .Some(freemix.protocol.WireInputId { value: id.value }), .None => .None },
+        },
+    }
+    .Some(freemix.protocol.ClockDeskDefinition {
+        clock: saved.id, name: saved.name.clone(), kind, format: clock_format_to_wire(setup.format),
+    })
+}
+
+priv fn clock_put(d: freemix.protocol.ClockDeskDefinition) -> freemix.engine.ProductionClockEdit {
+    let setup = freemix.model.ProductionClockSetup { clock: d.clock, format: clock_format_from_wire(d.format) }
+    let kind = freemix.model.ProductionClockKind.ShowElapsed
+    match d.kind {
+        .CountUp { preset_ms, limit_ms, overrun } => {
+            setup.preset_ms = preset_ms
+            setup.limit_ms = limit_ms
+            setup.overrun = overrun
+        },
+        .CountDown { preset_ms, overrun } => {
+            setup.direction = .Down
+            setup.preset_ms = preset_ms
+            setup.overrun = overrun
+        },
+        .TimeOfDay { utc_offset_minutes } => {
+            kind = .TimeOfDay
+            setup.utc_offset_minutes = utc_offset_minutes
+        },
+        .MediaRemaining { input } => {
+            let source: Option<freemix.types.InputId> = .None
+            if input is .Some(id) { source = .Some(freemix.types.InputId { value: id.value }) }
+            kind = .MediaRemaining { input: source }
+        },
+    }
+    .Put { clock: freemix.model.ProductionClock { id: d.clock, name: d.name.clone(), kind }, setup }
+}
+
+/// The name the engine knows a clock by, once the caller has seen its
+/// current definition.
+priv fn current_clock(show: freemix.engine.ShowState, clock: u64, fingerprint: u32) -> Result<str, ControlRefusal> {
+    let .Some(at) = show.saved_clock_index(clock) else {
+        return .Err(clock_refusal(.NotFound, "clock", "unknown_clock", "the show has no such production clock"))
+    }
+    if !(clock_desk_definition(show.clocks[at]) is .Some(d) && d.fingerprint() == fingerprint) {
+        return .Err(clock_refusal(.Conflict, "fingerprint", "clock_changed", "the production clock was changed; read it again"))
+    }
+    .Ok(show.clocks[at].name.clone())
+}
+
+/// `show` must be the state the plan is applied to. Padlocks, names and value
+/// ranges are the engine's to refuse.
+pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState) -> Result<ClockDeskPlan, ControlRefusal> {
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "clock" }
+        return .Err(ControlRefusal.invalid(field, "invalid_production_clock", "the production clock command has an invalid ${field}"))
+    }
+    match command {
+        .Operate { clock, fingerprint, operation } => {
+            let name = current_clock(show, clock, fingerprint)?
+            .Ok(.Operate { name, operation: match operation {
+                .Start => .Start, .Pause => .Pause, .Reset => .Reset,
+                .Set { value_ms } => .Set { value_ms }, .Adjust { delta_ms } => .Adjust { delta_ms },
+            } })
+        },
+        .Create { definition } => {
+            if show.saved_clock_index(definition.clock).is_some() {
+                return .Err(clock_refusal(.Conflict, "clock", "clock_exists", "the show already has a production clock with this ID"))
+            }
+            .Ok(.Edit { edit: clock_put(definition) })
+        },
+        .Replace { fingerprint, definition } => {
+            let _ = current_clock(show, definition.clock, fingerprint)?
+            .Ok(.Edit { edit: clock_put(definition) })
+        },
+        .Remove { clock, fingerprint } => {
+            let _ = current_clock(show, clock, fingerprint)?
+            .Ok(.Edit { edit: .Remove { clock } })
+        },
+    }
+}
+
+// -------------------------------- status --------------------------------
+
+priv fn clock_state(phase: freemix.engine.ProductionClockPhase) -> freemix.protocol.ProductionClockState {
+    match phase {
+        .Idle => .Idle, .Running => .Running, .Paused => .Paused, .Expired => .Expired, .Unavailable => .Unavailable,
+    }
+}
+
+/// Every saved clock now, in the project's order.
+pub fn clock_desk_rows(show: freemix.engine.ShowState, utc_ms: Option<i64>) -> Vec<freemix.protocol.ClockDeskRow> {
+    let out: Vec<freemix.protocol.ClockDeskRow> = []
+    for row in show.clocks {
+        let .Some(definition) = clock_desk_definition(row) else { continue }
+        let .Some(read) = freemix.engine.read_production_clock(show, row.name, utc_ms) else { continue }
+        out.push(freemix.protocol.ClockDeskRow {
+            fingerprint: definition.fingerprint(), definition, state: clock_state(read.phase),
+            value_ms: read.value_ms, text: read.text.clone(), expired: read.expired,
+        })
+    }
+    out
+}
+
+/// Answers one page. `utc_ms` is the host's Unix time, not the tick's.
+pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: freemix.engine.ShowState, revision: u64, utc_ms: Option<i64>)
+    -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("request", "invalid_production_clock", "the production clock request is invalid"))
+    }
+    let rows = clock_desk_rows(show, utc_ms)
+    let page: Vec<freemix.protocol.ClockDeskRow> = []
+    for i in 0..rows.len() {
+        if i >= request.offset && page.len() < freemix.protocol.MAX_CLOCK_DESK_PAGE { page.push(rows[i].clone()) }
+    }
+    .Ok(freemix.protocol.ClockDeskResponse {
+        protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
+        frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page,
+    })
+}
+
+priv fn clock_zone_text(minutes: i32) -> str {
+    let size = std.i64.unsigned_abs(minutes.to_i64())
+    let h = size / 60
+    let m = size % 60
+    "UTC${if minutes < 0 { "-" } else { "+" }}${if h < 10 { "0" } else { "" }}${h}:${if m < 10 { "0" } else { "" }}${m}"
+}
+
+/// For the diagnostics response, whose names are plain tokens. A clock with a
+/// name such as `Show Clock` is only on the clock desk.
+pub fn production_clock_statuses(show: freemix.engine.ShowState, utc_ms: Option<i64>) -> Vec<freemix.protocol.ProductionClockStatus> {
+    let out: Vec<freemix.protocol.ProductionClockStatus> = []
+    for row in clock_desk_rows(show, utc_ms) {
+        let zone: Option<str> = .None
+        let kind = freemix.protocol.ProductionClockKind.Timer
+        match row.definition.kind {
+            .CountUp { .. } | .CountDown { .. } => {},
+            .TimeOfDay { utc_offset_minutes } => {
+                kind = .TimeOfDay
+                zone = .Some(clock_zone_text(utc_offset_minutes))
+            },
+            .MediaRemaining { .. } => kind = .MediaRemaining,
+        }
+        let status = freemix.protocol.ProductionClockStatus {
+            name: row.definition.name.clone(), kind, state: row.state, text: row.text.clone(),
+            value_ms: row.value_ms, expired: row.expired, zone,
+        }
+        if status.is_valid() { out.push(status) }
+    }
+    out
+}

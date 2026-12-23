@@ -352,7 +352,7 @@ priv fn source_frame(
             .Scene { scene } => scene_frame(mut cache, local, show, project, sources, scene, depth + 1)?
             .Title => {
                 let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
-                title_picture(mut cache, c, show.titles[t].runtime.scene, show.titles[t].runtime.playback)?
+                live_title_picture(mut cache, c, show, t, show.titles[t].runtime.playback)?
             }
             _ => fail VideoError.ProviderRequired(id.value)
         }
@@ -361,13 +361,26 @@ priv fn source_frame(
     grade_source(mut cache, show, id, move raw)?
 }
 
-priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleScene, playback: freemix.titles.TitlePlayback)
+/// A Stinger can override the animation playhead. Named production clocks
+/// always use the host's reading for this output frame.
+priv fn live_title_picture(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, t: u64,
+    playback: freemix.titles.TitlePlayback) -> freemix.types.RawVideo fails { VideoError } {
+    if !freemix.engine.has_production_clock(show, show.titles[t].runtime.scene) {
+        return title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+    }
+    let scene = show.titles[t].runtime.scene.clone()
+    let readings = freemix.engine.bind_production_clocks(show, mut scene, show.utc_ms)
+    title_picture(mut cache, c, scene, playback, readings)?
+}
+
+priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleScene, playback: freemix.titles.TitlePlayback,
+    readings: str = "")
     -> freemix.types.RawVideo fails { VideoError } {
     let phase = playback.animation_phase()
     let time = if phase == .Hold { playback.scene_time_ms } else { playback.phase_elapsed_ms }
     let (picture, _) = try {
         freemix.render.render_title_cached_with(
-            mut cache.titles, scene, cache.assets, cache.asset_revision, time, phase, c.width, c.height,
+            mut cache.titles, scene, cache.assets, cache.asset_revision, time, phase, c.width, c.height, readings,
         )?
     } catch { e => fail VideoError.Render(e) }
     for d in move picture.diagnostics {

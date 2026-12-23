@@ -284,6 +284,12 @@ pub fn apply_engine_command(
                             next.shortcuts = staged_show.shortcuts.clone()
                             move next
                         }
+                        .EditProductionClock { .. } => {
+                            let next = session.project.clone()
+                            next.production_clocks = freemix.engine.saved_production_clocks(staged_show)
+                            next.production_clock_setups = freemix.engine.saved_production_clock_setups(staged_show)
+                            move next
+                        }
                         .SetPlaylist { .. } | .PlaylistControl { .. } => {
                             let next = session.project.clone()
                             if staged_show.playlist.next_take != session.show.playlist.next_take {

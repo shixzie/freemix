@@ -581,7 +581,8 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
     if project.scope_monitor.cadence_frames < 1 || project.scope_monitor.cadence_frames > 3_600 {
         errors.push(ValidationError { entity: Option.None, field: "scope_monitor.cadence_frames", kind: ValidationErrorKind.OutOfRange })
     }
-    try { validate_production_clocks(project.production_clocks.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "production_clocks")) }
+    try { validate_production_clock_setups(project.production_clocks, project.production_clock_setups, project.input_ids())? }
+    catch { e => errors.push(map_model_error(Option.None, e, "production_clocks")) }
 }
 
 priv fn validate_content_report(project: Project, mut errors: Vec<ValidationError>) {

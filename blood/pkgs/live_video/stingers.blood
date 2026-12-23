@@ -157,7 +157,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
             playback.off_air()
             playback.phase_elapsed_ms = playback.scene_time_ms - out
         }
-        let frame = title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+        let frame = live_title_picture(mut cache, c, show, t, playback)?
         if c.shared { return move frame }
         return grade_source(mut cache, show, input, move frame)?
     }

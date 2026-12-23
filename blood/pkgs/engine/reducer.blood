@@ -748,6 +748,9 @@ fn apply_command_body(
             if cue_naming_input(show, input) is .Some(list) {
                 return .Err(reject_conflict("input", "cue_reference", "input is used by cue list ${list}"))
             }
+            if production_clock_uses_input(show, input) {
+                return .Err(reject_conflict("input", "clock_reference", "input is used by a media remaining clock"))
+            }
             for entry in show.playlist.entries {
                 if entry.input == input {
                     return .Err(reject_invalid("input", "playlist_reference", "input is used by playlist entry ${entry.id}"))
@@ -1285,6 +1288,10 @@ fn apply_command_body(
         }
         .ControlClock { name, operation } => {
             apply_clock_operation(mut show, name, operation, mut events)?
+            .Ok(.None)
+        }
+        .EditProductionClock { edit } => {
+            edit_production_clock(mut show, edit, mut events)?
             .Ok(.None)
         }
 
@@ -2041,41 +2048,15 @@ fn apply_clock_operation(
     if name.len() == 0 || name.len() > 64 {
         return .Err(reject_invalid("name", "invalid_clock_name", "production clock name is invalid"))
     }
-    let index = show.clock_index(name)
-    match index {
-        .None => {
-            show.clocks.push(ShowClock { name: name.clone(), value_ms: 0, running: false })
-            index = .Some(show.clocks.len() - 1)
+    // A script can operate a temporary timer by name. It cannot implicitly
+    // create a project definition or replace an existing read-only clock.
+    if show.clock_index(name).is_none() {
+        if show.clocks.len() >= freemix.model.MAX_PRODUCTION_CLOCKS {
+            return .Err(rejection_with(.ResourceExhausted, "clock", "too_many_clocks", "the show has too many production clocks"))
         }
-        .Some(_) => {}
+        show.clocks.push(ShowClock { name: name.clone() })
     }
-    let slot = match index {
-        .Some(i) => i,
-        .None => 0,
-    }
-    match operation {
-        .Start => show.clocks[slot].running = true,
-        .Pause => show.clocks[slot].running = false,
-        .Reset => {
-            show.clocks[slot].value_ms = 0
-            show.clocks[slot].running = false
-        }
-        .Set { value_ms } => {
-            if value_ms < -360_000_000 || value_ms > 360_000_000 {
-                return .Err(reject_invalid("value_ms", "out_of_range", "clock value is out of range"))
-            }
-            show.clocks[slot].value_ms = value_ms
-        }
-        .Adjust { delta_ms } => {
-            let next = show.clocks[slot].value_ms + delta_ms
-            if next < -360_000_000 || next > 360_000_000 {
-                return .Err(reject_invalid("delta_ms", "out_of_range", "clock value would leave its range"))
-            }
-            show.clocks[slot].value_ms = next
-        }
-    }
-    events.push(EngineEvent.ClockChanged { name: name.clone() })
-    .Ok(())
+    apply_production_clock(mut show, name, operation, mut events)
 }
 
 // ---------------------------------------------------------------------------

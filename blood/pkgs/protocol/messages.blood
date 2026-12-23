@@ -1059,6 +1059,7 @@ pub enum CommandPayload {
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
     Cue { operation: CueDeskCommand }
+    ProductionClock { operation: ClockDeskCommand }
     Shortcut { operation: ShortcutCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
@@ -1108,6 +1109,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Title { operation } => operation.token(),
         .Mixer { operation } => operation.token(),
         .Cue { operation } => operation.token(),
+        .ProductionClock { operation } => operation.token(),
         .Shortcut { operation } => operation.token(),
         .ReorderInputs { .. } => "input_reorder",
         .RenameInput { .. } => "input_rename",
@@ -1180,6 +1182,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Title { operation } => operation.validate()?,
         .Mixer { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
+        .ProductionClock { operation } => operation.validate()?,
         .ScriptRecovery { operation } => operation.validate()?,
         .SetScript { script, spec, .. } => {
             if script == 0 || !script_name_is_valid(spec.name) || !script_source_is_valid(spec.source) {
@@ -1783,6 +1786,7 @@ pub enum ClientMessage {
     CueDeskRequest(CueDeskRequest)
     ScriptDeskRequest(ScriptDeskRequest)
     FeedDeskRequest(FeedDeskRequest)
+    ClockDeskRequest(ClockDeskRequest)
     IsoDeskRequest(IsoDeskRequest)
     IsoControlRequest(IsoControlRequest)
     TitlePreviewRequest(TitlePreviewRequest)
@@ -1829,6 +1833,7 @@ pub enum ServerMessage {
     CueDesk(CueDeskMessage)
     ScriptDesk(ScriptDeskMessage)
     FeedDesk(FeedDeskMessage)
+    ClockDesk(ClockDeskResponse)
     IsoDesk(IsoDeskStatus)
     TitlePreviewPart(TitlePreviewPart)
     DisplayOutputStatus(DisplayStatusMessage)

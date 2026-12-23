@@ -88,7 +88,7 @@ priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: 
     if provided_index(sources, row.id)? is .Some(k) { return scaled(c, sources[k].frame)? }
     if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
     let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
-    title_picture(mut cache, c, show.titles[i].runtime.scene, show.titles[i].runtime.playback)?
+    live_title_picture(mut cache, c, show, i, show.titles[i].runtime.playback)?
 }
 
 /// Call while the preceding acquisition is still visible. Retiring a

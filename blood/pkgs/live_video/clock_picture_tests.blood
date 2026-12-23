@@ -1,0 +1,49 @@
+namespace freemix.live_video
+
+priv fn clock_show() -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Clock", 192, 48, freemix.titles.COLOR_BLACK)
+    template.fields.push(freemix.titles.FieldDefinition.new(tp_field(1), "Operator", .Text("A")))
+    template.fields.push(freemix.titles.FieldDefinition.new(tp_field(std.u64.MAX), "Tail", .Text("B")))
+    let spec = freemix.titles.ProductionClockSpec.new("Intro", .CountDown, 80_000)
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(1), "T",
+        freemix.titles.Bounds.new(0, 0, 192, 48), spec, freemix.titles.TextStyle.default()))
+    let show = tp_show(template)?
+    show.clocks = freemix.engine.restore_production_clocks(
+        [freemix.model.ProductionClock { id: 1, name: "Intro", kind: .ShowElapsed }],
+        [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 15_000 }])
+    show
+}
+
+test "clock picture: displayed text invalidates the title raster independently of animation and fields" {
+    let cache = Cache.new()
+    let show = clock_show()?
+    let project = freemix.model.Project {}
+    let saved = show.titles.clone()
+    let before = render(mut cache, show, project, [], .Program, 192, 48)?
+    let light = render_float(mut Cache.new(), show, project, [], .Program, 192, 48, FloatOptions {})?
+    let first = tp_preview(cache, show, 0, [], 192, 48)?
+    assert cache.titles.renders == 1 && cache.titles.hits == 0
+    show.clocks[0].value_ms = 14_001
+    let same = render(mut cache, show, project, [], .Program, 192, 48)?
+    assert same.data == before.data && cache.titles.renders == 1 && cache.titles.hits == 1
+    show.clocks[0].value_ms = 14_000
+    let next = render(mut cache, show, project, [], .Program, 192, 48)?
+    assert next.data != before.data && cache.titles.renders == 2
+    assert render_float(mut Cache.new(), show, project, [], .Program, 192, 48, FloatOptions {})?.data != light.data
+    let second = tp_preview(cache, show, 0, [], 192, 48)?
+    assert first.png != second.png && second.live_revision == 0
+    assert show.titles == saved
+}
+
+test "clock picture: a private draft cannot write the transient clock field or move an already detached reading" {
+    let cache = Cache.new()
+    let show = clock_show()?
+    let .Some(bound) = freemix.engine.production_clock_scene(show, freemix.switcher.input(3), .None) else { assert false; return }
+    assert bound.value_text(tp_field(2)) == .Some("00:15") && bound.value_text(tp_field(std.u64.MAX)) == .Some("B")
+    assert tp_refusal(show, 3, 0, [tp_set(2, .Text("spoof"))], 192, 48) is .Some(.Update(_))
+    let expected = tp_preview(cache, show, 0, [], 192, 48)?
+    let pending = prepare_title_preview(show, freemix.switcher.input(3), 0, [], 192, 48)?
+    show.clocks[0].value_ms = 2_000
+    let delayed = cache.snapshot_title_preview(move pending)?.draw()?.finish()?
+    assert delayed.png == expected.png && delayed.png != tp_preview(cache, show, 0, [], 192, 48)?.png
+}

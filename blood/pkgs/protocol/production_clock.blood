@@ -1,0 +1,199 @@
+namespace freemix.protocol
+
+// The production clock desk (SW-013): read every clock, operate a timer, and
+// edit the saved definitions. A command names a clock by its ID and by the
+// fingerprint of the definition it was read with, so a client never operates
+// or replaces a clock that has become another one.
+
+/// A full page always fits one line.
+pub const MAX_CLOCK_DESK_PAGE: u64 = 64
+pub const MAX_CLOCK_DESK_CLOCKS: u64 = 256
+pub const MAX_CLOCK_DESK_NAME_BYTES: u64 = 64
+pub const MAX_CLOCK_DESK_MS: i64 = 360_000_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskFormat { HoursMinutesSeconds, HoursMinutesSecondsTenths, MinutesSeconds, HoursMinutes, TwelveHour }
+
+pub fn ClockDeskFormat.token(format: ClockDeskFormat) -> str {
+    match format {
+        .HoursMinutesSeconds => "hms", .HoursMinutesSecondsTenths => "hms.t", .MinutesSeconds => "ms",
+        .HoursMinutes => "hm", .TwelveHour => "12h",
+    }
+}
+
+pub fn ClockDeskFormat.from_token(token: str) -> Option<ClockDeskFormat> {
+    match token {
+        "hms" => .Some(.HoursMinutesSeconds), "hms.t" => .Some(.HoursMinutesSecondsTenths), "ms" => .Some(.MinutesSeconds),
+        "hm" => .Some(.HoursMinutes), "12h" => .Some(.TwelveHour), _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskKind {
+    CountUp { preset_ms: i64, limit_ms: Option<i64> = .None, overrun: bool = false }
+    /// Expires at zero.
+    CountDown { preset_ms: i64, overrun: bool = false }
+    /// At a fixed offset east of UTC, without daylight saving.
+    TimeOfDay { utc_offset_minutes: i32 }
+    /// Without an input it follows Program.
+    MediaRemaining { input: Option<WireInputId> = .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskDefinition {
+    pub clock: u64
+    pub name: str
+    pub kind: ClockDeskKind
+    pub format: ClockDeskFormat = ClockDeskFormat.HoursMinutesSeconds
+}
+
+priv fn bad_clock_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid production clock value" }
+}
+
+pub fn ClockDeskDefinition.validate(d: ClockDeskDefinition) fails { WireError } {
+    if d.clock == 0 { fail bad_clock_desk("clock") }
+    if d.name.is_empty() || d.name.len() > MAX_CLOCK_DESK_NAME_BYTES || d.name.trim() != d.name || !no_control_bytes(d.name) {
+        fail bad_clock_desk("name")
+    }
+    let day = false
+    match d.kind {
+        .CountUp { preset_ms, limit_ms, overrun } => {
+            if preset_ms < 0 || preset_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("preset_ms") }
+            if limit_ms is .Some(limit) && (limit <= preset_ms || limit > MAX_CLOCK_DESK_MS) { fail bad_clock_desk("limit_ms") }
+            if overrun && limit_ms.is_none() { fail bad_clock_desk("overrun") }
+        },
+        .CountDown { preset_ms, .. } => if preset_ms <= 0 || preset_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("preset_ms") },
+        .TimeOfDay { utc_offset_minutes } => {
+            if utc_offset_minutes < -720 || utc_offset_minutes > 840 { fail bad_clock_desk("utc_offset_minutes") }
+            day = true
+        },
+        .MediaRemaining { input } => if input is .Some(id) && id.value == 0 { fail bad_clock_desk("input") },
+    }
+    let fits = match d.format {
+        .HoursMinutesSeconds => true, .HoursMinutesSecondsTenths | .MinutesSeconds => !day, .HoursMinutes | .TwelveHour => day,
+    }
+    if !fits { fail bad_clock_desk("format") }
+}
+
+/// Changes with the definition, never with the running value.
+pub fn ClockDeskDefinition.fingerprint(d: ClockDeskDefinition) -> u32 {
+    let text = std.json.encode(d)
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(std.text.byte(text, i)) }
+    (std.hash.xxh64(bytes, 0) & 0xffff_ffff).to_u32()
+}
+
+// ------------------------------- commands -------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDeskOperation {
+    Start
+    Pause
+    Reset
+    Set { value_ms: i64 }
+    Adjust { delta_ms: i64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ClockDeskCommand {
+    /// Live and not undoable, like any transport.
+    Operate { clock: u64, fingerprint: u32, operation: ClockDeskOperation }
+    /// The rest are project edits. An ID in use is refused.
+    Create { definition: ClockDeskDefinition }
+    Replace { fingerprint: u32, definition: ClockDeskDefinition }
+    Remove { clock: u64, fingerprint: u32 }
+}
+
+pub fn ClockDeskCommand.token(cmd: ClockDeskCommand) -> str {
+    match cmd {
+        .Operate { .. } => "production_clock_operate", .Create { .. } => "production_clock_create",
+        .Replace { .. } => "production_clock_replace", .Remove { .. } => "production_clock_remove",
+    }
+}
+
+pub fn ClockDeskCommand.validate(cmd: ClockDeskCommand) fails { WireError } {
+    match cmd {
+        .Operate { clock, operation, .. } => {
+            if clock == 0 { fail bad_clock_desk("clock") }
+            match operation {
+                .Set { value_ms } => if value_ms < -MAX_CLOCK_DESK_MS || value_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("value_ms") },
+                .Adjust { delta_ms } => if delta_ms < -2 * MAX_CLOCK_DESK_MS || delta_ms > 2 * MAX_CLOCK_DESK_MS {
+                    fail bad_clock_desk("delta_ms")
+                },
+                _ => {},
+            }
+        },
+        .Create { definition } | .Replace { definition, .. } => definition.validate()?,
+        .Remove { clock, .. } => if clock == 0 { fail bad_clock_desk("clock") },
+    }
+}
+
+// -------------------------------- status --------------------------------
+
+/// Rows from `offset` in the project's order. Zero reads from the start.
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskRequest {
+    pub protocol: ProtocolVersion
+    pub request_id: str
+    pub offset: u64 = 0
+}
+
+pub fn ClockDeskRequest.validate(req: ClockDeskRequest) fails { WireError } {
+    check_protocol_version(req.protocol)?
+    validate_request_id(req.request_id)?
+    if req.offset > MAX_CLOCK_DESK_CLOCKS {
+        fail WireError.OutOfBounds { field: "offset", value: req.offset, maximum: MAX_CLOCK_DESK_CLOCKS }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskRow {
+    pub definition: ClockDeskDefinition
+    pub fingerprint: u32
+    pub state: ProductionClockState
+    /// A timer's value, the time left, or the time since local midnight.
+    pub value_ms: Option<i64> = .None
+    pub text: str
+    /// Stays set while a timer runs past its target.
+    pub expired: bool = false
+}
+
+pub fn ClockDeskRow.validate(row: ClockDeskRow) fails { WireError } {
+    row.definition.validate()?
+    if row.fingerprint != row.definition.fingerprint() { fail bad_clock_desk("fingerprint") }
+    if row.text.is_empty() || row.text.len() > MAX_PRODUCTION_CLOCK_TEXT_BYTES || !no_control_bytes(row.text) { fail bad_clock_desk("text") }
+    if (row.state is .Unavailable) != row.value_ms.is_none() { fail bad_clock_desk("value_ms") }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClockDeskResponse {
+    pub protocol: ProtocolVersion
+    pub request_id: str
+    /// Pages of one reading have the same revision; else start again.
+    pub current_revision: u64
+    pub frame: u64
+    pub offset: u64
+    pub total: u64
+    pub clocks: Vec<ClockDeskRow>
+}
+
+pub fn ClockDeskResponse.next_offset(resp: ClockDeskResponse) -> Option<u64> {
+    let next = resp.offset.saturating_add(resp.clocks.len())
+    if resp.clocks.is_empty() || next >= resp.total { .None } else { .Some(next) }
+}
+
+pub fn ClockDeskResponse.validate(resp: ClockDeskResponse) fails { WireError } {
+    check_protocol_version(resp.protocol)?
+    validate_request_id(resp.request_id)?
+    if resp.clocks.len() > MAX_CLOCK_DESK_PAGE {
+        fail WireError.TooManyItems { field: "clocks", count: resp.clocks.len(), maximum: MAX_CLOCK_DESK_PAGE }
+    }
+    if resp.total > MAX_CLOCK_DESK_CLOCKS || resp.offset > MAX_CLOCK_DESK_CLOCKS { fail bad_clock_desk("total") }
+    if resp.clocks.is_empty() && resp.offset < resp.total { fail bad_clock_desk("clocks") }
+    if !resp.clocks.is_empty() && resp.offset + resp.clocks.len() > resp.total { fail bad_clock_desk("total") }
+    for i in 0..resp.clocks.len() {
+        resp.clocks[i].validate()?
+        for j in 0..i { if resp.clocks[j].definition.clock == resp.clocks[i].definition.clock { fail bad_clock_desk("clock") } }
+    }
+}

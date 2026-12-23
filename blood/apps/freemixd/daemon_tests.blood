@@ -227,7 +227,7 @@ test "daemon: rational pacing bounds missed deadlines without cumulative drift" 
 }
 
 test "daemon: serving ticker settles a fade and publishes live overlay state without extra revisions" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Fixed } {
         let ready = ensure_daemon_bundle("ticker.freemix")?
         let options = daemon_options(ready.root)?
         let config = control_config_for(options, ready.project)

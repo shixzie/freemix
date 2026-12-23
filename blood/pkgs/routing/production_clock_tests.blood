@@ -1,0 +1,36 @@
+namespace freemix.routing
+
+priv fn pr_parse(line: str) -> Option<ClockDeskAction> {
+    match (try parse_production_clock(line.split(" "))) { .Ok(a) => .Some(a), .Err(_) => .None }
+}
+
+test "production clock: the console grammar" {
+    assert pr_parse("clock list") == .Some(.List)
+    assert pr_parse("clock set 2 -1:01:30.5") == .Some(.Operate { clock: 2, operation: .Set { value_ms: -3_690_500 } })
+    assert pr_parse("clock adjust 2 +90") == .Some(.Operate { clock: 2, operation: .Adjust { delta_ms: 90_000 } })
+    assert pr_parse("clock add down Break from=5:00 overrun format=ms") == .Some(.Define {
+        clock: .None, name: "Break", kind: .CountDown { preset_ms: 300_000, overrun: true }, format: .MinutesSeconds })
+    assert pr_parse("clock edit 3 day Desk utc=-03:30 format=12h") == .Some(.Define {
+        clock: .Some(3), name: "Desk", kind: .TimeOfDay { utc_offset_minutes: -210 }, format: .TwelveHour })
+    assert pr_parse("clock add up Show to=1:00:00") == .Some(.Define {
+        clock: .None, name: "Show", kind: .CountUp { preset_ms: 0, limit_ms: .Some(3_600_000) }, format: .HoursMinutesSeconds })
+    for bad in ["clock", "clock list 1", "clock start 0", "clock set 1", "clock set 1 1:60", "clock set 1 1.", "clock set 1 100:00:01",
+        "clock add down Break", "clock add up A from=1 from=2", "clock add up A utc=+01:00", "clock add day A utc=1:00",
+        "clock add media A input=0", "clock add up A format=x", "clock add up A overrun=1", "clock edit 1 up", "clock add side A"] {
+        assert pr_parse(bad).is_none()
+    }
+}
+
+test "production clock: console commands carry what was read" {
+    let definition = freemix.protocol.ClockDeskDefinition { clock: 1, name: "Show", kind: .CountDown { preset_ms: 1_000, overrun: true } }
+    let row = freemix.protocol.ClockDeskRow {
+        fingerprint: definition.fingerprint(), definition: definition.clone(), state: .Running, value_ms: .Some(-1_000), text: "-00:00:01", expired: true,
+    }
+    let start = ClockDeskAction.Operate { clock: 1, operation: .Start }
+    assert start.command([row.clone()])? == .Some(.Operate { clock: 1, fingerprint: row.fingerprint, operation: .Start })
+    assert (try start.command([])).is_err() && ClockDeskAction.List.command([])?.is_none()
+    let add = ClockDeskAction.Define { clock: .None, name: "Two", kind: .TimeOfDay { utc_offset_minutes: 0 }, format: .HoursMinutes }
+    assert add.command([row.clone()])? is .Some(.Create { definition: d }) && d.clock == 2
+    assert start.role() == .Operator && add.role() == .Graphics && ClockDeskAction.List.role() == .Viewer
+    assert production_clocks_text([row]) == "clock 1 Show [down] -00:00:01 running, past its end\n"
+}

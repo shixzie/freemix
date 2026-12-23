@@ -31,6 +31,7 @@ pub service DaemonMaintenance {
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError }
     fn autosave() -> freemix.persistence.AutosaveWrite fails { freemix.ingress.AuthorityError }
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
+    fn sample_utc(utc_ms: i64)
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
@@ -119,6 +120,22 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
         -> Option<freemix.protocol.FeedDeskMessage> {
         state.with { core => feed_desk_reply(core, caller, request) }
+    }
+
+    fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> {
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms) {
+                .Ok(page) => Option.Some(page),
+                .Err(_) => Option.None,
+            }
+        }
+    }
+
+    fn sample_utc(utc_ms: i64) {
+        state.with { mut core =>
+            core.engine.runtime_update { mut show => show.utc_ms = .Some(utc_ms) }
+        }
     }
 
     fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
@@ -441,7 +458,7 @@ pub fn DaemonCadence.advance(
 
 pub layer DaemonTicker(
     timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64, start_frame: u64,
-): http.Ticker needs { DaemonMaintenance, ProgressQueue } {
+): http.Ticker needs { DaemonMaintenance, ProgressQueue, std.sys.Clock } {
     let cadence: std.sync.Mutex<DaemonCadence> = std.sync.Mutex.new(DaemonCadence {})
 
     fn on_tick(now_ms: u64) -> http.TickAction {
@@ -450,8 +467,11 @@ pub layer DaemonTicker(
         let _ = DaemonMaintenance.service_media(false)
         let (first, last) = cadence.with { mut cursor => cursor.advance(timebase, elapsed) }
         if first != 0 {
+            let utc_ms = std.sys.Clock.wall().ns / 1_000_000
             for frame in first..=last {
                 let deadline = started_ms.saturating_add(timebase.frame_to_ns(frame) / 1_000_000)
+                let late = std.num.min(now_ms.saturating_sub(deadline), 86_400_000)
+                DaemonMaintenance.sample_utc(utc_ms.saturating_sub(late.to_i64()))
                 let _ = DaemonMaintenance.tick(start_frame.saturating_add(frame), deadline)
             }
             if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }

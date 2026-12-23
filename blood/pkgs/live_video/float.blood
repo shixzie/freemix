@@ -291,7 +291,7 @@ priv fn float_source(
             .Scene { scene } => float_scene(mut cache, mut run, local, show, project, sources, scene, depth + 1)?
             .Title => {
                 let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
-                float_own(run, c, title_picture(mut cache, c, show.titles[t].runtime.scene, show.titles[t].runtime.playback)?)?
+                float_own(run, c, live_title_picture(mut cache, c, show, t, show.titles[t].runtime.playback)?)?
             }
             _ => fail VideoError.ProviderRequired(id.value)
         }

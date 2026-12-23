@@ -19,6 +19,7 @@ priv enum LiveCommandJson {
     PageNavigate { input: WireInputId, navigation: PagedNavigation }
     Playlist { operation: PlaylistOperation }
     Cue { operation: CueDeskCommand }
+    ProductionClock { operation: ClockDeskCommand }
     Replay { operation: ReplayOperation }
     Reel { operation: ReelOperation }
     Media { input: WireInputId, operation: MediaOperation }
@@ -67,6 +68,7 @@ priv fn live_command(move value: LiveCommandJson) -> CommandPayload {
         .PageNavigate { input, navigation } => .PageNavigate { input, navigation },
         .Playlist { operation } => .Playlist { operation },
         .Cue { operation } => .Cue { operation },
+        .ProductionClock { operation } => .ProductionClock { operation },
         .Replay { operation } => .Replay { operation },
         .Reel { operation } => .Reel { operation },
         .Media { input, operation } => .Media { input, operation },
@@ -118,6 +120,7 @@ impl std.Json for CommandPayload {
             .PageNavigate { input, navigation } => .PageNavigate { input, navigation: navigation.clone() },
             .Playlist { operation } => .Playlist { operation: operation.clone() },
             .Cue { operation } => .Cue { operation },
+            .ProductionClock { operation } => .ProductionClock { operation: operation.clone() },
             .Replay { operation } => .Replay { operation: operation.clone() },
             .Reel { operation } => .Reel { operation: operation.clone() },
             .Media { input, operation } => .Media { input, operation: operation.clone() },

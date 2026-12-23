@@ -206,6 +206,9 @@ pub struct Project {
     pub alert_rules: Vec<AlertRuleSetting> = []
     pub scoreboards: Vec<TitleDocument> = []
     pub production_clocks: Vec<ProductionClock> = []
+    /// Timer presets, presentation and fixed UTC offsets. Live readings are
+    /// deliberately absent: a recovered timer is stopped at its preset.
+    @std.Json(omit_empty: true) pub production_clock_setups: Vec<ProductionClockSetup> = []
     pub previews: Vec<TitleDocument> = []
     pub input_video_delays: Vec<InputVideoDelay> = []
     pub crawls: Vec<TitleDocument> = []

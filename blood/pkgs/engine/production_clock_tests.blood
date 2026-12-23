@@ -1,0 +1,222 @@
+namespace freemix.engine
+
+priv fn pk_def(id: u64, name: str, kind: freemix.model.ProductionClockKind = .ShowElapsed) -> freemix.model.ProductionClock {
+    freemix.model.ProductionClock { id, name: name.clone(), kind }
+}
+
+/// A show with one saved timer called `T`.
+priv fn pk_show(setup: freemix.model.ProductionClockSetup, rate: freemix.types.FrameRate = freemix.types.FPS_2997) -> ShowState {
+    let show = ShowState.demo()
+    show.frame_rate = rate
+    show.clocks = restore_production_clocks([pk_def(1, "T")], [setup])
+    show
+}
+
+priv fn pk_do(mut show: ShowState, operation: ClockOperation, name: str = "T") -> str {
+    let events: Vec<EngineEvent> = []
+    match apply_production_clock(mut show, name, operation, mut events) {
+        .Ok(()) => if events == [EngineEvent.ClockChanged { name: name.clone() }].to_vec() { "ok" } else { "events" },
+        .Err(why) => if events.is_empty() { why.fields[0].code.clone() } else { "events" },
+    }
+}
+
+priv fn pk_edit(mut show: ShowState, edit: ProductionClockEdit) -> str {
+    let events: Vec<EngineEvent> = []
+    match edit_production_clock(mut show, edit, mut events) { .Ok(()) => "ok", .Err(why) => why.fields[0].code.clone() }
+}
+
+priv fn pk_run(mut show: ShowState, frames: u64) -> u64 {
+    let events: Vec<EngineEvent> = []
+    for _ in 0..frames { tick_production_clocks(mut show, 1, mut events) }
+    events.len()
+}
+
+priv fn pk_read(show: ShowState, name: str = "T") -> ProductionClockReading {
+    read_production_clock(show, name, .None) ?? ProductionClockReading { name: "", phase: .Unavailable, value_ms: .None, text: "", expired: false }
+}
+
+test "production clock: fractional rates count exactly, also over skipped frames and pauses" {
+    for rate in [freemix.types.FPS_2398, freemix.types.FPS_2997, freemix.types.FPS_5994, freemix.types.FPS_60] {
+        // This many frames are exactly 1001 seconds, or 1000 at a whole rate.
+        let frames = rate.num / (if rate.den == 1 { 1u64 } else { 1000u64 }) * 1000
+        let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 }, rate)
+        assert pk_do(mut show, .Start) == "ok"
+        let jumped = show.clone()
+        assert pk_run(mut show, 7) == 0
+        assert pk_do(mut show, .Pause) == "ok" && pk_run(mut show, 50) == 0 && pk_do(mut show, .Start) == "ok"
+        assert pk_run(mut show, frames - 7) == 0
+        assert show.clocks[0].value_ms == (rate.den * 1000 * 1000 / (if rate.den == 1 { 1u64 } else { 1000u64 })).to_i64()
+        assert show.clocks[0].carry == 0
+        let events: Vec<EngineEvent> = []
+        tick_production_clocks(mut jumped, frames - 5, mut events)
+        tick_production_clocks(mut jumped, 5, mut events)
+        assert jumped.clocks == show.clocks && events.is_empty()
+    }
+}
+
+test "production clock: the frame tick counts from the last frame it saw" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 }, freemix.types.FPS_25)
+    show.current_frame = 10
+    assert pk_do(mut show, .Start) == "ok"
+    let late = tick_frame(show, EngineRuntime.new(), 15, 0)
+    assert late.show.clocks[0].value_ms == 200
+    // A host that starts its frames again is one frame on, not back.
+    assert tick_frame(late.show, EngineRuntime.new(), 1, 0).show.clocks[0].value_ms == 240
+}
+
+test "production clock: a countdown rounds up, expires once and then needs a reset" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 1_000 })
+    assert pk_read(show).phase == .Idle && pk_read(show).text == "00:00:01"
+    assert pk_do(mut show, .Start) == "ok" && pk_run(mut show, 29) == 0
+    // 29 frames are 967.6 ms.
+    assert pk_read(show).phase == .Running && pk_read(show).text == "00:00:01" && show.clocks[0].value_ms == 33
+    assert pk_run(mut show, 100) == 1
+    let done = pk_read(show)
+    assert done.phase == .Expired && done.expired && done.value_ms == .Some(0) && done.text == "00:00:00"
+    let held = show.clone()
+    assert pk_do(mut show, .Start) == "clock_expired" && show == held
+    assert pk_do(mut show, .Reset) == "ok" && pk_read(show).phase == .Idle && show.clocks[0].value_ms == 1_000
+    assert pk_do(mut show, .Start) == "ok" && pk_run(mut show, 100) == 1
+}
+
+test "production clock: overrun passes the target and still reports it once" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 1_000, overrun: true }, freemix.types.FPS_25)
+    assert pk_do(mut show, .Start) == "ok" && pk_run(mut show, 60) == 1
+    let read = pk_read(show)
+    assert read.phase == .Running && read.expired && read.value_ms == .Some(-1_400) && read.text == "-00:00:01"
+    assert pk_do(mut show, .Adjust { delta_ms: 5_000 }) == "ok" && !show.clocks[0].expired && show.clocks[0].running
+    assert pk_run(mut show, 100) == 1
+    let up = pk_show(freemix.model.ProductionClockSetup { clock: 1, preset_ms: 500, limit_ms: .Some(1_000) }, freemix.types.FPS_25)
+    assert pk_do(mut up, .Start) == "ok" && pk_run(mut up, 60) == 1
+    assert pk_read(up).phase == .Expired && pk_read(up).value_ms == .Some(1_000)
+}
+
+test "production clock: set and adjust keep to the timer's range" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 })
+    let end = freemix.model.MAX_PRODUCTION_CLOCK_MS
+    let start = show.clone()
+    for bad in [ClockOperation.Set { value_ms: -1 }, ClockOperation.Set { value_ms: end + 1 },
+        ClockOperation.Adjust { delta_ms: end }, ClockOperation.Adjust { delta_ms: std.i64.MIN }, ClockOperation.Adjust { delta_ms: std.i64.MAX }] {
+        assert pk_do(mut show, bad) == "out_of_range" && show == start
+    }
+    assert pk_do(mut show, .Start, "Nope") == "unknown_clock"
+    assert pk_do(mut show, .Set { value_ms: 30_000 }) == "ok" && pk_read(show).phase == .Paused
+    // Past zero ends the timer; giving time back lets it start again.
+    assert pk_do(mut show, .Start) == "ok" && pk_do(mut show, .Adjust { delta_ms: -45_000 }) == "ok"
+    assert pk_read(show).phase == .Expired && show.clocks[0].value_ms == 0
+    assert pk_do(mut show, .Adjust { delta_ms: 10_000 }) == "ok" && pk_do(mut show, .Start) == "ok"
+    // The end of the range holds instead of overflowing.
+    let up = pk_show(freemix.model.ProductionClockSetup { clock: 1 })
+    assert pk_do(mut up, .Set { value_ms: end - 1 }) == "ok" && pk_do(mut up, .Start) == "ok"
+    let events: Vec<EngineEvent> = []
+    tick_production_clocks(mut up, std.u64.MAX, mut events)
+    assert up.clocks[0].value_ms == end && !up.clocks[0].running && events.len() == 1
+}
+
+test "production clock: edits undo exactly and keep what still counts" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 }, freemix.types.FPS_25)
+    let first = show.clone()
+    let add = ProductionClockEdit.Put { clock: pk_def(2, "Two"), setup: freemix.model.ProductionClockSetup { clock: 2, format: .MinutesSeconds } }
+    let .Some(undo_add) = production_clock_inverse(show, add) else { assert false; return }
+    assert pk_edit(mut show, add) == "ok" && saved_production_clocks(show).len() == 2
+    assert pk_edit(mut show, undo_add) == "ok" && show == first
+    assert pk_edit(mut show, add) == "ok" && pk_do(mut show, .Start) == "ok" && pk_run(mut show, 25) == 0
+    let rename = ProductionClockEdit.Put { clock: pk_def(1, "Show time"), setup: freemix.model.ProductionClockSetup { clock: 1, format: .MinutesSeconds } }
+    assert pk_edit(mut show, rename) == "ok" && show.clocks[0].running && show.clocks[0].value_ms == 1_000
+    let preset = ProductionClockEdit.Put { clock: pk_def(1, "Show time"), setup: freemix.model.ProductionClockSetup { clock: 1, preset_ms: 7_000 } }
+    assert pk_edit(mut show, preset) == "ok" && !show.clocks[0].running && show.clocks[0].value_ms == 7_000
+    // Removing the first one and taking that back keeps the order.
+    let remove = ProductionClockEdit.Remove { clock: 1 }
+    let .Some(undo_remove) = production_clock_inverse(show, remove) else { assert false; return }
+    let before = saved_production_clocks(show)
+    let rows = saved_production_clock_setups(show)
+    assert pk_edit(mut show, remove) == "ok" && show.clock_index("Show time").is_none()
+    assert pk_edit(mut show, undo_remove) == "ok" && saved_production_clocks(show) == before && saved_production_clock_setups(show) == rows
+    assert restore_production_clocks(before, rows) == show.clocks
+}
+
+test "production clock: refused edits change nothing" {
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1 })
+    let start = show.clone()
+    let plain = freemix.model.ProductionClockSetup { clock: 2 }
+    let missing = freemix.types.InputId { value: 99 }
+    assert pk_edit(mut show, .Put { clock: pk_def(2, "T"), setup: plain }) == "duplicate_clock_name"
+    assert pk_edit(mut show, .Put { clock: pk_def(2, " "), setup: plain }) == "invalid_clock_name"
+    assert pk_edit(mut show, .Put { clock: pk_def(3, "X"), setup: plain }) == "clock_mismatch"
+    assert pk_edit(mut show, .Put { clock: pk_def(2, "X", .MediaRemaining { input: .Some(missing) }), setup: plain }) == "unknown_input"
+    assert pk_edit(mut show, .Put { clock: pk_def(2, "X"), setup: freemix.model.ProductionClockSetup { direction: .Down, ..plain } }) == "out_of_range"
+    assert pk_edit(mut show, .Remove { clock: 2 }) == "unknown_clock"
+    assert show == start
+    show.project_locked = true
+    assert pk_edit(mut show, .Remove { clock: 1 }) == "project_locked" && show.clocks == start.clocks
+}
+
+test "production clock: time of day follows its offset around midnight" {
+    let setup = freemix.model.ProductionClockSetup { clock: 1, utc_offset_minutes: 345, format: .TwelveHour }
+    let show = ShowState.demo()
+    show.clocks = restore_production_clocks([pk_def(1, "T", .TimeOfDay)], [setup])
+    // 18:20:05 UTC is five past midnight at +05:45.
+    let evening: i64 = (18 * 3600 + 20 * 60 + 5) * 1000
+    let read = read_production_clock(show, "T", .Some(evening + 20_000 * 86_400_000))
+    assert read is .Some(now) && now.text == "12:05:05 AM" && now.value_ms == .Some(305_000) && now.phase == .Running
+    show.clocks[0].setup = .Some(freemix.model.ProductionClockSetup { clock: 1, utc_offset_minutes: -60 })
+    assert read_production_clock(show, "T", .Some(0)) is .Some(now) && now.text == "23:00:00"
+    assert read_production_clock(show, "T", .Some(std.i64.MIN)).is_some() && read_production_clock(show, "T", .Some(std.i64.MAX)).is_some()
+    assert pk_read(show).phase == .Unavailable && pk_read(show).text == "--:--"
+    assert pk_do(mut show, .Start) == "clock_not_a_timer"
+}
+
+test "production clock: media remaining follows the media's own speed" {
+    let id = freemix.switcher.input(1)
+    let show = ShowState.demo()
+    show.clocks = restore_production_clocks([pk_def(1, "T", .MediaRemaining { input: .Some(id) }), pk_def(2, "P", .MediaRemaining { input: .None })], [])
+    assert production_clock_uses_input(show, id) && !production_clock_uses_input(show, freemix.switcher.input(2))
+    assert pk_read(show).phase == .Unavailable
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_25, output_rate: freemix.types.FPS_50, available_frames: 100, complete: true,
+        audio_tracks: [], selected_audio: .None,
+    })?
+    show.media.push(ShowMedia { input: id, playback })
+    // 100 frames at 25 fps. Input 1 is also on Program.
+    assert pk_read(show).value_ms == .Some(4_000) && pk_read(show, "P").value_ms == .Some(4_000)
+    show.media[0].playback.play()
+    for _ in 0..50 { let _ = show.media[0].playback.tick() }
+    assert pk_read(show).phase == .Running && pk_read(show).value_ms == .Some(3_000) && pk_read(show).text == "00:00:03"
+    show.media[0].playback.complete = false
+    assert pk_read(show).phase == .Unavailable
+}
+
+test "production clock: texts" {
+    assert production_clock_text(3_661_250, .HoursMinutesSecondsTenths, false) == "01:01:01.2"
+    assert production_clock_text(3_661_250, .HoursMinutesSecondsTenths, true) == "01:01:01.3"
+    assert production_clock_text(3_661_250, .MinutesSeconds, false) == "61:01"
+    assert production_clock_text(-1, .MinutesSeconds, true) == "00:00" && production_clock_text(-1, .MinutesSeconds, false) == "-00:01"
+    assert production_clock_text(46_800_000, .HoursMinutes, false) == "13:00" && production_clock_text(46_800_000, .TwelveHour, false) == "1:00:00 PM"
+}
+
+test "production clock: titles draw the live value and keep their design" {
+    let spec = freemix.titles.ProductionClockSpec.new("T", .CountUp, 5_000)
+    let bounds = freemix.titles.Bounds.new(0, 0, 100, 20)
+    let style = freemix.titles.TextStyle.default()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Clock", 100, 40, freemix.titles.COLOR_BLACK)
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(1), "A", bounds, spec, style))
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(2), "B", bounds,
+        freemix.titles.ProductionClockSpec.new("Other", .CountUp, 5_000), style))
+    let input = freemix.switcher.input(4)
+    let show = pk_show(freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 90_000 }, freemix.types.FPS_25)
+    show.titles.push(ShowTitle {
+        input, runtime: freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?, template_id: 1, on_air_channel: .None,
+    })
+    let saved = show.titles.clone()
+    assert pk_do(mut show, .Start) == "ok" && pk_run(mut show, 26) == 0
+    let .Some(scene) = production_clock_scene(show, input, .None) else { assert false; return }
+    let original = show.titles[0].runtime.scene.clone()
+    let .Text { field: .Some(field), .. } = scene.elements[0].kind else { assert false; return }
+    // 88.96 s left, in the element's own format.
+    assert scene.value_text(field) == .Some("01:29")
+    assert scene.elements[0].style == original.elements[0].style && scene.elements[0].bounds == bounds
+    assert scene.elements[1] == original.elements[1] && show.titles == saved
+    assert production_clock_scene(show, freemix.switcher.input(1), .None).is_none()
+    show.clocks = []
+    assert production_clock_scene(show, input, .None).is_none()
+}

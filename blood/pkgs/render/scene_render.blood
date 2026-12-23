@@ -113,6 +113,8 @@ pub fn title_render_key(
 @derive(Eq, Show)
 pub struct TitleRenderCacheEntry {
     pub key: TitleRenderKey
+    /// Named production clocks move independently of the title playhead.
+    pub clock_readings: str = ""
     pub frame: freemix.types.RawVideo
     pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
 }
@@ -241,11 +243,12 @@ pub fn render_title_cached_with(
     mut cache: TitleRenderCache, scene: freemix.titles.TitleScene,
     assets: freemix.titles.TitleAssets, asset_revision: u64,
     time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
+    clock_readings: str = "",
 ) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
     let key = title_render_key(scene, time_ms, phase, width, height)
     key.asset_revision = asset_revision
     for entry in cache.entries {
-        if entry.key == key {
+        if entry.key == key && entry.clock_readings == clock_readings {
             let frame = freemix.titles.TitleFrame { video: entry.frame.clone(), diagnostics: entry.diagnostics.clone() }
             cache.hits += 1u64
             return (move frame, true)
@@ -254,7 +257,7 @@ pub fn render_title_cached_with(
     let frame = render_title_overlay_with(scene, assets, time_ms, phase, width, height)?
     cache.renders += 1u64
     store_title(mut cache, TitleRenderCacheEntry {
-        key, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
+        key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
     })
     (move frame, false)
 }

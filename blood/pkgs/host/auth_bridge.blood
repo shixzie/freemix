@@ -152,6 +152,8 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         | .Undo { .. } | .Redo { .. } => .EditProject,
         .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => .PlaylistControl,
+        .ProductionClock { operation: .Operate { .. } } => .Transition,
+        .ProductionClock { .. } => .EditProject,
         .Replay { operation } => match operation {
             .Configure { .. } => .ReplayConfigure,
             .Return { .. } => .AutoTransition,

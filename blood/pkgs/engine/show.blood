@@ -444,7 +444,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         shortcuts: project.shortcuts.clone()
         replay: ShowReplay.default()
         replay_settings: project.replay.clone()
-        clocks: []
+        clocks: restore_production_clocks(project.production_clocks, project.production_clock_setups)
         recording_desired: project.recording_desired.clone()
         deferred_streams
         outputs

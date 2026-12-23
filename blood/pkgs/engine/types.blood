@@ -393,6 +393,14 @@ pub struct ShowClock {
     pub name: str
     pub value_ms: i64 = 0
     pub running: bool = false
+    /// Time counted beyond `value_ms`, in 1/`frame_rate.num` milliseconds.
+    pub carry: u64 = 0
+    /// Reached its target since it was last set or reset.
+    pub expired: bool = false
+    /// The project's own definition. A clock first named by an operation has
+    /// none and is not saved.
+    pub saved: Option<freemix.model.ProductionClock> = .None
+    pub setup: Option<freemix.model.ProductionClockSetup> = .None
 }
 
 /// One replay mark.
@@ -705,6 +713,7 @@ pub enum EngineCommand {
     ReplayReturn { input: freemix.types.InputId, to: freemix.types.InputId }
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
+    EditProductionClock { edit: ProductionClockEdit }
 
     // --- cues, shortcuts, scripts ---
     SetCueList { list: u64, cues: Vec<freemix.automation.StackCue> }
@@ -867,6 +876,9 @@ pub struct ShowState {
     /// Durable recording intent. Storage grants and live decks belong to the host.
     pub replay_settings: freemix.model.ReplaySettings = freemix.model.default_replay_settings()
     pub clocks: Vec<ShowClock>
+    /// Sampled by the host for this picture. Never infer Unix time from the
+    /// monotonic scheduler or store a wall-clock reading with the show.
+    pub utc_ms: Option<i64> = .None
     pub recording_desired: Vec<bool>
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.

@@ -1,0 +1,65 @@
+namespace freemix.control
+
+priv fn pj_def(clock: u64, name: str, kind: freemix.protocol.ClockDeskKind) -> freemix.protocol.ClockDeskDefinition {
+    freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind }
+}
+
+/// Plans and applies one command; the issue of a refusal, or `ok`.
+priv fn pj_run(mut show: freemix.engine.ShowState, command: freemix.protocol.ClockDeskCommand) -> str {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let done = match clock_desk_plan(command, show) {
+        .Err(why) => return why.issue.clone(),
+        .Ok(.Operate { name, operation }) => freemix.engine.apply_production_clock(mut show, name, operation, mut events),
+        .Ok(.Edit { edit }) => freemix.engine.edit_production_clock(mut show, edit, mut events),
+    }
+    match done { .Ok(()) => "ok", .Err(why) => why.fields[0].code.clone() }
+}
+
+priv fn pj_request(offset: u64) -> freemix.protocol.ClockDeskRequest {
+    freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "c1", offset }
+}
+
+test "production clock: wire limits are the model's limits" {
+    assert freemix.protocol.MAX_CLOCK_DESK_CLOCKS == freemix.model.MAX_PRODUCTION_CLOCKS
+    assert freemix.protocol.MAX_CLOCK_DESK_NAME_BYTES == freemix.model.MAX_PRODUCTION_CLOCK_NAME
+    assert freemix.protocol.MAX_CLOCK_DESK_MS == freemix.model.MAX_PRODUCTION_CLOCK_MS
+}
+
+test "production clock: every kind goes to the engine and reads back" {
+    let show = freemix.engine.ShowState.demo()
+    let input = freemix.protocol.WireInputId { value: 2 }
+    let all = [pj_def(4, "Down", .CountDown { preset_ms: 60_000, overrun: true }),
+        pj_def(2, "Up", .CountUp { preset_ms: 5, limit_ms: .Some(900), overrun: false }),
+        pj_def(3, "Kathmandu time", .TimeOfDay { utc_offset_minutes: 345 }), pj_def(9, "Clip", .MediaRemaining { input: .Some(input) })]
+    for d in all { assert pj_run(mut show, .Create { definition: d.clone() }) == "ok" }
+    let .Ok(page) = clock_desk_response(pj_request(0), show, 7, .Some(0)) else { assert false; return }
+    page.validate()?
+    assert page.total == 4 && page.current_revision == 7 && page.clocks.map { r => r.definition.clone() } == all.to_vec()
+    assert page.clocks[2].text == "05:45:00" && page.clocks[3].state == .Unavailable
+    let .Ok(rest) = clock_desk_response(pj_request(3), show, 7, .Some(0)) else { assert false; return }
+    assert rest.clocks.len() == 1 && rest.next_offset().is_none()
+    // Diagnostics names are tokens, so the spaced one is left out.
+    let statuses = production_clock_statuses(show, .Some(0))
+    assert statuses.map { s => s.name.clone() } == ["Down".clone(), "Up".clone(), "Clip".clone()].to_vec()
+    assert clock_zone_text(-210) == "UTC-03:30" && clock_zone_text(840) == "UTC+14:00"
+}
+
+test "production clock: stale, unknown and repeated commands are refused" {
+    let show = freemix.engine.ShowState.demo()
+    let old = pj_def(1, "Show", .CountDown { preset_ms: 60_000 })
+    assert pj_run(mut show, .Create { definition: old.clone() }) == "ok" && pj_run(mut show, .Create { definition: old.clone() }) == "clock_exists"
+    assert pj_run(mut show, .Operate { clock: 1, fingerprint: old.fingerprint(), operation: .Start }) == "ok" && show.clocks[0].running
+    let next = pj_def(1, "Show", .CountDown { preset_ms: 30_000 })
+    assert pj_run(mut show, .Replace { fingerprint: old.fingerprint(), definition: next.clone() }) == "ok"
+    let kept = show.clone()
+    assert pj_run(mut show, .Operate { clock: 1, fingerprint: old.fingerprint(), operation: .Start }) == "clock_changed"
+    assert pj_run(mut show, .Replace { fingerprint: old.fingerprint(), definition: old.clone() }) == "clock_changed"
+    assert pj_run(mut show, .Remove { clock: 1, fingerprint: old.fingerprint() }) == "clock_changed"
+    assert pj_run(mut show, .Remove { clock: 5, fingerprint: 0 }) == "unknown_clock"
+    assert pj_run(mut show, .Create { definition: pj_def(5, "", .CountDown { preset_ms: 1 }) }) == "invalid_production_clock"
+    assert pj_run(mut show, .Create { definition: pj_def(5, "Show", .CountDown { preset_ms: 1 }) }) == "duplicate_clock_name"
+    assert show == kept
+    assert pj_run(mut show, .Remove { clock: 1, fingerprint: next.fingerprint() }) == "ok" && show.clocks.is_empty()
+    assert clock_desk_action(.Remove { clock: 1, fingerprint: 0 }) == .EditProject
+    assert clock_desk_action(.Operate { clock: 1, fingerprint: 0, operation: .Pause }) == .Transition
+}
