@@ -1,0 +1,234 @@
+namespace freemix_cli_main
+
+// PTZ cameras: a small model with the daemon's rules for epochs, holders and
+// refusals. No camera, socket or clock is behind it. A drive ends at once.
+
+priv struct ZtCamera {
+    row: freemix.protocol.PtzDeskCamera
+    /// The session that is moving it.
+    holder: Option<u64> = .None
+}
+
+priv struct ZtState {
+    cameras: Vec<ZtCamera> = []
+    closing: bool = false
+    reads: u64 = 0
+    requests: Vec<freemix.protocol.PtzControlRequest> = []
+    /// Carry the next command out but lose the answer.
+    lose: bool = false
+    /// Another operator's stop lands just before the next command.
+    race: bool = false
+    /// Cameras never confirm a stop.
+    deaf: bool = false
+}
+
+priv enum ZtSet { Cameras(Vec<ZtCamera>), Closing(bool), Lose, Race, Deaf(bool) }
+
+priv fn zt_set(mut p: ZtState, edit: ZtSet) {
+    match edit {
+        .Cameras(cameras) => p.cameras = cameras.clone(),
+        .Closing(on) => p.closing = on,
+        .Lose => p.lose = true,
+        .Race => p.race = true,
+        .Deaf(on) => p.deaf = on,
+    }
+}
+
+priv fn zt_camera(input: u64, state: freemix.protocol.PtzCameraState, holder: Option<u64>) -> ZtCamera {
+    ZtCamera { holder, row: freemix.protocol.PtzDeskCamera {
+        input: freemix.protocol.WireInputId { value: input }, generation: 3, epoch: 10, serial: 4, state, resting: state == .Ready && holder.is_none(),
+        held: false, yours: false, recalling: .None, presets: 8, position: .None, last: .None,
+    } }
+}
+
+/// Input 3 is lost and somebody else is moving input 4.
+priv fn zt_cameras() -> Vec<ZtCamera> { [zt_camera(2, .Ready, .None), zt_camera(3, .Lost, .None), zt_camera(4, .Ready, .Some(999))] }
+
+priv fn zt_read(mut s: DtState, server: freemix.protocol.ServerIdentity, id: str) -> str {
+    s.ptz.reads += 1
+    let cameras: Vec<freemix.protocol.PtzDeskCamera> = []
+    for c in s.ptz.cameras {
+        let row = c.row.clone()
+        row.held = c.holder.is_some()
+        row.yours = c.holder == .Some(s.dials)
+        cameras.push(row)
+    }
+    dt_line(.PtzDesk(freemix.protocol.PtzDeskStatus {
+        request_id: id.clone(), server: server.clone(), revision: s.revision, run: 77, closing: s.ptz.closing, cameras,
+    }))
+}
+
+priv fn zt_release(mut c: ZtCamera) {
+    c.row.epoch += 1
+    c.row.serial = 0
+    c.row.recalling = .None
+    c.holder = .None
+}
+
+priv fn zt_target(p: ZtState, c: ZtCamera, target: freemix.protocol.PtzTarget, who: u64) -> Option<freemix.protocol.PtzFault> {
+    if p.closing { return .Some(.Closing) }
+    if c.row.state is .Unbound | .Replaced { return .Some(.Unbound) }
+    if target != c.row.target(77) { return .Some(.Stale) }
+    if c.row.state != .Ready { return .Some(.Offline) }
+    if c.holder is .Some(other) && other != who { return .Some(.Busy) }
+    .None
+}
+
+priv fn zt_carry(mut p: ZtState, cmd: freemix.protocol.PtzCommand, who: u64) -> Option<freemix.protocol.PtzFault> {
+    for i in 0..p.cameras.len() {
+        let c = p.cameras[i].clone()
+        if c.row.input != cmd.input() { continue }
+        let fault: Option<freemix.protocol.PtzFault> = match cmd {
+            .Stop { .. } => .None,
+            .Drive { target, serial, .. } => {
+                let why = zt_target(p, c, target, who)
+                if why.is_none() && serial <= c.row.serial { why = .Some(.Stale) }
+                why
+            }
+            .Recall { target, .. } | .Focus { target, .. } | .Store { target, .. } | .Clear { target, .. } => zt_target(p, c, target, who),
+        }
+        if fault.is_some() { return fault }
+        match cmd {
+            .Stop { .. } => {
+                zt_release(mut c)
+                c.row.resting = c.row.state == .Ready && !p.deaf
+            }
+            .Recall { slot, .. } => {
+                zt_release(mut c)
+                c.row.recalling = .Some(slot)
+                c.row.resting = false
+                c.holder = .Some(who)
+            }
+            .Drive { .. } => zt_release(mut c),
+            .Focus { .. } => (),
+            _ => return .Some(.Destructive),
+        }
+        p.cameras[i] = move c
+        return .None
+    }
+    .Some(.NotGranted)
+}
+
+priv fn zt_order(mut s: DtState, req: freemix.protocol.PtzControlRequest) -> str {
+    s.ptz.requests.push(req.clone())
+    let id = req.request_id.clone()
+    if s.ptz.race {
+        s.ptz.race = false
+        for c in mut s.ptz.cameras { c.row.epoch += 1 }
+    }
+    let stop = req.command is .Stop { .. }
+    let result: freemix.protocol.CommandResult = if !s.role.allows_transition() { dt_refused(id, s.revision, "forbidden", "no") }
+        else if !stop && req.expected_revision is .Some(n) && n != s.revision { dt_refused(id, s.revision, "revision_conflict", "stale") }
+        else {
+            match zt_carry(mut s.ptz, req.command, s.dials) {
+                .Some(why) => dt_refused(id, s.revision, why.code().token(), why.message()),
+                .None => .Accepted { id, revision: s.revision, scheduled_frame: .None },
+            }
+        }
+    if s.ptz.lose {
+        s.ptz.lose = false
+        s.ended = true
+        return ""
+    }
+    pt_result(result)
+}
+
+test "cli ptz: grammar, roles and options" {
+    let nudge = remote_parsed("127.0.0.1:9 ptz nudge 2 -500 250 0 1000 --expect 7 --json --timeout-ms 900")?
+    assert nudge.action == .Ptz { action: .Nudge { input: 2, pan: -500, tilt: 250, zoom: 0, focus: 1_000 } }
+    assert nudge.expect_revision == .Some(7) && nudge.json && nudge.timeout_ms == 900 && remote_role(nudge.action) == .Operator
+    assert remote_role(remote_parsed("127.0.0.1:9 ptz")?.action) == .Viewer && remote_role(remote_parsed("127.0.0.1:9 ptz stop 2")?.action) == .Operator
+    for bad in ["ptz help", "ptz stop", "ptz stop 0", "ptz stop 2 --expect 5", "ptz status --expect 5", "ptz stop 2 --key a", "ptz recall 2 1 --key a",
+        "ptz recall 2 1 --repeat 1:2", "ptz nudge 2 1", "ptz nudge 2 1001 0", "ptz recall 2 255", "ptz focus 2 near", "ptz store 2 1", "ptz stop 2 --as-admin",
+        "ptz stop 2 --timeout-ms 1"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    let .Err(e) = (try remote_parsed("127.0.0.1:9 ptz stop 00987654x")) else { assert false; return }
+    assert !e.message.contains(PIN)
+}
+
+test "cli ptz: a stop goes first, whatever the camera's state, and waits for its confirmation" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Ptz(.Cameras(zt_cameras())))
+            // Input 4 is held by another operator.
+            let out = std.json.decode<PtzReceipt>(dt_run("ptz stop 4 --json")?.stdout)?
+            assert out == PtzReceipt { command: "ptz_stop", input: 4, revision: 5, resting: true } && DtDaemon.role() == .Operator
+            let seen = DtDaemon.ptz()
+            assert seen.requests.len() == 1 && seen.requests[0].expected_revision.is_none() && seen.requests[0].deadline_ms.is_none()
+            assert seen.requests[0].command == .Stop { input: freemix.protocol.WireInputId { value: 4 } } && seen.reads == 1
+
+            // Refused at once, so without any status read before it.
+            assert dt_run("ptz stop 9")?.stderr.contains("not granted") && DtDaemon.ptz().reads == 1 && DtDaemon.ptz().requests.len() == 2
+            DtDaemon.set(.Ptz(.Closing(true)))
+            assert dt_run("ptz stop 2")?.stdout.contains("confirmed that it rests")
+            DtDaemon.set(.Ptz(.Closing(false)))
+            // A lost camera is told to stop, but that is no success.
+            let lost = dt_run("ptz stop 3")?
+            assert lost.exit_code == 3 && lost.stderr.contains("has not confirmed") && DtDaemon.ptz().requests.len() == 4
+            DtDaemon.set(.Ptz(.Deaf(true)))
+            assert dt_run("ptz stop 2")?.exit_code == 3 && DtDaemon.ptz().requests.len() == 5
+            DtDaemon.set(.Ptz(.Deaf(false)))
+
+            DtDaemon.set(.Ptz(.Lose))
+            let dials = DtDaemon.counts().0
+            let silent = dt_run("ptz stop 2")?
+            assert silent.exit_code == 3 && silent.stderr.contains("repeating a stop is safe")
+            assert DtDaemon.ptz().requests.len() == 6 && DtDaemon.counts().0 == dials + 1
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("ptz stop 2")?.stderr.contains("needs operator access") && DtDaemon.ptz().requests.len() == 6
+            assert dt_run("ptz")?.exit_code == 0 && DtDaemon.role() == .Viewer
+        }
+    }
+}
+
+test "cli ptz: moves are tied to the status just read and sent once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("ptz status")?.stdout.contains("No PTZ camera was granted")
+            DtDaemon.set(.Ptz(.Cameras(zt_cameras())))
+            let status = dt_run("ptz")?.stdout
+            assert status.contains("ptz input 2 ready resting presets=0-7") && status.contains("ptz input 3 lost") && status.contains("by=another")
+            assert std.json.decode<freemix.protocol.PtzDeskStatus>(dt_run("ptz status --json")?.stdout)?.cameras.len() == 3
+
+            let target = freemix.protocol.PtzTarget { input: freemix.protocol.WireInputId { value: 2 }, run: 77, generation: 3, epoch: 10 }
+            let nudge = dt_run("ptz nudge 2 -500 250")?
+            assert nudge.exit_code == 0 && nudge.stdout.contains("ptz_drive accepted input=2; it ends by itself after 300 ms")
+            let first = DtDaemon.ptz().requests
+            assert first.len() == 1 && first[0].command == .Drive { target, serial: 5, pan: -500, tilt: 250, zoom: 0, focus: 0, hold_ms: 300 }
+            assert dt_run("ptz focus 2 auto --expect 5")?.exit_code == 0 && DtDaemon.ptz().requests[1].expected_revision == .Some(5)
+
+            // Refused before anything is sent.
+            let refusals: Vec<(str, str)> = [("nudge 9 1 1", "not granted"), ("nudge 3 1 1", "not answering"), ("recall 4 1", "another operator"),
+                ("recall 2 8", "preset was not granted"), ("recall 2 1 --expect 4", "not 4")]
+            for row in refusals {
+                let out = dt_run("ptz ${row.0}")?
+                assert out.exit_code == 1 && out.stderr.contains(row.1) && DtDaemon.ptz().requests.len() == 2
+            }
+            DtDaemon.set(.Ptz(.Closing(true)))
+            assert dt_run("ptz nudge 2 1 1")?.stderr.contains("closing") && DtDaemon.ptz().requests.len() == 2
+            DtDaemon.set(.Ptz(.Closing(false)))
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("ptz nudge 2 1 1")?.stderr.contains("another show") && DtDaemon.ptz().requests.len() == 2
+            DtDaemon.set(.Foreign(false))
+
+            // A stop from somebody else comes between the status and the move.
+            DtDaemon.set(.Ptz(.Race))
+            let stale = dt_run("ptz recall 2 1")?
+            assert stale.exit_code == 1 && stale.stderr.contains("read the status again") && DtDaemon.ptz().requests.len() == 3
+            assert DtDaemon.ptz().cameras[0].row.recalling.is_none()
+
+            // The recall runs, but its answer is lost: one request, one session.
+            let dials = DtDaemon.counts().0
+            DtDaemon.set(.Ptz(.Lose))
+            let lost = dt_run("ptz recall 2 1")?
+            assert lost.exit_code == 3 && lost.stderr.contains("not sent again") && lost.stderr.contains("ptz stop 2")
+            assert DtDaemon.ptz().requests.len() == 4 && DtDaemon.counts().0 == dials + 1
+            // Until it is done a new session may only look or stop.
+            assert dt_run("ptz")?.stdout.contains("recalling=1") && dt_run("ptz nudge 2 1 1")?.stderr.contains("another operator")
+            assert DtDaemon.ptz().requests.len() == 4 && dt_run("ptz stop 2")?.exit_code == 0
+            let again = dt_run("ptz recall 2 1")?
+            assert again.exit_code == 0 && again.stdout.contains("ptz_recall accepted") && again.stdout.contains("check `ptz status`")
+        }
+    }
+}

@@ -1,0 +1,153 @@
+namespace freemix_cli_main
+
+// Microphone groups on the real engine, plan and projection. The levels are
+// made up; `desk_tests.blood` holds the connection.
+
+priv fn mt_plan(show: freemix.engine.ShowState, command: freemix.protocol.MicDeskCommand)
+    -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
+    match freemix.control.mic_desk_plan(command, show.mic_automix) {
+        .Ok(config) => .Ok(freemix.control.ControlCommandPlan { commands: [.SetMicAutomix { config }] }),
+        .Err(why) => .Err(why),
+    }
+}
+
+/// Every enabled member is open and has a quarter of the power.
+priv fn mt_live(config: freemix.protocol.MicDeskConfig) -> freemix.protocol.MicDeskStatus {
+    let live = freemix.protocol.MicDeskStatus { fingerprint: config.fingerprint(), frame: 7 }
+    for g in config.groups {
+        if !g.enabled { continue }
+        let count: u32 = 0
+        for m in g.members {
+            if !m.enabled { continue }
+            count += 1
+            live.strips.push(freemix.protocol.MicDeskStripStatus { input: m.input, number: g.number, level_millionths: 9, eligible: true, open: true,
+                ducked: false, share_millionths: 250_000, gain_millionths: 500_000 })
+        }
+        live.groups.push(freemix.protocol.MicDeskGroupStatus { number: g.number, eligible: count, open: count, held: false })
+    }
+    live
+}
+
+priv fn mt_read(s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.MicDeskRequest) -> str {
+    if !s.role.allows_audio() { return dt_error(req.request_id, "permission_denied") }
+    let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false }
+    let live: Option<freemix.protocol.MicDeskStatus> = .None
+    if s.mic_live { live = .Some(mt_live(freemix.control.mic_desk_config(s.show.mic_automix))) }
+    match freemix.control.mic_desk_reply(s.show.mic_automix, server, s.revision, caller, req, live) {
+        .Some(msg) => dt_line(.MicDesk(msg)), .None => dt_error(req.request_id, "unavailable"),
+    }
+}
+
+priv fn mt_config() -> freemix.protocol.MicDeskConfig
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, freemix.protocol.WireError } {
+    freemix.protocol.parse_mic_desk_config(dt_run("mic config")?.stdout)?
+}
+
+test "cli mic: grammar, role and options" {
+    let set = remote_parsed("127.0.0.1:9 mic set 2 threshold=-40.5 silence=even --expect 7 --key a --json --timeout-ms 900")?
+    let options = freemix.routing.MicGroupOptions { threshold_millidb: .Some(-40_500), hold_last: .Some(false) }
+    assert set.action == .Mic { action: .Set { number: 2, options }, repeat: .None }
+    assert set.expect_revision == .Some(7) && set.retry_key == .Some("a") && set.json && set.timeout_ms == 900
+    let again = remote_parsed("127.0.0.1:9 mic delete 2 --repeat 7:99 --key a")?
+    assert again.action == .Mic { action: .Delete { number: 2 }, repeat: .Some(ProductionRepeat { revision: 7, bind: .Some(99) }) }
+    for line in ["show", "config", "reset", "on 1", "unassign 3"] { assert remote_role(remote_parsed("127.0.0.1:9 mic ${line}")?.action) == .Audio }
+    for bad in ["", " list", " show 1", " show --key a", " config --expect 1", " show --repeat 1:2 --key a", " set 1", " set 9 hold=1", " set 1 hold=1 hold=2",
+        " set 1 hold=5001", " assign 2", " assign 2 1 weight=0", " assign 2 1 priority=256", " reset --as-admin", " reset --bind 1:2", " reset --key",
+        " reset --repeat 7:9", " reset --repeat 7 --key a", " reset --repeat 7:4294967296 --key a", " reset --repeat 7:9 --key a --expect 7"] {
+        assert remote_refused("127.0.0.1:9 mic${bad}")
+    }
+    for line in ["mic 00987654", "mic set 1 00987654=1", "mic reset --token=00987654"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+    assert remote_help().contains(freemix.routing.MIC_DESK_USAGE) && remote_help().contains(freemix.routing.PTZ_BOARD_USAGE)
+}
+
+test "cli mic: edits keep what was not typed and name the groups they were made from" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("mic show")?.stdout.contains("No microphone groups") && DtDaemon.role() == .Audio && DtDaemon.commands().is_empty()
+            let empty = mt_config()?
+            let made = dt_run("mic group 1 Panel hold=200")?
+            assert made.exit_code == 0 && made.stdout.contains("mic_automix_set_group accepted revision=6") && made.stdout.contains("\"Panel\" on")
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(5)
+            assert sent[0].payload is .MicAutomix { operation } && operation.fingerprint == empty.fingerprint()
+
+            let joined = std.json.decode<MicReceipt>(dt_run("mic assign 2 1 weight=2 priority=5 --json")?.stdout)?
+            assert joined.command == "mic_automix_set_member" && joined.revision == 7
+            assert joined.now is .Some(now) && now.revision == 7 && now.live.is_none() && now.config.groups[0].members.len() == 1
+            assert dt_run("mic assign 3 1 off")?.exit_code == 0 && dt_run("mic assign 2 1 priority=6")?.exit_code == 0
+            assert dt_run("mic set 1 threshold=-30")?.exit_code == 0
+            let config = mt_config()?
+            let member = freemix.protocol.MicDeskMember { input: freemix.protocol.WireInputId { value: 2 }, weight_milli: 2_000, priority: 6, enabled: true }
+            assert config.groups[0].hold_us == 200_000 && config.groups[0].threshold_millidb == -30_000 && config.groups[0].name == "Panel"
+            assert config.member(member.input) == .Some((1, member)) && config.groups[0].members.len() == 2
+
+            assert dt_run("mic show")?.stdout.contains("not running with these groups")
+            DtDaemon.set(.MicLive(true))
+            let live = dt_run("mic show")?.stdout
+            assert live.contains("open=1/1") && live.contains("share=25% gain=50% open") && !live.contains("not running")
+            let view = std.json.decode<MicView>(dt_run("mic show --json")?.stdout)?
+            assert view.config == config && view.live is .Some(status) && status.fingerprint == config.fingerprint()
+
+            // Refused before anything is sent.
+            let refusals: Vec<(str, str)> = [("group 1 Again", "exists"), ("set 4 hold=1", "no such"), ("assign 99 1", "no input 99"),
+                ("unassign 4", "in no microphone group"), ("reset --expect 5", "not 5")]
+            for row in refusals {
+                let out = dt_run("mic ${row.0}")?
+                assert out.exit_code == 1 && out.stderr.contains(row.1) && DtDaemon.commands().is_empty()
+            }
+            for role in [freemix.protocol.Role.Viewer, .Graphics] {
+                DtDaemon.set(.Max(role))
+                assert dt_run("mic show")?.stderr.contains("needs audio access") && dt_run("mic reset")?.stderr.contains("needs audio access")
+            }
+            DtDaemon.set(.Max(.Admin))
+            // Somebody else is first: refused, and not sent again.
+            DtDaemon.set(.Race)
+            let late = dt_run("mic reset")?
+            assert late.exit_code == 1 && late.stderr.contains("nothing was applied") && DtDaemon.commands().len() == 1 && mt_config()? == config
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("mic reset")?.stderr.contains("another show") && DtDaemon.commands().is_empty()
+            DtDaemon.set(.Foreign(false))
+            DtDaemon.set(.Mute(true))
+            let blind = dt_run("mic off 1")?
+            assert blind.exit_code == 0 && blind.stdout.contains("not read back")
+            DtDaemon.set(.Mute(false))
+            assert !mt_config()?.groups[0].enabled
+        }
+    }
+}
+
+test "cli mic: a lost answer is repeated exactly and applied once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            // Each builds on the one before. The last ones find their target gone.
+            for line in ["group 1 Panel", "assign 2 1 weight=2", "set 1 duck=-40", "off 1", "unassign 2", "delete 1", "reset"] {
+                let before = DtDaemon.revision()
+                let dials = DtDaemon.counts().0
+                DtDaemon.set(.Prod(.Lose))
+                let lost = dt_run("mic ${line}")?
+                assert lost.exit_code == 3 && DtDaemon.counts().0 == dials + 1 && DtDaemon.commands().len() == 1
+                let repeat = pt_repeat(lost)
+                assert repeat.starts_with("--repeat ${before}:")
+                let again = dt_run("mic ${line} ${repeat}")?
+                assert again.exit_code == 0 && again.stdout.contains("accepted revision=${before + 1}") && DtDaemon.revision() == before + 1
+            }
+            assert dt_run("mic group 1 Panel")?.exit_code == 0
+
+            // This one never arrived, so the repeat applies it.
+            let before = DtDaemon.revision()
+            DtDaemon.set(.Drop(true))
+            let lost = dt_run("mic set 1 name=Desk")?
+            DtDaemon.set(.Drop(false))
+            assert lost.exit_code == 3 && DtDaemon.revision() == before && mt_config()?.groups[0].name == "Panel"
+            let repeat = pt_repeat(lost)
+            assert dt_run("mic set 1 name=Desk ${repeat}")?.exit_code == 0 && mt_config()?.groups[0].name == "Desk"
+            // The same key does nothing else, and an old one overwrites nothing.
+            assert dt_run("mic set 1 name=Other ${repeat}")?.stderr.contains("different change")
+            assert dt_run("mic set 1 name=Other --repeat ${before}:1 --key fresh")?.stderr.contains("nothing was applied")
+            assert mt_config()?.groups[0].name == "Desk" && DtDaemon.revision() == before + 1
+        }
+    }
+}

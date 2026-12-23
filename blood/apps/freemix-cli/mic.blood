@@ -1,0 +1,133 @@
+namespace freemix_cli_main
+
+// Microphone gain sharing on the daemon. Each change is made from the groups
+// just read, carries their fingerprint and revision, and is sent once.
+
+@derive(Eq, Show, std.Json)
+pub struct MicView {
+    pub revision: u64
+    pub config: freemix.protocol.MicDeskConfig
+    /// Absent until the mixer runs with exactly these groups.
+    pub live: Option<freemix.protocol.MicDeskStatus>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicReceipt {
+    pub command: str
+    pub revision: u64
+    /// What was read back. Its revision may be a later one.
+    pub now: Option<MicView> = .None
+}
+
+priv fn parse_mic(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = freemix.routing.parse_mic_desk(o.words) catch { e => fail remote_usage(e.message) }
+    if action.reads() && (o.expected.is_some() || o.key.is_some() || o.repeat.is_some()) {
+        fail remote_usage("only changes take --expect, --key or --repeat")
+    }
+    let repeat: Option<ProductionRepeat> = .None
+    if o.repeat is .Some(text) {
+        let earlier = production_repeat(text)?
+        if !(earlier.bind is .Some(n) && n <= 4_294_967_295) { fail remote_usage("--repeat does not belong to this command") }
+        if o.key.is_none() || o.expected.is_some() { fail remote_usage("--repeat needs the --key of the earlier command and takes no --expect") }
+        repeat = .Some(earlier)
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Mic { action, repeat }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: o.expected, retry_key: o.key.clone(),
+    }
+}
+
+/// The command of an earlier attempt again. The daemon knows whether it ran,
+/// so the groups now only fill in settings that were not typed: if it ran,
+/// those still read the same.
+priv fn mic_repeat(action: freemix.routing.MicDeskAction, seen: freemix.protocol.MicDeskConfig, fingerprint: u32)
+    -> freemix.protocol.MicDeskCommand fails { CliFailure } {
+    let operation: freemix.protocol.MicDeskOperation = match action {
+        .Enable { number, enabled } => .EnableGroup { number, enabled },
+        .Delete { number } => .RemoveGroup { number },
+        .Unassign { input } => .RemoveMember { input },
+        .Reset => .Clear,
+        _ => {
+            let base = if action is .Create { .. } { freemix.protocol.MicDeskConfig {} } else { seen.clone() }
+            let built = action.command(base) catch {
+                _ => fail CliFailure.domain("the group is gone, so this change cannot be repeated; nothing was sent")
+            }
+            let .Some(cmd) = built else { fail CliFailure.domain("not a change") }
+            cmd.operation.clone()
+        }
+    }
+    freemix.protocol.MicDeskCommand { fingerprint, operation }
+}
+
+priv fn mic_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.MicDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.MicDeskRequest(freemix.protocol.MicDeskRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid microphone query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.MicDesk(msg)) && msg.request_id == id {
+            if w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return msg.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, .. }) && got == id {
+            fail CliFailure.domain("the daemon refused to report its microphone groups (${remote_text(w, code)})")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its microphone groups in time; nothing was changed")
+}
+
+priv fn mic_view(msg: freemix.protocol.MicDeskMessage) -> MicView {
+    MicView { revision: msg.revision, config: msg.config.clone(), live: msg.live.clone() }
+}
+
+priv fn mic_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.MicDeskAction, repeat: Option<ProductionRepeat>,
+    snapshot: freemix.protocol.SnapshotMessage, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let seen = mic_ask(fd, mut w, until)?
+    // Exactly what `--mic-automix` takes, with --json too.
+    if action is .Config { return "${freemix.routing.mic_launch_text(seen.config)}\n" }
+    if action is .Show {
+        return if call.json { "${std.json.encode(mic_view(seen))}\n" } else {
+            "revision=${seen.revision}\n${desk_lines(freemix.routing.mic_desk_text(seen))}"
+        }
+    }
+    let expected = seen.revision
+    let cmd = freemix.protocol.MicDeskCommand { fingerprint: 0, operation: .Clear }
+    if repeat is .Some(earlier) {
+        expected = earlier.revision
+        cmd = mic_repeat(action, seen.config, (earlier.bind ?? 0).to_u32())?
+    } else {
+        expected = desk_guard(call, seen.revision)?
+        // A saved member may be missing from the show and can still be changed.
+        if action is .Assign { input, .. } && seen.config.member(input).is_none() { desk_known(snapshot, input)? }
+        let made = action.command(seen.config) catch { e => fail CliFailure.domain("${e.message}; nothing was changed") }
+        let .Some(bound) = made else { fail CliFailure.domain("not a change") }
+        cmd = bound.clone()
+    }
+    let revision = production_submit(fd, mut w, call, .MicAutomix { operation: cmd.clone() }, expected, until)?
+    let receipt = MicReceipt { command: cmd.token(), revision }
+    let state = "The new state was not read back. The change is applied; check it before going on.\n"
+    // The command is in. Not seeing its result is no failure of it.
+    if (try mic_ask(fd, mut w, remote_now() + DESK_READBACK_MS)) is .Ok(now) {
+        receipt.now = .Some(mic_view(now))
+        state = if now.revision == revision { "" } else { "The show is at revision ${now.revision} by now:\n" }
+        state.push(desk_lines(freemix.routing.mic_desk_text(now)))
+    }
+    if call.json { return "${std.json.encode(receipt)}\n" }
+    "${receipt.command} accepted revision=${revision}\n${state}"
+}
+
+priv fn mic_remote_help() -> str {
+    let out: str = "\nMicrophone gain sharing of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${freemix.routing.MIC_DESK_USAGE}\n  ${freemix.routing.MIC_DESK_OPTION_USAGE}\n")
+    out.push("  Everything here needs audio or operator access. set and assign keep what you leave out.\n")
+    out.push("  mic config prints the groups for the daemon's --mic-automix.\n")
+    out.push("  A change applies only to the groups it was made from. After exit code 3 it prints the --repeat and --key\n")
+    out.push("  that repeat exactly it, which the daemon applies only once.\n")
+    out
+}

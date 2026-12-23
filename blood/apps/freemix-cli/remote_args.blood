@@ -37,6 +37,10 @@ pub enum RemoteAction {
     Reel { edit: RemoteReelEdit }
     Desk { action: DeskAction, admin: bool }
     Production { call: ProductionCall }
+    Mic { action: freemix.routing.MicDeskAction, repeat: Option<ProductionRepeat> }
+    Ptz { action: freemix.routing.PtzBoardAction }
+    /// `repeat` is the whole order of the earlier attempt.
+    Delay { action: freemix.routing.LiveDelayAction, repeat: Option<freemix.protocol.LiveDelayCommand> }
 }
 
 @derive(Eq, Show)
@@ -106,15 +110,66 @@ priv fn remote_word(args: Vec<str>, at: u64) -> str {
     args.get_cloned(at) ?? ""
 }
 
+/// The words and options of a `mic`, `ptz` or `live-delay` line. Its parser refuses the
+/// options that do not apply.
+priv struct RemoteOptions {
+    words: Vec<str> = []
+    json: bool = false
+    expected: Option<u64> = .None
+    key: Option<str> = .None
+    repeat: Option<str> = .None
+    timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
+}
+
+priv fn remote_options(args: Vec<str>) -> RemoteOptions fails { CliUsageError } {
+    let out = RemoteOptions {}
+    let timeout: Option<u64> = .None
+    let i = 1u64
+    while i < args.len() {
+        let more = i + 1 < args.len()
+        match args[i] {
+            "--json" if !out.json => out.json = true,
+            "--expect" | "--expect-revision" if out.expected.is_none() && more => {
+                i += 1
+                out.expected = .Some(remote_number(args[i], "revision", 0, MAX_ID)?)
+            }
+            "--key" if out.key.is_none() && more => {
+                i += 1
+                out.key = .Some(remote_key(args[i])?)
+            }
+            "--repeat" if out.repeat.is_none() && more => {
+                i += 1
+                out.repeat = .Some(args[i].clone())
+            }
+            "--timeout-ms" if timeout.is_none() && more => {
+                i += 1
+                timeout = .Some(remote_number(args[i], "timeout", 100, 60_000)?)
+            }
+            _ => {
+                if args[i].starts_with("--") { fail remote_usage("unknown, repeated or incomplete option") }
+                out.words.push(args[i].clone())
+            }
+        }
+        i += 1
+    }
+    out.timeout_ms = timeout ?? DEFAULT_REMOTE_TIMEOUT_MS
+    out
+}
+
+/// The first words that also have a `remote-VERB` form, besides the routing words.
+priv fn is_board_word(word: str) -> bool {
+    is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
+}
+
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
 /// becomes `cue go`. `None` for a verb without an alias.
 priv fn remote_alias(verb: str) -> Option<Vec<str>> {
     // `parse_remote` splits the routing words itself.
-    if routing_words(verb).is_some() || is_desk_word(verb) || is_production_word(verb) { return .Some([verb.clone()]) }
+    if routing_words(verb).is_some() || is_board_word(verb) { return .Some([verb.clone()]) }
     for i in 0..verb.len() {
         if verb.byte(i) != '-' { continue }
         let word = verb[0..i].clone()
-        if i + 1 == verb.len() || !(is_desk_word(word) || is_production_word(word)) { return .None }
+        if i + 1 == verb.len() || !is_board_word(word) { return .None }
         return .Some([word, verb[i + 1..].clone()])
     }
     .None
@@ -141,6 +196,9 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
     if is_desk_word(command) { return parse_desk(endpoint, args)? }
     if is_production_word(command) { return parse_production(endpoint, args)? }
+    if command == "mic" { return parse_mic(endpoint, args)? }
+    if command == "ptz" { return parse_ptz(endpoint, args)? }
+    if command == "live-delay" { return parse_delay(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
             [command.clone()].to_vec()
@@ -291,8 +349,11 @@ pub fn remote_help() -> str {
     out.push("  Exit codes: 0 done, 1 not applied, 2 usage, 3 outcome unknown or not confirmed.\n")
     out.push(desk_remote_help())
     out.push(production_remote_help())
-    out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed and clock commands too,\n")
-    out.push("  such as remote-cues, remote-cue-go or remote-clock-start.\n")
+    out.push(mic_remote_help())
+    out.push(ptz_remote_help())
+    out.push(delay_remote_help())
+    out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed, clock, mic, ptz and\n")
+    out.push("  live-delay commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
     out.push(remote_deck_help())
     out
 }

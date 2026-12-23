@@ -1,0 +1,184 @@
+namespace freemix_cli_main
+
+// Live delays on the daemon. An order is bound once to the run, the source
+// and the frames of the status just read. The live edge moves on, so a repeat
+// after a lost answer carries that same order and key and reads nothing.
+
+@derive(Eq, Show, std.Json)
+pub struct DelayReceipt {
+    pub command: str
+    pub input: u64
+    pub revision: u64
+    /// What the daemon accepted, with the frames counted from the source's start.
+    pub order: freemix.protocol.LiveDelayOrder
+}
+
+/// The numbers in `--repeat`: the run, the generation, then a frame, the ends
+/// of a range or the ticket of the clip to give up.
+priv fn delay_repeat_text(cmd: freemix.protocol.LiveDelayCommand) -> str {
+    let out = "${cmd.run}:${cmd.generation}"
+    match cmd.order {
+        .Seek { frame } => out.push(":${frame}"),
+        .Loop { first, end } | .Save { first, end } => out.push(":${first}:${end}"),
+        .Cancel => out.push(":${cmd.clip_ticket ?? 0}"),
+        _ => (),
+    }
+    out
+}
+
+/// The order of the earlier attempt, exactly. A range must be as long as the
+/// one typed again.
+priv fn delay_repeat(input: u64, act: freemix.routing.LiveDelayAct, text: str) -> freemix.protocol.LiveDelayCommand fails { CliUsageError } {
+    let n: Vec<u64> = []
+    for part in text.split(":") { n.push(remote_number(part, "repeat", 0, MAX_ID)?) }
+    let count: u64 = match act {
+        .Live | .Freeze | .Play => 2,
+        .Seek { .. } | .Cancel => 3,
+        .Loop { .. } | .Save { .. } => 4,
+    }
+    if n.len() != count { fail remote_usage("--repeat does not belong to this command") }
+    let ticket: Option<u64> = .None
+    let typed: Option<u64> = .None
+    let order: freemix.protocol.LiveDelayOrder = match act {
+        .Live => .Live,
+        .Freeze => .Freeze,
+        .Play => .Play,
+        .Cancel => {
+            ticket = .Some(n[2])
+            .Cancel
+        }
+        .Seek { .. } => .Seek { frame: n[2] },
+        .Loop { length, .. } => {
+            typed = .Some(length)
+            .Loop { first: n[2], end: n[3] }
+        }
+        .Save { length, .. } => {
+            typed = .Some(length)
+            .Save { first: n[2], end: n[3] }
+        }
+    }
+    let cmd = freemix.protocol.LiveDelayCommand {
+        run: n[0], input: freemix.protocol.WireInputId { value: input }, generation: n[1], order, clip_ticket: ticket,
+    }
+    // Validation comes first: it rules out a range that ends before it starts.
+    if (try cmd.validate()).is_err() || (typed is .Some(length) && n[3] - n[2] != length) {
+        fail remote_usage("--repeat does not belong to this command")
+    }
+    cmd
+}
+
+priv fn parse_delay(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = freemix.routing.parse_live_delay(o.words) catch { e => fail remote_usage(e.message) }
+    if action is .Help { fail remote_usage(freemix.routing.LIVE_DELAY_USAGE) }
+    if o.expected.is_some() { fail remote_usage("live delay orders are tied to the source, not to a revision, and take no --expect") }
+    let repeat: Option<freemix.protocol.LiveDelayCommand> = .None
+    match action {
+        .Act { input, act } => {
+            if o.repeat is .Some(text) {
+                if o.key.is_none() { fail remote_usage("--repeat needs the --key of the earlier command") }
+                repeat = .Some(delay_repeat(input, act, text)?)
+            }
+        }
+        _ => if o.key.is_some() || o.repeat.is_some() { fail remote_usage("only live delay orders take --key or --repeat") },
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Delay { action, repeat }, json: o.json, timeout_ms: o.timeout_ms, retry_key: o.key.clone(),
+    }
+}
+
+/// The same key and order always make the same request.
+priv fn delay_request(key: str, cmd: freemix.protocol.LiveDelayCommand) -> freemix.protocol.LiveDelayRequest {
+    let idempotency_key = "cli-retry-${freemix.persistence.sha256_text(key)}"
+    freemix.protocol.LiveDelayRequest {
+        request_id: "cli-${freemix.persistence.sha256_text("${idempotency_key}:${std.json.encode(cmd)}")}", idempotency_key,
+        deadline_ms: .None, command: cmd,
+    }
+}
+
+priv fn delay_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.LiveDelayStatusMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.LiveDelayStatusRequest(freemix.protocol.LiveDelayStatusRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid live delay query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.LiveDelayStatus(status)) && status.request_id == id {
+            if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return status.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            fail CliFailure.domain("the daemon refused the live delay status (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its live delays in time; nothing was changed")
+}
+
+/// Sends the request once and returns the revision it was accepted at.
+priv fn delay_send(fd: std.os.Fd, mut w: RemoteWire, req: freemix.protocol.LiveDelayRequest, repeat: str, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let line = freemix.protocol.encode_client_line(.LiveDelayRequest(req.clone())) catch { _ => fail CliFailure.domain("invalid live delay order") }
+    let lost = CliFailure { code: 3, message: "the live delay order was sent but not answered. ${repeat}" }
+    w.sent = true
+    if (try remote_write(fd, w, line)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        match frame {
+            .CommandResult(.Accepted { id, revision, .. }) if id == req.request_id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id, code, message, .. }) if id == req.request_id => {
+                w.sent = false
+                // The daemon keeps this answer for the key, so a repeat learns nothing more.
+                if message.starts_with("live delay outcome unknown") {
+                    fail CliFailure { code: 3, message: "the daemon cannot tell whether the live delay order took effect. Read `live-delay status` before another order" }
+                }
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(req.request_id.clone()) => fail lost.clone(),
+            _ => (),
+        }
+    }
+}
+
+priv fn delay_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.LiveDelayAction,
+    repeat: Option<freemix.protocol.LiveDelayCommand>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let .Act { input, act } = action else {
+        let status = delay_ask(fd, mut w, until)?
+        return if call.json { "${std.json.encode(status)}\n" } else { "revision=${status.revision}\n${desk_lines(freemix.routing.live_delay_text(status))}" }
+    }
+    let cmd = match repeat {
+        // The daemon knows whether this one ran. Binding again could name other frames.
+        .Some(earlier) => earlier,
+        .None => {
+            let status = delay_ask(fd, mut w, until)?
+            match freemix.routing.bind_live_delay(status, input, act) {
+                .Ok(bound) => bound,
+                .Err(why) => fail CliFailure.domain("${why.message()}; nothing was changed"),
+            }
+        }
+    }
+    let key = call.retry_key.clone() ?? remote_id()?
+    let again = "To repeat exactly this order, run the same command with: --repeat ${delay_repeat_text(cmd)} --key ${key}"
+    let revision = delay_send(fd, mut w, delay_request(key, cmd), again, until)?
+    let command = "live_delay_${cmd.order.token()}"
+    if call.json { return "${std.json.encode(DelayReceipt { command, input, revision, order: cmd.order })}\n" }
+    let after = if cmd.order is .Save { .. } { "the clip is being saved" } else { "the order was taken" }
+    "${command} accepted input=${input}; ${after}, check `live-delay status`\n"
+}
+
+priv fn delay_remote_help() -> str {
+    let out: str = "\nLive delays of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
+    out.push(freemix.routing.live_delay_help())
+    out.push("  Status needs viewer access, orders operator or admin. BACK counts from the newest frame when the command runs.\n")
+    out.push("  cancel gives up only the clip that was being saved at that moment. Accepted does not mean saved.\n")
+    out.push("  Each order is sent once. After exit code 3 it prints the --repeat and --key that repeat exactly it, with the\n")
+    out.push("  same frames, unless the daemon itself cannot tell what happened: then read the status first.\n")
+    out
+}

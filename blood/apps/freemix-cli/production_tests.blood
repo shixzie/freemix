@@ -298,6 +298,8 @@ test "cli production: remote-VERB is the same command, and nothing else becomes 
         ("remote-iso-stop A 3", "iso stop 3"), ("remote-scripts A", "scripts"), ("remote-script-run A 1 --as-admin", "script run 1 --as-admin"),
         ("remote-feeds A --details", "feeds --details"), ("remote-feeds-sources A", "feeds sources"), ("remote-feed-next A m1", "feed next m1"),
         ("remote-clocks A", "clocks"), ("remote-clock-adjust A 1 -5", "clock adjust 1 -5"), ("remote-inputs A", "inputs"), ("remote A status", "status"),
+        ("remote-mic-show A", "mic show"), ("remote-mic A set 1 hold=5 --key a", "mic set 1 hold=5 --key a"), ("remote-ptz A", "ptz"),
+        ("remote-ptz-stop A 2", "ptz stop 2"), ("remote-ptz-nudge A 2 -500 0", "ptz nudge 2 -500 0"),
     ]
     for row in pairs {
         let args: Vec<str> = []

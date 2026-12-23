@@ -28,6 +28,10 @@ priv struct DtState {
     ended: bool = false
     iso: DtIso = DtIso {}
     prod: PtState = PtState {}
+    /// The mixer runs with the microphone groups of the show.
+    mic_live: bool = false
+    ptz: ZtState = ZtState {}
+    delay: LtState = LtState {}
 }
 
 priv struct DtIso {
@@ -58,9 +62,11 @@ priv shareable service DtDaemon {
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest>
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState)
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder>
+    fn ptz() -> ZtState
+    fn delay() -> LtState
 }
 
-priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet) }
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet), MicLive(bool), Ptz(ZtSet), Delay(LtSet) }
 
 priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
     match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
@@ -100,6 +106,7 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
         let plan: Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> = match c.payload {
             .Cue { operation } => freemix.control.cue_desk_plan(s.show, operation, s.show.current_frame),
             .Mixer { operation } => freemix.control.mixer_plan(operation, s.show),
+            .MicAutomix { operation } => mt_plan(s.show, operation),
             _ => .Err(freemix.control.ControlRefusal.invalid("payload", "unexpected", "unexpected")),
         }
         match plan {
@@ -209,6 +216,11 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         .ScriptDeskRequest(req) => if muted { "" } else { pt_scripts(s, s.server(), req) },
         .ClockDeskRequest(req) => if muted { "" } else { pt_clocks(s, req) },
         .FeedDeskRequest(req) => pt_feeds(mut s, s.server(), req),
+        .MicDeskRequest(req) => if muted { "" } else { mt_read(s, s.server(), req) },
+        .PtzDeskRequest(req) => zt_read(mut s, s.server(), req.request_id),
+        .PtzControlRequest(req) => zt_order(mut s, req),
+        .LiveDelayStatusRequest(req) => lt_read(mut s, s.server(), req.request_id),
+        .LiveDelayRequest(req) => lt_order(mut s, req),
         .Command(c) => if pt_owns(c.payload) { pt_command(mut s, c) } else { s.command(c) },
         _ => "",
     }
@@ -265,6 +277,9 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
                 .IsoRace => s.iso.race = true,
                 .IsoGranted(on) => s.iso.granted = on,
                 .Prod(edit) => pt_set(mut s.prod, edit),
+                .MicLive(on) => s.mic_live = on,
+                .Ptz(edit) => zt_set(mut s.ptz, edit),
+                .Delay(edit) => lt_set(mut s.delay, edit),
             }
         }
     }
@@ -274,6 +289,8 @@ priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
     fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { state.with { s => s.iso.requests.clone() } }
     fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { state.with { s => (s.iso.take, s.iso.state) } }
     fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { state.with { s => s.prod.orders.clone() } }
+    fn ptz() -> ZtState { state.with { s => s.ptz.clone() } }
+    fn delay() -> LtState { state.with { s => s.delay.clone() } }
     fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
 }
 

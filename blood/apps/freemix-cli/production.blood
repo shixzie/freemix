@@ -197,6 +197,7 @@ priv fn production_bind(payload: freemix.protocol.CommandPayload) -> Option<u64>
             .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint.to_u64()),
             .Create { definition } => .Some(definition.clock),
         },
+        .MicAutomix { operation } => .Some(operation.fingerprint.to_u64()),
         _ => .None,
     }
 }

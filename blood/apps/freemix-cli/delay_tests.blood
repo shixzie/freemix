@@ -1,0 +1,248 @@
+namespace freemix_cli_main
+
+// Live delays: a small model with the daemon's rules for stale sources, clip
+// tickets and repeated keys. No media, file or clock is behind it.
+// `desk_tests.blood` holds the connection.
+
+priv struct LtState {
+    lanes: Vec<freemix.protocol.LiveDelayLane> = []
+    reads: u64 = 0
+    requests: Vec<freemix.protocol.LiveDelayRequest> = []
+    /// Keys carried out, with their command.
+    done: Vec<(str, freemix.protocol.LiveDelayCommand)> = []
+    /// Carry the next order out but lose the answer.
+    lose: bool = false
+    /// The next order never arrives.
+    drop: bool = false
+    /// Answer that the outcome is unknown.
+    unknown: bool = false
+    /// The source changes just before the next order.
+    swap: bool = false
+}
+
+priv enum LtSet { Lanes(Vec<freemix.protocol.LiveDelayLane>), Lose, Drop, Unknown(bool), Swap, Ticket(u64) }
+
+priv fn lt_set(mut p: LtState, edit: LtSet) {
+    match edit {
+        .Lanes(lanes) => p.lanes = lanes.clone(),
+        .Lose => p.lose = true,
+        .Drop => p.drop = true,
+        .Unknown(on) => p.unknown = on,
+        .Swap => p.swap = true,
+        .Ticket(ticket) => for lane in mut p.lanes {
+            lane.clip = .Saving
+            lane.clip_ticket = .Some(ticket)
+        },
+    }
+}
+
+/// Input 2, with 60 recorded frames.
+priv fn lt_lanes() -> Vec<freemix.protocol.LiveDelayLane> {
+    [freemix.protocol.LiveDelayLane { input: freemix.protocol.WireInputId { value: 2 }, generation: 3, state: .Live,
+        wanted: 30, delay: 30, oldest: 40, edge: 100, on_air: .Some(69), behind: 30, behind_ms: 1000, loop_first: .None, loop_end: .None,
+        clip: .None, clip_ticket: .None, clip_taken: 0, clip_frames: 0, window: 60, window_ms: 2000, hold: 30, hold_free: 30,
+        reserved_bytes: 3_000_000, used_bytes: 1_048_576, underruns: 0, repeats: 0, silent: 0, refused: 0, skipped: 0 }]
+}
+
+/// The live edge moves on after every look.
+priv fn lt_read(mut s: DtState, server: freemix.protocol.ServerIdentity, id: str) -> str {
+    s.delay.reads += 1
+    let text = dt_line(.LiveDelayStatus(freemix.protocol.LiveDelayStatusMessage {
+        request_id: id.clone(), server: server.clone(), revision: s.revision, run: 77, limit_bytes: 4_194_304, lanes: s.delay.lanes.clone(),
+    }))
+    for lane in mut s.delay.lanes {
+        lane.oldest += 5
+        lane.edge += 5
+    }
+    text
+}
+
+priv fn lt_apply(mut p: LtState, cmd: freemix.protocol.LiveDelayCommand) -> Option<freemix.protocol.LiveDelayFault> {
+    for lane in mut p.lanes {
+        if lane.input != cmd.input { continue }
+        if cmd.run != 77 || cmd.generation != lane.generation { return .Some(.Stale) }
+        match cmd.order {
+            .Live => lane.state = .Live,
+            .Freeze => lane.state = .Frozen,
+            .Play => lane.state = .Playing,
+            .Seek { frame } => {
+                if frame < lane.oldest || frame >= lane.edge { return .Some(.OutOfHistory) }
+                lane.state = .Playing
+            }
+            .Loop { first, end } => {
+                if first < lane.oldest || end > lane.edge { return .Some(.OutOfHistory) }
+                lane.state = .Looping
+            }
+            .Save { .. } => {
+                if lane.clip == .Saving { return .Some(.ClipBusy) }
+                lane.clip = .Saving
+                lane.clip_ticket = .Some(42)
+            }
+            .Cancel => {
+                if lane.clip_ticket != cmd.clip_ticket { return .Some(.NoClip) }
+                lane.clip = .None
+                lane.clip_ticket = .None
+            }
+        }
+        return .None
+    }
+    .Some(.NotGranted)
+}
+
+priv fn lt_order(mut s: DtState, req: freemix.protocol.LiveDelayRequest) -> str {
+    s.delay.requests.push(req.clone())
+    if s.delay.drop {
+        s.delay.drop = false
+        s.ended = true
+        return ""
+    }
+    if s.delay.swap {
+        s.delay.swap = false
+        for lane in mut s.delay.lanes { lane.generation += 1 }
+    }
+    let id = req.request_id.clone()
+    let earlier: Option<freemix.protocol.LiveDelayCommand> = .None
+    for row in s.delay.done { if row.0 == req.idempotency_key { earlier = .Some(row.1) } }
+    let result: freemix.protocol.CommandResult = if !(s.role is .Operator | .Admin) {
+        dt_refused(id, s.revision, "forbidden", "no")
+    } else if earlier is .Some(cmd) {
+        if cmd == req.command { .Accepted { id, revision: s.revision, scheduled_frame: .None } }
+        else { dt_refused(id, s.revision, "conflict", "this retry key was used for a different command") }
+    } else if s.delay.unknown {
+        dt_refused(id, s.revision, "unavailable", "live delay outcome unknown; read the status before another command")
+    } else {
+        match lt_apply(mut s.delay, req.command) {
+            .Some(why) => dt_refused(id, s.revision, why.code().token(), why.message()),
+            .None => {
+                s.delay.done.push((req.idempotency_key.clone(), req.command))
+                .Accepted { id, revision: s.revision, scheduled_frame: .None }
+            }
+        }
+    }
+    if s.delay.lose {
+        s.delay.lose = false
+        s.ended = true
+        return ""
+    }
+    pt_result(result)
+}
+
+/// The options an unanswered order printed for its exact repeat.
+priv fn lt_repeat(out: CliOutcome) -> str {
+    let parts = out.stderr.split("command with: ")
+    if out.exit_code != 3 || parts.len() != 2 { return "" }
+    "${parts[1].trim()}"
+}
+
+priv fn lt_order_of(line: str) -> Option<freemix.protocol.LiveDelayCommand> fails { CliUsageError } {
+    let .Delay { repeat, .. } = remote_parsed("127.0.0.1:9 live-delay ${line}")?.action else { return .None }
+    repeat
+}
+
+test "cli delay: grammar, roles, options and exact repeats" {
+    let save = remote_parsed("127.0.0.1:9 live-delay 2 save 50 25 --key a --json --timeout-ms 900")?
+    assert save.action == .Delay { action: .Act { input: 2, act: .Save { back: 50, length: 25 } }, repeat: .None }
+    assert save.retry_key == .Some("a") && save.json && save.timeout_ms == 900 && remote_role(save.action) == .Operator
+    assert remote_role(remote_parsed("127.0.0.1:9 live-delay")?.action) == .Viewer
+    let .Some(line) = remote_command_line(["remote-live-delay", "127.0.0.1:9", "2", "freeze"]) else { assert false; return }
+    assert parse_remote(line)? == remote_parsed("127.0.0.1:9 live-delay 2 freeze")?
+
+    // What is printed for each order reads back as that order.
+    let input = freemix.protocol.WireInputId { value: 2 }
+    let orders: Vec<(str, freemix.protocol.LiveDelayOrder, Option<u64>)> = [("live", .Live, .None), ("freeze", .Freeze, .None), ("play", .Play, .None),
+        ("seek 9", .Seek { frame: 90 }, .None), ("loop 9 5", .Loop { first: 90, end: 95 }, .None), ("save 9 5", .Save { first: 90, end: 95 }, .None),
+        ("cancel", .Cancel, .Some(42))]
+    for row in orders {
+        let cmd = freemix.protocol.LiveDelayCommand { run: 77, input, generation: 3, order: row.1, clip_ticket: row.2 }
+        assert lt_order_of("2 ${row.0} --repeat ${delay_repeat_text(cmd)} --key a")? == .Some(cmd)
+    }
+    for bad in ["help", "2", "0 live", "2 live --expect 5", "status --key a", "status --repeat 77:3 --key a", "2 live --repeat 77:3", "2 live --repeat 77 --key a",
+        "2 live --repeat 77:3:1 --key a", "2 live --repeat 0:3 --key a", "2 live --repeat 77:0 --key a", "2 live --repeat x:3 --key a", "2 seek 9 --repeat 77:3 --key a",
+        "2 cancel --repeat 77:3 --key a", "2 cancel --repeat 77:3:0 --key a", "2 loop 9 5 --repeat 77:3:90:96 --key a",
+        "2 save 9 5 --repeat 77:3:95:90 --key a", "2 live --as-admin", "2 live --wait"] {
+        assert remote_refused("127.0.0.1:9 live-delay ${bad}")
+    }
+    let .Err(e) = (try remote_parsed("127.0.0.1:9 live-delay 2 00987654")) else { assert false; return }
+    assert !e.message.contains(PIN) && remote_help().contains(freemix.routing.LIVE_DELAY_USAGE)
+    assert remote_refused("127.0.0.1:9 live-lan freeze") && remote_parsed("127.0.0.1:9 live-lan status")?.action == .Status { section: .LiveLan }
+}
+
+test "cli delay: an order is bound to the status just read and sent once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            assert dt_run("live-delay")?.stdout.contains("No input was granted") && DtDaemon.role() == .Viewer
+            DtDaemon.set(.Delay(.Lanes(lt_lanes())))
+            let seek = std.json.decode<DelayReceipt>(dt_run("live-delay 2 seek 0 --json")?.stdout)?
+            assert seek == DelayReceipt { command: "live_delay_seek", input: 2, revision: 5, order: .Seek { frame: 99 } }
+            let sent = DtDaemon.delay().requests
+            assert sent.len() == 1 && DtDaemon.role() == .Operator && sent[0].deadline_ms.is_none()
+            assert sent[0].command == freemix.protocol.LiveDelayCommand { run: 77, input: freemix.protocol.WireInputId { value: 2 }, generation: 3, order: .Seek { frame: 99 } }
+            // The edge has moved by 5 with that look.
+            assert dt_run("live-delay 2 loop 9 10")?.exit_code == 0 && DtDaemon.delay().requests[1].command.order == .Loop { first: 95, end: 105 }
+            assert dt_run("live-delay")?.stdout.contains("input 2 looping") && dt_run("live-delay 2 freeze")?.exit_code == 0
+
+            // Refused before anything is sent.
+            let refusals: Vec<(str, str)> = [("9 live", "granted no live delay"), ("2 cancel", "no clip"), ("2 seek 60", "no longer"), ("2 save 5 7", "no longer")]
+            for row in refusals {
+                let out = dt_run("live-delay ${row.0}")?
+                assert out.exit_code == 1 && out.stderr.contains(row.1) && DtDaemon.delay().requests.len() == 3
+            }
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("live-delay 2 live")?.stderr.contains("another show") && DtDaemon.delay().requests.len() == 3
+            DtDaemon.set(.Foreign(false))
+            for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Replay] {
+                DtDaemon.set(.Max(role))
+                assert dt_run("live-delay 2 live")?.stderr.contains("needs operator access") && DtDaemon.delay().requests.len() == 3
+            }
+            DtDaemon.set(.Max(.Admin))
+
+            // The source changes between the status and the order.
+            DtDaemon.set(.Delay(.Swap))
+            let stale = dt_run("live-delay 2 live")?
+            assert stale.exit_code == 1 && stale.stderr.contains("the source has changed") && DtDaemon.delay().requests.len() == 4
+            assert DtDaemon.delay().lanes[0].state == .Frozen
+
+            DtDaemon.set(.Delay(.Unknown(true)))
+            let unknown = dt_run("live-delay 2 save 9 5")?
+            assert unknown.exit_code == 3 && unknown.stderr.contains("Read `live-delay status`") && !unknown.stderr.contains("--repeat")
+            assert DtDaemon.delay().requests.len() == 5
+        }
+    }
+}
+
+test "cli delay: a lost answer is repeated with the same order and key" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Delay(.Lanes(lt_lanes())))
+            let count: u64 = 0
+            for line in ["freeze", "seek 9", "loop 9 5", "save 9 5", "cancel", "live"] {
+                let dials = DtDaemon.counts().0
+                DtDaemon.set(.Delay(.Lose))
+                let lost = dt_run("live-delay 2 ${line}")?
+                let repeat = lt_repeat(lost)
+                assert repeat.starts_with("--repeat 77:3") && DtDaemon.counts().0 == dials + 1
+                let reads = DtDaemon.delay().reads
+                assert dt_run("live-delay 2 ${line} ${repeat}")?.exit_code == 0
+                let seen = DtDaemon.delay()
+                count += 1
+                // The same request to the byte, no new status, and carried out once.
+                assert seen.requests.len() == 2 * count && seen.requests[2 * count - 1] == seen.requests[2 * count - 2]
+                assert seen.reads == reads && seen.done.len() == count
+            }
+
+            // A cancel that never arrived must not stop the clip saved after it.
+            assert dt_run("live-delay 2 save 9 5")?.exit_code == 0
+            DtDaemon.set(.Delay(.Drop))
+            let lost = dt_run("live-delay 2 cancel")?
+            let repeat = lt_repeat(lost)
+            assert repeat.starts_with("--repeat 77:3:42 --key ")
+            DtDaemon.set(.Delay(.Ticket(43)))
+            let late = dt_run("live-delay 2 cancel ${repeat}")?
+            assert late.exit_code == 1 && late.stderr.contains("no clip is being saved") && DtDaemon.delay().lanes[0].clip_ticket == .Some(43)
+
+            // One key never stands for two orders.
+            assert dt_run("live-delay 2 freeze --key mine")?.exit_code == 0
+            assert dt_run("live-delay 2 play --key mine")?.stderr.contains("different command") && DtDaemon.delay().lanes[0].state == .Frozen
+        }
+    }
+}

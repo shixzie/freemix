@@ -1,0 +1,145 @@
+namespace freemix_cli_main
+
+// PTZ cameras on the daemon. A stop goes out first and needs no status. Any
+// other command is tied to the status just read, so the daemon refuses it
+// once the camera has stopped or changed. Nothing is ever sent twice.
+
+/// How long to watch for the camera's own confirmation of a stop.
+priv const PTZ_REST_MS: u64 = 1_000
+priv const PTZ_LOOK_MS: i64 = 100
+
+@derive(Eq, Show, std.Json)
+pub struct PtzReceipt {
+    pub command: str
+    pub input: u64
+    pub revision: u64
+    /// The camera itself has confirmed that it rests. Always false for a
+    /// move, which the daemon has only accepted.
+    pub resting: bool
+}
+
+priv fn parse_ptz(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = freemix.routing.parse_ptz_board(o.words) catch { e => fail remote_usage(e.message) }
+    if action is .Help { fail remote_usage(freemix.routing.PTZ_BOARD_USAGE) }
+    if o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("camera commands take no --key or --repeat; after a lost answer read `ptz status`, or send the stop again")
+    }
+    if o.expected.is_some() && action is .Status | .Stop { .. } { fail remote_usage("only ptz nudge, recall and focus take --expect") }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Ptz { action }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected,
+    }
+}
+
+priv fn ptz_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.PtzDeskStatus
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid PTZ query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.PtzDesk(status)) && status.request_id == id {
+            if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return status.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            fail CliFailure.domain("the daemon refused the PTZ status (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its PTZ cameras in time; nothing was sent to a camera")
+}
+
+/// Sends the command once and returns the revision it was accepted at.
+priv fn ptz_send(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzCommand, expected: Option<u64>, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+        request_id: id.clone(), expected_revision: expected, deadline_ms: .None, command: cmd,
+    })) catch { _ => fail CliFailure.domain("invalid PTZ command") }
+    w.sent = true
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(id.clone()) =>
+                fail remote_fault(w, "the daemon reported an error"),
+            _ => (),
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+/// Whether the camera has confirmed that it rests. Only looks.
+priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let end = remote_now() + PTZ_REST_MS
+    while remote_now() < end {
+        let status = ptz_ask(fd, mut w, end) catch { _ => return false }
+        for c in status.cameras { if c.input.value == input && c.resting { return true } }
+        std.tasks.sleep(std.time.millis(PTZ_LOOK_MS)) catch { _ => return false }
+    }
+    false
+}
+
+priv fn ptz_stop(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzCommand, json: bool, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let input = cmd.input().value
+    let revision = ptz_send(fd, mut w, cmd, .None, until) catch {
+        error => {
+            if error.code != 3 { fail error.clone() }
+            fail CliFailure { code: 3, message: "the stop was sent but not answered. Send it again now; repeating a stop is safe" }
+        }
+    }
+    if !ptz_rests(fd, mut w, input) {
+        fail CliFailure { code: 3, message: "the daemon took the stop, but the camera has not confirmed that it rests. Watch the camera, check `ptz status`, and send the stop again if needed" }
+    }
+    if json { return "${std.json.encode(PtzReceipt { command: cmd.token(), input, revision, resting: true })}\n" }
+    "${cmd.token()} accepted input=${input}; the camera confirmed that it rests\n"
+}
+
+priv fn ptz_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.PtzBoardAction, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    if freemix.routing.ptz_stop_now(action) is .Some(cmd) { return ptz_stop(fd, mut w, cmd, call.json, until)? }
+    let status = ptz_ask(fd, mut w, until)?
+    if action is .Status {
+        return if call.json { "${std.json.encode(status)}\n" } else { "revision=${status.revision}\n${desk_lines(freemix.routing.ptz_board_text(status))}" }
+    }
+    let _ = desk_guard(call, status.revision)?
+    let cmd = match freemix.routing.bind_ptz_board(status, action) {
+        .Ok(bound) => bound,
+        .Err(why) => fail CliFailure.domain("${why.message()}; nothing was sent to the camera"),
+    }
+    let input = cmd.input().value
+    // The target guards the camera. The show's revision counts only on request.
+    let revision = ptz_send(fd, mut w, cmd, call.expect_revision, until) catch {
+        error => {
+            if error.code != 3 { fail error.clone() }
+            fail CliFailure { code: 3,
+                message: "the camera command was sent but not answered, and is not sent again. Read `ptz status` first, or use `ptz stop ${input}` if the camera should not move" }
+        }
+    }
+    if call.json { return "${std.json.encode(PtzReceipt { command: cmd.token(), input, revision, resting: false })}\n" }
+    let after = if cmd is .Drive { hold_ms, .. } { "it ends by itself after ${hold_ms} ms" } else { "check `ptz status` for the result" }
+    "${cmd.token()} accepted input=${input}; ${after}\n"
+}
+
+priv fn ptz_remote_help() -> str {
+    let out: str = "\nPTZ cameras of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
+    out.push(freemix.routing.ptz_board_help())
+    out.push("  Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,\n")
+    out.push("  and succeeds only when the camera confirms that it rests. Repeating it is always safe.\n")
+    out.push("  Other commands apply only if the camera has not stopped or changed since the status read just before.\n")
+    out.push("  They are never sent again: after exit code 3 read ptz status first. Accepted does not mean finished.\n")
+    out.push("  While a recalled preset runs, only stop and status work.\n")
+    out
+}
