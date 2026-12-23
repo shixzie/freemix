@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "freemix.devices", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.playback" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.codec" }
     ]

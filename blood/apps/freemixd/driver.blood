@@ -295,7 +295,7 @@ priv fn receive(
     if show.media_index(id) is .Some(i) {
         if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
         if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
-        if block.state == .Ended && !feed.paused && feed.movie.is_some() {
+        if (block.clip_end || block.state == .Ended) && !feed.paused && feed.movie.is_some() {
             delivered.push(.Ended { input: id, cue: feed.cue })
         }
         if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }

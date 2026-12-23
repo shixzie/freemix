@@ -111,7 +111,7 @@ priv fn clip_range(path: str, rate: freemix.types.FrameRate, start: u64, end: Op
         if ms <= first { fail MediaError { message: "empty clip after trimming" } }
         last = .Some(ms)
     }
-    freemix.live_source.Clip { path: path.clone(), start_ms: first, end_ms: last }
+    freemix.live_source.Clip { path: path.clone(), start_ms: first, end_ms: last, mark_rate: .Some(rate) }
 }
 
 priv fn transport(

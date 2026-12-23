@@ -68,10 +68,40 @@ priv fn frame_ratio(c: Canvas, speed: u32, ms: u64) -> (u64, u64) {
     (ms * c.rate.num * 10, speed.to_u64() * c.rate.den)
 }
 
+/// At up to 1,000 fps, floor(frame * 1000 / fps) uniquely identifies the
+/// frame. A time-based seek between frames retains its millisecond position.
+priv fn mark_frame(ms: u64, rate: freemix.types.FrameRate) -> Option<u64> {
+    let scale = 1000 * rate.den
+    let frame = (ms * rate.num + scale - 1) / scale
+    if frame * scale / rate.num == ms { .Some(frame) } else { .None }
+}
+
+priv fn marked_span(clip: Clip, at_ms: u64, spec: SourceSpec) -> Option<Span> {
+    let .Some(rate) = clip.mark_rate else { return .None }
+    let .Some(first) = mark_frame(clip.start_ms, rate) else { return .None }
+    let .Some(offset) = mark_frame(at_ms, rate) else { return .None }
+    let start = first + offset
+    let clock = rate.den * 1_000_000
+    let at_us = freemix.playback.mul_div_floor(start, clock, rate.num) - clip.start_ms * 1000
+    let span = Span { at_us }
+    if clip.end_ms is .Some(ms) {
+        let .Some(end) = mark_frame(ms, rate) else { return .None }
+        if end <= start { return .None }
+        let count = end - start
+        span.len_us = .Some(freemix.playback.mul_div_floor(count, clock, rate.num))
+        if spec.video is .Some(c) {
+            span.frames = .Some(freemix.playback.mul_div_ratio_ceil(count, rate.den, rate.num,
+                c.rate.num * 10_000, c.rate.den * spec.speed_basis_points.to_u64()))
+        }
+    }
+    .Some(span)
+}
+
 /// From `at_ms` to the end of the clip.
 priv fn whole_span(spec: SourceSpec, clip: u64, at_ms: u64) -> Span {
     let span = Span { at_us: at_ms * 1000 }
     if spec.input is .Clips { clips, .. } {
+        if marked_span(clips[clip], at_ms, spec) is .Some(exact) { return exact }
         if clips[clip].end_ms is .Some(end) {
             let ms = end - clips[clip].start_ms - at_ms
             span.len_us = .Some(ms * 1000)
@@ -320,6 +350,10 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
                 }
                 if c.end_ms is .Some(end) {
                     if end <= c.start_ms || end > 1_000_000_000 { fail SourceError.InvalidSpec }
+                }
+                if c.mark_rate is .Some(r) && (r.den == 0 || r.den > 100_000 || r.num < r.den || r.num > r.den * 1000 ||
+                    mark_frame(c.start_ms, r).is_none() || (c.end_ms is .Some(ms) && mark_frame(ms, r).is_none())) {
+                    fail SourceError.InvalidSpec
                 }
             }
         }

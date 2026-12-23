@@ -51,6 +51,9 @@ pub struct Clip {
     pub path: str
     pub start_ms: u64 = 0
     pub end_ms: Option<u64> = .None
+    /// The marks were authored in source frames, then rounded down to
+    /// milliseconds. Recover their exact separation before scaling to output.
+    pub mark_rate: Option<freemix.types.FrameRate> = .None
     /// Bundle clips pin the identity inspected at admission. Count the
     /// directories below the bundle root, including assets itself.
     pub original: Option<std.sys.Stat> = .None
@@ -137,6 +140,9 @@ pub enum SourceState {
 /// source instead repeats its next image, without audio and without advancing.
 pub struct Block {
     pub state: SourceState
+    /// The last delivered picture of a cleanly decoded clip, even when a
+    /// following iteration or list item has already been buffered.
+    pub clip_end: bool = false
     /// Tightly packed straight RGBA8.
     pub image: Option<freemix.types.RawVideo> = .None
     /// Interleaved stereo at 48 kHz, exactly the requested count.

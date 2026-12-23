@@ -982,6 +982,21 @@ pub fn MediaPlayback.update_growing(mut m: MediaPlayback, available_frames: u64,
 }
 
 pub fn MediaPlayback.tick(mut m: MediaPlayback) -> MediaTick {
+    m.consume(false)
+}
+
+/// Consume one decoded block. A container duration is an estimate; when a
+/// decoder delivers more frames, extend the known length one picture at a
+/// time. Only `source_ended` seals a decoder interval, including loops.
+pub fn MediaPlayback.delivered(mut m: MediaPlayback) -> MediaTick {
+    if m.complete && m.trim_out.is_none() && m.state == .Playing && m.denominator > 0 {
+        let proven = m.frame_of(m.units).saturating_add(1)
+        if proven > m.available && proven <= std.u64.MAX / m.denominator { m.available = proven }
+    }
+    m.consume(true)
+}
+
+priv fn MediaPlayback.consume(mut m: MediaPlayback, decoded: bool) -> MediaTick {
     let events: Vec<MediaEvent> = m.pending_events.clone()
     m.pending_events = []
     let output_tick = m.output_tick
@@ -1003,7 +1018,7 @@ pub fn MediaPlayback.tick(mut m: MediaPlayback) -> MediaTick {
     m.pending_discontinuity = false
     let audio = if m.state == .Playing && presented != Option.None {
         let plan = m.audio_plan(output_samples, end)
-        m.advance(end, mut events)
+        m.advance(end, decoded, mut events)
         plan
     } else {
         if m.state == .Playing { m.state = .Waiting }
@@ -1039,7 +1054,7 @@ pub fn MediaPlayback.tick(mut m: MediaPlayback) -> MediaTick {
     }
 }
 
-priv fn MediaPlayback.advance(mut m: MediaPlayback, end: u64, mut events: Vec<MediaEvent>) {
+priv fn MediaPlayback.advance(mut m: MediaPlayback, end: u64, decoded: bool, mut events: Vec<MediaEvent>) {
     let end_is_final = m.end_is_final()
     m.units = m.units.saturating_add(m.step_units)
     let next = m.frame_of(m.units)
@@ -1056,7 +1071,7 @@ priv fn MediaPlayback.advance(mut m: MediaPlayback, end: u64, mut events: Vec<Me
         events.push(MediaEvent.LiveEdgeReached { frame: FrameIndex.new(end) })
         return
     }
-    m.finish(end, mut events)
+    if !decoded { m.finish(end, mut events) }
 }
 
 /// A clean decoder EOF may precede the container duration, or arrive after

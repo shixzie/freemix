@@ -42,7 +42,7 @@ priv fn commit_media_steps(
                 },
                 .Delivered { input, cue } => {
                     if show.media_index(input) is .Some(i) && show.media[i].provider_clock && show.media[i].cue_generation == cue {
-                        let tick = show.media[i].playback.tick()
+                        let tick = show.media[i].playback.delivered()
                         freemix.engine.observe_playlist_media(mut show, input, cue, tick.events)
                     }
                 },

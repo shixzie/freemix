@@ -429,6 +429,25 @@ test "media playback: clean early EOF holds the last delivered picture without a
     assert m.position().value == 3 && m.state == .Stopped && m.output_tick == 6
 }
 
+test "media playback: a short container duration does not cut off a decoder or advance the loop early" {
+    let m = MediaPlayback.new(media_config(2, true))?
+    m.set_rate(PlaybackRate.new(3, 4)?)?
+    m.play()
+    for i in 0..8 {
+        let t = m.delivered()
+        assert t.frame == .Some(FrameIndex.new(i * 3 / 4))
+        assert t.state == .Playing && !(t.events.any { e => e is .Ended { .. } })
+    }
+    assert m.output_tick == 8 && m.available_frames() == 6
+    let looped = m.clone()
+    looped.set_end_action(.Loop)
+    assert looped.source_ended().len() == 2
+    assert looped.loop_count() == 1 && looped.position().value == 0
+    assert looped.delivered().discontinuity
+    assert m.source_ended() == [MediaEvent.Ended { action: .HoldLastFrame }].to_vec()
+    assert m.state == .Ended && m.position().value == 5 && m.output_tick == 8
+}
+
 test "media playback: completion at the growing edge ends once even without another delivery" {
     let m = MediaPlayback.new(media_config(3, false))?
     m.play()

@@ -61,6 +61,9 @@ priv struct Source {
     skip_frames: u64 = 0
     skip_bytes: u64 = 0
     marks: Vec<Mark> = []
+    /// Exclusive end ordinals for clips with unread pictures. At most one
+    /// per buffered frame; a growing file's provisional edges are excluded.
+    clip_ends: Vec<u64> = []
     barren: u64 = 0
     attempts: u64 = 0
     fault: Option<SourceError> = .None
@@ -91,10 +94,10 @@ priv fn sample_cap(s: Source) -> u64 {
     else { std.num.max<u64>(MAX_READ * 2, s.spec.buffer_frames * 1600) }
 }
 
-/// Frames ready to deliver. A clip's newest frame waits until another follows or the picture
-/// ends, because it may have to be repeated under longer sound.
+/// The newest clip picture waits for a successor or a clean child exit.
+/// Audio may extend it and the final block must carry the true clip end.
 priv fn ready_frames(s: Source) -> u64 {
-    let hold = s.stage == .Running && !is_live(s) && !s.video_done && frames_in(s) > s.run_frames && s.frames.len() > 0
+    let hold = s.stage == .Running && !is_live(s) && frames_in(s) > s.run_frames && s.frames.len() > 0
     if hold { s.frames.len() - 1 } else { s.frames.len() }
 }
 
@@ -122,6 +125,7 @@ priv fn flush(mut s: Source) {
     s.last = []
     s.sound = []
     s.marks = []
+    s.clip_ends = []
     s.frames_out = 0
     s.samples_out = 0
     s.skip_frames = 0
@@ -405,6 +409,7 @@ priv fn advance(mut s: Source, now: u64) fails { SourceError } {
     s.barren = if empty { s.barren + 1 } else { 0 }
     let nothing = frames_in(s) == 0 && samples_in(s) == 0 && s.base_ms == 0
     if s.barren > count || (nothing && (!s.spec.auto_next || s.clip + 1 >= count && !s.repeat)) { fail SourceError.Empty }
+    if frames_in(s) > s.run_frames && !s.frames.is_empty() { s.clip_ends.push(frames_in(s)) }
     if !s.spec.auto_next {
         s.stage = .Stopped
         return
@@ -586,6 +591,10 @@ priv fn read_tick(mut s: Source, n: u64) -> Block fails { SourceError } {
     if s.frames.try_remove(0) is .Some(data) {
         block.image = picture(s, move data)
         s.frames_out += 1
+        if !s.clip_ends.is_empty() && s.clip_ends[0] == s.frames_out {
+            let _ = s.clip_ends.try_remove(0)
+            block.clip_end = true
+        }
     }
     if s.spec.audio {
         block.padded = n - std.num.min<u64>(n, held(s))

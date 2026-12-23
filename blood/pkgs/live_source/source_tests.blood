@@ -49,6 +49,7 @@ priv struct Tally {
     padded: u64 = 0
     max_buffered: u64 = 0
     clips: Vec<u64> = []
+    ends: Vec<u64> = []
     previous: Vec<u8> = []
     state: SourceState = .Buffering
 }
@@ -66,6 +67,7 @@ priv fn drain(id: u64, n: u64, limit: u64) -> Tally needs { Sources, std.sys.Clo
         if b.state is .Recovering { .. } { std.sys.Clock.sleep(std.time.millis(2)) }
         if b.state != .Playing { continue }
         out.ticks += 1
+        if b.clip_end { out.ends.push(out.ticks) }
         out.padded += b.padded
         if out.clips.len() == 0 || out.clips[out.clips.len() - 1] != b.clip { out.clips.push(b.clip) }
         if b.audio is .Some(xs) {
@@ -181,6 +183,25 @@ test "file speed, stream selection and mute policy drive real sample and picture
     } } }
 }
 
+test "frame-authored trims retain exact durations and speed across millisecond seeks" {
+    for rate in [freemix.types.FPS_30, freemix.types.FPS_2997, freemix.types.FrameRate { num: 2_997_003, den: 100_000 }] {
+        let canvas = Canvas { width: 64, height: 64, rate }
+        let first = 2 * rate.den * 1000 / rate.num
+        let last = 18 * rate.den * 1000 / rate.num
+        let at = 3 * rate.den * 1000 / rate.num
+        let clip = Clip { path: "a.mkv", mark_rate: .Some(rate), start_ms: first, end_ms: .Some(last) }
+        let spec = SourceSpec { input: .Clips { clips: [clip], repeat: false }, video: .Some(canvas), audio: true }
+        check_spec(spec)?
+        assert whole_span(spec, 0, 0).frames == .Some(16)
+        let trimmed = whole_span(spec, 0, at)
+        assert trimmed.frames == .Some(13)
+        assert first * 1000 + trimmed.at_us == 5 * rate.den * 1_000_000 / rate.num
+        assert trimmed.len_us == .Some(13 * rate.den * 1_000_000 / rate.num)
+        spec.speed_basis_points = 7500
+        assert whole_span(spec, 0, at).frames == .Some(18)
+    }
+}
+
 test "clips play with exact counts, bounds, padding, looping, trim, seek and pause" {
     provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmsource")?
@@ -202,6 +223,7 @@ test "clips play with exact counts, bounds, padding, looping, trim, seek and pau
         let a = Sources.open(SourceSpec { input: clips([av.clone()], false), video: .Some(SMALL), audio: true })?
         let t = drain(a, 1920, 1000)?
         assert t.state == .Ended
+        assert t.ends == [25u64].to_vec()
         assert t.ticks == 25 && t.images == 25 && t.audio == 48_000 && t.changed == 25 && t.loud == 25
         assert t.max_buffered <= 6
         assert Sources.status(a)?.duration_ms == .Some(1000)
@@ -244,6 +266,7 @@ test "clips play with exact counts, bounds, padding, looping, trim, seek and pau
         let c = Sources.open(SourceSpec { input: clips([long_sound, mute, tone.clone()], true), video: .Some(SMALL), audio: true })?
         let list = drain(c, 1920, 100)?
         assert list.ticks == 100 && list.padded == 0
+        assert list.ends == [25u64, 35, 48, 73, 83, 96].to_vec()
         assert list.clips == [0, 1, 2, 0, 1, 2, 0]
         assert list.loud < 100 && list.loud > 60
         assert list.max_buffered <= 6
