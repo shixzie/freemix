@@ -1,0 +1,107 @@
+namespace freemix.control
+
+// Channel patches between the wire and the engine. The engine keeps one whole
+// map per strip, so an edit of one crosspoint is completed from `show`.
+
+/// Rewiring edits the project and restarts the strip's delay and filters, so
+/// the audio permission alone is not enough.
+pub fn channel_patch_action() -> freemix.auth.Action { .EditProject }
+
+priv fn patch_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+priv fn patch_from_model(map: freemix.model.InputChannelMap) -> freemix.protocol.ChannelPatchMap {
+    let out = freemix.protocol.ChannelPatchMap { channels: map.channels.to_u8() }
+    for p in map.routes {
+        out.routes.push(freemix.protocol.ChannelPatchRoute {
+            source: p.source.to_u8(), side: if p.side is .Left { .Left } else { .Right },
+            gain_millidb: p.gain_millidb.to_i32(), inverted: p.inverted,
+        })
+    }
+    out
+}
+
+priv fn patch_to_model(map: freemix.protocol.ChannelPatchMap) -> freemix.model.InputChannelMap fails { freemix.model.ModelError } {
+    let routes: Vec<freemix.model.ChannelCrosspoint> = []
+    for r in map.routes {
+        routes.push(freemix.model.ChannelCrosspoint {
+            source: r.source.to_u64(), side: if r.side is .Left { .Left } else { .Right },
+            gain_millidb: r.gain_millidb.to_i64(), inverted: r.inverted,
+        })
+    }
+    freemix.model.InputChannelMap.new(map.channels.to_u64(), routes)?
+}
+
+/// The map a strip has now, or `None` when it goes by the source's layout.
+pub fn channel_patch_map(row: freemix.engine.ShowInput) -> Option<freemix.protocol.ChannelPatchMap> {
+    let map = freemix.engine.saved_channel_map(row)?
+    // The engine never holds an invalid map; its numbers fit the wire.
+    if (try map.validate()).is_err() { return .None }
+    .Some(patch_from_model(map))
+}
+
+/// For the strip's row on the mixer desk.
+pub fn channel_patch_summary(row: freemix.engine.ShowInput) -> Option<freemix.protocol.ChannelPatchSummary> {
+    let map = channel_patch_map(row)?
+    match (try map.summary()) { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+priv fn patch_row(show: freemix.engine.ShowState, wire: freemix.protocol.WireInputId) -> Result<u64, ControlRefusal> {
+    let input = wire_input(wire)?
+    match show.input_index(input) {
+        .Some(index) => .Ok(index),
+        .None => .Err(patch_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show")),
+    }
+}
+
+/// Answers a read of one strip's whole map.
+pub fn channel_patch_state(show: freemix.engine.ShowState, input: freemix.protocol.WireInputId)
+    -> Result<freemix.protocol.ChannelPatchState, ControlRefusal> {
+    let index = patch_row(show, input)?
+    .Ok(freemix.protocol.ChannelPatchState { input, map: channel_patch_map(show.inputs[index]) })
+}
+
+/// The map one crosspoint edit starts from.
+priv fn patch_base(row: freemix.engine.ShowInput, channels: u8) -> Result<freemix.protocol.ChannelPatchMap, ControlRefusal> {
+    let .Some(map) = channel_patch_map(row) else {
+        return .Err(patch_refusal(.Conflict, "map", "not_patched",
+            "the strip follows its source's layout; give it a pair, a downmix or a silent map first"))
+    }
+    if map.channels != channels {
+        return .Err(patch_refusal(.Conflict, "channels", "channel_count_changed",
+            "the strip's map now has ${map.channels} channels; read it again"))
+    }
+    .Ok(map)
+}
+
+/// Maps a patch command to its engine command. `show` must be the state it is
+/// applied to. Padlocks are the engine's to refuse.
+pub fn channel_patch_plan(command: freemix.protocol.ChannelPatchCommand, show: freemix.engine.ShowState)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "map" }
+        return .Err(ControlRefusal.invalid(field, "invalid_channel_patch", "the channel patch has an invalid ${field}"))
+    }
+    let row = show.inputs[patch_row(show, command.input)?].clone()
+    let next: Option<freemix.protocol.ChannelPatchMap> = match command.change {
+        .Reset => .None,
+        .Set { map } => .Some(map.clone()),
+        .Route { channels, route } => match (try patch_base(row, channels)?.with_route(route)) {
+            .Ok(map) => .Some(map),
+            .Err(_) => return .Err(ControlRefusal.invalid("route", "invalid_channel_patch", "the crosspoint is invalid")),
+        },
+        .Unroute { channels, source, side } => .Some(patch_base(row, channels)?.without_route(source, side)),
+    }
+    let map: Option<freemix.model.InputChannelMap> = .None
+    if next is .Some(wire) {
+        map = match (try patch_to_model(wire)) {
+            .Ok(saved) => .Some(saved),
+            .Err(_) => return .Err(ControlRefusal.invalid("map", "invalid_channel_patch", "the channel map is invalid")),
+        }
+    }
+    .Ok(ControlCommandPlan { commands: [.SetInputChannelMap { input: row.id, map }] })
+}

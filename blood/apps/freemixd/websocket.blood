@@ -1,0 +1,52 @@
+namespace freemixd_main
+
+/// Upgrades GET /v1/control to an authenticated control session and leaves
+/// every other request to the exchange beneath it. The session socket is
+/// handed to SessionIo, so its records, limits and revocation are those of
+/// managed TCP. `tls` comes from the listener, never from a header.
+priv layer ControlUpgrade(hosts: Vec<str>, port: u16, tls: bool): http.Exchange
+    needs { http.Exchange, freemix.session_io.SessionIo, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !std.bytes.eq(req.path(), std.bytes.of_str(freemix.api.CONTROL_PATH).view_of()) {
+            return http.Exchange.handle(meta, mut req, body)
+        }
+        if !allowed_authority(req.header("Host") ?? "", hosts, port) { return .Reply(control_refusal(421)) }
+        let .Some(request) = freemix.session_io.websocket_request(req) else {
+            if req.method() != .Get { return .Reply(control_refusal(405).with_header("Allow", "GET")) }
+            return .Reply(control_refusal(426).with_header("Sec-WebSocket-Version", "13"))
+        }
+        let origin = freemix.session_io.WebOrigin { hosts: hosts.clone(), tls }
+        match (try freemix.session_io.SessionIo.upgrade(request, origin, std.sys.Clock.now() / 1_000_000)) {
+            .Ok(accept) => {
+                let head = http.ResponseHead.new(101)
+                for h in accept.headers {
+                    // A header this process built itself is always valid.
+                    // Were it not, the client would reject the handshake and
+                    // the unused ticket would expire.
+                    let _ = try head.headers.append(h.name, h.value)
+                }
+                .Upgrade { head: move head, flight: http.FlightId.new(accept.ticket) }
+            }
+            .Err(no) => {
+                let answer = control_refusal(no.status)
+                for h in no.headers { answer = answer.with_header(h.name, h.value) }
+                .Reply(move answer)
+            }
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn)
+        -> Option<http.DetachedConn> {
+        let (fd, early) = detached.into_fd()
+        // Closes the socket itself when the ticket has expired meanwhile.
+        let _ = freemix.session_io.SessionIo.adopt(flight.raw(), move fd, early.view_of(),
+            std.sys.Clock.now() / 1_000_000)
+        .None
+    }
+
+    ..
+}
+
+priv fn control_refusal(status: u16) -> http.Response {
+    http.Response.status(status).with_header("Cache-Control", "no-store")
+}

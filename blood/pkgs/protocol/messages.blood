@@ -846,11 +846,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     }
     for i in 0..delta.events.len() {
         let event = delta.events[i]
-        validate_input_event(event)?
-        validate_bank_event(event.payload)?
-        validate_playlist_event(event.payload)?
-        if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
-        if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
+        validate_event_message(event)?
         if event.cursor.revision != delta.from_revision + 1 + i {
             fail WireError.InvalidField { field: "events", value: "revision gap" }
         }
@@ -1055,10 +1051,14 @@ pub struct ScriptStateMessage {
     pub run: ScriptRunStatus,
 }
 
-/// One command payload on the wire.
-@derive(Eq, Show, std.Json)
+/// One command payload on the wire. `command_json` keeps the wire tags flat.
+@derive(Eq, Show)
 pub enum CommandPayload {
     Inputs { operation: InputCommand }
+    Scene { edit: SceneEdit }
+    Title { operation: TitleCommand }
+    Mixer { operation: MixerCommand }
+    Cue { operation: CueDeskCommand }
     Shortcut { operation: ShortcutCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
@@ -1103,6 +1103,10 @@ pub enum CommandPayload {
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
     match payload {
         .Inputs { operation } => operation.token(),
+        .Scene { edit } => edit.token(),
+        .Title { operation } => operation.token(),
+        .Mixer { operation } => operation.token(),
+        .Cue { operation } => operation.token(),
         .Shortcut { operation } => operation.token(),
         .ReorderInputs { .. } => "input_reorder",
         .RenameInput { .. } => "input_rename",
@@ -1170,6 +1174,10 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     }
     match command.payload {
         .Inputs { operation } => operation.validate()?,
+        .Scene { edit } => edit.validate()?,
+        .Title { operation } => operation.validate()?,
+        .Mixer { operation } => operation.validate()?,
+        .Cue { operation } => operation.validate()?,
         .Shortcut { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
@@ -1299,10 +1307,16 @@ pub enum CommandResult {
 }
 
 /// A durable state event payload.
-@derive(Eq, Show, std.Json)
+/// The journal and live sessions share the flat tags in `event_json`.
+@derive(Eq, Show)
 pub enum EventPayload {
     InputOrderChanged { inputs: Vec<WireInputId> }
     InputLifecycleChanged { change: InputChange, history: EditHistoryStatus }
+    SceneLayoutChanged { change: SceneLayoutChange, history: EditHistoryStatus }
+    TitleChanged { change: TitleChange, history: EditHistoryStatus }
+    MixerChanged { change: MixerChange, history: EditHistoryStatus }
+    /// A missing status invalidates the cue index; re-read at this revision.
+    CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
     InputRenamed { input: WireInputId, name: str }
     InputAdded { input: WireInputId, name: str }
@@ -1341,6 +1355,10 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
     match payload {
         .InputOrderChanged { .. } => "input_order_changed",
         .InputLifecycleChanged { .. } => "input_lifecycle_changed",
+        .SceneLayoutChanged { .. } => "scene_layout_changed",
+        .TitleChanged { .. } => "title_changed",
+        .MixerChanged { .. } => "mixer_changed",
+        .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
         .InputAdded { .. } => "input_added",
@@ -1406,6 +1424,13 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
         }
         let kind = batch.events[i].event_type
+        if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" || kind == "cue_changed" {
+            let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
+                fail WireError.InvalidStructure { detail: "invalid editor event" }
+            }
+            if payload.kind() != kind { fail WireError.InvalidStructure { detail: "editor event kind mismatch" } }
+            validate_editor_event(payload, batch.cursor.revision)?
+        }
         if kind == "input_lifecycle_changed" {
             let .Ok(.InputLifecycleChanged { change, history }) = (try std.json.decode<EventPayload>(batch.events[i].payload))
                 else { fail catalogue_error("input_lifecycle") }
@@ -1732,6 +1757,10 @@ pub enum ClientMessage {
     SystemAudioDevicesRequest(SystemAudioDevicesRequest)
     AudioOutputDevicesRequest(AudioOutputDevicesRequest)
     DisplayInventoryRequest(DisplayInventoryRequest)
+    SceneLayoutRequest(SceneLayoutRequest)
+    TitleDeskRequest(TitleDeskRequest)
+    MixerDeskRequest(MixerDeskRequest)
+    CueDeskRequest(CueDeskRequest)
     ScreenCaptureTargetsRequest(ScreenCaptureTargetsRequest)
     WebAccessRequest(WebAccessRequest)
     MultiviewRequest(MultiviewRequest)
@@ -1740,7 +1769,7 @@ pub enum ClientMessage {
 }
 
 /// Server-to-client messages.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show)
 pub enum ServerMessage {
     HandshakeResponse(HandshakeResponse)
     Snapshot(SnapshotMessage)
@@ -1769,6 +1798,10 @@ pub enum ServerMessage {
     SystemAudioDevices(SystemAudioDevicesMessage)
     AudioOutputDevices(AudioOutputDevicesMessage)
     DisplayInventory(DisplayInventoryMessage)
+    SceneLayout(SceneLayoutMessage)
+    TitleDesk(TitleDeskMessage)
+    MixerDesk(MixerDeskMessage)
+    CueDesk(CueDeskMessage)
     DisplayOutputStatus(DisplayStatusMessage)
     SecondaryMixStatus(MixStatusMessage)
     InputAvailability(InputAvailabilityMessage)

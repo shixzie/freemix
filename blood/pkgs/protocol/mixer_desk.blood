@@ -88,6 +88,8 @@ pub enum MixerCommand {
     Aux { aux: u8, change: MixerAuxChange }
     /// Clears every strip's own solo in one revision. Group solos stay.
     ClearSolo
+    /// Which source channels a strip hears. An edit of the project.
+    Patch { command: ChannelPatchCommand }
 }
 
 pub fn MixerCommand.token(cmd: MixerCommand) -> str {
@@ -112,11 +114,14 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
         .Aux { change: .Mute { .. }, .. } => "mixer_aux_mute",
         .Aux { change: .Name { .. }, .. } => "mixer_aux_name",
         .ClearSolo => "mixer_clear_solo",
+        .Patch { command } => command.token(),
     }
 }
 
 /// Everything else is played live and needs only the audio permission.
-pub fn MixerCommand.edits_project(cmd: MixerCommand) -> bool { cmd is .Aux { change: .Name { .. }, .. } }
+pub fn MixerCommand.edits_project(cmd: MixerCommand) -> bool {
+    cmd is .Aux { change: .Name { .. }, .. } | .Patch { .. }
+}
 
 priv fn bad_mixer(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid mixer value" }
@@ -179,6 +184,7 @@ pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
             }
         },
         .ClearSolo => {},
+        .Patch { command } => command.validate()?,
     }
 }
 
@@ -224,6 +230,9 @@ pub struct MixerStripState {
     /// Aux A to G, always all seven.
     pub sends: Vec<MixerSendState>
     pub dsp: MixerDspState
+    /// What the strip's channel map amounts to; `None` is the source's own
+    /// layout. Ask `MixerQuery.Patch` for the routes.
+    @std.Json(omit_empty: true) pub patch: Option<ChannelPatchSummary> = Option.None
 }
 
 @derive(Eq, Show, std.Json)
@@ -262,6 +271,7 @@ pub fn MixerStripState.validate(strip: MixerStripState) fails { WireError } {
     for send in strip.sends {
         mixer_between("level_millidb", send.level_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
     }
+    if strip.patch is .Some(patch) { patch.validate()? }
 }
 
 pub fn MixerBusState.validate(bus: MixerBusState) fails { WireError } {

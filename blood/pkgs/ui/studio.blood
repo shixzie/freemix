@@ -525,7 +525,21 @@ fn studio_apply_event(
     next.tracker = tracker
     next.revision = revision
     let notices: Vec<str> = []
-    match event.payload {
+    let payload = event.payload.clone()
+    if payload is .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } | .CueChanged { .. } {
+        if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
+            revision - model.revision != 1 || (try freemix.protocol.validate_event_message(event)).is_err() {
+            return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid editor update"] }
+        }
+        if payload is .MixerChanged { change: .Strip { state }, .. } {
+            if !(model.inputs.any { row => row.input.value == state.input.value }) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Unknown mixer strip"] }
+            }
+            payload = .InputAudioChanged { input: state.input, gain_millidb: state.gain_millidb,
+                muted: state.muted, soloed: state.soloed }
+        }
+    }
+    match payload {
         .InputLifecycleChanged { change, history } => {
             if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
                 revision - model.revision != 1 || history != event.edit_history ||
@@ -737,7 +751,7 @@ fn studio_apply_event(
         _ => {}
     }
     let updated = next.clone()
-    updated.edit_history = if event.payload is .ShortcutChanged { history, .. } { history } else { event.edit_history }
+    updated.edit_history = event.payload.history() ?? event.edit_history
     if event.payload is .InputLifecycleChanged { .. } | .InputAdded { .. } | .InputRemoved { .. } |
         .InputRenamed { .. } | .InputOrderChanged { .. } {
         updated = studio_mixer_observe(updated)

@@ -241,12 +241,12 @@ pub fn CommandTracker.queue(
     let id = tracker.next_id + 1
     let command = build_command(payload, id, id)
     if payload is .SetLogicalOutput { .. } | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } |
-        .ClearDisplayOutput { .. } | .Bank { .. } | .Inputs { .. } {
+        .ClearDisplayOutput { .. } | .Bank { .. } | .Inputs { .. } | .Scene { .. } | .Mixer { .. } {
         command.expected_revision = .Some(tracker.known_revision)
     }
     // A key must not fire what it was changed to after the operator last saw
     // it, so a fire depends on the revision seen just as an edit does.
-    if payload is .Shortcut { .. } {
+    if (payload is .Shortcut { .. } | .Cue { .. }) && !(payload is .Cue { operation: .Stop { .. } }) {
         command.expected_revision = .Some(tracker.known_revision)
     }
     let next = CommandTracker.track(tracker, command.clone(), optimistic)?

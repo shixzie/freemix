@@ -109,6 +109,10 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .SystemAudioDevicesRequest(req) => validate_request_id(req.request_id)?,
         .AudioOutputDevicesRequest(req) => validate_request_id(req.request_id)?,
         .DisplayInventoryRequest(req) => validate_request_id(req.request_id)?,
+        .SceneLayoutRequest(req) => req.validate()?,
+        .TitleDeskRequest(req) => req.validate()?,
+        .MixerDeskRequest(req) => req.validate()?,
+        .CueDeskRequest(req) => req.validate()?,
         .ScreenCaptureTargetsRequest(req) => validate_request_id(req.request_id)?,
         .WebAccessRequest(req) => validate_web_access_request(req)?,
         .MultiviewRequest(req) => validate_multiview_request(req)?,
@@ -121,23 +125,48 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
     }
 }
 
+/// In a batch the edit status belongs to the event itself. In a standalone
+/// record or a delta the two copies must agree.
+pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> {
+    match payload {
+        .InputLifecycleChanged { history, .. } | .ShortcutChanged { history, .. } |
+        .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } |
+        .MixerChanged { history, .. } => .Some(history),
+        _ => .None,
+    }
+}
+
+priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { WireError } {
+    match payload {
+        .SceneLayoutChanged { change, .. } => change.validate()?,
+        .TitleChanged { change, .. } => change.validate()?,
+        .MixerChanged { change, .. } => change.validate()?,
+        .CueChanged { status: .Some(row), .. } => row.validate()?,
+        _ => return,
+    }
+    if payload.history() is .Some(history) { validate_edit_history(history, revision)? }
+}
+
+pub fn validate_event_message(event: EventMessage) fails { WireError } {
+    validate_edit_history(event.edit_history, event.cursor.revision)?
+    if event.payload.history() is .Some(history) && history != event.edit_history {
+        fail WireError.InvalidField { field: "edit_history", value: "inconsistent" }
+    }
+    validate_bank_event(event.payload)?
+    validate_input_event(event)?
+    validate_shortcut_event(event.payload, event.cursor.revision)?
+    validate_editor_event(event.payload, event.cursor.revision)?
+    validate_playlist_event(event.payload)?
+    if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
+    if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
+}
+
 pub fn validate_server_message(message: ServerMessage) -> () fails { WireError } {
     match message {
         .HandshakeResponse(response) => validate_handshake_response(response)?,
         .Snapshot(snapshot) => SnapshotMessage.validate(snapshot)?,
         .PlaylistState(message) => message.validate()?,
-        .Event(event) => {
-            validate_edit_history(event.edit_history, event.cursor.revision)?
-            validate_bank_event(event.payload)?
-            validate_input_event(event)?
-            validate_shortcut_event(event.payload, event.cursor.revision)?
-            if event.payload is .ShortcutChanged { history, .. } && history != event.edit_history {
-                fail bad_shortcut("edit_history")
-            }
-            validate_playlist_event(event.payload)?
-            if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
-            if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
-        },
+        .Event(event) => validate_event_message(event)?,
         .RevisionDelta(delta) => RevisionDelta.validate(delta)?,
         .DurableEventBatch(batch) => DurableEventBatch.validate(batch)?,
         .DurableGap(gap) => DurableGap.validate(gap)?,
@@ -161,6 +190,10 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .SystemAudioDevices(msg) => validate_system_audio_devices(msg)?,
         .AudioOutputDevices(msg) => validate_audio_output_devices(msg)?,
         .DisplayInventory(msg) => validate_display_inventory(msg)?,
+        .SceneLayout(msg) => msg.validate()?,
+        .TitleDesk(msg) => msg.validate()?,
+        .MixerDesk(msg) => msg.validate()?,
+        .CueDesk(msg) => msg.validate()?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
         .SecondaryMixStatus(msg) => msg.validate()?,
         .InputAvailability(msg) => msg.validate()?,

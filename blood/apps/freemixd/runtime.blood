@@ -45,7 +45,7 @@ pub service DaemonMaintenance {
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
-    freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost
+    freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
@@ -86,6 +86,26 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         max_batches: u64,
     ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.control.control_events_page(state, after_revision, max_batches)
+    }
+
+    fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> {
+        state.with { core => freemix.control.editor_scene(core, caller, request) }
+    }
+
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> {
+        state.with { core => freemix.control.editor_title(core, caller, request) }
+    }
+
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> {
+        state.with { core => freemix.control.editor_mixer(core, caller, request) }
+    }
+
+    fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> {
+        state.with { core => freemix.control.editor_cue(core, request) }
     }
 
     fn revision() -> u64 {

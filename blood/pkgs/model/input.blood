@@ -963,6 +963,7 @@ pub enum InputSourceSpec {
     Document { asset_uri: str = "" }
     ScreenCapture { @std.Json(default: true) config: ScreenCaptureConfig }
     Replay
+    MixFeed { feed: MixFeed = MixFeed.Program }
 }
 
 impl std.Default for InputSourceSpec {
@@ -1023,7 +1024,7 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
             }
         },
         .ScreenCapture { config } => { config.validate()? },
-        .Replay => {},
+        .Replay | .MixFeed { .. } => {},
     }
 }
 

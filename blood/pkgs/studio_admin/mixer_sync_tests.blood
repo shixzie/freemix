@@ -286,7 +286,7 @@ priv fn mt_reply(desk: MtDesk, query: freemix.protocol.MixerQuery) -> freemix.pr
             for i in from..std.num.min(from + 2, total) { strips.push(desk.strips[i].clone()) }
             .Strips { offset: from.to_u32(), total: total.to_u32(), soloed: 0, strips }
         },
-        .Buses { .. } => mt_buses(desk.bus),
+        _ => mt_buses(desk.bus),
     }
 }
 

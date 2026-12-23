@@ -1,0 +1,11 @@
+namespace freemix.protocol
+
+test "bus feed: create and replace cross the wire for either bus" {
+    for source in [WireInputSource.ProgramFeed, .PreviewFeed] {
+        for op in [InputCommand.Create { input: id2(), name: "Return", source: source.clone() },
+            .Replace { input: id1(), source: source.clone() }] {
+            let msg = ClientMessage.Command(media_command(.Inputs { operation: op.clone() }))
+            assert decode_client_line(encode_client_line(msg)?)? == msg && !op.requests_import()
+        }
+    }
+}

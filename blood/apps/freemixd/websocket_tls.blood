@@ -1,0 +1,661 @@
+namespace freemixd_main
+
+/// TLS below the HTTP server. Connections accepted from the one mounted
+/// listener carry TLS records, while `recv_upto` and `send_from` on them see
+/// only plaintext. Whoever owns the descriptor, the HTTP reactor first and
+/// SessionIo after an upgrade, therefore needs no TLS code of its own. Every
+/// other descriptor passes through untouched.
+///
+/// The number stays open until its owner closes it: a TLS failure is reported
+/// through the next read or write, never by closing behind the poller.
+///
+/// Provide `RealCloser`, `KeepOpen`, `TlsSockets(table)` and
+/// then `SecureNet` with `SecurePoll`, each inside the one before, around both
+/// the HTTP server and SessionIo.
+priv shareable service SecureSockets {
+    /// From now on `listener` speaks only TLS.
+    fn mount(listener: i32, move server: tls.TlsServer, handshake_ms: u64)
+    /// Call it after the server returned, which closed the sockets it still
+    /// had. Forgets the identity and stops waiting for their last bytes.
+    /// Session sockets stay with SessionIo, so it may close before or after.
+    fn unmount()
+
+    // Only for SecureNet and SecurePoll.
+    fn guards(listener: i32) -> bool
+    fn holds(raw: i32) -> bool
+    fn admit(raw: i32) -> bool
+    fn read(raw: i32, max: u64) -> SecureIo
+    fn write(raw: i32, tx: std.bytes.Bytes, from: u64) -> SecureIo
+    /// Both answer false for a descriptor that is not one of ours.
+    fn shut(raw: i32) -> bool
+    fn close(raw: i32) -> bool
+    fn watch(raw: i32, token: Option<std.sys.Token>, interest: std.sys.Interest)
+    fn plan() -> SecurePlan
+    fn asked(raw: i32, interest: std.sys.Interest)
+}
+
+priv enum SecurePeer {
+    /// TLS has ended. Only the descriptor is left.
+    Gone
+    Shaking(tls.io.Handshake)
+    Open(tls.io.Stream)
+    /// close_notify is queued. Nothing more can be sent.
+    Closing(tls.io.Wire)
+}
+
+priv struct SecureSlot {
+    raw: i32 = -1
+    peer: SecurePeer
+    /// Decrypted bytes that did not fit the last read, from `at` on.
+    plain: std.bytes.Bytes
+    at: u64 = 0
+    /// Ends the handshake, or the wait for a closed socket's last bytes.
+    deadline: u64 = 0
+    token: Option<std.sys.Token> = .None
+    /// What the owner waits for, and what the kernel was asked for.
+    base: std.sys.Interest
+    asked: std.sys.Interest
+    handed: bool = false
+    /// The owner closed it while sealed bytes were still queued.
+    lingering: bool = false
+    half_closed: bool = false
+    discarded: u64 = 0
+}
+
+priv struct SecureState {
+    server: Option<tls.TlsServer>
+    listener: i32 = -1
+    handshake_ms: u64 = 0
+    slots: Vec<SecureSlot>
+    by_fd: Map<i32, u64>
+    free: Vec<u64>
+}
+
+/// Plaintext sealed ahead of the socket. For a session it stays as small as
+/// one record, since revocation cannot take back what was sealed.
+priv const SEAL_HTTP: u64 = 65_536
+priv const SEAL_SESSION: u64 = 16_384
+priv const SECURE_LINGER_MS: u64 = 5_000
+priv const SECURE_LINGER_BYTES: u64 = 65_536
+// Includes handshakes, upgraded sessions and sockets flushing their last
+// records. HTTP's active connection count no longer covers the last two.
+priv const MAX_SECURE_CONNECTIONS: u64 = 24
+
+priv enum SecureIo {
+    /// Not one of ours.
+    Pass
+    Data(Vec<u8>)
+    Sent(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+/// Really closes a descriptor, underneath `KeepOpen`.
+priv shareable service SocketCloser { fn close_now(raw: i32) }
+
+priv layer RealCloser: SocketCloser needs { std.sys.Net } {
+    fn close_now(raw: i32) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Lets TLS give up a socket without closing the number under its owner.
+priv layer KeepOpen: std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+    ..
+}
+
+priv fn secure_error(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "TLS socket" } }
+
+priv fn drop_secure(move peer: SecurePeer) needs { std.sys.Net } {
+    match move peer {
+        .Gone => (),
+        .Shaking(hs) => hs.close(),
+        .Open(stream) => stream.close(),
+        .Closing(wire) => wire.close(),
+    }
+}
+
+priv fn take_secure(mut s: SecureSlot) -> SecurePeer { std.mem.replace<SecurePeer>(mut s.peer, SecurePeer.Gone) }
+
+priv fn put_secure(mut s: SecureSlot, move peer: SecurePeer) needs { std.sys.Net } {
+    drop_secure(std.mem.replace<SecurePeer>(mut s.peer, move peer))
+}
+
+priv fn secure_pending(s: SecureSlot) -> u64 {
+    match s.peer {
+        .Gone => 0,
+        .Shaking(hs) => hs.pending_write(),
+        .Open(stream) => stream.pending_write(),
+        .Closing(wire) => wire.pending_write(),
+    }
+}
+
+/// Whether a read would answer at once although the socket is quiet.
+priv fn secure_ready(s: SecureSlot, now: u64) -> bool {
+    if s.at < s.plain.len() { return true }
+    match s.peer {
+        .Gone => true,
+        .Shaking(_) => now >= s.deadline,
+        .Open(stream) => !stream.peer_closed() && !stream.needs_recv(),
+        .Closing(_) => false,
+    }
+}
+
+priv fn give_plain(mut s: SecureSlot, max: u64) -> SecureIo {
+    let end = std.num.min(s.plain.len(), s.at.saturating_add(max))
+    let out = s.plain.view_range(s.at, end).to_vec()
+    s.at = end
+    if s.at == s.plain.len() {
+        s.plain.zeroize()
+        s.at = 0
+    }
+    .Data(move out)
+}
+
+priv fn read_open(mut s: SecureSlot, move stream: tls.io.Stream, max: u64) -> SecureIo needs { std.sys.Net } {
+    let (next, flow) = stream.read(mut s.plain)
+    put_secure(mut s, .Open(move next))
+    match flow {
+        .Moved { .. } => give_plain(mut s, max),
+        .Blocked => .Blocked,
+        .Ended => .Ended,
+        .Failed { .. } => .Failed,
+    }
+}
+
+priv fn secure_read(mut s: SecureSlot, max: u64, now: u64) -> SecureIo needs { std.sys.Net } {
+    if s.at < s.plain.len() { return give_plain(mut s, max) }
+    match take_secure(mut s) {
+        .Gone => .Failed,
+        .Shaking(hs) => match (try hs.drive(now)) {
+            .Err(_) => .Failed,
+            .Ok(.Waiting { hs: next }) => {
+                put_secure(mut s, .Shaking(move next))
+                .Blocked
+            }
+            .Ok(.Open { stream }) => {
+                // Only HTTP/1.1 is spoken above this.
+                if stream.alpn() is .Some(name) && name != "http/1.1" {
+                    stream.close()
+                    return .Failed
+                }
+                read_open(mut s, move stream, max)
+            }
+        },
+        .Open(stream) => read_open(mut s, move stream, max),
+        .Closing(wire) => {
+            put_secure(mut s, .Closing(move wire))
+            secure_flush(mut s)
+            // Discard what still arrives, but not without end.
+            match take_secure(mut s) {
+                .Closing(rest) => {
+                    let flow = rest.receive()
+                    rest.clear_read()
+                    put_secure(mut s, .Closing(move rest))
+                    match flow {
+                        .Moved { n } => {
+                            s.discarded = s.discarded.saturating_add(n)
+                            if s.discarded >= SECURE_LINGER_BYTES { .Ended } else { .Blocked }
+                        }
+                        .Blocked => .Blocked,
+                        .Ended | .Failed { .. } => .Ended,
+                    }
+                }
+                other => {
+                    drop_secure(move other)
+                    .Ended
+                }
+            }
+        }
+    }
+}
+
+priv fn secure_write(mut s: SecureSlot, bytes: [u8]) -> SecureIo needs { std.sys.Net } {
+    match take_secure(mut s) {
+        .Open(stream) => {
+            // Refuses new plaintext until the sealed records before it are out.
+            let (next, flow) = stream.write(bytes)
+            put_secure(mut s, .Open(move next))
+            match flow {
+                .Moved { n } => .Sent(n),
+                .Blocked => .Blocked,
+                .Ended | .Failed { .. } => .Failed,
+            }
+        }
+        .Shaking(hs) => {
+            put_secure(mut s, .Shaking(move hs))
+            .Blocked
+        }
+        .Closing(wire) => {
+            put_secure(mut s, .Closing(move wire))
+            .Failed
+        }
+        .Gone => .Failed,
+    }
+}
+
+/// Sends sealed bytes. A failure shows at the owner's next read or write.
+priv fn secure_flush(mut s: SecureSlot) needs { std.sys.Net } {
+    match take_secure(mut s) {
+        .Open(stream) => {
+            let _ = stream.flush()
+            put_secure(mut s, .Open(move stream))
+        }
+        .Closing(wire) => {
+            match wire.flush() {
+                .Done => if !s.half_closed {
+                    let _ = try wire.half_close()
+                    s.half_closed = true
+                }
+                .Pending => (),
+                .Failed { .. } => {
+                    wire.close()
+                    return
+                }
+            }
+            put_secure(mut s, .Closing(move wire))
+        }
+        other => put_secure(mut s, move other),
+    }
+}
+
+/// Ends our side with close_notify, after whatever is already sealed.
+priv fn secure_shutdown(mut s: SecureSlot) needs { std.sys.Net } {
+    match take_secure(mut s) {
+        .Open(stream) => {
+            s.plain.zeroize()
+            s.at = 0
+            put_secure(mut s, .Closing(stream.close_notify()))
+            secure_flush(mut s)
+        }
+        .Shaking(hs) => hs.close(),
+        other => put_secure(mut s, move other),
+    }
+}
+
+/// Whether the descriptor can close now. An answer may be sealed but still
+/// waiting for the socket, where plain TCP would leave it to the kernel, so
+/// such a socket outlives its owner for a moment. The HTTP server closes
+/// without close_notify when it aborts, and then so does this.
+priv fn secure_release(mut s: SecureSlot, now: u64) -> bool needs { std.sys.Net } {
+    if s.handed {
+        secure_shutdown(mut s)
+        return true
+    }
+    s.token = .None
+    if s.peer is .Shaking(_) { return true }
+    secure_flush(mut s)
+    if secure_pending(s) == 0 { return true }
+    s.lingering = true
+    s.deadline = now.saturating_add(SECURE_LINGER_MS)
+    false
+}
+
+priv fn empty_slot() -> SecureSlot {
+    SecureSlot { peer: SecurePeer.Gone, plain: std.bytes.Bytes.new(),
+        base: std.sys.Interest.empty(), asked: std.sys.Interest.empty() }
+}
+
+/// Closes the descriptor for real and frees its slot.
+priv fn reap(mut st: SecureState, i: u64) needs { std.sys.Net, SocketCloser } {
+    let raw = st.slots[i].raw
+    st.slots[i].plain.zeroize()
+    st.slots[i].at = 0
+    put_secure(mut st.slots[i], SecurePeer.Gone)
+    let _ = st.by_fd.remove(raw)
+    st.slots[i].raw = -1
+    st.slots[i].token = .None
+    st.slots[i].lingering = false
+    st.free.push(i)
+    SocketCloser.close_now(raw)
+}
+
+priv fn admit_secure(mut st: SecureState, raw: i32, seed: [u8; 32], now: u64) -> bool needs { std.sys.Net } {
+    let .Some(server) = st.server else { return false }
+    if st.free.is_empty() && st.slots.len_linear() >= MAX_SECURE_CONNECTIONS { return false }
+    let hs = tls.io.Handshake.server(server, std.os.from_raw(raw), seed, now, st.handshake_ms)
+    let i = match (try st.free.pop()) {
+        .Ok(old) => old,
+        .Err(_) => {
+            st.slots.push(empty_slot())
+            st.slots.len_linear() - 1
+        }
+    }
+    st.slots[i].raw = raw
+    st.slots[i].deadline = now.saturating_add(st.handshake_ms)
+    st.slots[i].handed = false
+    st.slots[i].half_closed = false
+    st.slots[i].discarded = 0
+    put_secure(mut st.slots[i], .Shaking(move hs))
+    let _ = st.by_fd.put(raw, i)
+    true
+}
+
+/// What one wait must do for the TLS sockets.
+priv struct SecurePlan {
+    changes: Vec<(i32, std.sys.Token, std.sys.Interest)> = []
+    /// Sockets whose writability only TLS waits for, and whether the owner
+    /// waits to read.
+    ours: Vec<(u64, bool)> = []
+    ready: Vec<std.sys.Token> = []
+    /// Time left until the first handshake or lingering socket expires.
+    next_ns: Option<u64> = .None
+}
+
+priv fn plan_wait(mut st: SecureState, now: u64) -> SecurePlan needs { std.sys.Net, SocketCloser } {
+    let plan = SecurePlan {}
+    for i in 0..st.slots.len_linear() {
+        if st.slots[i].raw < 0 { continue }
+        let due: Option<u64> = if st.slots[i].lingering || st.slots[i].peer is .Shaking(_) { .Some(st.slots[i].deadline) } else { .None }
+        if secure_pending(st.slots[i]) > 0 && !(st.slots[i].peer is .Shaking(_)) {
+            secure_flush(mut st.slots[i])
+        }
+        let waiting = secure_pending(st.slots[i]) > 0
+        if st.slots[i].lingering && (!waiting || now >= st.slots[i].deadline) {
+            reap(mut st, i)
+            continue
+        }
+        if due is .Some(at) {
+            let left = at.saturating_sub(now).saturating_mul(1_000_000)
+            plan.next_ns = .Some(std.num.min(left, plan.next_ns ?? left))
+        }
+        let .Some(token) = st.slots[i].token else {
+            // The server lets go of a socket and closes it in one turn. One
+            // that is still open by now went to a session.
+            if !st.slots[i].lingering { st.slots[i].handed = true }
+            continue
+        }
+        let base = st.slots[i].base
+        let want = if waiting { base.with(.Writable) } else { base }
+        if want != st.slots[i].asked { plan.changes.push((st.slots[i].raw, token, want)) }
+        if want != base { plan.ours.push((token.raw, base.contains(.Readable))) }
+        if base.contains(.Readable) && secure_ready(st.slots[i], now) { plan.ready.push(token) }
+    }
+    plan
+}
+
+priv fn install_identity(mut st: SecureState, listener: i32, move server: tls.TlsServer, handshake_ms: u64) -> Option<tls.TlsServer> {
+    st.listener = listener
+    st.handshake_ms = handshake_ms
+    std.mem.replace<Option<tls.TlsServer>>(mut st.server, .Some(move server))
+}
+
+priv fn secure_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The TLS sockets of one gateway. Create it with `secure_table`, and call
+/// `close_secure`, outside all of these layers, once neither the server nor
+/// SessionIo is left.
+priv fn secure_table() -> std.sync.Shared<std.sync.Mutex<SecureState>> {
+    std.sync.Shared.new_mutex<SecureState>(SecureState {
+        server: .None, slots: Vec.new_linear<SecureSlot>(), by_fd: Map.new(), free: [],
+    })
+}
+
+priv fn close_secure(move table: std.sync.Shared<std.sync.Mutex<SecureState>>) needs { std.sys.Net } {
+    std.sync.Shared.release_with<std.sync.Mutex<SecureState>>(move table, |move state: std.sync.Mutex<SecureState>| {
+        close_state(std.sync.Mutex.into_inner<SecureState>(move state))
+    })
+}
+
+priv fn close_state(move st: SecureState) needs { std.sys.Net } {
+    let SecureState { server, slots, .. } = move st
+    for slot in move slots {
+        let SecureSlot { raw, peer, .. } = move slot
+        // Out here TLS closes the descriptor together with its state.
+        if peer is .Gone && raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        drop_secure(move peer)
+    }
+    if move server is .Some(identity) { identity.close() }
+}
+
+priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): SecureSockets
+    needs { std.sys.Net, SocketCloser, std.sys.Clock, std.sys.Random } {
+
+    fn mount(listener: i32, move server: tls.TlsServer, handshake_ms: u64) {
+        let old = table.with_mutex(|mut st: SecureState| -> Option<tls.TlsServer> {
+            install_identity(mut st, listener, move server, handshake_ms)
+        })
+        if move old is .Some(previous) { previous.close() }
+    }
+
+    fn unmount() {
+        let old = table.with_mutex { mut st =>
+            st.listener = -1
+            for i in 0..st.slots.len_linear() {
+                if st.slots[i].raw >= 0 && st.slots[i].lingering { reap(mut st, i) }
+            }
+            std.mem.replace<Option<tls.TlsServer>>(mut st.server, .None)
+        }
+        if move old is .Some(previous) { previous.close() }
+    }
+
+    fn guards(listener: i32) -> bool { table.with_mutex { st => st.listener == listener } }
+    fn holds(raw: i32) -> bool { table.with_mutex { st => st.by_fd.get_cloned(raw) is .Some(_) } }
+
+    fn admit(raw: i32) -> bool {
+        let .Ok(random) = (try std.sys.Random.bytes(32)) else { return false }
+        if random.len() != 32 { return false }
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0..32 { seed[i] = random[i] }
+        std.crypto.Wipe.wipe_in_place(mut random)
+        let now = secure_now()
+        let admitted = table.with_mutex { mut st => admit_secure(mut st, raw, seed, now) }
+        std.mem.volatile_zero(mut seed)
+        admitted
+    }
+
+    fn read(raw: i32, max: u64) -> SecureIo {
+        let now = secure_now()
+        table.with_mutex { mut st =>
+            match st.by_fd.get_cloned(raw) {
+                .Some(i) => secure_read(mut st.slots[i], max, now),
+                .None => SecureIo.Pass,
+            }
+        }
+    }
+
+    fn write(raw: i32, tx: std.bytes.Bytes, from: u64) -> SecureIo {
+        table.with_mutex { mut st =>
+            match st.by_fd.get_cloned(raw) {
+                .Some(i) => {
+                    let cap = if st.slots[i].handed { SEAL_SESSION } else { SEAL_HTTP }
+                    let end = std.num.min(tx.len(), from.saturating_add(cap))
+                    secure_write(mut st.slots[i], tx.view_range(from, end))
+                }
+                .None => SecureIo.Pass,
+            }
+        }
+    }
+
+    fn shut(raw: i32) -> bool {
+        table.with_mutex { mut st =>
+            let .Some(i) = st.by_fd.get_cloned(raw) else { return false }
+            secure_shutdown(mut st.slots[i])
+            true
+        }
+    }
+
+    fn close(raw: i32) -> bool {
+        let now = secure_now()
+        table.with_mutex { mut st =>
+            if st.listener == raw { st.listener = -1 }
+            let .Some(i) = st.by_fd.get_cloned(raw) else { return false }
+            let done = secure_release(mut st.slots[i], now)
+            if done { reap(mut st, i) }
+            true
+        }
+    }
+
+    fn watch(raw: i32, token: Option<std.sys.Token>, interest: std.sys.Interest) {
+        table.with_mutex { mut st =>
+            if st.by_fd.get_cloned(raw) is .Some(i) {
+                st.slots[i].token = token
+                if token.is_some() { st.slots[i].handed = false }
+                st.slots[i].base = interest
+                st.slots[i].asked = interest
+            }
+        }
+    }
+
+    fn plan() -> SecurePlan {
+        let now = secure_now()
+        table.with_mutex { mut st => plan_wait(mut st, now) }
+    }
+
+    fn asked(raw: i32, interest: std.sys.Interest) {
+        table.with_mutex { mut st => if st.by_fd.get_cloned(raw) is .Some(i) { st.slots[i].asked = interest } }
+    }
+}
+
+priv layer SecureNet: std.sys.Net needs { std.sys.Net, SecureSockets, SocketCloser } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if SecureSockets.guards(listener.borrow().raw_fd()) { fail secure_error(.Invalid) }
+        std.sys.Net.accept(listener)?
+    }
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let guarded = SecureSockets.guards(listener.borrow().raw_fd())
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        // Without a seed or an identity, nothing is served in its place.
+        if guarded && !SecureSockets.admit(fd.borrow().raw_fd()) {
+            SocketCloser.close_now(std.os.into_raw(move fd))
+            fail secure_error(.WouldBlock)
+        }
+        fd
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        match SecureSockets.read(fd.borrow().raw_fd(), max) {
+            .Pass => std.sys.Net.recv_upto(fd, mut into, max)?,
+            .Data(bytes) => {
+                let n = bytes.len()
+                into.push_bytes(bytes)
+                n
+            }
+            .Ended => 0,
+            .Blocked => fail secure_error(.WouldBlock),
+            .Sent(_) | .Failed => fail secure_error(.BrokenPipe),
+        }
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        match SecureSockets.write(fd.borrow().raw_fd(), tx, from) {
+            .Pass => std.sys.Net.send_from(fd, tx, from)?,
+            .Sent(n) => n,
+            .Blocked => fail secure_error(.WouldBlock),
+            .Data(_) | .Ended | .Failed => fail secure_error(.BrokenPipe),
+        }
+    }
+
+    // The other ways out would bypass TLS, and nothing here uses them.
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if SecureSockets.holds(fd.borrow().raw_fd()) { fail secure_error(.Invalid) }
+        std.sys.Net.send(fd, bytes)?
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if SecureSockets.holds(fd.borrow().raw_fd()) { fail secure_error(.Invalid) }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64>
+        fails { std.sys.IoError } {
+        if SecureSockets.holds(fd.borrow().raw_fd()) { return .None }
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if SecureSockets.holds(fd.borrow().raw_fd()) { return .None }
+        std.sys.Net.native_fd(fd)
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        if !SecureSockets.shut(fd.borrow().raw_fd()) { std.sys.Net.shutdown_write(fd)? }
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        if !SecureSockets.close(raw) { SocketCloser.close_now(raw) }
+    }
+
+    ..
+}
+
+priv layer SecurePoll: std.sys.Poll needs { std.sys.Poll, SecureSockets } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        SecureSockets.watch(fd, .Some(token), interest)
+    }
+
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+        SecureSockets.watch(fd, .Some(token), interest)
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        SecureSockets.watch(fd, .None, std.sys.Interest.empty())
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+
+    /// Adds the readiness only TLS knows of: plaintext already decrypted, and
+    /// sealed bytes that wait for a socket whose owner wants to read.
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let plan = SecureSockets.plan()
+        for (raw, token, want) in plan.changes {
+            if (try std.sys.Poll.modify(mut p, raw, token, want)) is .Ok(_) { SecureSockets.asked(raw, want) }
+        }
+        let limit = timeout_ns
+        if plan.next_ns is .Some(left) { limit = .Some(std.num.min(left, timeout_ns ?? left)) }
+        if !plan.ready.is_empty() { limit = .Some(0) }
+        let _ = std.sys.Poll.wait(mut p, mut out, limit)?
+        for i in 0..out.len() {
+            for (token, reads) in plan.ours {
+                if out[i].token.raw == token && out[i].writable {
+                    out[i].writable = false
+                    // Reading also drives a handshake.
+                    if reads { out[i].readable = true }
+                }
+            }
+        }
+        for token in plan.ready {
+            let found = false
+            for i in 0..out.len() {
+                if out[i].token.raw == token.raw {
+                    out[i].readable = true
+                    found = true
+                }
+            }
+            if !found {
+                out.push(std.sys.PollEvent { token, readable: true, writable: false, hangup: false, error: false })
+            }
+        }
+        out.len()
+    }
+
+    ..
+}
+
+/// Binds the gateway and puts TLS on its listener before anyone can connect.
+/// Serve the result with the ordinary `run` or `run_on_signals`, never with
+/// `run_tls`. Call `SecureSockets.unmount` afterwards.
+priv fn bind_secure(move config: http.ServerConfig, move identity: tls.TlsServer) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net, SecureSockets } fails { std.sys.IoError } {
+    let listener = http.listen_on(config.addr, config.port) catch {
+        e => {
+            identity.close()
+            fail e
+        }
+    }
+    SecureSockets.mount(listener.borrow().raw_fd(), move identity, config.handshake_timeout_ms)
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        if config.port == 0 { std.sys.Net.local_port(listener)? } else { config.port }
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            SecureSockets.unmount()
+            fail e
+        }
+    }
+    http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: config.addr, port }, move config)
+}

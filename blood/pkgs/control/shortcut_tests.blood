@@ -199,6 +199,9 @@ test "shortcut control: a script shortcut needs the rights of every verb in any 
         replica.install_snapshot(core.snapshot())
         assert control_submit_at(mut core, operator, sc_fire("plain", 1), 2)? is .Accepted { .. }
         assert !core.snapshot().shortcuts[0].needs_edit
+        // A running script cannot be edited.
+        assert sc_issue(control_submit_at(mut core, editor, sc_script("busy", "cut\n"), 2)?) == "conflict:script:script_running"
+        assert control_submit_at(mut core, operator, pc_cmd("stop", "stop", .StopScript { runs: [] }), 2)? is .Accepted { .. }
 
         // The privileged verb sits in a branch that would not run.
         let source = "if 1 == 2\ntitle_text 1, 1, \"SECRET\"\nend\n"

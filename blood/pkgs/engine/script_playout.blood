@@ -1,0 +1,326 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Script playout (RC-011). A part of a script is everything up to its next
+// `wait`. It is planned here on a copy of the show, whole or not at all, and
+// the authority then commits it as one `RunScriptActions`. Nothing in this
+// file reads a clock, saves, or changes the show it is given to plan on.
+// ---------------------------------------------------------------------------
+
+/// Each part costs one durable append, so a frame commits only a few. The
+/// others stay due and go first on the next frame.
+pub const MAX_SCRIPT_PARTS_PER_FRAME: u64 = 4
+
+/// What a run keeps from the moment it was allowed to start. The source is a
+/// copy: editing the saved script cannot give a run other rights.
+@derive(Eq, Show)
+pub struct ScriptGrant {
+    pub run: u64
+    pub script: u64
+    pub source: str
+    /// Started from a browser, or by something that cannot say. Title fields
+    /// hidden from browsers do not exist for such a run.
+    pub public_only: bool
+    /// Failed tries to commit the part that is due.
+    pub attempts: u64 = 0
+    /// The authority refused the part for good. Only the fault is left to save.
+    pub refused: bool = false
+}
+
+/// Every run that may still act. It lives as long as the process: a restart
+/// ends all runs.
+@derive(Eq, Show)
+pub struct ScriptGrants {
+    pub rows: Vec<ScriptGrant> = []
+    /// Actions that runs have shared on `frame`.
+    pub frame: u64 = 0
+    pub used: u64 = 0
+}
+
+pub fn ScriptGrants.index(grants: ScriptGrants, run: u64) -> Option<u64> {
+    for i in 0..grants.rows.len() { if grants.rows[i].run == run { return .Some(i) } }
+    .None
+}
+
+pub fn ScriptGrants.forget(mut grants: ScriptGrants, run: u64) {
+    if grants.index(run) is .Some(i) { let _ = grants.rows.try_remove(i) }
+}
+
+/// Call this after every commit and tick that can start or end a run, before
+/// anything can edit a script. Runs that left the show lose their grant, and
+/// a run seen for the first time is bound to its source as it is now.
+pub fn ScriptGrants.capture(mut grants: ScriptGrants, show: ShowState, public_only: bool) {
+    let kept: Vec<ScriptGrant> = []
+    for grant in grants.rows {
+        if show.script_run_index(grant.run) is .Some(i) && show.script_runs[i].script == grant.script &&
+            show.script_runs[i].fault.is_none() { kept.push(grant.clone()) }
+    }
+    grants.rows = kept
+    for row in show.script_runs {
+        // A run that already waited cannot be new. Without a grant it faults.
+        if row.fault.is_some() || row.suspension.is_some() || grants.index(row.run).is_some() { continue }
+        if grants.rows.len() >= freemix.script.MAX_SCRIPT_RUNS { continue }
+        let .Some(at) = show.script_index(row.script) else { continue }
+        grants.rows.push(ScriptGrant { run: row.run, script: row.script, source: show.scripts[at].source.clone(), public_only })
+    }
+}
+
+/// Where a run stands on a frame.
+@derive(Eq, Show)
+pub enum ScriptRunPhase {
+    /// Its next part may run now.
+    Due
+    Waiting { due_frame: u64 }
+    /// It failed. The row stays to report why until the script runs again, is
+    /// edited or is stopped.
+    Faulted { detail: str }
+    /// It finished or was stopped. Its id is never used again.
+    Ended
+}
+
+pub fn script_run_phase(show: ShowState, run: u64, frame: u64) -> ScriptRunPhase {
+    let .Some(i) = show.script_run_index(run) else { return .Ended }
+    if show.script_runs[i].fault is .Some(detail) { return .Faulted { detail: detail.clone() } }
+    if show.script_runs[i].due_frame > frame { .Waiting { due_frame: show.script_runs[i].due_frame } } else { .Due }
+}
+
+/// What becomes of a run once its part is saved.
+@derive(Eq, Show)
+pub enum ScriptNext {
+    Done
+    Wait { due_frame: u64, suspension: freemix.script.Suspension }
+    /// `script_failed:<kind>:<line>:<column>`. The part's actions are dropped.
+    Fault { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct ScriptPart {
+    pub run: u64
+    pub script: u64
+    pub frame: u64
+    pub actions: Vec<freemix.script.ScriptAction>
+    pub next: ScriptNext
+}
+
+@derive(Eq, Show)
+pub enum ScriptPlan {
+    Part(ScriptPart)
+    /// It still waits, or other runs used up this frame's actions.
+    Later
+    /// The run was stopped or has already ended.
+    Gone
+}
+
+priv struct ScriptDraft {
+    show: ShowState
+    actions: Vec<freemix.script.ScriptAction>
+    frame: u64
+    used: u64
+    public_only: bool
+    over_budget: bool
+}
+
+priv fn script_names_hidden_field(show: ShowState, action: freemix.script.ScriptAction) -> bool {
+    let (reference, field) = match action {
+        .TitleText { input, field, .. } => (input.clone(), field),
+        .TitleNumber { input, field, .. } => (input.clone(), field),
+        _ => return false,
+    }
+    let .Ok(input) = resolve_script_input(show, reference) else { return false }
+    let .Some(title) = show.title_index(input) else { return false }
+    let id = freemix.titles.FieldId.new(field)
+    let .Some(i) = show.titles[title].runtime.scene.fields.field_index(id) else { return false }
+    !show.titles[title].runtime.scene.fields.definitions[i].exposed
+}
+
+/// Runs one action on the draft with the rules its commit will meet. The
+/// answer is a refusal, which never holds text from the show or the script.
+priv fn script_draft_act(mut draft: ScriptDraft, action: freemix.script.ScriptAction) -> Option<str> {
+    if draft.used >= MAX_SCRIPT_ACTIONS_PER_TICK {
+        draft.over_budget = true
+        return .Some("frame_budget")
+    }
+    if draft.public_only && script_names_hidden_field(draft.show, action) { return .Some("unknown_field") }
+    let .Ok(command) = script_action_to_command(draft.show, action, draft.frame) else { return .Some("refused") }
+    let events: Vec<EngineEvent> = []
+    if reduce_command(mut draft.show, command, mut events, false).is_err() { return .Some("refused") }
+    draft.used += 1
+    draft.actions.push(action.clone())
+    .None
+}
+
+priv fn new_script_draft(show: ShowState, frame: u64, used: u64, public_only: bool) -> std.sync.Mutex<ScriptDraft> {
+    std.sync.Mutex.new(ScriptDraft { show: show.clone(), actions: [], frame, used, public_only, over_budget: false })
+}
+
+priv service ScriptDraftDesk {
+    /// The recorded actions, and whether the frame had no room for another.
+    fn recorded() -> (Vec<freemix.script.ScriptAction>, bool)
+}
+
+/// The only thing a running script can reach: a copy of the show.
+priv layer ScriptDraftHost(show: ShowState, frame: u64, used: u64, public_only: bool):
+    freemix.script.ScriptHost, ScriptDraftDesk {
+    let state: std.sync.Mutex<ScriptDraft> = new_script_draft(show, frame, used, public_only)
+
+    fn program() -> u32 {
+        state.with { mut d => if d.show.current_program() is .Some(id) { d.show.input_number(id) } else { 0u32 } }
+    }
+
+    fn preview() -> u32 {
+        state.with { mut d => if d.show.current_preview() is .Some(id) { d.show.input_number(id) } else { 0u32 } }
+    }
+
+    fn act(action: freemix.script.ScriptAction) fails { freemix.script.ScriptRefusal } {
+        let refusal: Option<str> = state.with { mut d => script_draft_act(mut d, action) }
+        match refusal {
+            .Some(message) => fail freemix.script.ScriptRefusal { message },
+            .None => (),
+        }
+    }
+
+    fn recorded() -> (Vec<freemix.script.ScriptAction>, bool) {
+        state.with { mut d => (d.actions.clone(), d.over_budget) }
+    }
+}
+
+priv fn script_failure_detail(kind: freemix.script.FailureKind, at: freemix.script.Span) -> str {
+    let token = match kind {
+        .Syntax => "syntax",
+        .Runtime => "runtime",
+        .Budget(budget) => budget.token(),
+        .Refused => "refused",
+    }
+    "script_failed:${token}:${at.line}:${at.column}"
+}
+
+/// Plans the due part of `run` on `frame`. `used` counts the actions other
+/// runs already committed on this frame.
+pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: u64, used: u64) -> ScriptPlan {
+    match script_run_phase(show, run, frame) {
+        .Due => {},
+        .Waiting { .. } => return .Later,
+        .Faulted { .. } | .Ended => return .Gone,
+    }
+    let .Some(at) = show.script_run_index(run) else { return .Gone }
+    let row = show.script_runs[at].clone()
+    let part = ScriptPart { run, script: row.script, frame, actions: [], next: .Done }
+    let start = freemix.script.Span.new(1, 1)
+    let grant = if grants.index(run) is .Some(i) { grants.rows[i].clone() } else {
+        ScriptGrant { run, script: row.script, source: "", public_only: true, refused: true }
+    }
+    if grant.refused || grant.script != row.script {
+        part.next = .Fault { detail: script_failure_detail(.Refused, start) }
+        return .Part(part)
+    }
+    let program = match freemix.script.parse(grant.source) {
+        .Ok(program) => program,
+        .Err(failure) => {
+            part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
+            return .Part(part)
+        },
+    }
+    let limits = freemix.script.script_limits(show.frame_rate)
+    let (report, recorded) = provide { ScriptDraftHost(show, frame, used, grant.public_only) } {
+        let report = match row.suspension {
+            .Some(waited) => freemix.script.resume(program, waited.state, limits),
+            .None => freemix.script.run(program, limits),
+        }
+        (report, ScriptDraftDesk.recorded())
+    }
+    if recorded.1 && used > 0 { return .Later }
+    if report.failure is .Some(failure) {
+        part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
+        return .Part(part)
+    }
+    part.actions = recorded.0.clone()
+    if report.suspension is .Some(waiting) {
+        part.next = .Wait { due_frame: frame.saturating_add(waiting.frames.to_u64()), suspension: waiting }
+    }
+    .Part(part)
+}
+
+/// Puts the run where the part leaves it. The host does this just before it
+/// submits the part, so the saved revision reports the new state, and puts
+/// the old row back if the submission fails.
+pub fn settle_script_run(mut show: ShowState, part: ScriptPart) {
+    let .Some(i) = show.script_run_index(part.run) else { return }
+    show.script_runs[i].waiting = false
+    show.script_runs[i].suspension = .None
+    match part.next {
+        .Done => {},
+        .Wait { due_frame, suspension } => {
+            show.script_runs[i].waiting = true
+            show.script_runs[i].due_frame = due_frame
+            show.script_runs[i].suspension = .Some(suspension.clone())
+        },
+        .Fault { detail } => show.script_runs[i].fault = .Some(detail.clone()),
+    }
+}
+
+pub fn restore_script_run(mut show: ShowState, row: ShowScriptRun) {
+    if show.script_run_index(row.run) is .Some(i) { show.script_runs[i] = row.clone() }
+}
+
+/// Makes the run due again, on `due_frame` at the earliest.
+pub fn postpone_script_run(mut show: ShowState, run: u64, due_frame: u64) {
+    let .Some(i) = show.script_run_index(run) else { return }
+    show.script_runs[i].waiting = true
+    show.script_runs[i].due_frame = due_frame
+}
+
+pub fn drop_script_run(mut show: ShowState, run: u64) {
+    if show.script_run_index(run) is .Some(i) { let _ = show.script_runs.try_remove(i) }
+}
+
+/// The due runs, the longest overdue first, so a busy frame starves nobody.
+pub fn script_work_order(show: ShowState, work: Vec<ScriptWork>) -> Vec<ScriptWork> {
+    let out = work.clone()
+    out.sort_by_key { w => if show.script_run_index(w.run) is .Some(i) { (show.script_runs[i].due_frame, w.run) } else { (0u64, w.run) } }
+    out
+}
+
+// ------------------------------- admission -------------------------------
+
+/// A script with an active run may not be edited, removed or run again.
+pub fn check_script_idle(show: ShowState, script: u64) -> Result<(), freemix.command.Rejection> {
+    if (show.script_runs.any { row => row.script == script && row.fault.is_none() }) {
+        return .Err(reject_conflict("script", "script_running", "script ${script} is running; stop it first"))
+    }
+    .Ok(())
+}
+
+/// Makes room for a new run of `script` and clears its last fault.
+pub fn admit_script_run(mut show: ShowState, script: u64) -> Result<(), freemix.command.Rejection> {
+    check_script_idle(show, script)?
+    let active: u64 = 0
+    for row in show.script_runs { if row.fault.is_none() { active += 1 } }
+    if active >= freemix.script.MAX_SCRIPT_RUNS {
+        return .Err(reject_conflict("script", "too_many_runs", "the maximum of 8 scripts is already running"))
+    }
+    remove_script_runs_of(mut show, script)
+    .Ok(())
+}
+
+/// Ends the named runs, or every run when none is named, and clears their
+/// faults. A named run that has ended in the meantime does not keep the
+/// others from stopping; it is refused only when nothing is left to stop.
+pub fn stop_script_runs(mut show: ShowState, runs: Vec<u64>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let kept: Vec<ShowScriptRun> = []
+    let ended: Vec<ShowScriptRun> = []
+    for row in show.script_runs {
+        if runs.is_empty() || runs.contains(row.run) { ended.push(row.clone()) } else { kept.push(row.clone()) }
+    }
+    if ended.is_empty() {
+        return .Err(if runs.is_empty() { reject_conflict("run", "nothing_running", "no script is running") }
+            else { reject_not_found("run", "unknown_script_run", "none of these script runs exists") })
+    }
+    show.script_runs = kept
+    for row in ended {
+        events.push(.ScriptStopped { run: row.run })
+        // Tells clients that the script is idle again.
+        events.push(.ScriptStarted { script: row.script, frame: show.current_frame })
+    }
+    .Ok(())
+}

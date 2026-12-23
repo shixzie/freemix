@@ -1,0 +1,153 @@
+namespace freemix.server
+
+priv fn delivery_title() -> freemix.protocol.EventPayload {
+    let input = freemix.protocol.WireInputId { value: 3 }
+    let state = freemix.protocol.TitleState {
+        input, name: "Guest", field_revision: 1, offset: 0, total: 2, fields: [
+            freemix.protocol.TitleFieldState {
+                field: freemix.protocol.WireTitleFieldId { value: 1 }, name: "Caption", exposed: true, revision: 1,
+                value: .Text { text: "visible-text" },
+            },
+            freemix.protocol.TitleFieldState {
+                field: freemix.protocol.WireTitleFieldId { value: 2 }, name: "Internal", exposed: false, revision: 0,
+                value: .Text { text: "private-text" },
+            },
+        ],
+    }
+    .TitleChanged { change: freemix.protocol.TitleChange { input, field_revision: 1, state: .Some(state) },
+        history: freemix.protocol.EditHistoryStatus.empty() }
+}
+
+priv fn delivery_batch() -> freemix.protocol.DurableEventBatch {
+    let payload = delivery_title()
+    let script = freemix.protocol.EventPayload.ScriptChanged { script: 1, script_name: "intro", source: "private-code" }
+    freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: test_server_identity(), revision: 8 },
+        events: [
+            freemix.protocol.DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) },
+            freemix.protocol.DurableEvent { sequence: 1, event_type: script.kind(), payload: std.json.encode(script) },
+        ],
+    }
+}
+
+test "editor delivery: delta, direct and retained events are filtered independently for each recipient" {
+    let server = test_server_identity()
+    let event = freemix.protocol.EventMessage {
+        cursor: freemix.protocol.EventCursor { engine: server.engine_identity(), revision: 8 },
+        payload: delivery_title(), edit_history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+    let delta = freemix.protocol.RevisionDelta { server: server.clone(), from_revision: 7, to_revision: 8, events: [event.clone()] }
+    let batch = freemix.protocol.ServerMessage.DurableEventBatch(delivery_batch())
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Operator, .Graphics, .Admin] {
+        for web in [true, false] {
+            let private = !web && role.allows_edit()
+            let visible = role.allows_edit() || role.allows_transition()
+            for record in [freemix.protocol.ServerMessage.Event(event.clone()), .RevisionDelta(delta.clone()), batch.clone()] {
+                let line = session_record(record, role, web)?
+                assert line.contains("visible-text") == visible
+                assert line.contains("private-text") == private && line.contains("Internal") == private
+                if record is .DurableEventBatch(_) { assert line.contains("private-code") == private }
+                let _ = freemix.protocol.decode_server_line(line)?
+            }
+        }
+    }
+    assert std.json.encode(batch).contains("private-text") && std.json.encode(batch).contains("private-code")
+}
+
+test "editor delivery: a resumed browser cannot see the desktop editor's private page" {
+    let server = test_server_identity()
+    let core = ready_core(test_config())?
+    let cursor = freemix.protocol.ResumeCursor { server: server.clone(), revision: 7 }
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Admin,
+        permissions: [], capabilities: test_caps(), server: server.clone(), current_revision: 8, outcome: .Resume { cursor },
+    }
+    let reply = freemix.ingress.HandshakeReply { response, initial: .Some(.ResumeBatches([delivery_batch()])) }
+    for web in [true, false] {
+        let grant = Option<RoleGrant>.Some(RoleGrant.new(9, .Admin))
+        let entry = if web { admit_web_session(mut core, grant, 0)? } else { admit_session(mut core, grant, 0)? }
+        let index = find_session_index(core, entry.session_id) ?? 0
+        let _ = prepare_handshake(mut core, index, test_handshake_request(.Admin), 1)
+        assert complete_handshake(mut core, index, reply, 2) == .Active
+        let lines = take_outbound(mut core, entry.session_id).lines
+        assert lines.len() == 2 && lines[1].contains("visible-text")
+        assert lines[1].contains("private-text") == !web && lines[1].contains("private-code") == !web
+        let .TitleChanged { change, .. } = delivery_title() else { assert false; return }
+        let .Some(state) = change.state else { assert false; return }
+        let page = freemix.protocol.TitleDeskMessage {
+            request_id: "p1", server: server.clone(), revision: 8, reply: .Title { state },
+        }
+        let status = enqueue_server_message_at(mut core, index, .TitleDesk(page), 3)
+        assert status == (if web { EnqueueStatus.InvalidMessage } else { .Queued })
+    }
+}
+
+priv layer DeliveryEditors: freemix.ingress.Editors {
+    fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> {
+        let server = test_server_identity()
+        if request.request_id == "foreign" { server.log_id = "old-project" }
+        .Some(freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server,
+            revision: 10, reply: .Index { offset: 0, total: 0, scenes: [] } })
+    }
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> {
+        .Some(freemix.protocol.TitleDeskMessage { request_id: request.request_id.clone(), server: test_server_identity(),
+            revision: 10, reply: .Index { offset: 0, total: 0, titles: [] } })
+    }
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> {
+        let reply: freemix.protocol.MixerReply = if request.query is .Patch { input } {
+            .Patch { state: freemix.protocol.ChannelPatchState { input, map: .None } }
+        } else {
+            .Strips { offset: 0, total: 0, soloed: 0, strips: [] }
+        }
+        .Some(freemix.protocol.MixerDeskMessage { request_id: request.request_id.clone(), server: test_server_identity(),
+            revision: 10, master: freemix.protocol.MixerMasterState { gain_millidb: 0, muted: false }, reply })
+    }
+    fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> {
+        .Some(freemix.protocol.CueDeskMessage { request_id: request.request_id.clone(), server: test_server_identity(),
+            revision: 10, frame: 30, reply: .Index { lists: [] } })
+    }
+}
+
+test "editor delivery: page requests enforce roles and identity without moving the durable cursor" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, NoMediaHost } {
+        provide { DeliveryEditors } {
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Operator, .Admin, .Replay] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                let scene = freemix.protocol.ClientMessage.SceneLayoutRequest(
+                    freemix.protocol.SceneLayoutRequest { request_id: "scene", query: .Index { offset: 0 } })
+                let title = freemix.protocol.ClientMessage.TitleDeskRequest(
+                    freemix.protocol.TitleDeskRequest { request_id: "title", query: .Index { offset: 0 } })
+                let mixer = freemix.protocol.ClientMessage.MixerDeskRequest(
+                    freemix.protocol.MixerDeskRequest { request_id: "mixer", query: .Strips { offset: 0 } })
+                let patch = freemix.protocol.ClientMessage.MixerDeskRequest(
+                    freemix.protocol.MixerDeskRequest { request_id: "patch", query:
+                        .Patch { input: freemix.protocol.WireInputId { value: 2 } } })
+                let cues = freemix.protocol.ClientMessage.CueDeskRequest(
+                    freemix.protocol.CueDeskRequest { request_id: "cues", query: .Index })
+                for (req, allowed) in [(scene, role.allows_edit()), (title, role.allows_edit() || role.allows_transition()),
+                    (mixer, role.allows_audio()), (patch, role.allows_audio() || role.allows_edit()), (cues, true)] {
+                    let line = freemix.protocol.encode_client_line(req)?
+                    let report = dispatch_managed_line(mut core, id, line, 1)
+                    let msg = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+                    assert report.authority_invoked == allowed && core.sessions[0].current_revision == 7
+                    if allowed {
+                        assert report.outcome == .Handled && msg is .TitleDesk(_) | .SceneLayout(_) | .MixerDesk(_) | .CueDesk(_)
+                    } else {
+                        assert report.outcome == .Refused { code: "permission_denied" } && msg is .Error(_)
+                    }
+                }
+                if role.allows_edit() {
+                    let line = freemix.protocol.encode_client_line(.SceneLayoutRequest(
+                        freemix.protocol.SceneLayoutRequest { request_id: "foreign", query: .Index { offset: 0 } }))?
+                    assert dispatch_managed_line(mut core, id, line, 1001).outcome == .Refused { code: "internal" }
+                }
+            }
+        }
+    }
+}

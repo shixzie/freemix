@@ -1,0 +1,177 @@
+namespace freemix.protocol
+
+// Blood 0.0.19 cannot lower the generated reader for the entire command
+// vocabulary in one function. Use two smaller derived readers with disjoint
+// tags. The groups are private: neither the wire nor a persisted command
+// fingerprint gains an extra wrapper. Both readers start at the same depth.
+@derive(std.Json)
+priv enum LiveCommandJson {
+    SelectPreview { input: WireInputId }
+    Cut
+    Fade { duration_frames: u32 }
+    Transition { kind: AutoTransitionKind, duration_frames: u32 }
+    SetFadeToBlack { active: bool, duration_frames: u32 }
+    SetOverlay { channel: WireOverlayChannelId, source: Option<WireInputId>, active: bool, duration_frames: u32 }
+    RecordStart { recorder: WireRecorderSlot }
+    RecordStop { recorder: WireRecorderSlot }
+    StreamStart { target: WireStreamTargetId }
+    StreamStop { target: WireStreamTargetId }
+    PageNavigate { input: WireInputId, navigation: PagedNavigation }
+    Playlist { operation: PlaylistOperation }
+    Cue { operation: CueDeskCommand }
+    Replay { operation: ReplayOperation }
+    Reel { operation: ReelOperation }
+    Media { input: WireInputId, operation: MediaOperation }
+    Bank { operation: BankCommand }
+    RunScript { script: u64 }
+    StopScript { runs: Vec<u64> }
+    Shortcut { operation: ShortcutCommand }
+}
+
+@derive(std.Json)
+priv enum DeskCommandJson {
+    Inputs { operation: InputCommand }
+    Scene { edit: SceneEdit }
+    Title { operation: TitleCommand }
+    Mixer { operation: MixerCommand }
+    ReorderInputs { inputs: Vec<WireInputId> }
+    RenameInput { input: WireInputId, name: str }
+    AddInput { input: WireInputId, name: str, source: LiveInputSource }
+    RemoveInput { input: WireInputId }
+    SetScript { script: u64, spec: ScriptSpec, position: Option<u8> }
+    RemoveScript { script: u64 }
+    ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
+    LiveLanSet { settings: LiveLanSettings }
+    MultiviewSet { slot: u8, definition: Option<WireMultiviewDefinition> }
+    SetLogicalOutput { config: WireLogicalOutputConfig }
+    ClearLogicalOutput { slot: WireLogicalOutputSlot }
+    SetDisplayOutput { slot: DisplayOutputSlot, config: DisplayOutputConfig }
+    ClearDisplayOutput { slot: DisplayOutputSlot }
+    Undo { expected_edit: u64 }
+    Redo { expected_edit: u64 }
+}
+
+priv fn live_command(move value: LiveCommandJson) -> CommandPayload {
+    match move value {
+        .SelectPreview { input } => .SelectPreview { input },
+        .Cut => .Cut,
+        .Fade { duration_frames } => .Fade { duration_frames },
+        .Transition { kind, duration_frames } => .Transition { kind, duration_frames },
+        .SetFadeToBlack { active, duration_frames } => .SetFadeToBlack { active, duration_frames },
+        .SetOverlay { channel, source, active, duration_frames } => .SetOverlay { channel, source, active, duration_frames },
+        .RecordStart { recorder } => .RecordStart { recorder },
+        .RecordStop { recorder } => .RecordStop { recorder },
+        .StreamStart { target } => .StreamStart { target },
+        .StreamStop { target } => .StreamStop { target },
+        .PageNavigate { input, navigation } => .PageNavigate { input, navigation },
+        .Playlist { operation } => .Playlist { operation },
+        .Cue { operation } => .Cue { operation },
+        .Replay { operation } => .Replay { operation },
+        .Reel { operation } => .Reel { operation },
+        .Media { input, operation } => .Media { input, operation },
+        .Bank { operation } => .Bank { operation },
+        .RunScript { script } => .RunScript { script },
+        .StopScript { runs } => .StopScript { runs },
+        .Shortcut { operation } => .Shortcut { operation },
+    }
+}
+
+priv fn desk_command(move value: DeskCommandJson) -> CommandPayload {
+    match move value {
+        .Inputs { operation } => .Inputs { operation },
+        .Scene { edit } => .Scene { edit },
+        .Title { operation } => .Title { operation },
+        .Mixer { operation } => .Mixer { operation },
+        .ReorderInputs { inputs } => .ReorderInputs { inputs },
+        .RenameInput { input, name } => .RenameInput { input, name },
+        .AddInput { input, name, source } => .AddInput { input, name, source },
+        .RemoveInput { input } => .RemoveInput { input },
+        .SetScript { script, spec, position } => .SetScript { script, spec, position },
+        .RemoveScript { script } => .RemoveScript { script },
+        .ConfigureMedia { input, patch } => .ConfigureMedia { input, patch },
+        .LiveLanSet { settings } => .LiveLanSet { settings },
+        .MultiviewSet { slot, definition } => .MultiviewSet { slot, definition },
+        .SetLogicalOutput { config } => .SetLogicalOutput { config },
+        .ClearLogicalOutput { slot } => .ClearLogicalOutput { slot },
+        .SetDisplayOutput { slot, config } => .SetDisplayOutput { slot, config },
+        .ClearDisplayOutput { slot } => .ClearDisplayOutput { slot },
+        .Undo { expected_edit } => .Undo { expected_edit },
+        .Redo { expected_edit } => .Redo { expected_edit },
+    }
+}
+
+impl std.Json for CommandPayload {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        let live: LiveCommandJson = match value {
+            .SelectPreview { input } => .SelectPreview { input },
+            .Cut => .Cut,
+            .Fade { duration_frames } => .Fade { duration_frames },
+            .Transition { kind, duration_frames } => .Transition { kind, duration_frames },
+            .SetFadeToBlack { active, duration_frames } => .SetFadeToBlack { active, duration_frames },
+            .SetOverlay { channel, source, active, duration_frames } => .SetOverlay { channel, source, active, duration_frames },
+            .RecordStart { recorder } => .RecordStart { recorder },
+            .RecordStop { recorder } => .RecordStop { recorder },
+            .StreamStart { target } => .StreamStart { target },
+            .StreamStop { target } => .StreamStop { target },
+            .PageNavigate { input, navigation } => .PageNavigate { input, navigation: navigation.clone() },
+            .Playlist { operation } => .Playlist { operation: operation.clone() },
+            .Cue { operation } => .Cue { operation },
+            .Replay { operation } => .Replay { operation: operation.clone() },
+            .Reel { operation } => .Reel { operation: operation.clone() },
+            .Media { input, operation } => .Media { input, operation: operation.clone() },
+            .Bank { operation } => .Bank { operation: operation.clone() },
+            .RunScript { script } => .RunScript { script },
+            .StopScript { runs } => .StopScript { runs: runs.clone() },
+            .Shortcut { operation } => .Shortcut { operation: operation.clone() },
+            _ => {
+                let desk: DeskCommandJson = match value {
+                    .Inputs { operation } => .Inputs { operation: operation.clone() },
+                    .Scene { edit } => .Scene { edit: edit.clone() },
+                    .Title { operation } => .Title { operation: operation.clone() },
+                    .Mixer { operation } => .Mixer { operation: operation.clone() },
+                    .ReorderInputs { inputs } => .ReorderInputs { inputs: inputs.clone() },
+                    .RenameInput { input, name } => .RenameInput { input, name: name.clone() },
+                    .AddInput { input, name, source } => .AddInput { input, name: name.clone(), source: source.clone() },
+                    .RemoveInput { input } => .RemoveInput { input },
+                    .SetScript { script, spec, position } => .SetScript { script, spec: spec.clone(), position },
+                    .RemoveScript { script } => .RemoveScript { script },
+                    .ConfigureMedia { input, patch } => .ConfigureMedia { input, patch: patch.clone() },
+                    .LiveLanSet { settings } => .LiveLanSet { settings: settings.clone() },
+                    .MultiviewSet { slot, definition } => .MultiviewSet { slot, definition: definition.clone() },
+                    .SetLogicalOutput { config } => .SetLogicalOutput { config: config.clone() },
+                    .ClearLogicalOutput { slot } => .ClearLogicalOutput { slot },
+                    .SetDisplayOutput { slot, config } => .SetDisplayOutput { slot, config: config.clone() },
+                    .ClearDisplayOutput { slot } => .ClearDisplayOutput { slot },
+                    .Undo { expected_edit } => .Undo { expected_edit },
+                    .Redo { expected_edit } => .Redo { expected_edit },
+                    _ => { assert false; return },
+                }
+                std.Json.to_json<DeskCommandJson>(desk, mut out, mut at)
+                return
+            },
+        }
+        std.Json.to_json<LiveCommandJson>(live, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<CommandPayload>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        match (try std.Json.from_json_at<LiveCommandJson>(bytes, mut at, depth)) {
+            .Ok(value) => live_command(move value),
+            .Err(first) => {
+                at = start
+                match (try std.Json.from_json_at<DeskCommandJson>(bytes, mut at, depth)) {
+                    .Ok(value) => desk_command(move value),
+                    .Err(second) => if first.at > second.at { fail first } else { fail second },
+                }
+            },
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "CommandPayload", found: .Missing }
+    }
+}

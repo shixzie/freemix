@@ -1,0 +1,168 @@
+namespace freemix.protocol
+
+// Keep the generated readers small. Blood 0.0.19 refuses to compile the
+// combined reader for this enum. These groups are private; a journal event
+// and a live EventMessage still use the same single external tag.
+@derive(std.Json)
+priv enum EditEventJson {
+    InputOrderChanged { inputs: Vec<WireInputId> }
+    InputLifecycleChanged { change: InputChange, history: EditHistoryStatus }
+    SceneLayoutChanged { change: SceneLayoutChange, history: EditHistoryStatus }
+    TitleChanged { change: TitleChange, history: EditHistoryStatus }
+    MixerChanged { change: MixerChange, history: EditHistoryStatus }
+    ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
+    InputRenamed { input: WireInputId, name: str }
+    InputAdded { input: WireInputId, name: str }
+    InputRemoved { input: WireInputId }
+    InputAudioChanged { input: WireInputId, gain_millidb: i32, muted: bool, soloed: bool }
+    OutputRenamed { output: WireOutputId, name: str }
+    LiveLanChanged { config: LiveLanEntry }
+    MultiviewChanged { slots: Vec<WireMultiviewSlot> }
+    LogicalOutputChanged { slots: Vec<WireLogicalOutputConfig> }
+    DisplayOutputChanged { slots: Vec<DisplayRoute> }
+    ScriptChanged { script: u64, script_name: str, source: str }
+    ScriptRemoved { script: u64 }
+}
+
+@derive(std.Json)
+priv enum LiveEventJson {
+    DesiredSwitcher {
+        program: WireInputId,
+        preview: WireInputId,
+        manual_transition: ManualTransitionStatus,
+        fade_to_black: FadeToBlackState,
+        overlays: Vec<OverlayStatus>,
+    }
+    OverlayChanged { channel: WireOverlayChannelId, source: Option<WireInputId>, active: bool }
+    RecordingChanged { recorder: WireRecorderSlot, desired_active: bool }
+    StreamChanged { target: WireStreamTargetId, desired_running: bool }
+    SecondaryMixChanged { number: WireMixNumber, config: Option<WireSecondaryMixConfig>, states: Vec<WireSecondaryMixState> }
+    SecondaryMixLive { states: Vec<WireSecondaryMixState> }
+    StingerSlotsChanged { stingers: Vec<StingerStatus>, states: Vec<WireSecondaryMixState> }
+    PlaylistChanged { playlist: PlaylistStatus, program: WireInputId, preview: WireInputId }
+    CueChanged { status: Option<CueDeskStatus>, frame: u64 }
+    ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
+    ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
+    ReelRemoved { reel: u64 }
+    PagedChanged { input: WireInputId, navigation: PagedNavigation, page: u32, count: u32 }
+    MediaChanged { input: WireInputId, operation: str, frame: u64 }
+    ScriptRunChanged { script: u64, frame: u64, run: ScriptRunStatus }
+}
+
+priv fn edit_payload(move value: EditEventJson) -> EventPayload {
+    match move value {
+        .InputOrderChanged { inputs } => .InputOrderChanged { inputs },
+        .InputLifecycleChanged { change, history } => .InputLifecycleChanged { change, history },
+        .SceneLayoutChanged { change, history } => .SceneLayoutChanged { change, history },
+        .TitleChanged { change, history } => .TitleChanged { change, history },
+        .MixerChanged { change, history } => .MixerChanged { change, history },
+        .ShortcutChanged { change, total, history } => .ShortcutChanged { change, total, history },
+        .InputRenamed { input, name } => .InputRenamed { input, name },
+        .InputAdded { input, name } => .InputAdded { input, name },
+        .InputRemoved { input } => .InputRemoved { input },
+        .InputAudioChanged { input, gain_millidb, muted, soloed } => .InputAudioChanged { input, gain_millidb, muted, soloed },
+        .OutputRenamed { output, name } => .OutputRenamed { output, name },
+        .LiveLanChanged { config } => .LiveLanChanged { config },
+        .MultiviewChanged { slots } => .MultiviewChanged { slots },
+        .LogicalOutputChanged { slots } => .LogicalOutputChanged { slots },
+        .DisplayOutputChanged { slots } => .DisplayOutputChanged { slots },
+        .ScriptChanged { script, script_name, source } => .ScriptChanged { script, script_name, source },
+        .ScriptRemoved { script } => .ScriptRemoved { script },
+    }
+}
+
+priv fn live_payload(move value: LiveEventJson) -> EventPayload {
+    match move value {
+        .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } =>
+            .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays },
+        .OverlayChanged { channel, source, active } => .OverlayChanged { channel, source, active },
+        .RecordingChanged { recorder, desired_active } => .RecordingChanged { recorder, desired_active },
+        .StreamChanged { target, desired_running } => .StreamChanged { target, desired_running },
+        .SecondaryMixChanged { number, config, states } => .SecondaryMixChanged { number, config, states },
+        .SecondaryMixLive { states } => .SecondaryMixLive { states },
+        .StingerSlotsChanged { stingers, states } => .StingerSlotsChanged { stingers, states },
+        .PlaylistChanged { playlist, program, preview } => .PlaylistChanged { playlist, program, preview },
+        .CueChanged { status, frame } => .CueChanged { status, frame },
+        .ReplayChanged { input, operation, frame } => .ReplayChanged { input, operation, frame },
+        .ReelChanged { reel, name, total_frames, error } => .ReelChanged { reel, name, total_frames, error },
+        .ReelRemoved { reel } => .ReelRemoved { reel },
+        .PagedChanged { input, navigation, page, count } => .PagedChanged { input, navigation, page, count },
+        .MediaChanged { input, operation, frame } => .MediaChanged { input, operation, frame },
+        .ScriptRunChanged { script, frame, run } => .ScriptRunChanged { script, frame, run },
+    }
+}
+
+// A single exhaustive match makes a new event a compile-time obligation in
+// both directions. Move the fields once, including large layout readbacks.
+priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
+    match move event {
+        .InputOrderChanged { inputs } => std.Json.to_json<EditEventJson>(.InputOrderChanged { inputs }, mut out, mut at),
+        .InputLifecycleChanged { change, history } => std.Json.to_json<EditEventJson>(.InputLifecycleChanged { change, history }, mut out, mut at),
+        .SceneLayoutChanged { change, history } => std.Json.to_json<EditEventJson>(.SceneLayoutChanged { change, history }, mut out, mut at),
+        .TitleChanged { change, history } => std.Json.to_json<EditEventJson>(.TitleChanged { change, history }, mut out, mut at),
+        .MixerChanged { change, history } => std.Json.to_json<EditEventJson>(.MixerChanged { change, history }, mut out, mut at),
+        .ShortcutChanged { change, total, history } =>
+            std.Json.to_json<EditEventJson>(.ShortcutChanged { change, total, history }, mut out, mut at),
+        .InputRenamed { input, name } => std.Json.to_json<EditEventJson>(.InputRenamed { input, name }, mut out, mut at),
+        .InputAdded { input, name } => std.Json.to_json<EditEventJson>(.InputAdded { input, name }, mut out, mut at),
+        .InputRemoved { input } => std.Json.to_json<EditEventJson>(.InputRemoved { input }, mut out, mut at),
+        .InputAudioChanged { input, gain_millidb, muted, soloed } =>
+            std.Json.to_json<EditEventJson>(.InputAudioChanged { input, gain_millidb, muted, soloed }, mut out, mut at),
+        .OutputRenamed { output, name } => std.Json.to_json<EditEventJson>(.OutputRenamed { output, name }, mut out, mut at),
+        .LiveLanChanged { config } => std.Json.to_json<EditEventJson>(.LiveLanChanged { config }, mut out, mut at),
+        .MultiviewChanged { slots } => std.Json.to_json<EditEventJson>(.MultiviewChanged { slots }, mut out, mut at),
+        .LogicalOutputChanged { slots } => std.Json.to_json<EditEventJson>(.LogicalOutputChanged { slots }, mut out, mut at),
+        .DisplayOutputChanged { slots } => std.Json.to_json<EditEventJson>(.DisplayOutputChanged { slots }, mut out, mut at),
+        .ScriptChanged { script, script_name, source } =>
+            std.Json.to_json<EditEventJson>(.ScriptChanged { script, script_name, source }, mut out, mut at),
+        .ScriptRemoved { script } => std.Json.to_json<EditEventJson>(.ScriptRemoved { script }, mut out, mut at),
+        .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } =>
+            std.Json.to_json<LiveEventJson>(.DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays }, mut out, mut at),
+        .OverlayChanged { channel, source, active } => std.Json.to_json<LiveEventJson>(.OverlayChanged { channel, source, active }, mut out, mut at),
+        .RecordingChanged { recorder, desired_active } => std.Json.to_json<LiveEventJson>(.RecordingChanged { recorder, desired_active }, mut out, mut at),
+        .StreamChanged { target, desired_running } => std.Json.to_json<LiveEventJson>(.StreamChanged { target, desired_running }, mut out, mut at),
+        .SecondaryMixChanged { number, config, states } =>
+            std.Json.to_json<LiveEventJson>(.SecondaryMixChanged { number, config, states }, mut out, mut at),
+        .SecondaryMixLive { states } => std.Json.to_json<LiveEventJson>(.SecondaryMixLive { states }, mut out, mut at),
+        .StingerSlotsChanged { stingers, states } => std.Json.to_json<LiveEventJson>(.StingerSlotsChanged { stingers, states }, mut out, mut at),
+        .PlaylistChanged { playlist, program, preview } =>
+            std.Json.to_json<LiveEventJson>(.PlaylistChanged { playlist, program, preview }, mut out, mut at),
+        .CueChanged { status, frame } => std.Json.to_json<LiveEventJson>(.CueChanged { status, frame }, mut out, mut at),
+        .ReplayChanged { input, operation, frame } => std.Json.to_json<LiveEventJson>(.ReplayChanged { input, operation, frame }, mut out, mut at),
+        .ReelChanged { reel, name, total_frames, error } =>
+            std.Json.to_json<LiveEventJson>(.ReelChanged { reel, name, total_frames, error }, mut out, mut at),
+        .ReelRemoved { reel } => std.Json.to_json<LiveEventJson>(.ReelRemoved { reel }, mut out, mut at),
+        .PagedChanged { input, navigation, page, count } =>
+            std.Json.to_json<LiveEventJson>(.PagedChanged { input, navigation, page, count }, mut out, mut at),
+        .MediaChanged { input, operation, frame } => std.Json.to_json<LiveEventJson>(.MediaChanged { input, operation, frame }, mut out, mut at),
+        .ScriptRunChanged { script, frame, run } => std.Json.to_json<LiveEventJson>(.ScriptRunChanged { script, frame, run }, mut out, mut at),
+    }
+}
+
+impl std.Json for EventPayload {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        encode_event(value.clone(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<EventPayload>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        match (try std.Json.from_json_at<LiveEventJson>(bytes, mut at, depth)) {
+            .Ok(value) => live_payload(move value),
+            .Err(first) => {
+                at = start
+                match (try std.Json.from_json_at<EditEventJson>(bytes, mut at, depth)) {
+                    .Ok(value) => edit_payload(move value),
+                    .Err(second) => if first.at > second.at { fail first } else { fail second },
+                }
+            },
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "EventPayload", found: .Missing }
+    }
+}

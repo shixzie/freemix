@@ -1,0 +1,183 @@
+namespace freemix.routing
+
+// Channels are one-based in this grammar, as they are labelled on equipment.
+pub const CHANNEL_PATCH_USAGE: str = "patch show INPUT | reset INPUT | silent INPUT CHANNELS | mono INPUT CHANNELS CHANNEL | pair INPUT CHANNELS LEFT RIGHT | embedded INPUT 1..8 | downmix INPUT mono|stereo|quad|5.1|7.1 | map INPUT CHANNELS ROUTE... | route INPUT CHANNELS ROUTE | unroute INPUT CHANNELS CHANNEL:left|right"
+pub const CHANNEL_PATCH_ROUTE_USAGE: str = "ROUTE = CHANNEL:left|right[:DB][:invert], with channels from 1 and DB from -96 (off) to 12. CHANNELS is the source's exact channel count"
+
+@derive(Eq, Show)
+pub enum ChannelPatchAction {
+    Show(freemix.protocol.WireInputId)
+    Edit(freemix.protocol.ChannelPatchCommand)
+}
+
+/// The least role by the console's rules. Reading needs the audio permission.
+pub fn ChannelPatchAction.role(action: ChannelPatchAction) -> freemix.protocol.Role {
+    match action { .Show(_) => .Audio, .Edit(_) => .Graphics }
+}
+
+/// What an edit sends to the mixer, or `None` for a read.
+pub fn ChannelPatchAction.operation(action: ChannelPatchAction) -> Option<freemix.protocol.MixerCommand> {
+    match action {
+        .Edit(command) => .Some(.Patch { command: command.clone() }),
+        .Show(_) => .None,
+    }
+}
+
+/// What a read asks the mixer desk, or `None` for an edit.
+pub fn ChannelPatchAction.query(action: ChannelPatchAction) -> Option<freemix.protocol.MixerQuery> {
+    match action { .Show(input) => .Some(.Patch { input }), .Edit(_) => .None }
+}
+
+priv fn patch_count(text: str) -> u8 fails { Usage } {
+    bounded(text, "channel count", 1, freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64())?.to_u8()
+}
+
+priv fn patch_channel(text: str, channels: u8) -> u8 fails { Usage } {
+    (bounded(text, "channel", 1, channels.to_u64())? - 1).to_u8()
+}
+
+priv fn patch_side(text: str) -> freemix.protocol.ChannelPatchSide fails { Usage } {
+    match text { "left" => .Left, "right" => .Right, _ => fail problem(CHANNEL_PATCH_ROUTE_USAGE) }
+}
+
+/// Decibels with up to three decimals, such as `-3.01`.
+priv fn patch_gain(text: str) -> i32 fails { Usage } {
+    let negative = text.starts_with("-")
+    let bare = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let parts = bare.split(".")
+    if parts.len() > 2 || (parts.len() == 2 && (parts[1].is_empty() || parts[1].len() > 3)) { fail problem(CHANNEL_PATCH_ROUTE_USAGE) }
+    let whole = bounded(parts[0], "gain in dB", 0, 96)?.to_i64()
+    let fraction: i64 = 0
+    if parts.len() == 2 {
+        fraction = bounded(parts[1], "decimals of a gain", 0, 999)?.to_i64()
+        for _ in parts[1].len()..3 { fraction *= 10 }
+    }
+    let gain = whole * 1000 + fraction
+    if negative { gain = -gain }
+    if gain < freemix.protocol.MIN_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() || gain > freemix.protocol.MAX_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() {
+        fail problem("gain in dB must be -96..12")
+    }
+    gain.to_i32()
+}
+
+priv fn patch_route(text: str, channels: u8) -> freemix.protocol.ChannelPatchRoute fails { Usage } {
+    let f = text.split(":")
+    if f.len() < 2 || f.len() > 4 { fail problem(CHANNEL_PATCH_ROUTE_USAGE) }
+    let route = freemix.protocol.ChannelPatchRoute { source: patch_channel(f[0], channels)?, side: patch_side(f[1])? }
+    let rest = f.len()
+    if rest > 2 && f[rest - 1] == "invert" {
+        route.inverted = true
+        rest -= 1
+    }
+    if rest == 4 { fail problem(CHANNEL_PATCH_ROUTE_USAGE) }
+    if rest == 3 { route.gain_millidb = patch_gain(f[2])? }
+    route
+}
+
+priv fn patch_layout(text: str) -> freemix.types.ChannelLayout fails { Usage } {
+    match text {
+        "mono" => .Mono, "stereo" => .Stereo, "quad" => .Quad, "5.1" => .FiveOne, "7.1" => .SevenOne,
+        _ => fail problem("choose mono, stereo, quad, 5.1 or 7.1"),
+    }
+}
+
+priv fn patch_change(verb: str, args: [str]) -> freemix.protocol.ChannelPatchChange
+    fails { Usage, freemix.protocol.WireError } {
+    let n = args.len()
+    match verb {
+        "reset" if n == 0 => .Reset,
+        "silent" if n == 1 => .Set { map: freemix.protocol.ChannelPatchMap.silent(patch_count(args[0])?)? },
+        "mono" if n == 2 => {
+            let channels = patch_count(args[0])?
+            .Set { map: freemix.protocol.ChannelPatchMap.mono(channels, patch_channel(args[1], channels)?)? }
+        },
+        "pair" if n == 3 => {
+            let channels = patch_count(args[0])?
+            .Set { map: freemix.protocol.ChannelPatchMap.pair(channels, patch_channel(args[1], channels)?, patch_channel(args[2], channels)?)? }
+        },
+        "embedded" if n == 1 => {
+            let pair = bounded(args[0], "embedded pair", 1, freemix.protocol.CHANNEL_PATCH_EMBEDDED_PAIRS.to_u64())?.to_u8()
+            .Set { map: freemix.protocol.ChannelPatchMap.embedded(pair)? }
+        },
+        "downmix" if n == 1 => .Set { map: freemix.protocol.ChannelPatchMap.downmix(patch_layout(args[0])?)? },
+        "map" if n >= 2 => {
+            let channels = patch_count(args[0])?
+            if n - 1 > 2 * channels.to_u64() { fail problem("too many routes for ${channels} channels") }
+            let routes: Vec<freemix.protocol.ChannelPatchRoute> = []
+            for word in args[1..] { routes.push(patch_route(word, channels)?) }
+            .Set { map: freemix.protocol.ChannelPatchMap.new(channels, routes)? }
+        },
+        "route" if n == 2 => {
+            let channels = patch_count(args[0])?
+            .Route { channels, route: patch_route(args[1], channels)? }
+        },
+        "unroute" if n == 2 => {
+            let channels = patch_count(args[0])?
+            let f = args[1].split(":")
+            if f.len() != 2 { fail problem(CHANNEL_PATCH_USAGE) }
+            .Unroute { channels, source: patch_channel(f[0], channels)?, side: patch_side(f[1])? }
+        },
+        _ => fail problem(CHANNEL_PATCH_USAGE),
+    }
+}
+
+/// Parses a console or CLI command including its first word, `patch`.
+pub fn parse_channel_patch(words: [str]) -> ChannelPatchAction fails { Usage } {
+    if words.len() < 3 || words[0] != "patch" { fail problem(CHANNEL_PATCH_USAGE) }
+    let input = input_id(words[2])?
+    if words[1] == "show" && words.len() == 3 { return .Show(input) }
+    let change = patch_change(words[1], words[3..]) catch {
+        Usage { message } => fail Usage { message: message.clone() },
+        _ => fail problem("use each channel only once on each side"),
+    }
+    .Edit(freemix.protocol.ChannelPatchCommand { input, change })
+}
+
+// ------------------------------- readback -------------------------------
+
+/// `-3.01`, `0` or `12`, as `ROUTE` takes it.
+pub fn channel_patch_gain_text(gain_millidb: i32) -> str {
+    let gain = gain_millidb.to_i64()
+    let size = if gain < 0 { -gain } else { gain }
+    let out = "${if gain < 0 { "-" } else { "" }}${size / 1000}"
+    let rest = size % 1000
+    if rest != 0 {
+        let digits = "${rest / 100}${rest / 10 % 10}${rest % 10}"
+        while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        out.push(".${digits}")
+    }
+    out
+}
+
+priv fn patch_side_text(side: freemix.protocol.ChannelPatchSide) -> str { if side is .Left { "left" } else { "right" } }
+
+/// The command that gives another strip this map.
+pub fn channel_patch_command_text(state: freemix.protocol.ChannelPatchState) -> str {
+    let .Some(map) = state.map else { return "patch reset ${state.input.value}" }
+    if map.routes.is_empty() { return "patch silent ${state.input.value} ${map.channels}" }
+    let out = "patch map ${state.input.value} ${map.channels}"
+    for r in map.routes {
+        out.push(" ${r.source.to_u64() + 1}:${patch_side_text(r.side)}")
+        if r.gain_millidb != 0 { out.push(":${channel_patch_gain_text(r.gain_millidb)}") }
+        if r.inverted { out.push(":invert") }
+    }
+    out
+}
+
+/// The whole patch for people: what it is, then what each side hears.
+pub fn channel_patch_text(state: freemix.protocol.ChannelPatchState) -> str {
+    let .Some(map) = state.map else { return "input ${state.input.value}: ${freemix.protocol.channel_patch_label(.None)}\n" }
+    let .Ok(summary) = (try map.summary()) else { return "input ${state.input.value}: unreadable channel map\n" }
+    let out = "input ${state.input.value}: ${freemix.protocol.channel_patch_label(.Some(summary))}\n"
+    for side in [freemix.protocol.ChannelPatchSide.Left, freemix.protocol.ChannelPatchSide.Right] {
+        let heard: Vec<str> = []
+        for r in map.routes {
+            if r.side != side { continue }
+            let off = r.gain_millidb == freemix.protocol.MIN_CHANNEL_PATCH_GAIN_MILLIDB
+            let level = if off { "off" } else { "${channel_patch_gain_text(r.gain_millidb)} dB" }
+            heard.push("ch ${r.source.to_u64() + 1} ${level}${if r.inverted { " inverted" } else { "" }}")
+        }
+        out.push("  ${patch_side_text(side)}: ${if heard.is_empty() { "silent" } else { std.text.join(heard, ", ") }}\n")
+    }
+    out
+}

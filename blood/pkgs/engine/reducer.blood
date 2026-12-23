@@ -1348,10 +1348,14 @@ fn apply_command_body(
             .Ok(.Some(frame))
         }
         .SetScript { script, name, source } => {
+            check_script_idle(show, script)?
             apply_set_script(mut show, script, name, source, mut events)?
+            // A fault names a line of the text that ran.
+            remove_script_runs_of(mut show, script)
             .Ok(.None)
         }
         .RemoveScript { script } => {
+            check_script_idle(show, script)?
             match show.script_index(script) {
                 .Some(i) => {
                     let _ = show.scripts.try_remove(i)
@@ -1366,6 +1370,7 @@ fn apply_command_body(
             if show.script_index(script) is .None {
                 return .Err(reject_not_found("script", "unknown_script", "script ${script} does not exist"))
             }
+            admit_script_run(mut show, script)?
             let run = show.next_run
             show.next_run += 1
             show.script_runs.push(ShowScriptRun {
@@ -1384,7 +1389,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .StopScript { runs } => {
-            apply_stop_script(mut show, runs, mut events)?
+            stop_script_runs(mut show, runs, mut events)?
             .Ok(.None)
         }
 
@@ -2518,6 +2523,8 @@ fn remove_script_runs_of(mut show: ShowState, script: u64) {
     show.script_runs = kept
 }
 
+/// Applies one part whole or not at all. A part that cannot apply ends its
+/// run with a fault; the command itself is accepted so the fault is saved.
 fn apply_script_actions_command(
     mut show: ShowState,
     run: u64,
@@ -2529,53 +2536,27 @@ fn apply_script_actions_command(
         .Some(i) => i,
         .None => return .Err(reject_not_found("run", "unknown_script_run", "script run ${run} does not exist"))
     }
-    let outcome = apply_script_action_batch(mut show, run, actions, frame, mut events)
-    // Outcome events were already pushed through the shared events vector.
-    match outcome.failure {
-        .Some(detail) => {
-            show.script_runs[index].fault = .Some(detail.clone())
-            show.script_runs[index].waiting = false
-            events.push(EngineEvent.ScriptFault { run, detail })
-        }
-        .None => {}
+    if show.script_runs[index].fault.is_some() && !actions.is_empty() {
+        return .Err(reject_conflict("run", "script_run_ended", "script run ${run} has already ended"))
     }
-    match outcome.diagnostic {
-        .Some(_) => {
-            events.push(EngineEvent.ScriptBudgetExhausted { run })
-        }
-        .None => {}
+    let draft = show.clone()
+    let made: Vec<EngineEvent> = []
+    let outcome = apply_script_action_batch(mut draft, run, actions, frame, mut made)
+    if outcome.failure.is_none() && outcome.diagnostic.is_none() {
+        show = draft
+        for event in made { events.push(event.clone()) }
+    } else {
+        let detail = script_failure_detail(if outcome.diagnostic.is_some() { .Budget(.Actions) } else { .Refused },
+            freemix.script.Span.new(1, 1))
+        show.script_runs[index].fault = .Some(detail.clone())
+        show.script_runs[index].waiting = false
+        show.script_runs[index].suspension = .None
+        events.push(EngineEvent.ScriptFault { run, detail })
+        if outcome.diagnostic.is_some() { events.push(EngineEvent.ScriptBudgetExhausted { run }) }
     }
+    // Reports the run's new state to clients, whatever it is.
+    events.push(EngineEvent.ScriptStarted { script: show.script_runs[index].script, frame })
     .Ok(())
-}
-
-fn apply_stop_script(
-    mut show: ShowState,
-    runs: Vec<u64>,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    let stop_all = runs.len() == 0
-    let kept: Vec<ShowScriptRun> = []
-    let stopped: Vec<u64> = []
-    for run in show.script_runs {
-        let should_stop = stop_all || run.waiting || runs_contains(runs.view_of(), run.run)
-        if should_stop {
-            stopped.push(run.run)
-        } else {
-            kept.push(run.clone())
-        }
-    }
-    show.script_runs = kept
-    for run in stopped {
-        events.push(EngineEvent.ScriptStopped { run })
-    }
-    .Ok(())
-}
-
-fn runs_contains(runs: [u64], run: u64) -> bool {
-    for candidate in runs {
-        if candidate == run { return true }
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------

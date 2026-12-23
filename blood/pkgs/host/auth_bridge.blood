@@ -112,10 +112,24 @@ pub bundle AuthBridgeRig = { freemix.api.TokenAuthenticator.FromAuth }
 pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> freemix.auth.Action {
     match payload {
         .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
+        .Scene { .. } => .EditProject,
+        .Title { operation: .Fields { .. } } => .SetTitleFields,
+        .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
+        .Title { operation: .OffAir { .. } } => .TitleOffAir,
+        .Mixer { operation } => match operation {
+            .Patch { .. } => .EditProject,
+            .Aux { change: .Name { .. }, .. } => .EditProject,
+            .Aux { change: .Gain { .. }, .. } => .AudioGain,
+            .Aux { change: .Mute { .. }, .. } => .AudioMute,
+            .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } } => .AudioGain,
+            .Strip { change: .Mute { .. }, .. } | .Bus { change: .Mute { .. }, .. } | .Master { change: .Mute { .. } } => .AudioMute,
+            _ => .AudioMixer,
+        },
         .RenameInput { .. } => .EditProject,
         .AddInput { .. } => .EditProject,
         .RemoveInput { .. } => .EditProject,
-        // The authority also checks what a fired shortcut would run.
+        // The authority also checks every reachable action of a cue or shortcut.
+        .Cue { .. } => .CueGo,
         .Shortcut { operation: .Invoke { .. } } => .FireShortcut,
         .Shortcut { .. } => .EditProject,
         .SelectPreview { .. } => .SelectPreview,

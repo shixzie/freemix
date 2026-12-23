@@ -231,6 +231,15 @@ pub fn tick_control(
 ) -> freemix.engine.TickResult needs { freemix.persistence.ProjectPersistence } {
     let result = ControlCore.tick(mut core, frame, now_ms)
     commit_playlist_boundary(mut core, mut result)
+    if !result.show.cues.is_empty() || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
+        let retries = std.mem.replace(mut core.cue_retries, CueClockRetries {})
+        commit_cue_clock(mut core, mut result, mut retries, { mut c, step =>
+            try submit_plan(mut c, cue_step_submission(step, .CueClock { list: step.list, frame: step.frame }),
+                cue_step_plan(step), step.now_ms)
+        })
+        core.cue_retries = move retries
+    }
+    commit_script_clock(mut core, mut result)
     move result
 }
 
@@ -321,7 +330,34 @@ pub fn control_submit_at(
         )
     }
 
-    // A shortcut cannot lend its editor's rights to whoever fires it.
+    // A saved action cannot lend its editor's rights to whoever fires it.
+    // Check after receipt lookup: repeating a successful Confirm must still
+    // work when there are no more held timers.
+    if cmd.payload is .Cue { operation } {
+        let access = match cue_desk_access(freemix.engine.authority_show_view(core.engine), operation) {
+            .Ok(value) => value,
+            .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
+        }
+        for action in access.actions {
+            if action == .CueGo { continue }
+            if authorize_action(caller, action) is .Err(refusal) {
+                refusal.field = "cue"
+                refusal.message = "caller role is not authorized for an action of this cue"
+                return refused_result(cmd.id, refusal, core.revision())
+            }
+        }
+    }
+    if cmd.payload is .RunScript { script } {
+        let actions: Vec<freemix.auth.Action> = []
+        shortcut_script_actions(freemix.engine.authority_show_view(core.engine), script, mut actions)
+        for action in actions {
+            if authorize_action(caller, action) is .Err(refusal) {
+                refusal.field = "script"
+                refusal.message = "caller role is not authorized for an action of this script"
+                return refused_result(cmd.id, refusal, core.revision())
+            }
+        }
+    }
     if cmd.payload is .Shortcut { operation: .Invoke { shortcut, .. } } {
         for action in shortcut_required_actions(freemix.engine.authority_show_view(core.engine), shortcut) {
             if authorize_action(caller, action) is .Err(refusal) {
@@ -345,6 +381,7 @@ pub fn control_submit_at(
         cmd.payload.clone(),
         core.show(),
         frame,
+        caller.web,
     ) {
         .Ok(value) => value
         .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
@@ -357,7 +394,11 @@ pub fn control_submit_at(
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()),
     }
-    submit_plan(mut core, intent, plan, now_ms)?
+    let answer = submit_plan(mut core, intent, plan, now_ms)?
+    if answer is .Accepted { .. } {
+        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web)
+    }
+    move answer
 }
 
 // Internal frame actions have no wire representation. They pass through the
@@ -365,6 +406,8 @@ pub fn control_submit_at(
 priv enum Origin {
     Peer(freemix.protocol.CommandPayload)
     PlaylistClock(freemix.engine.PlaylistOperation)
+    CueClock { list: u64, frame: u64 }
+    ScriptClock(str)
 }
 
 priv struct Submission {
@@ -424,17 +467,30 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     if native_input_restriction(core, draft_show) is .Some(refusal) {
                         return refused_result(cmd.id, refusal, core.revision())
                     }
+                    if cue_save_refusal(draft_show) is .Some(refusal) {
+                        return refused_result(cmd.id, refusal, core.revision())
+                    }
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
                         .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .CatalogueChanged { .. } }
-                    let staged: Option<freemix.protocol.DurableEventBatch> = .None
                     let draft_project = project_from_show(core.project_template, draft_show)
-                    if catalogue {
+                    // The journal and the event stream must be able to carry
+                    // the same complete revision before either is published.
+                    let staged = if catalogue {
                         match catalogue_admission(core.project_template, draft_project, draft_show, core.server,
                             new_revision, prepared.events()) {
-                            .Ok(batch) => staged = .Some(move batch),
+                            .Ok(batch) => move batch,
                             .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
                         }
+                    } else {
+                        let batch = durable_batch_from_engine(core.server, new_revision, draft_show, prepared.events(),
+                            "{\"revision\":${new_revision}}")
+                        if (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
+                            let refusal = catalogue_limit("the complete revision exceeds the control record limit")
+                            refusal.field = "events"
+                            return refused_result(cmd.id, refusal, core.revision())
+                        }
+                        move batch
                     }
                     if cmd.origin is .Peer(.Shortcut { operation }) &&
                         shortcut_admission(operation, draft_show, core.server, new_revision) is .Some(refusal) {
@@ -453,6 +509,10 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                             // device keys and source locators from audit data.
                             let payload_json = match cmd.origin {
                                 .Peer(.Inputs { operation }) => "{\"operation\":\"${operation.token()}\"}",
+                                .Peer(.Title { operation }) =>
+                                    "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
+                                .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
+                                .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
                                 .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
                                 .Peer(.Shortcut { operation }) =>
                                     "{\"operation\":\"${operation.token()}\",\"shortcut\":${operation.shortcut()}}",
@@ -460,6 +520,8 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
                                 .Peer(payload) => std.json.encode(payload),
                                 .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
+                                .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
+                                .ScriptClock(summary) => summary.clone(),
                             }
                             let base_revision = new_revision - 1
                             let mutation = try {
@@ -509,12 +571,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
 
                     // Publish durable batch (one per revision; >=1 event).
-                    let batch = match move staged {
-                        .Some(value) => value,
-                        .None => durable_batch_from_engine(core.server, new_revision,
-                            freemix.engine.authority_show_view(core.engine), committed.events, "{\"revision\":${new_revision}}"),
-                    }
-                    core.retain_batch(batch)
+                    core.retain_batch(staged)
 
                     // Schedule volatile realization tracking for the commit.
                     let frame = core.now_frame
@@ -540,7 +597,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
                 }
                 .Rejected { .. } => {
-                    if cmd.origin is .PlaylistClock(_) { return command_result_from_receipt(receipt_snapshot) }
+                    if !(cmd.origin is .Peer(_)) { return command_result_from_receipt(receipt_snapshot) }
                     let committed = try {
                         freemix.engine.commit(mut core.engine, prepared)?
                     } catch {

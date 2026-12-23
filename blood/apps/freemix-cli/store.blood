@@ -144,8 +144,10 @@ pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -
     } catch {
         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
     }
+    let realized = recovered.realized_project()
+    let _ = freemix.control.hold_saved_cues(mut realized)
     let show = try {
-        freemix.engine.from_project(recovered.realized_project())?
+        freemix.engine.from_project(realized)?
     } catch {
         e => fail CliFailure.domain("cannot load show from project: ${std.text.show(e)}")
     }

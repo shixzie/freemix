@@ -18,6 +18,8 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
         .Sequence { config } => .Image { config: sequence_settings(config) },
         .Slideshow { config } => .Slideshow { config: slideshow_settings(config) },
         .Replay => .Replay,
+        .ProgramFeed => .MixFeed { feed: .Program },
+        .PreviewFeed => .MixFeed { feed: .Preview },
     }
 }
 

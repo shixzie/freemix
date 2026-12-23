@@ -1,0 +1,142 @@
+namespace freemixd_main
+
+priv fn wt_ask(host: str, origin: str, token: str) -> http.TestReq {
+    let bearer = freemix.server.web_base64url_encode(std.bytes.of_str(token).view_of())
+    http.TestReq.get("/v1/control").header("Host", host).header("Upgrade", "websocket")
+        .header("Connection", "Upgrade").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13").header("Origin", origin)
+        .header("Sec-WebSocket-Protocol", "freemix.control.v1, freemix.bearer.${bearer}")
+}
+
+test "websocket gateway: refusals are ordinary replies and other routes are untouched" {
+    provide { MemPipes, PipeNet, std.sys.Clock.Test, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
+            freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+            provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let server = http.TestServer.new()?
+                let own = "https://example.test:8443"
+                assert server.call(http.TestReq.get("/hello")).body_text()? == "hello"
+                assert server.call(http.TestReq.get("/other")).status == 404
+                // A forwarded scheme never stands in for the listener's own.
+                assert server.call(wt_ask("example.test:8443", "http://example.test:8443", "operator")).status == 403
+                assert server.call(wt_ask("evil.test:8443", own, "operator")).status == 421
+                assert server.call(wt_ask("example.test:9", own, "operator")).status == 421
+                assert server.call(wt_ask("example.test:8443", own, "nobody")).status == 401
+                let plain = server.call(http.TestReq.get("/v1/control").header("Host", "example.test:8443"))
+                assert plain.status == 426
+                assert server.call(http.TestReq.post("/v1/control").header("Host", "example.test:8443")).status == 405
+                assert freemix.server.SessionServer.session_count() == 0
+                assert server.call(wt_ask("example.test:8443", own, "operator")).status == 101
+                assert freemix.server.SessionServer.session_count() == 1
+                // The connection never arrived, so the ticket expires.
+                std.sys.Clock.sleep(std.time.millis(6_000))
+                assert freemix.session_io.SessionIo.poll_once(std.sys.Clock.now() / 1_000_000) == 0
+                assert freemix.server.SessionServer.session_count() == 0
+            }
+        }
+    }
+}
+
+/// What TLS adds to a connection's life. Browser 0 speaks no TLS, 1 says
+/// nothing, 2 and 3 stop reading, and 4 has a session until the server stops.
+priv layer EdgeStory: http.Ticker needs { Story, Browsers, Pipes, freemix.session_io.SessionIo } {
+    let since: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        let _ = freemix.session_io.SessionIo.poll_once(now_ms)
+        if Story.ticks() > 20_000 { return .Stop }
+        let start = since.with { s => s }
+        let page = "GET /hello HTTP/1.1\r\nHost: example.test:8443\r\nConnection: close\r\n\r\n"
+        match Story.step() {
+            0 => {
+                Browsers.say(Browsers.open(false), std.bytes.of_str(page).view_of())
+                let _ = Browsers.open(false)
+                since.with { mut s => s = now_ms }
+                Story.advance(1, "")
+            }
+            1 => if Browsers.server_closed(1) {
+                Story.advance(2, "${Browsers.server_closed(0)} ${std.text.from_utf8_lossy(Browsers.heard(0).view_of()).contains("HTTP")} ${now_ms - start >= 495 && now_ms - start < 600}")
+                let _ = Browsers.open(true)
+            }
+            // Let the handshake finish before the line stalls.
+            2 => {
+                since.with { mut s => s = now_ms }
+                Story.advance(3, "")
+            }
+            3 => if now_ms - start > 50 {
+                Pipes.block(true)
+                Browsers.say(2, std.bytes.of_str(page).view_of())
+                since.with { mut s => s = now_ms }
+                Story.advance(4, "")
+            }
+            // Past the server's own patience of two seconds.
+            4 => if now_ms - start > 3_000 {
+                let early = Browsers.server_closed(2) || Browsers.heard(2).len() > 0
+                Pipes.block(false)
+                Story.advance(5, "${early}")
+            }
+            5 => if Browsers.ended(2) && Browsers.server_closed(2) {
+                let body = match wt_response(Browsers.heard(2)) { .Some((_, b, _)) => std.text.from_utf8_lossy(b.view_of()), .None => "" }
+                let _ = Browsers.open(true)
+                since.with { mut s => s = now_ms }
+                Story.advance(6, body)
+            }
+            6 => if now_ms - start > 50 {
+                Pipes.block(true)
+                Browsers.say(3, std.bytes.of_str(page).view_of())
+                since.with { mut s => s = now_ms }
+                Story.advance(7, "")
+            }
+            7 => if Browsers.server_closed(3) {
+                Story.advance(8, "${now_ms - start > 5_000 && now_ms - start < 8_000} ${Browsers.ended(3)}")
+                Pipes.block(false)
+                let live = Browsers.open(true)
+                Browsers.say(live, std.bytes.of_str(wt_upgrade(true)).view_of())
+                Browsers.say(live, wt_frame(true, 1, std.bytes.of_str(wt_hello()).view_of()))
+            }
+            _ => {
+                let .Some((_, _, frames)) = wt_response(Browsers.heard(4)) else { return .Continue }
+                let (records, _) = wt_records(frames)
+                if records.len() < 2 { return .Continue }
+                Story.advance(9, "")
+                return .Stop
+            }
+        }
+        .Continue
+    }
+}
+
+test "websocket gateway: TLS never answers plaintext, bounds every wait and closes a live session last" {
+    provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { PipeNet, PipePoll } {
+            let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+            defer hang_up(move callers)
+            let table = secure_table()
+            defer close_secure(move table)
+            provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
+                provide { SecureNet, SecurePoll } {
+                    provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
+                        freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+                        provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true),
+                            EdgeStory, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                            let _ = freemix.server.SessionServer.mark_ready()?
+                            let (server, handle) = bind_secure(http.ServerConfig { port: 8443, tick_ms: .Some(1),
+                                drain_ms: 50, handshake_timeout_ms: 500 }, wt_identity()?)?
+                            handle.release()
+                            server.run()?
+                            assert Story.notes() == ["", "true false true", "", "", "false", "hello", "", "true false", ""].to_vec()
+                            SecureSockets.unmount()
+                            assert !Browsers.server_closed(4)
+                            freemix.session_io.SessionIo.close()
+                            Browsers.pump()
+                            assert Browsers.server_closed(4) && Browsers.ended(4)
+                            let .Some((_, _, frames)) = wt_response(Browsers.heard(4)) else { assert false; return }
+                            assert wt_records(frames).1 == 1001
+                        }
+                    }
+                }
+            } } }
+        }
+    }
+}

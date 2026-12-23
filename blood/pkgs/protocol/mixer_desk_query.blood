@@ -12,6 +12,9 @@ pub enum MixerQuery {
     Strips { offset: u32 }
     /// Project buses from `offset` on.
     Buses { offset: u32 }
+    /// One strip's whole channel map. Not a page: `MixerDeskView` neither asks
+    /// for it nor keeps it.
+    Patch { input: WireInputId }
 }
 
 @derive(Eq, Show, std.Json)
@@ -26,6 +29,8 @@ pub struct MixerDeskRequest {
 pub enum MixerReply {
     Strips { offset: u32, total: u32, soloed: u32, strips: Vec<MixerStripState> }
     Buses { offset: u32, total: u32, buses: Vec<MixerBusState> }
+    /// Compare it with the strip's row by `ChannelPatchState.is_current`.
+    Patch { state: ChannelPatchState }
 }
 
 @derive(Eq, Show, std.Json)
@@ -35,14 +40,15 @@ pub struct MixerDeskMessage {
     pub revision: u64
     /// In every answer, so the Master fader never waits for other pages.
     pub master: MixerMasterState
-    /// Aux A to G in order, also in every answer. Empty only when the server
-    /// does not say.
+    /// Aux A to G in order, also in every page. Empty beside a patch, or when
+    /// the server does not say.
     pub auxiliary: Vec<MixerAuxState> = []
     pub reply: MixerReply
 }
 
 pub fn MixerDeskRequest.validate(req: MixerDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    if req.query is .Patch { input } && input.value == 0 { fail bad_mixer("input") }
 }
 
 /// A page ends early only when it is full, so an empty one ends the list.
@@ -78,6 +84,7 @@ pub fn MixerDeskMessage.validate(msg: MixerDeskMessage) fails { WireError } {
                 for j in 0..i { if buses[j].bus == buses[i].bus { fail bad_mixer("buses") } }
             }
         },
+        .Patch { state } => state.validate()?,
     }
     let bytes = std.json.encode(msg.reply).len()
     if bytes > MAX_MIXER_PAGE_BYTES {
@@ -189,8 +196,10 @@ pub fn MixerDeskView.observe(mut view: MixerDeskView, server: ServerIdentity, re
 }
 
 /// Adds an answer. One older than the view is dropped: ask `next_query` again.
-/// One newer than the view starts it over. Returns whether a page was added.
+/// One newer than the view starts it over. A patch is no page and changes
+/// nothing. Returns whether a page was added.
 pub fn MixerDeskView.install(mut view: MixerDeskView, message: MixerDeskMessage) -> bool fails { WireError } {
+    if message.reply is .Patch { .. } { return false }
     if message.server != view.server || message.revision < view.revision { return false }
     message.validate()?
     if message.revision > view.revision { view.reset(message.revision) }
@@ -213,6 +222,7 @@ pub fn MixerDeskView.install(mut view: MixerDeskView, message: MixerDeskMessage)
             for row in buses { view.buses.push(row.clone()) }
             view.bus_total = .Some(total)
         },
+        .Patch { .. } => return false,
     }
     view.master = .Some(message.master)
     view.auxiliary = message.auxiliary.clone()

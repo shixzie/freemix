@@ -144,6 +144,9 @@ pub struct ControlCore {
     priv recorded_replay: Option<RecordedReplay> = .None
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
+    priv cue_retries: CueClockRetries = CueClockRetries {}
+    /// What each active script run may do. A restart ends all runs.
+    priv script_grants: freemix.engine.ScriptGrants = freemix.engine.ScriptGrants {}
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
@@ -334,7 +337,9 @@ pub fn ControlCore.tick(
     frame: u64,
     now_ms: u64,
 ) -> freemix.engine.TickResult {
-    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms, false)
+    // Automatic takes must follow the same append-before-publication rule
+    // as peer commands. tick_control commits both clocks on this frame.
+    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms, false, false)
     observe_program(mut core)
     core.runtime = result.runtime.clone()
     core.now_frame = frame

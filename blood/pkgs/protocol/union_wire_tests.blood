@@ -1,0 +1,33 @@
+namespace freemix.protocol
+
+// Keep the standalone unions interoperable with the framed message codec.
+// Journal fingerprints and retained event pages also use the bare variants.
+test "wire unions: command encoding keeps the external tag and specific field names" {
+    assert std.json.encode(CommandPayload.Cut) == "\"Cut\""
+    assert std.json.encode(CommandPayload.Redo { expected_edit: 92 }) == "{\"Redo\":{\"expected_edit\":92}}"
+    assert std.json.encode(CommandPayload.SelectPreview { input: id2() }) == "{\"SelectPreview\":{\"input\":2}}"
+}
+
+test "wire unions: commands decode from one tag and reject extra variants" {
+    assert std.json.decode<CommandPayload>("\"Cut\"")? == .Cut
+    assert std.json.decode<CommandPayload>(" { \"Undo\" : {\"expected_edit\":6} } ")? == .Undo { expected_edit: 6 }
+    assert std.json.decode<CommandPayload>("{\"SelectPreview\":{\"input\":2}}")? == .SelectPreview { input: id2() }
+    for bad in ["null", "{}", "{\"Unexpected\":{}}", "{\"Undo\":{}}",
+        "{\"Redo\":{\"expected_edit\":1},\"Cut\":{}}", "{\"Cut\":{},\"Cut\":{}}"] {
+        assert (try std.json.decode<CommandPayload>(bad)).is_err()
+    }
+}
+
+test "wire unions: events retain their payload through the bare journal codec" {
+    let event = EventPayload.ScriptChanged { script: 1, script_name: "hello", source: "cut" }
+    let raw = std.json.encode(event)
+    assert raw == "{\"ScriptChanged\":{\"script\":1,\"script_name\":\"hello\",\"source\":\"cut\"}}"
+    assert std.json.decode<EventPayload>(raw)? == event
+}
+
+test "wire unions: server messages preserve the tuple member" {
+    let reply = ServerMessage.Snapshot(test_snapshot())
+    let raw = std.json.encode(reply)
+    assert raw.starts_with("{\"Snapshot\":{\"0\":{")
+    assert std.json.decode<ServerMessage>(raw)? == reply
+}

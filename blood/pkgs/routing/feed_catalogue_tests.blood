@@ -1,0 +1,14 @@
+namespace freemix.routing
+
+test "bus feed: the shared source words name exactly the two main buses" {
+    let id = freemix.protocol.WireInputId { value: 6 }
+    assert input_source("program-feed")? == .ProgramFeed
+    assert parse(["input", "add", "6", "Return", "preview-feed"])?.payload() == .Some(.Inputs { operation: .Create {
+        input: id, name: "Return", source: .PreviewFeed } })
+    assert parse(["input", "replace", "6", "program-feed"])?.payload() == .Some(.Inputs { operation: .Replace {
+        input: id, source: .ProgramFeed } })
+    for bad in ["program-feed:", "program-feed:2", "feed:program", "preview", "Program-feed"] {
+        assert (try input_source(bad)).is_err()
+    }
+    assert SOURCE_USAGE.contains("program-feed") && SOURCE_USAGE.contains("preview-feed")
+}

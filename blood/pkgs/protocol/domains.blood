@@ -2385,4 +2385,7 @@ pub enum WireInputSource {
     Sequence { config: WireImageSequence }
     Slideshow { config: WireSlideshow }
     Replay
+    /// The previous picture of a main bus, so a bus may show itself.
+    ProgramFeed
+    PreviewFeed
 }

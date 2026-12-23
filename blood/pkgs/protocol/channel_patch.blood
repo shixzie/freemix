@@ -1,0 +1,342 @@
+namespace freemix.protocol
+
+// Channel patches (AU-003): which channels of a multichannel source one
+// stereo strip hears. Channels are zero-based here and one-based in every
+// text for people. A strip without a map goes by the source's own layout.
+
+pub const MAX_CHANNEL_PATCH_CHANNELS: u8 = 16
+pub const MIN_CHANNEL_PATCH_GAIN_MILLIDB: i32 = -96_000
+pub const MAX_CHANNEL_PATCH_GAIN_MILLIDB: i32 = 12_000
+/// Centre and surrounds in a downmix.
+pub const CHANNEL_PATCH_MINUS_3_DB: i32 = -3_010
+/// An encoded state is always smaller, also with all 32 crosspoints.
+pub const MAX_CHANNEL_PATCH_STATE_BYTES: u64 = 4 * 1024
+/// Embedded SDI and HDMI audio: eight pairs in 16 channels.
+pub const CHANNEL_PATCH_EMBEDDED_PAIRS: u8 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChannelPatchSide { Left, Right }
+
+/// One crosspoint. At the lowest gain it is saved but silent.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChannelPatchRoute {
+    pub source: u8
+    pub side: ChannelPatchSide
+    pub gain_millidb: i32 = 0
+    pub inverted: bool = false
+}
+
+/// A side without routes is silent. The authority always sends the routes in
+/// order, all of Left by source and then Right; a command may use any order.
+@derive(Eq, Show, std.Json)
+pub struct ChannelPatchMap {
+    /// The source's exact channel count. With any other count the strip gets
+    /// no sound, so take it from the source and never guess it.
+    pub channels: u8
+    pub routes: Vec<ChannelPatchRoute> = []
+}
+
+priv fn bad_channel_patch(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid channel patch value" }
+}
+
+priv fn check_patch_channels(channels: u8) fails { WireError } {
+    if channels == 0 || channels > MAX_CHANNEL_PATCH_CHANNELS { fail bad_channel_patch("channels") }
+}
+
+priv fn check_patch_route(channels: u8, route: ChannelPatchRoute) fails { WireError } {
+    if route.source >= channels { fail bad_channel_patch("source") }
+    if route.gain_millidb < MIN_CHANNEL_PATCH_GAIN_MILLIDB || route.gain_millidb > MAX_CHANNEL_PATCH_GAIN_MILLIDB {
+        fail bad_channel_patch("gain_millidb")
+    }
+}
+
+priv fn ChannelPatchRoute.rank(r: ChannelPatchRoute) -> u64 {
+    if r.side is .Left { r.source.to_u64() } else { MAX_CHANNEL_PATCH_CHANNELS.to_u64() + r.source.to_u64() }
+}
+
+priv fn ChannelPatchRoute.audible(r: ChannelPatchRoute) -> bool { r.gain_millidb > MIN_CHANNEL_PATCH_GAIN_MILLIDB }
+
+pub fn ChannelPatchMap.validate(map: ChannelPatchMap) fails { WireError } {
+    check_patch_channels(map.channels)?
+    if map.routes.len() > 2 * map.channels.to_u64() { fail bad_channel_patch("routes") }
+    for i in 0..map.routes.len() {
+        check_patch_route(map.channels, map.routes[i])?
+        for j in 0..i { if map.routes[j].rank() == map.routes[i].rank() { fail bad_channel_patch("routes") } }
+    }
+}
+
+/// Checks the routes and puts them in order.
+pub fn ChannelPatchMap.new(channels: u8, routes: [ChannelPatchRoute]) -> ChannelPatchMap fails { WireError } {
+    let given = ChannelPatchMap { channels, routes: routes.to_vec() }
+    given.validate()?
+    let sorted: Vec<ChannelPatchRoute> = []
+    for rank in 0..2 * MAX_CHANNEL_PATCH_CHANNELS.to_u64() {
+        for route in given.routes { if route.rank() == rank { sorted.push(route) } }
+    }
+    ChannelPatchMap { channels, routes: move sorted }
+}
+
+// ------------------------------- presets -------------------------------
+
+/// Hears nothing. Also the start for a map built route by route.
+pub fn ChannelPatchMap.silent(channels: u8) -> ChannelPatchMap fails { WireError } { ChannelPatchMap.new(channels, [])? }
+
+/// Two channels at unity.
+pub fn ChannelPatchMap.pair(channels: u8, left: u8, right: u8) -> ChannelPatchMap fails { WireError } {
+    ChannelPatchMap.new(channels, [
+        ChannelPatchRoute { source: left, side: .Left }, ChannelPatchRoute { source: right, side: .Right },
+    ])?
+}
+
+/// One channel on both sides.
+pub fn ChannelPatchMap.mono(channels: u8, source: u8) -> ChannelPatchMap fails { WireError } {
+    ChannelPatchMap.pair(channels, source, source)?
+}
+
+/// Embedded pair 1 through 8 of a 16-channel SDI or HDMI source.
+pub fn ChannelPatchMap.embedded(pair: u8) -> ChannelPatchMap fails { WireError } {
+    if pair < 1 || pair > CHANNEL_PATCH_EMBEDDED_PAIRS { fail bad_channel_patch("pair") }
+    ChannelPatchMap.pair(MAX_CHANNEL_PATCH_CHANNELS, 2 * (pair - 1), 2 * (pair - 1) + 1)?
+}
+
+/// The same stereo the mixer makes of this layout by itself, as an editable
+/// map. The LFE channel is left out. `Custom` has no downmix.
+pub fn ChannelPatchMap.downmix(layout: freemix.types.ChannelLayout) -> ChannelPatchMap fails { WireError } {
+    let centre: Option<u8> = .None
+    let surrounds: u8 = 2
+    match layout {
+        .Custom => fail bad_channel_patch("layout"),
+        .Mono => return ChannelPatchMap.mono(1, 0)?,
+        .Stereo => return ChannelPatchMap.pair(2, 0, 1)?,
+        .Quad => {},
+        .FiveOne | .SevenOne => {
+            centre = .Some(2)
+            surrounds = 4
+        },
+    }
+    let channels = layout.channels().to_u8()
+    let routes: Vec<ChannelPatchRoute> = [
+        ChannelPatchRoute { source: 0, side: .Left }, ChannelPatchRoute { source: 1, side: .Right },
+    ]
+    if centre is .Some(source) {
+        routes.push(ChannelPatchRoute { source, side: .Left, gain_millidb: CHANNEL_PATCH_MINUS_3_DB })
+        routes.push(ChannelPatchRoute { source, side: .Right, gain_millidb: CHANNEL_PATCH_MINUS_3_DB })
+    }
+    let at = surrounds
+    while at + 1 < channels {
+        routes.push(ChannelPatchRoute { source: at, side: .Left, gain_millidb: CHANNEL_PATCH_MINUS_3_DB })
+        routes.push(ChannelPatchRoute { source: at + 1, side: .Right, gain_millidb: CHANNEL_PATCH_MINUS_3_DB })
+        at += 2
+    }
+    ChannelPatchMap.new(channels, routes)?
+}
+
+/// Adds a crosspoint, or replaces the one between the same channel and side.
+pub fn ChannelPatchMap.with_route(map: ChannelPatchMap, route: ChannelPatchRoute) -> ChannelPatchMap fails { WireError } {
+    let routes = map.without_route(route.source, route.side).routes
+    routes.push(route)
+    ChannelPatchMap.new(map.channels, routes)?
+}
+
+/// Unchanged when there is no such crosspoint.
+pub fn ChannelPatchMap.without_route(map: ChannelPatchMap, source: u8, side: ChannelPatchSide) -> ChannelPatchMap {
+    let routes: Vec<ChannelPatchRoute> = []
+    for route in map.routes { if route.source != source || route.side != side { routes.push(route) } }
+    ChannelPatchMap { channels: map.channels, routes: move routes }
+}
+
+// ------------------------------- commands -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum ChannelPatchChange {
+    /// Replaces the whole map.
+    Set { map: ChannelPatchMap }
+    /// Sets one crosspoint and leaves the others. `channels` is the count the
+    /// caller sees; a map that has another one by now is not changed.
+    Route { channels: u8, route: ChannelPatchRoute }
+    /// Removes one crosspoint. Removing it twice is harmless.
+    Unroute { channels: u8, source: u8, side: ChannelPatchSide }
+    /// Forgets the map: the strip goes by the source's own layout again.
+    Reset
+}
+
+/// Every one is a project edit, which the padlocks refuse and undo takes back.
+@derive(Eq, Show, std.Json)
+pub struct ChannelPatchCommand {
+    pub input: WireInputId
+    pub change: ChannelPatchChange
+}
+
+pub fn ChannelPatchCommand.token(cmd: ChannelPatchCommand) -> str {
+    match cmd.change {
+        .Set { .. } => "channel_patch_set",
+        .Route { .. } => "channel_patch_route",
+        .Unroute { .. } => "channel_patch_unroute",
+        .Reset => "channel_patch_reset",
+    }
+}
+
+pub fn ChannelPatchCommand.validate(cmd: ChannelPatchCommand) fails { WireError } {
+    if cmd.input.value == 0 { fail bad_channel_patch("input") }
+    match cmd.change {
+        .Set { map } => map.validate()?,
+        .Route { channels, route } => {
+            check_patch_channels(channels)?
+            check_patch_route(channels, route)?
+        },
+        .Unroute { channels, source, .. } => {
+            check_patch_channels(channels)?
+            if source >= channels { fail bad_channel_patch("source") }
+        },
+        .Reset => {},
+    }
+}
+
+// ------------------------------- readback -------------------------------
+
+/// What a map amounts to, by the crosspoints that can be heard.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChannelPatchShape {
+    Silent
+    /// One channel on both sides.
+    Mono { source: u8 }
+    Pair { left: u8, right: u8 }
+    /// Pair 1 through 8 of a 16-channel source.
+    Embedded { pair: u8 }
+    /// Exactly the standard downmix of this layout.
+    Downmix { layout: freemix.types.ChannelLayout }
+    Custom
+}
+
+/// Small enough for every row of the mixer desk. The routes themselves are in
+/// `ChannelPatchState`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChannelPatchSummary {
+    pub channels: u8
+    pub shape: ChannelPatchShape
+    /// Channels heard on each side. Zero is a silent side.
+    pub left: u8
+    pub right: u8
+    /// A gain other than unity, apart from those of a standard downmix.
+    pub trimmed: bool
+    pub inverted: bool
+    /// Differs when the map does, also where the rest of the summary is equal.
+    pub fingerprint: u32
+}
+
+priv fn patch_fingerprint(map: ChannelPatchMap) -> u32 {
+    let bytes: Vec<u8> = [map.channels]
+    for route in map.routes {
+        let gain = (route.gain_millidb.to_i64() - MIN_CHANNEL_PATCH_GAIN_MILLIDB.to_i64()).to_u64()
+        bytes.push(route.rank().to_u8())
+        bytes.push(if route.inverted { 1 } else { 0 })
+        bytes.push((gain & 0xff).to_u8())
+        bytes.push(((gain >> 8) & 0xff).to_u8())
+        bytes.push(((gain >> 16) & 0xff).to_u8())
+    }
+    (std.hash.xxh64(bytes, 0) & 0xffff_ffff).to_u32()
+}
+
+priv fn patch_shape(channels: u8, heard: [ChannelPatchRoute]) -> ChannelPatchShape {
+    if heard.is_empty() { return .Silent }
+    // Ordered, so of two routes on different sides the first is Left.
+    if heard.len() == 2 && heard[0].side != heard[1].side {
+        let left = heard[0].source
+        let right = heard[1].source
+        if left == right { return .Mono { source: left } }
+        if channels == MAX_CHANNEL_PATCH_CHANNELS && left % 2 == 0 && right == left + 1 {
+            return .Embedded { pair: left / 2 + 1 }
+        }
+        return .Pair { left, right }
+    }
+    for layout in [freemix.types.ChannelLayout.Quad, freemix.types.ChannelLayout.FiveOne, freemix.types.ChannelLayout.SevenOne] {
+        let .Ok(standard) = (try ChannelPatchMap.downmix(layout)) else { continue }
+        if standard.channels == channels && standard.routes == heard.to_vec() { return .Downmix { layout } }
+    }
+    .Custom
+}
+
+/// Refuses a map that `validate` would.
+pub fn ChannelPatchMap.summary(map: ChannelPatchMap) -> ChannelPatchSummary fails { WireError } {
+    let map = ChannelPatchMap.new(map.channels, map.routes)?
+    let heard: Vec<ChannelPatchRoute> = []
+    let left: u8 = 0
+    let right: u8 = 0
+    let trimmed = false
+    let inverted = false
+    for route in map.routes {
+        if !route.audible() { continue }
+        heard.push(route)
+        if route.side is .Left { left += 1 } else { right += 1 }
+        if route.gain_millidb != 0 { trimmed = true }
+        if route.inverted { inverted = true }
+    }
+    let shape = patch_shape(map.channels, heard)
+    if shape is .Downmix { .. } { trimmed = false }
+    ChannelPatchSummary { channels: map.channels, shape, left, right, trimmed, inverted, fingerprint: patch_fingerprint(map) }
+}
+
+pub fn ChannelPatchSummary.validate(s: ChannelPatchSummary) fails { WireError } {
+    check_patch_channels(s.channels)?
+    if s.left > s.channels || s.right > s.channels { fail bad_channel_patch("routes") }
+    let fits = match s.shape {
+        .Silent => s.left == 0 && s.right == 0 && !s.trimmed && !s.inverted,
+        .Mono { source } => source < s.channels && s.left == 1 && s.right == 1,
+        .Pair { left, right } => left < s.channels && right < s.channels && left != right && s.left == 1 && s.right == 1,
+        .Embedded { pair } => s.channels == MAX_CHANNEL_PATCH_CHANNELS && pair >= 1 && pair <= CHANNEL_PATCH_EMBEDDED_PAIRS &&
+            s.left == 1 && s.right == 1,
+        .Downmix { layout } => layout.channels() == s.channels.to_u64() && s.left > 1 && s.right > 1 && !s.trimmed && !s.inverted,
+        .Custom => s.left > 0 || s.right > 0,
+    }
+    if !fits { fail bad_channel_patch("shape") }
+}
+
+/// One strip's whole map, or `None` when it goes by the source's layout.
+@derive(Eq, Show, std.Json)
+pub struct ChannelPatchState {
+    pub input: WireInputId
+    pub map: Option<ChannelPatchMap>
+}
+
+pub fn ChannelPatchState.validate(state: ChannelPatchState) fails { WireError } {
+    if state.input.value == 0 { fail bad_channel_patch("input") }
+    if state.map is .Some(map) && ChannelPatchMap.new(map.channels, map.routes)? != map { fail bad_channel_patch("routes") }
+}
+
+/// Whether a state read earlier is still what the desk row says. If not, read
+/// it again before showing or editing its routes.
+pub fn ChannelPatchState.is_current(state: ChannelPatchState, row: Option<ChannelPatchSummary>) -> bool {
+    match state.map {
+        .None => row.is_none(),
+        .Some(map) => match (try map.summary()) { .Ok(own) => row == .Some(own), .Err(_) => false },
+    }
+}
+
+pub fn channel_layout_text(layout: freemix.types.ChannelLayout) -> str {
+    match layout {
+        .Mono => "mono", .Stereo => "stereo", .Quad => "quad", .FiveOne => "5.1", .SevenOne => "7.1", .Custom => "custom",
+    }
+}
+
+/// A short label with one-based channels, such as `SDI pair 4 (ch 7+8)`. Pass
+/// the desk row's summary; `None` is a strip without a map.
+pub fn channel_patch_label(row: Option<ChannelPatchSummary>) -> str {
+    let .Some(s) = row else { return "source layout" }
+    let out = match s.shape {
+        .Silent => "silent",
+        .Mono { source } => "mono ch ${source.to_u64() + 1}",
+        .Pair { left, right } => "ch ${left.to_u64() + 1}+${right.to_u64() + 1}",
+        .Embedded { pair } => "SDI pair ${pair} (ch ${2 * pair.to_u64() - 1}+${2 * pair.to_u64()})",
+        .Downmix { layout } => "${channel_layout_text(layout)} downmix",
+        .Custom => "custom ${s.left} left, ${s.right} right",
+    }
+    out.push(" of ${s.channels}")
+    if !(s.shape is .Silent) {
+        if s.left == 0 { out.push(", left silent") }
+        if s.right == 0 { out.push(", right silent") }
+    }
+    if s.trimmed { out.push(", trimmed") }
+    if s.inverted { out.push(", inverted") }
+    out
+}

@@ -247,8 +247,8 @@ pub fn Replica.apply_event(
         (history != event.edit_history || (try freemix.protocol.validate_edit_history(history, received_revision)).is_err()) {
         fail ClientError.InvalidEvent { reason: "input history disagrees with the carrying revision" }
     }
-    if event.payload is .ShortcutChanged { history, .. } && history != event.edit_history {
-        fail ClientError.InvalidEvent { reason: "shortcut history disagrees with the carrying revision" }
+    if event.payload.history().is_some() && (try freemix.protocol.validate_event_message(event)).is_err() {
+        fail ClientError.InvalidEvent { reason: "invalid editor update or inconsistent edit history" }
     }
     apply_payload(mut replica, mut snapshot, event.payload)?
     snapshot.revision = received_revision
@@ -263,6 +263,9 @@ pub fn Replica.apply_event(
 priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.SnapshotMessage,
     payload: freemix.protocol.EventPayload) fails { ClientError } {
     match payload.clone() {
+        // CueSync owns these pages. The replica advances its cursor with
+        // the rest of this revision, even when the desk is closed.
+        .CueChanged { .. } => (),
         .InputLifecycleChanged { change, history } => {
             apply_catalogue(mut replica, mut snapshot, change)?
             snapshot.edit_history = history
@@ -271,6 +274,24 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
         .ShortcutChanged { change, total, history } => {
             change.apply(total, mut snapshot.shortcuts, mut snapshot.shortcut_count) catch {
                 _ => fail ClientError.InvalidEvent { reason: "shortcut change does not match this show" }
+            }
+            snapshot.edit_history = history
+            replica.last_edit_history = .Some(history)
+        }
+        .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } => {
+            snapshot.edit_history = history
+            replica.last_edit_history = .Some(history)
+        }
+        .MixerChanged { change, history } => {
+            if change is .Strip { state } {
+                if !(snapshot.inputs.any { row => row.input == state.input }) {
+                    fail ClientError.InvalidEvent { reason: "mixer change names an unknown input" }
+                }
+                replica.input_audio.insert(state.input.value, InputAudioState {
+                    gain_millidb: state.gain_millidb, muted: state.muted, soloed: state.soloed,
+                })
+            } else if change is .Stale {
+                replica.input_audio = Map.new()
             }
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
@@ -576,7 +597,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
 priv fn is_projection(kind: str) -> bool {
     match kind {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
-        | "shortcut_changed"
+        | "shortcut_changed" | "scene_layout_changed" | "title_changed" | "mixer_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"

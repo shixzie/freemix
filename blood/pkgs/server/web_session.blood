@@ -8,20 +8,70 @@ priv fn web_receives(message: freemix.protocol.ServerMessage) -> bool {
     !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_))
 }
 
-/// A script's verbs cannot be redacted reliably, so a browser learns that a
-/// script changed and its name, never its source. An event that cannot be
-/// decoded is withheld the same way.
-priv fn web_event_batch(batch: freemix.protocol.DurableEventBatch) -> freemix.protocol.DurableEventBatch {
-    let out = batch.clone()
-    for event in mut out.events {
-        if event.event_type != "script_changed" { continue }
-        event.payload = match (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) {
-            .Ok(.ScriptChanged { script, script_name, .. }) => std.json.encode(
-                freemix.protocol.EventPayload.ScriptChanged {
-                    script, script_name: script_name.clone(), source: freemix.protocol.HIDDEN_SCRIPT_SOURCE.clone(),
-                }),
-            _ => "{}",
-        }
+/// Filtering is per recipient at enqueue, including handshake replay. Keep
+/// the sequence and history intact; the authority's retained page is shared.
+priv fn visible_payload(payload: freemix.protocol.EventPayload, role: freemix.protocol.Role, web: bool)
+    -> freemix.protocol.EventPayload {
+    match payload {
+        .ScriptChanged { script, script_name, .. } if web || !role.allows_edit() =>
+            .ScriptChanged { script, script_name: script_name.clone(), source: freemix.protocol.HIDDEN_SCRIPT_SOURCE.clone() },
+        .TitleChanged { change, history } if !role.allows_edit() && !role.allows_transition() =>
+            .TitleChanged { change: freemix.protocol.TitleChange {
+                input: change.input, field_revision: change.field_revision, state: .None,
+            }, history },
+        .TitleChanged { change, history } if web || !role.allows_edit() => .TitleChanged { change: change.for_web(), history },
+        .SceneLayoutChanged { change, history } if !role.allows_edit() =>
+            .SceneLayoutChanged { change: freemix.protocol.SceneLayoutChange {
+                scene: change.scene, layer: .None, layout: .None, edit: .None,
+            }, history },
+        .MixerChanged { change: .Strip { state }, .. } if !role.allows_audio() =>
+            .InputAudioChanged { input: state.input, gain_millidb: state.gain_millidb, muted: state.muted, soloed: state.soloed },
+        .MixerChanged { history, .. } if !role.allows_audio() => .MixerChanged { change: .Stale, history },
+        _ => payload.clone(),
     }
-    out
+}
+
+priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.protocol.Role, web: bool)
+    -> str fails { freemix.protocol.WireError } {
+    let denied = freemix.protocol.WireError.InvalidStructure { detail: "editor reply not suitable for this session" }
+    match message {
+        .TitleDesk(page) => {
+            if !role.allows_edit() && !role.allows_transition() { fail denied }
+            // Do not try to renumber a private page. The authority must
+            // paginate after filtering to produce valid offsets and totals.
+            if (web || !role.allows_edit()) && page.reply is .Title { state } &&
+                (state.fields.any { field => !field.exposed }) { fail denied }
+        },
+        .SceneLayout(_) => if !role.allows_edit() { fail denied },
+        .MixerDesk(page) => if !role.allows_audio() {
+            if !role.allows_edit() || !(page.reply is .Patch { .. }) || !page.auxiliary.is_empty() ||
+                page.master.gain_millidb != 0 || page.master.muted { fail denied }
+        },
+        .Event(event) => {
+            let copy = event.clone()
+            copy.payload = visible_payload(event.payload, role, web)
+            return freemix.protocol.encode_server_line(.Event(move copy))?
+        },
+        .RevisionDelta(delta) => {
+            let copy = delta.clone()
+            for event in mut copy.events { event.payload = visible_payload(event.payload, role, web) }
+            return freemix.protocol.encode_server_line(.RevisionDelta(move copy))?
+        },
+        .DurableEventBatch(batch) => {
+            if !web && role == .Admin { return freemix.protocol.encode_server_line(message)? }
+            let copy = batch.clone()
+            for event in mut copy.events {
+                if event.event_type != "script_changed" && event.event_type != "title_changed" &&
+                    event.event_type != "scene_layout_changed" && event.event_type != "mixer_changed" { continue }
+                let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { fail denied }
+                if event.event_type != payload.kind() { fail denied }
+                let public = visible_payload(payload, role, web)
+                event.event_type = public.kind()
+                event.payload = std.json.encode(public)
+            }
+            return freemix.protocol.encode_server_line(.DurableEventBatch(move copy))?
+        },
+        _ => {},
+    }
+    freemix.protocol.encode_server_line(message)?
 }

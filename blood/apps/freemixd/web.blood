@@ -129,34 +129,28 @@ priv fn prepare_gateway(options: DaemonRuntimeOptions) -> Gateway
 
 priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.web_access.WebAccess, freemix.discovery.Discovery,
-        std.sys.Net, std.sys.Poll, std.sys.Signals, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
+        std.sys.Net, std.sys.Poll, std.sys.Signals, SecureSockets, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
     fails { WebError, std.sys.IoError, http.RouteConflict } {
-    let (server, handle) = http.BoundServer.bind(serve_options_for(options))?
+    let (server, handle) = if gateway.reach.tls() {
+        let identity = read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?
+        bind_secure(serve_options_for(options), move identity)?
+    } else {
+        http.BoundServer.bind(serve_options_for(options))?
+    }
     defer { handle.release() }
+    defer { if gateway.reach.tls() { SecureSockets.unmount() } }
     defer {
         let _ = try freemix.web_access.WebAccess.publish(.None)
         if gateway.advertised_host is .Some(_) { withdraw_advert() }
     }
     let line = "on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})"
+    if (try freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))).is_err() {
+        server.close()
+        fail WebError { message: "could not publish gateway metadata" }
+    }
     if !gateway.reach.tls() {
-        if (try freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))).is_err() {
-            server.close()
-            fail WebError { message: "could not publish gateway metadata" }
-        }
         std.sys.Stdio.eprintln("freemixd: serving HTTP ${line}")
-        server.run_on_signals(watcher)?
     } else {
-        let tls_server = try { read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)? } catch {
-            e => {
-                server.close()
-                fail e
-            }
-        }
-        if (try freemix.web_access.WebAccess.publish(.Some(gateway.reach.clone()))).is_err() {
-            tls_server.close()
-            server.close()
-            fail WebError { message: "could not publish gateway metadata" }
-        }
         let reach = gateway.reach
         let trust = if reach.trust == .LocalCa { "local_ca" } else { "operator" }
         let fp = reach.fingerprint ?? ""
@@ -165,6 +159,6 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
         std.sys.Stdio.eprintln(record)
         if gateway.advertised_host is .Some(host) { start_advert(options, host, !gateway.ca.is_empty()) }
         std.sys.Stdio.eprintln("freemixd: serving HTTPS ${line}")
-        server.run_tls_on_signals(move tls_server, watcher)?
     }
+    server.run_on_signals(watcher)?
 }

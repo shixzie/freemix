@@ -1,0 +1,26 @@
+namespace freemix.ingress
+
+/// Read one page from the same authority as `submit`. A page carries its
+/// own revision: reading it never advances a client's durable event cursor.
+/// Only the accepting transport supplies the caller and its browser flag.
+pub service Editors default Editors.Unavailable {
+    fn scene_layout(caller: CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage>
+    fn title_desk(caller: CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage>
+    fn mixer_desk(caller: CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage>
+    fn cue_desk(caller: CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage>
+}
+
+pub layer Editors.Unavailable: Editors {
+    fn scene_layout(caller: CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> { .None }
+    fn title_desk(caller: CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> { .None }
+    fn mixer_desk(caller: CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> { .None }
+    fn cue_desk(caller: CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> { .None }
+}

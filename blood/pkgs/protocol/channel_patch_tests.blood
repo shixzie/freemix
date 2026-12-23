@@ -1,0 +1,161 @@
+namespace freemix.protocol
+
+priv fn cp_route(source: u8, side: ChannelPatchSide, gain_millidb: i32) -> ChannelPatchRoute {
+    ChannelPatchRoute { source, side, gain_millidb }
+}
+
+priv fn cp_label(map: ChannelPatchMap) -> str {
+    match (try map.summary()) { .Ok(s) => channel_patch_label(.Some(s)), .Err(_) => "refused" }
+}
+
+priv fn cp_ok(change: ChannelPatchChange) -> bool {
+    (try ChannelPatchCommand { input: WireInputId { value: 2 }, change: change.clone() }.validate()).is_ok()
+}
+
+/// All 32 crosspoints with the longest numbers.
+priv fn cp_full() -> ChannelPatchMap {
+    let map = ChannelPatchMap { channels: 16 }
+    for i in 0..16 {
+        for side in [ChannelPatchSide.Right, ChannelPatchSide.Left] {
+            map.routes.push(ChannelPatchRoute { source: i.to_u8(), side, gain_millidb: -95_999, inverted: false })
+        }
+    }
+    map
+}
+
+test "channel patch: commands round trip with their own tokens" {
+    let changes: Vec<ChannelPatchChange> = [.Set { map: ChannelPatchMap.embedded(4)? }, .Reset,
+        .Route { channels: 16, route: ChannelPatchRoute { source: 15, side: .Right, gain_millidb: -96_000, inverted: true } },
+        .Unroute { channels: 2, source: 1, side: .Left }]
+    let tokens = ["channel_patch_set", "channel_patch_reset", "channel_patch_route", "channel_patch_unroute"]
+    for i in 0..changes.len() {
+        let cmd = ChannelPatchCommand { input: WireInputId { value: 2 }, change: changes[i].clone() }
+        cmd.validate()?
+        assert cmd.token() == tokens[i] && std.json.decode<ChannelPatchCommand>(std.json.encode(cmd))? == cmd
+    }
+    let short = std.json.decode<ChannelPatchMap>("{\"channels\":2,\"routes\":[{\"source\":1,\"side\":\"Left\"}]}")?
+    assert short.routes[0] == cp_route(1, .Left, 0)
+}
+
+test "channel patch: every limit is refused, on a map and on a single crosspoint" {
+    let left = cp_route(0, .Left, 0)
+    let bad: Vec<ChannelPatchMap> = [ChannelPatchMap { channels: 0 }, ChannelPatchMap { channels: 17 },
+        ChannelPatchMap { channels: 2, routes: [cp_route(2, .Left, 0)] }, ChannelPatchMap { channels: 2, routes: [left, left] },
+        ChannelPatchMap { channels: 2, routes: [cp_route(0, .Left, 12_001)] },
+        ChannelPatchMap { channels: 2, routes: [cp_route(0, .Left, -96_001)] },
+        ChannelPatchMap { channels: 1, routes: [left, cp_route(0, .Right, 0), left] }]
+    for map in bad {
+        assert !cp_ok(.Set { map: map.clone() }) && (try map.summary()).is_err()
+        assert (try ChannelPatchState { input: WireInputId { value: 2 }, map: .Some(map.clone()) }.validate()).is_err()
+    }
+    assert !cp_ok(.Route { channels: 2, route: cp_route(2, .Left, 0) }) && !cp_ok(.Route { channels: 0, route: left })
+    assert !cp_ok(.Route { channels: 17, route: left }) && !cp_ok(.Route { channels: 2, route: cp_route(0, .Left, 12_001) })
+    assert !cp_ok(.Unroute { channels: 2, source: 2, side: .Left }) && !cp_ok(.Unroute { channels: 17, source: 0, side: .Left })
+    assert (try ChannelPatchCommand { input: WireInputId { value: 0 }, change: .Reset }.validate()).is_err()
+    assert (try ChannelPatchMap.embedded(0)).is_err() && (try ChannelPatchMap.embedded(9)).is_err()
+    assert (try ChannelPatchMap.downmix(.Custom)).is_err()
+    assert (try std.json.decode<ChannelPatchMap>("{\"channels\":300,\"routes\":[]}")).is_err()
+}
+
+test "channel patch: presets say what they are" {
+    assert cp_label(ChannelPatchMap.silent(8)?) == "silent of 8"
+    assert cp_label(ChannelPatchMap.mono(4, 2)?) == "mono ch 3 of 4"
+    assert cp_label(ChannelPatchMap.pair(8, 6, 7)?) == "ch 7+8 of 8"
+    assert cp_label(ChannelPatchMap.embedded(1)?) == "SDI pair 1 (ch 1+2) of 16"
+    assert cp_label(ChannelPatchMap.embedded(8)?) == "SDI pair 8 (ch 15+16) of 16"
+    // Swapped or straddling channels are no embedded pair.
+    assert cp_label(ChannelPatchMap.pair(16, 1, 0)?) == "ch 2+1 of 16" && cp_label(ChannelPatchMap.pair(16, 1, 2)?) == "ch 2+3 of 16"
+    assert cp_label(ChannelPatchMap.downmix(.Mono)?) == "mono ch 1 of 1" && cp_label(ChannelPatchMap.downmix(.Stereo)?) == "ch 1+2 of 2"
+    assert cp_label(ChannelPatchMap.downmix(.Quad)?) == "quad downmix of 4"
+    assert cp_label(ChannelPatchMap.downmix(.FiveOne)?) == "5.1 downmix of 6"
+    assert cp_label(ChannelPatchMap.downmix(.SevenOne)?) == "7.1 downmix of 8"
+    assert channel_patch_label(.None) == "source layout"
+    let surround = ChannelPatchMap.downmix(.FiveOne)?
+    assert surround.routes == [cp_route(0, .Left, 0), cp_route(2, .Left, -3_010), cp_route(4, .Left, -3_010),
+        cp_route(1, .Right, 0), cp_route(2, .Right, -3_010), cp_route(5, .Right, -3_010)].to_vec()
+    assert ChannelPatchMap.downmix(.Quad)?.routes == [cp_route(0, .Left, 0), cp_route(2, .Left, -3_010),
+        cp_route(1, .Right, 0), cp_route(3, .Right, -3_010)].to_vec()
+}
+
+test "channel patch: gains, inversion and silent sides are always visible" {
+    let pair = ChannelPatchMap.pair(4, 0, 1)?
+    let flipped = pair.with_route(ChannelPatchRoute { source: 1, side: .Right, gain_millidb: -1_500, inverted: true })?
+    assert cp_label(flipped) == "ch 1+2 of 4, trimmed, inverted" && flipped.routes.len() == 2
+    assert cp_label(pair.without_route(1, .Right)) == "custom 1 left, 0 right of 4, right silent"
+    assert pair.without_route(3, .Left) == pair
+    // A crosspoint at the lowest gain is kept, but nobody hears it.
+    let off = pair.with_route(cp_route(1, .Right, -96_000))?.with_route(cp_route(0, .Left, -96_000))?
+    assert off.routes.len() == 2 && cp_label(off) == "silent of 4"
+    let louder = ChannelPatchMap.downmix(.FiveOne)?.with_route(cp_route(2, .Left, 0))?
+    assert cp_label(louder) == "custom 3 left, 3 right of 6, trimmed"
+}
+
+test "channel patch: a state is ordered, bounded, and knows when the desk moved on" {
+    let full = cp_full()
+    assert cp_ok(.Set { map: full.clone() })
+    let state = ChannelPatchState { input: WireInputId { value: std.u64.MAX }, map: .Some(full.clone()) }
+    assert (try state.validate()).is_err()
+    state.map = .Some(ChannelPatchMap.new(16, full.routes)?)
+    state.validate()?
+    assert std.json.encode(state).len() < MAX_CHANNEL_PATCH_STATE_BYTES
+    assert std.json.decode<ChannelPatchState>(std.json.encode(state))? == state
+    let row = full.summary()?
+    row.validate()?
+    assert std.json.decode<ChannelPatchSummary>(std.json.encode(row))? == row && state.is_current(.Some(row))
+    // Same label, one millidecibel apart.
+    let nudged = full.with_route(cp_route(9, .Left, -95_998))?.summary()?
+    assert channel_patch_label(.Some(nudged)) == channel_patch_label(.Some(row)) && !state.is_current(.Some(nudged))
+    assert !state.is_current(.None)
+    let unpatched = ChannelPatchState { input: WireInputId { value: 1 }, map: .None }
+    unpatched.validate()?
+    assert unpatched.is_current(.None) && !unpatched.is_current(.Some(row))
+}
+
+test "channel patch: a summary that contradicts itself is refused" {
+    let pair = ChannelPatchMap.embedded(2)?.summary()?
+    let bad: Vec<ChannelPatchSummary> = [ChannelPatchSummary { channels: 8, ..pair }, ChannelPatchSummary { right: 0, ..pair },
+        ChannelPatchSummary { shape: .Embedded { pair: 9 }, ..pair }, ChannelPatchSummary { shape: .Mono { source: 16 }, ..pair },
+        ChannelPatchSummary { shape: .Silent, ..pair }, ChannelPatchSummary { shape: .Downmix { layout: .FiveOne }, ..pair },
+        ChannelPatchSummary { channels: 17, shape: .Custom, ..pair }, ChannelPatchSummary { shape: .Custom, left: 0, right: 0, ..pair }]
+    for row in bad { assert (try row.validate()).is_err() }
+    for map in [ChannelPatchMap.silent(1)?, ChannelPatchMap.mono(1, 0)?, ChannelPatchMap.downmix(.SevenOne)?] { map.summary()?.validate()? }
+}
+
+test "channel patch: the mixer carries the command, and only a project editor may send it" {
+    let cmd: MixerCommand = .Patch { command: ChannelPatchCommand { input: WireInputId { value: 2 }, change: .Set { map: cp_full() } } }
+    assert mx_ok(cmd) && cmd.edits_project() && cmd.token() == "channel_patch_set"
+    assert std.json.decode<MixerCommand>(std.json.encode(cmd))? == cmd
+    assert !mx_ok(.Patch { command: ChannelPatchCommand { input: WireInputId { value: 0 }, change: .Reset } })
+    assert !mx_ok(.Patch { command: ChannelPatchCommand { input: WireInputId { value: 2 }, change: .Set { map: ChannelPatchMap { channels: 17 } } } })
+}
+
+test "channel patch: a desk row carries a checked summary, and a row without one still decodes" {
+    let strip = mx_strip(1)
+    assert !std.json.encode(strip).contains("patch") && std.json.decode<MixerStripState>(std.json.encode(strip))? == strip
+    strip.patch = .Some(ChannelPatchMap.embedded(4)?.summary()?)
+    strip.validate()?
+    assert std.json.decode<MixerStripState>(std.json.encode(strip))? == strip
+    let view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(mx_message(5, mx_page(0, [1, 2, 3])))? && view.install(mx_message(5, mx_buses()))?
+    assert view.observe(mx_server(), 6, [.Strip { state: strip.clone() }])? && view.strips[0].patch == strip.patch
+    strip.patch = .Some(ChannelPatchSummary { channels: 8, ..ChannelPatchMap.embedded(4)?.summary()? })
+    assert (try strip.validate()).is_err() && (try view.observe(mx_server(), 7, [.Strip { state: strip }])).is_err()
+    assert view.revision == 6
+}
+
+test "channel patch: an answer is checked like a page, but never disturbs the desk" {
+    let state = ChannelPatchState { input: WireInputId { value: 2 }, map: .Some(ChannelPatchMap.new(16, cp_full().routes)?) }
+    let msg = mx_message(9, .Patch { state: state.clone() })
+    msg.validate()?
+    assert std.json.decode<MixerDeskMessage>(std.json.encode(msg))? == msg
+    let request = MixerDeskRequest { request_id: "q1", query: .Patch { input: state.input } }
+    request.validate()?
+    assert std.json.decode<MixerDeskRequest>(std.json.encode(request))? == request
+    assert (try MixerDeskRequest { request_id: "q1", query: .Patch { input: WireInputId { value: 0 } } }.validate()).is_err()
+    assert (try mx_message(9, .Patch { state: ChannelPatchState { input: state.input, map: .Some(cp_full()) } }).validate()).is_err()
+    let view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(mx_message(5, mx_page(0, [1, 2])))?
+    let before = view.clone()
+    // Newer than the view, which a page would start over.
+    assert !view.install(msg)? && view == before
+}

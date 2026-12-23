@@ -109,6 +109,7 @@ priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
         .Slideshow { config } => .Slideshow { config: config.clone() },
         .SystemAudio { config } => .SystemAudio { config: config.clone() },
         .Replay => .Replay,
+        .MixFeed { feed } => .MixFeed(feed),
         _ => return .Err(reject_unavailable("source", "runtime_unsupported", "this input type cannot be created live")),
     }
     let source = source_from_kind(kind)
@@ -136,7 +137,8 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     }
     match show.inputs[i].saved_kind {
         .None | .Some(.Color) | .Some(.Simulated { .. }) | .Some(.Media { .. }) | .Some(.Image { .. })
-        | .Some(.Slideshow { .. }) | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. }) => {},
+        | .Some(.Slideshow { .. }) | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. })
+        | .Some(.MixFeed(_)) => {},
         _ => return .Err(reject_invalid("source", "not_replaceable", "this source needs its own settings")),
     }
     if definition.playback.is_none() && (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {

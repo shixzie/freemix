@@ -1,0 +1,244 @@
+namespace freemix.control
+
+// Cue timers on the authority's frame clock (RC-017), and where cue lists
+// stand in the saved project. A due step is appended to the journal before
+// anyone sees it, like a playlist boundary. Timers never survive a restart
+// running: they come back held, and only a Confirm starts them again.
+
+/// Lists that may commit on one frame, and so journal appends per frame.
+/// Lists beyond it stay due and go first on the next frame.
+pub const CUE_CLOCK_LISTS_PER_FRAME: u64 = freemix.model.MAX_CUE_LISTS
+priv const CUE_CLOCK_QUICK_RETRIES: u64 = 4
+priv const CUE_CLOCK_SLOW_RETRY_FRAMES: u64 = 25
+
+@derive(Copy, Eq, Show)
+priv struct CueClockWait {
+    /// Zero for the journal, which holds back every list.
+    list: u64
+    /// Show revision of a journal failure, or due frame of a refused list.
+    mark: u64
+    attempts: u64
+    next_frame: u64
+}
+
+/// Only when to try again. Every attempt plans from the current show.
+@derive(Eq, Show)
+pub struct CueClockRetries {
+    priv journal: Option<CueClockWait> = .None
+    priv lists: Vec<CueClockWait> = []
+}
+
+/// One due list to submit through the ordinary prepare, append and commit.
+@derive(Eq, Show)
+priv struct CueClockStep {
+    list: u64
+    frame: u64
+    revision: u64
+    now_ms: u64
+}
+
+priv fn cue_step_key(step: CueClockStep) -> str { "cue-clock-${step.revision}-${step.frame}-${step.list}" }
+
+priv fn cue_step_plan(step: CueClockStep) -> ControlCommandPlan {
+    ControlCommandPlan { commands: [.CueControl { list: step.list, operation: .Advance, frame: step.frame }] }
+}
+
+priv fn cue_step_submission(step: CueClockStep, origin: Origin) -> Submission {
+    Submission { id: cue_step_key(step), idempotency_key: cue_step_key(step), expected_revision: .Some(step.revision), origin: origin.clone() }
+}
+
+/// A wait further off than the longest delay is from another show clock.
+priv fn CueClockWait.holds(wait: CueClockWait, mark: u64, frame: u64) -> bool {
+    wait.mark == mark && wait.next_frame > frame && wait.next_frame - frame <= CUE_CLOCK_SLOW_RETRY_FRAMES
+}
+
+priv fn cue_clock_wait(before: Option<CueClockWait>, list: u64, mark: u64, frame: u64) -> CueClockWait {
+    let attempts = if before is .Some(b) && b.mark == mark { b.attempts.saturating_add(1) } else { 1u64 }
+    let delay = if attempts <= CUE_CLOCK_QUICK_RETRIES { 1u64 } else { CUE_CLOCK_SLOW_RETRY_FRAMES }
+    CueClockWait { list, mark, attempts, next_frame: frame.saturating_add(delay) }
+}
+
+priv fn CueClockRetries.list_wait(retries: CueClockRetries, list: u64) -> Option<CueClockWait> {
+    for wait in retries.lists { if wait.list == list { return .Some(wait) } }
+    .None
+}
+
+priv fn CueClockRetries.set_list(mut retries: CueClockRetries, list: u64, wait: Option<CueClockWait>) {
+    let kept: Vec<CueClockWait> = []
+    for row in retries.lists { if row.list != list { kept.push(row) } }
+    if wait is .Some(row) { kept.push(row) }
+    retries.lists = move kept
+}
+
+priv fn cue_clock_due(show: freemix.engine.ShowState, list: u64) -> Option<u64> {
+    let .Some(at) = show.cue_list_index(list) else { return .None }
+    let row = show.cues[at]
+    if row.unavailable.is_some() { return .None }
+    let due: Option<u64> = .None
+    if row.state.pending is .Some(p) { due = .Some(p.due_frame) }
+    if row.state.armed is .Some(a) { due = .Some(std.num.min(a.due_frame, due ?? a.due_frame)) }
+    due
+}
+
+priv fn cue_over_budget(fields: Vec<freemix.protocol.FieldIssue>) -> bool {
+    for field in fields { if field.code == "cue_budget" { return true } }
+    false
+}
+
+/// Runs the cue steps due on `core.now_frame`, earliest first and each list
+/// at most once. Call it right after the frame's tick and playlist boundary;
+/// that tick must leave cue timers to the host. `tick` and the show only
+/// change once `submit` has accepted a step; its `Err` is a failed append. After a failed append no later
+/// list may overtake the one that could not be saved.
+priv fn commit_cue_clock(mut core: ControlCore, mut tick: freemix.engine.TickResult, mut retries: CueClockRetries,
+    submit: (mut ControlCore, CueClockStep) -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
+    let frame = core.now_frame
+    let due = freemix.engine.due_cue_lists(tick.show, frame)
+    let known: Vec<CueClockWait> = []
+    for wait in retries.lists { if due.contains(wait.list) { known.push(wait) } }
+    retries.lists = move known
+    if due.is_empty() {
+        retries.journal = .None
+        return
+    }
+    if retries.journal is .Some(wait) && wait.holds(core.revision(), frame) { return }
+    let tried: u64 = 0
+    for list in due {
+        // An earlier list may have stopped, fired or removed this one.
+        let .Some(at) = cue_clock_due(tick.show, list) else { continue }
+        if at > frame { continue }
+        let before = retries.list_wait(list)
+        if before is .Some(wait) && wait.holds(at, frame) { continue }
+        if tried >= CUE_CLOCK_LISTS_PER_FRAME { return }
+        tried += 1
+        let revision = core.revision()
+        let step = CueClockStep { list, frame, revision, now_ms: core.now_ms }
+        match submit(mut core, step) {
+            .Ok(.Accepted { .. }) if core.revision() > revision => {
+                retries.journal = .None
+                retries.set_list(list, .None)
+                tick.show = core.show()
+                tick.runtime = core.runtime.clone()
+                if tick.show.cue_list_index(list) is .Some(i) && tick.show.cues[i].state.fault is .Some(fault) &&
+                    tick.show.cues[i].fault_issue is .Some(issue) {
+                    tick.diagnostics.push(.RefusedWork { frame, detail: "cue list ${list} stopped at cue ${fault.cue}: ${issue}" })
+                }
+            }
+            .Ok(.Rejected { fields, .. }) if cue_over_budget(fields) => {
+                // Earlier lists used this frame's actions. Go first next time.
+                tick.diagnostics.push(.RunawayBudget { frame, used: tick.show.cue_budget_used,
+                    budget: freemix.engine.MAX_AUTOMATION_ACTIONS_PER_TICK })
+                return
+            }
+            .Ok(result) => {
+                let detail = if result is .Rejected { message, .. } { message.clone() } else { "nothing was committed" }
+                retries.set_list(list, .Some(cue_clock_wait(before, list, at, frame)))
+                tick.diagnostics.push(.RefusedWork { frame, detail: "cue list ${list}: ${detail}" })
+            }
+            .Err(_) => {
+                retries.journal = .Some(cue_clock_wait(retries.journal, 0, revision, frame))
+                tick.diagnostics.push(.RefusedWork { frame, detail: "cue journal append failed" })
+                return
+            }
+        }
+    }
+}
+
+// ------------------------------- saving -------------------------------
+//
+// `CueCursor.frame` says whether the show clock counts against its timers.
+// Nonzero: they were running at that frame, so frames up to the recovered
+// position have used them up. Zero: due frames are plain time left. Held
+// timers are saved that way and do not run down while the show is off or
+// waiting for a Confirm. Where one frame cannot say both, a timer keeps
+// more time rather than less.
+
+priv fn cue_unsaved(issue: str, message: str) -> ControlRefusal {
+    ControlRefusal { code: "conflict", message: message.clone(), field: "cue_lists", issue: issue.clone(), retryable: false,
+        reason: .Some(.Conflict) }
+}
+
+/// Takes `ran` frames off the cursor's timers and saves them as time left.
+priv fn cue_time_left_only(mut cursor: freemix.model.CueCursor, ran: u64) {
+    let from = cursor.frame.saturating_add(ran)
+    if cursor.waiting is .Some(w) {
+        cursor.waiting = .Some(freemix.model.CueCursorWait { due_frame: w.due_frame.saturating_sub(from), ..w })
+    }
+    if cursor.armed is .Some(a) {
+        cursor.armed = .Some(freemix.model.CueCursorArmed { due_frame: a.due_frame.saturating_sub(from), ..a })
+    }
+    cursor.frame = 0
+}
+
+/// The lists and cursors to save for `show`. Every cursor of a list that can
+/// run is checked to load again.
+pub fn cue_sheets_to_save(show: freemix.engine.ShowState) -> Result<freemix.engine.CueSheets, ControlRefusal> {
+    let sheets = match freemix.engine.saved_cue_sheets(show, show.current_frame) {
+        .Ok(value) => value,
+        .Err(at) => return .Err(cue_unsaved("unsaved_cue", "cue list ${at.list}, cue ${at.cue} cannot be saved with the project")),
+    }
+    for cursor in mut sheets.cursors {
+        let .Some(index) = show.cue_list_index(cursor.list) else { continue }
+        let row = show.cues[index]
+        // A list that cannot run keeps its cursor exactly as it was loaded.
+        if row.unavailable.is_some() { continue }
+        if row.held.is_some() || (cursor.waiting.is_none() && cursor.armed.is_none()) { cue_time_left_only(mut cursor, 0) }
+        if !cursor.fits(sheets.lists[index], show.frame_rate) {
+            return .Err(cue_unsaved("invalid_cursor", "the position of cue list ${cursor.list} cannot be saved with the project"))
+        }
+    }
+    .Ok(sheets)
+}
+
+/// Why a prepared show must be refused before it is appended: its cues
+/// would not come back from the project.
+pub fn cue_save_refusal(draft: freemix.engine.ShowState) -> Option<ControlRefusal> {
+    if cue_sheets_to_save(draft) is .Err(why) { .Some(why.clone()) } else { .None }
+}
+
+/// Puts the show's cue lists and cursors into `project`, or changes nothing.
+pub fn save_cue_sheets(mut project: freemix.model.Project, show: freemix.engine.ShowState) -> Result<(), ControlRefusal> {
+    let sheets = cue_sheets_to_save(show)?
+    project.cue_lists = sheets.lists.clone()
+    project.cue_cursors = sheets.cursors.clone()
+    .Ok(())
+}
+
+// ------------------------------- recovery -------------------------------
+
+/// A cursor whose timers were running when it was saved. One that does not
+/// fit its list is left for the engine to report.
+priv fn cue_cursor_ran(project: freemix.model.Project, cursor: freemix.model.CueCursor) -> bool {
+    if cursor.frame == 0 || (cursor.waiting.is_none() && cursor.armed.is_none()) { return false }
+    for list in project.cue_lists {
+        if list.id == cursor.list { return cursor.fits(list, project.settings.frame_rate) }
+    }
+    false
+}
+
+/// Stops the saved timers of a recovered project, less the frames the show
+/// is known to have run since. Call it on `realized_project()` before
+/// `from_project`, never on the project kept as the journal's splice base.
+/// True when it stopped any.
+pub fn hold_saved_cues(mut project: freemix.model.Project) -> bool {
+    let cursors = project.cue_cursors.clone()
+    let stopped = false
+    for cursor in mut cursors {
+        if !cue_cursor_ran(project, cursor) { continue }
+        cue_time_left_only(mut cursor, project.playlist.observed_frame.saturating_sub(cursor.frame))
+        stopped = true
+    }
+    if stopped { project.cue_cursors = move cursors }
+    stopped
+}
+
+/// The disk still says these timers run, but this process holds them. Until
+/// the next append or save, write no idle position: a second recovery would
+/// count the held frames too.
+pub fn cue_hold_unsaved(saved: freemix.model.Project, show: freemix.engine.ShowState) -> bool {
+    for cursor in saved.cue_cursors {
+        if !cue_cursor_ran(saved, cursor) { continue }
+        if show.cue_list_index(cursor.list) is .Some(i) && show.cues[i].held.is_some() { return true }
+    }
+    false
+}

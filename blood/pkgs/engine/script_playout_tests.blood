@@ -1,0 +1,178 @@
+namespace freemix.engine
+
+priv fn sp_show(sources: [str]) -> (ShowState, ScriptGrants) {
+    let show = ShowState.demo()
+    let grants = ScriptGrants {}
+    for i in 0..sources.len() {
+        show = ok(show, .SetScript { script: i + 1, name: "Script ${i + 1}", source: sources[i].clone() }).show
+        show = ok(show, .RunScript { script: i + 1, frame: 10 }).show
+    }
+    grants.capture(show, false)
+    (show, grants)
+}
+
+priv fn sp_part(show: ShowState, grants: ScriptGrants, run: u64, frame: u64, used: u64 = 0) -> ScriptPart {
+    if plan_script_part(show, grants, run, frame, used) is .Part(part) { return part }
+    assert false
+    ScriptPart { run, script: 0, frame, actions: [], next: .Done }
+}
+
+/// Commits a part the way the host does.
+priv fn sp_commit(show: ShowState, part: ScriptPart) -> ShowState {
+    let next = show.clone()
+    settle_script_run(mut next, part)
+    ok(next, .RunScriptActions { run: part.run, actions: part.actions.clone(), frame: part.frame }).show
+}
+
+test "script playout: a part reads its own effects, waits exact frames and keeps the source it started with" {
+    let source = "let n = 1\npreview 3\ncut\nif program == 3\nwait 5\nlet n = n + 1\npreview n\nend\n"
+    let (show, grants) = sp_show([source.clone()])
+    let first = sp_part(show, grants, 1, 11)
+    assert first.actions.len() == 2 && show.current_program() == .Some(input1())
+    assert first.next is .Wait { due_frame, .. } && due_frame == 16
+    show = sp_commit(show, first)
+    assert show.current_program() == .Some(input3()) && show.history.undo.len() == 1
+    assert tick_frame(show, EngineRuntime.new(), 15, 500).script_work.is_empty()
+    let due = tick_frame(show, EngineRuntime.new(), 16, 533)
+    assert due.script_work.len() == 1 && due.script_work[0].resume
+    // Replacing the saved text changes neither the run nor what it may do.
+    show = due.show.clone()
+    show.scripts[0].source = "ftb 1\n"
+    grants.capture(show, false)
+    let second = sp_part(show, grants, 1, 16)
+    assert second.actions == [freemix.script.ScriptAction.Preview(.Number(2u32))] && second.next == .Done
+    // State that does not fit the captured program runs nothing.
+    grants.rows[0].source = "cut\n"
+    let stale = sp_part(show, grants, 1, 16)
+    assert stale.actions.is_empty() && stale.next == .Fault { detail: "script_failed:runtime:1:1" }
+}
+
+test "script playout: a failed part applies nothing and its report never quotes the show" {
+    let cases: Vec<(str, str)> = [
+        ("cut 3\npreview 99\n", "script_failed:refused:2:1"),
+        ("cut 3\npreview \"Private name\"\n", "script_failed:refused:2:1"),
+        ("cut 3\nwhile true\nlet a = 1\nend\n", "script_failed:instructions:"),
+        ("repeat 65\nmute 1\nend\n", "script_failed:actions:2:1"),
+        ("cut 3\nwait 0\n", "script_failed:runtime:2:"),
+    ]
+    for (source, detail) in cases {
+        let (show, grants) = sp_show([source.clone()])
+        let part = sp_part(show, grants, 1, 11)
+        assert part.actions.is_empty() && part.next is .Fault { detail: got } && got.starts_with(detail) && got.len() < 64
+        let after = sp_commit(show, part)
+        assert after.current_program() == .Some(input1()) && after.script_runs[0].fault.is_some()
+        assert plan_script_part(after, grants, 1, 12, 0) == .Gone
+    }
+}
+
+test "script playout: stopped, unknown and ungranted runs do nothing, and runs share one frame's actions" {
+    let (show, grants) = sp_show(["repeat 40\nmute 1\nend\n", "repeat 40\nmute 2\nend\n", "cut 3\n"])
+    assert sp_part(show, grants, 1, 11).actions.len() == 40
+    assert plan_script_part(show, grants, 2, 11, 40) == .Later
+    assert sp_part(show, grants, 2, 12).actions.len() == 40
+    assert plan_script_part(show, grants, 9, 11, 0) == .Gone
+    let denied = sp_part(show, ScriptGrants {}, 3, 11)
+    assert denied.actions.is_empty() && denied.next is .Fault { .. }
+    show = ok(show, .StopScript { runs: [2] }).show
+    grants.capture(show, false)
+    assert grants.index(2).is_none() && grants.rows.len() == 2
+    assert check_script_idle(show, 1).is_err() && check_script_idle(show, 2).is_ok()
+    assert admit_script_run(mut show, 1).is_err() && admit_script_run(mut show, 2).is_ok()
+    // The longest overdue run goes first.
+    show.script_runs[1].due_frame = 4
+    let work = script_work_order(show, [ScriptWork { run: 1, script: 1, frame: 11, resume: false },
+        ScriptWork { run: 3, script: 3, frame: 11, resume: false }])
+    assert work[0].run == 3
+    assert ok(show, .StopScript { runs: [] }).show.script_runs.is_empty()
+}
+
+test "script playout: clock values are nanoseconds" {
+    let set = freemix.script.ScriptAction.Clock { name: "show", operation: .Set(90_000_000_000) }
+    assert script_action_to_command(ShowState.demo(), set, 0) is .Ok(.ControlClock { operation: .Set { value_ms }, .. }) && value_ms == 90_000
+}
+
+priv fn sp_issue(show: ShowState, cmd: EngineCommand) -> str {
+    let out = refused(show, cmd)
+    assert out.show == show
+    if out.rejection is .Some(why) && !why.fields.is_empty() { why.fields[0].code.clone() } else { "" }
+}
+
+test "script playout: stopping one run among many leaves the others waiting, and its late part is refused" {
+    let (show, grants) = sp_show(["wait 5\ncut 2\n", "wait 5\ncut 3\n", "wait 9\ncut 2\n"])
+    for run in 1..=3 { show = sp_commit(show, sp_part(show, grants, run, 11)) }
+    let late = sp_part(show, grants, 2, 16)
+    // Run 9 never existed. That must not keep run 2 from stopping.
+    let out = ok(show, .StopScript { runs: [2, 9] })
+    assert out.events == [EngineEvent.ScriptStopped { run: 2 }, .ScriptStarted { script: 2, frame: show.current_frame }]
+    let left = out.show
+    assert left.script_runs == [show.script_runs[0].clone(), show.script_runs[2].clone()]
+    grants.capture(left, false)
+    assert grants.rows.len() == 2 && plan_script_part(left, grants, 2, 16, 0) == .Gone
+    assert sp_issue(left, .RunScriptActions { run: 2, actions: late.actions, frame: 16 }) == "unknown_script_run"
+    assert sp_issue(left, .StopScript { runs: [2] }) == "unknown_script_run"
+    left = sp_commit(left, sp_part(left, grants, 1, 16))
+    assert left.current_program() == .Some(input2()) && script_run_phase(left, 3, 16) == .Waiting { due_frame: 20 }
+    let none = ok(left, .StopScript { runs: [] }).show
+    assert none.script_runs.is_empty() && sp_issue(none, .StopScript { runs: [] }) == "nothing_running"
+}
+
+test "script playout: a running script cannot be edited, removed, undone or run twice" {
+    let (show, grants) = sp_show(["cut 3\nwait 5\n", "cut 2\n"])
+    let edit = EngineCommand.SetScript { script: 1, name: "New", source: "cut 2\n" }
+    show = sp_commit(show, sp_part(show, grants, 1, 11))
+    for cmd in [edit.clone(), .RemoveScript { script: 1 }, .RunScript { script: 1, frame: 12 }] {
+        assert sp_issue(show, cmd) == "script_running"
+    }
+    // The last edit made script 2, whose run was just stopped. The one before made script 1.
+    let idle = ok(show, .StopScript { runs: [2] }).show
+    idle = ok(idle, .Undo { expected_edit: .None }).show
+    assert idle.scripts.len() == 1 && sp_issue(idle, .Undo { expected_edit: .None }) == "script_running"
+    // Another script stays editable, and this one is again after a stop.
+    let _ = ok(idle, .SetScript { script: 3, name: "Other", source: "cut 2\n" })
+    let stopped = ok(show, .StopScript { runs: [1] }).show
+    let edited = ok(stopped, edit).show
+    assert edited.scripts[0].name == "New" && ok(edited, .RunScript { script: 1, frame: 12 }).show.script_runs[1].run == 3
+}
+
+test "script playout: eight runs may be active, and ended or faulted ones make room" {
+    let sources: Vec<str> = []
+    for _ in 0..8 { sources.push("wait 5\n") }
+    let (show, grants) = sp_show(sources)
+    show = ok(show, .SetScript { script: 9, name: "Ninth", source: "cut 3\n" }).show
+    let start = EngineCommand.RunScript { script: 9, frame: 10 }
+    assert grants.rows.len() == 8 && sp_issue(show, start) == "too_many_runs"
+    assert ok(show, .StopScript { runs: [4] }).show.script_runs.len() == 7
+    let _ = ok(ok(show, .StopScript { runs: [4] }).show, start)
+    let failed = sp_part(show, ScriptGrants {}, 5, 11)
+    let full = ok(sp_commit(show, failed), start).show
+    assert full.script_runs.len() == 9 && full.script_runs[8].run == 9
+    // Only the faulted script may start over once there is room.
+    assert sp_issue(full, .RunScript { script: 5, frame: 12 }) == "too_many_runs"
+    let again = ok(ok(full, .StopScript { runs: [9] }).show, .RunScript { script: 5, frame: 12 }).show
+    assert again.script_runs.len() == 8 && script_run_phase(again, 5, 12) == .Ended && script_run_phase(again, 10, 12) == .Due
+}
+
+test "script playout: a run is due, waits, is due again and ends, and a fault stays until it is cleared" {
+    let (show, grants) = sp_show(["cut 3\nwait 5\ncut 2\n"])
+    assert script_run_phase(show, 1, 9) == .Waiting { due_frame: 10 } && script_run_phase(show, 1, 10) == .Due
+    let first = sp_part(show, grants, 1, 11)
+    show = sp_commit(show, first)
+    assert script_run_phase(show, 1, 15) == .Waiting { due_frame: 16 } && plan_script_part(show, grants, 1, 15, 0) == .Later
+    assert script_run_phase(show, 1, 40) == .Due
+    let last = sp_part(show, grants, 1, 40)
+    show = sp_commit(show, last)
+    drop_script_run(mut show, 1)
+    assert script_run_phase(show, 1, 41) == .Ended && show.current_program() == .Some(input2())
+    assert ok(show, .RunScript { script: 1, frame: 41 }).show.script_runs[0].run == 2
+
+    // A batch that cannot apply leaves the show alone, and only faults its run.
+    let run = ok(show, .RunScript { script: 1, frame: 41 }).show
+    let bad: Vec<freemix.script.ScriptAction> = [.Take { input: .Some(.Number(3)), effect: .Cut, frames: 0 }, .Preview(.Name("Private name"))]
+    let out = ok(run, .RunScriptActions { run: 2, actions: bad.clone(), frame: 41 })
+    let detail = "script_failed:refused:1:1"
+    assert out.show.current_program() == .Some(input2()) && script_run_phase(out.show, 2, 41) == .Faulted { detail: detail.clone() }
+    assert out.events == [EngineEvent.ScriptFault { run: 2, detail: detail.clone() }, .ScriptStarted { script: 1, frame: 41 }]
+    assert sp_issue(out.show, .RunScriptActions { run: 2, actions: bad, frame: 42 }) == "script_run_ended"
+    assert ok(out.show, .StopScript { runs: [2] }).show.script_runs.is_empty()
+    assert ok(out.show, .SetScript { script: 1, name: "Fixed", source: "cut 3\n" }).show.script_runs.is_empty()
+}

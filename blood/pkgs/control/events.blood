@@ -131,41 +131,6 @@ pub fn engine_event_to_payload(
     }
 }
 
-fn script_run_status_from_show(
-    show: freemix.engine.ShowState,
-    script: u64,
-    frame: u64,
-) -> freemix.protocol.ScriptRunStatus {
-    for run in show.script_runs {
-        if run.script == script {
-            if run.fault is .Some(_) {
-                return freemix.protocol.ScriptRunStatus.Faulted {
-                    run: run.run
-                    frame: show.current_frame
-                    failure: freemix.protocol.ScriptFailureKind.Runtime
-                    line: 1u32
-                    column: 1u32
-                }
-            }
-            if run.waiting {
-                let wait_frames: u32 = match run.suspension {
-                    .Some(s) => s.frames,
-                    .None => 0,
-                }
-                return freemix.protocol.ScriptRunStatus.Waiting {
-                    run: run.run
-                    started_frame: frame
-                    due_frame: run.due_frame
-                    waits: 0u32
-                    wait_frames
-                    line: 1u32
-                }
-            }
-        }
-    }
-    freemix.protocol.ScriptRunStatus.Idle
-}
-
 /// Show-aware mapping used for durable journal events; covers names, input
 /// order, strip values, desired switcher projection, media/scripts/replay.
 pub fn engine_event_to_payload_in(
@@ -185,6 +150,7 @@ pub fn engine_event_to_payload_in(
         .PlaylistChanged | .PlaylistEntryChanged { .. } => .Some(.PlaylistChanged {
             playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
         }),
+        .CueStateChanged { list } => .Some(.CueChanged { status: cue_desk_status(show, list), frame: show.current_frame }),
         .SecondaryMixChanged { number } => .Some(bank_change(show, number)),
         .Switcher(.StingerConfigured { .. }) | .Switcher(.StingerRemoved { .. }) | .Switcher(.StingerPreloadChanged { .. }) =>
             .Some(.StingerSlotsChanged { stingers: stinger_statuses(show), states: secondary_states(show) }),
@@ -273,7 +239,7 @@ pub fn engine_event_to_payload_in(
         .ScriptStarted { script, frame } => .Some(freemix.protocol.EventPayload.ScriptRunChanged {
             script
             frame
-            run: script_run_status_from_show(show, script, frame)
+            run: script_playout_status(show, script, frame)
         }),
         other => engine_event_to_payload(other),
     }
@@ -341,9 +307,17 @@ pub fn durable_events_from_engine(
     events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
 ) -> Vec<freemix.protocol.DurableEvent> {
     let out: Vec<freemix.protocol.DurableEvent> = Vec.new()
-    let limit: u64 = 256
+    // The extra record makes an overflow fail batch validation instead of
+    // admitting a truncated prefix (including derived shortcut records).
+    let limit = freemix.protocol.MAX_BATCH_EVENTS + 1
     let projected = false
-    for event in events {
+    let changes = events.map { e => e.payload.clone() }
+    let scenes = scene_changes_from_events(show, changes)
+    let titles = title_changes_from_events(show, changes)
+    let mixers = mixer_changes_from_events(show, changes)
+    let cue_lists: Vec<u64> = []
+    for i in 0..events.len() {
+        let event = events[i]
         if out.len() >= limit {
             break
         }
@@ -360,7 +334,13 @@ pub fn durable_events_from_engine(
         }
         // Unlike a standalone EventMessage, a batch has no edit history
         // envelope. Carry it with the roster change for Undo and Redo.
-        let projection: Option<freemix.protocol.EventPayload> = match engine_event {
+        let projection: Option<freemix.protocol.EventPayload> = if scenes[i] is .Some(change) {
+            .Some(.SceneLayoutChanged { change: change.clone(), history: edit_history_from_show(show, event.revision.value) })
+        } else if titles[i] is .Some(change) {
+            .Some(.TitleChanged { change: change.clone(), history: edit_history_from_show(show, event.revision.value) })
+        } else if mixers[i] is .Some(change) {
+            .Some(.MixerChanged { change: change.clone(), history: edit_history_from_show(show, event.revision.value) })
+        } else { match engine_event {
             .InputRenamed { input, name } => .Some(.InputLifecycleChanged {
                 change: .Renamed { input: snapshot_wire_input(input), name: name.clone() },
                 history: edit_history_from_show(show, event.revision.value),
@@ -370,8 +350,16 @@ pub fn durable_events_from_engine(
                 history: edit_history_from_show(show, event.revision.value),
             }),
             _ if bank && projected => .None,
+            .CueStateChanged { list } => {
+                // A nested GO may touch the same list several times. One
+                // final status suffices; keep every other audit record.
+                if cue_lists.contains(list) { .None } else {
+                    cue_lists.push(list)
+                    engine_event_to_payload_in(show, engine_event, event.revision.value)
+                }
+            },
             _ => engine_event_to_payload_in(show, engine_event, event.revision.value),
-        }
+        } }
         if bank { projected = true }
         match projection {
             .Some(payload) => out.push(freemix.protocol.DurableEvent {
@@ -420,10 +408,12 @@ pub fn durable_batch_from_engine(
             events: synthesized
         }
     }
-    freemix.protocol.DurableEventBatch {
+    let batch = freemix.protocol.DurableEventBatch {
         cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
         events: durable
     }
+    fit_editor_batch(mut batch)
+    move batch
 }
 
 /// Converts engine durable events into protocol `EventMessage`s for the

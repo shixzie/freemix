@@ -1,0 +1,78 @@
+namespace freemix.server
+
+/// Paged read requests use the authenticated session's command budget. They
+/// may race ahead of the event stream; never move its cursor to a page.
+priv enum EditorPage {
+    Scene(freemix.protocol.SceneLayoutRequest)
+    Title(freemix.protocol.TitleDeskRequest)
+    Mixer(freemix.protocol.MixerDeskRequest)
+    Cue(freemix.protocol.CueDeskRequest)
+}
+
+priv fn dispatch_editor(mut core: ServerCore, index: u64, session_id: u64, page: EditorPage, now_ms: u64)
+    -> SubmitReport needs { freemix.ingress.Editors } {
+    let id = match page {
+        .Scene(req) => req.request_id.clone(),
+        .Title(req) => req.request_id.clone(),
+        .Mixer(req) => req.request_id.clone(),
+        .Cue(req) => req.request_id.clone(),
+    }
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session_id, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    let allowed = match page {
+        .Scene(_) => caller.role.allows_edit(),
+        .Title(_) => caller.role.allows_edit() || caller.role.allows_transition(),
+        .Mixer(req) => caller.role.allows_audio() || (caller.role.allows_edit() && req.query is .Patch { .. }),
+        .Cue(_) => true,
+    }
+    if !allowed {
+        return media_refusal(mut core, index, session_id, id, "permission_denied", "editor query denied", now_ms)
+    }
+    let message: freemix.protocol.ServerMessage = match page {
+        .Scene(request) => {
+            let .Some(reply) = freemix.ingress.Editors.scene_layout(caller, request) else {
+                return media_refusal(mut core, index, session_id, id, "unavailable", "no scene service", now_ms)
+            }
+            if reply.request_id != id || core.sessions[index].server != .Some(reply.server.clone()) {
+                return media_refusal(mut core, index, session_id, id, "internal", "foreign scene page", now_ms)
+            }
+            .SceneLayout(move reply)
+        },
+        .Title(request) => {
+            let .Some(reply) = freemix.ingress.Editors.title_desk(caller, request) else {
+                return media_refusal(mut core, index, session_id, id, "unavailable", "no title service", now_ms)
+            }
+            if reply.request_id != id || core.sessions[index].server != .Some(reply.server.clone()) {
+                return media_refusal(mut core, index, session_id, id, "internal", "foreign title page", now_ms)
+            }
+            .TitleDesk(move reply)
+        },
+        .Mixer(request) => {
+            let .Some(reply) = freemix.ingress.Editors.mixer_desk(caller, request) else {
+                return media_refusal(mut core, index, session_id, id, "unavailable", "no mixer service", now_ms)
+            }
+            if reply.request_id != id || core.sessions[index].server != .Some(reply.server.clone()) {
+                return media_refusal(mut core, index, session_id, id, "internal", "foreign mixer page", now_ms)
+            }
+            .MixerDesk(move reply)
+        },
+        .Cue(request) => {
+            let .Some(reply) = freemix.ingress.Editors.cue_desk(caller, request) else {
+                return media_refusal(mut core, index, session_id, id, "unavailable", "no cue service", now_ms)
+            }
+            if reply.request_id != id || core.sessions[index].server != .Some(reply.server.clone()) {
+                return media_refusal(mut core, index, session_id, id, "internal", "foreign cue list", now_ms)
+            }
+            .CueDesk(move reply)
+        },
+    }
+    if enqueue_server_message_at(mut core, index, message, now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session_id, id, "internal", "invalid editor page", now_ms)
+    }
+    dispatch_report(core, session_id, .Handled, true)
+}

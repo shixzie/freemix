@@ -2,7 +2,7 @@ namespace freemix.routing
 
 pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID"
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
-pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
     if byte >= '0' && byte <= '9' { return byte - '0' }
@@ -17,6 +17,8 @@ priv fn color_byte(text: str, offset: u64) -> u8 fails { Usage } {
 
 pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage } {
     if text == "replay" { return .Replay }
+    if text == "program-feed" { return .ProgramFeed }
+    if text == "preview-feed" { return .PreviewFeed }
     if text == "bars" || text.starts_with("bars:") || text.starts_with("solid:") {
         let parts = text.split(":")
         let solid = parts[0] == "solid"

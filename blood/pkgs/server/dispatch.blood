@@ -118,7 +118,8 @@ pub fn dispatch_managed_line(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
+    freemix.ingress.Editors } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -394,6 +395,10 @@ pub fn dispatch_managed_line(
         .DisplayInventoryRequest(request) => {
             dispatch_displays(mut core, index, session_id, request.request_id, now_ms)
         }
+        .SceneLayoutRequest(request) => dispatch_editor(mut core, index, session_id, .Scene(request), now_ms),
+        .TitleDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Title(request), now_ms),
+        .MixerDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Mixer(request), now_ms),
+        .CueDeskRequest(request) => dispatch_editor(mut core, index, session_id, .Cue(request), now_ms),
         .ScreenCaptureTargetsRequest(request) => {
             refuse_unsupported(
                 mut core,

@@ -277,6 +277,8 @@ priv fn mx_land(mut s: MixerSync, message: freemix.protocol.MixerDeskMessage, qu
     let fits = match query {
         .Strips { offset: asked } => match message.reply { .Strips { offset, .. } => offset == asked, _ => false },
         .Buses { offset: asked } => match message.reply { .Buses { offset, .. } => offset == asked, _ => false },
+        // Not a page of the desk. PatchSync asks for it.
+        .Patch { .. } => false,
     }
     if !fits { return mx_reject(mut s, now_ms) }
     let first = !mx_started(s)

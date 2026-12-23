@@ -156,12 +156,13 @@ pub fn script_action_to_command(
             "paged_unsupported",
             "paged input navigation is not supported by this engine",
         )),
+        // Scripts count clocks in nanoseconds, the engine in milliseconds.
         .Clock { name, operation } => match operation {
             .Start => .Ok(.ControlClock { name: name.clone(), operation: .Start }),
             .Pause => .Ok(.ControlClock { name: name.clone(), operation: .Pause }),
             .Reset => .Ok(.ControlClock { name: name.clone(), operation: .Reset }),
-            .Set(value) => .Ok(.ControlClock { name: name.clone(), operation: .Set { value_ms: value } }),
-            .Adjust(value) => .Ok(.ControlClock { name: name.clone(), operation: .Adjust { delta_ms: value } }),
+            .Set(value) => .Ok(.ControlClock { name: name.clone(), operation: .Set { value_ms: value / 1_000_000 } }),
+            .Adjust(value) => .Ok(.ControlClock { name: name.clone(), operation: .Adjust { delta_ms: value / 1_000_000 } }),
             .SetPreset(_) => .Err(reject_unavailable(
                 "operation",
                 "clock_preset_unsupported",

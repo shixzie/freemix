@@ -336,7 +336,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, freemix.live_sink.VolumeSys,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
-        freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
+        freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
     let root = options.bundle.clone()
     let enabled = !files.is_empty()
@@ -373,7 +373,24 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
         ProgressQueue, freemix.server.ImportHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
-        freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
+        freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
+    } {
+    // The HTTP reactor and any upgraded sessions share one socket table.
+    // The other listeners keep their ordinary Net implementation.
+    let table = secure_table()
+    defer close_secure(move table)
+    provide { RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
+        provide { SecureNet, SecurePoll } { serve_listeners(options, server, timebase, gateway, delivery, displays) }
+    } } }
+}
+
+priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
+    timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
+    -> Result<(), str> needs {
+        ProgressQueue, freemix.server.ImportHost, SecureSockets,
+        std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+        freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
+        freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
     provide {
         StaticTokens(options.keys),
@@ -404,7 +421,8 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
                     provide { OscTicker, MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
                             provide { WebBoundary(gateway, options.port) } {
-                                provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                provide { http.Exchange.FromApp, ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
+                                    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                     serve_web(options, gateway, watcher)?
                                 }
                             }

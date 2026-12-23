@@ -17,9 +17,10 @@ priv fn mixer_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str
 }
 
 /// What a caller must be allowed to do: `ControlAudio`, or `EditProject` to
-/// rename an aux bus.
+/// rename an aux bus or patch a strip's channels.
 pub fn mixer_action(operation: freemix.protocol.MixerCommand) -> freemix.auth.Action {
     match operation {
+        .Patch { .. } => channel_patch_action(),
         .Aux { change: .Name { .. }, .. } => .EditProject,
         .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } }
         | .Aux { change: .Gain { .. }, .. } => .AudioGain,
@@ -159,6 +160,7 @@ pub fn mixer_plan(operation: freemix.protocol.MixerCommand, show: freemix.engine
             }
             .Ok(ControlCommandPlan { commands })
         },
+        .Patch { command } => channel_patch_plan(command, show),
     }
 }
 
@@ -204,6 +206,7 @@ priv fn mixer_strip(row: freemix.engine.ShowInput) -> freemix.protocol.MixerStri
             compressor_enabled: dsp.compressor_enabled, limiter_enabled: dsp.limiter_enabled,
             limiter_ceiling_millidb: dsp.limiter_ceiling_millidb,
         },
+        patch: channel_patch_summary(row),
     }
 }
 
@@ -327,7 +330,8 @@ priv fn bus_page(show: freemix.engine.ShowState, offset: u32) -> freemix.protoco
 }
 
 /// Answers a mixer query from one consistent show at `revision`. An offset
-/// past the end gives an empty page at the end.
+/// past the end gives an empty page at the end. A patch answer leaves the aux
+/// buses out, because someone who may only edit the project can ask for it.
 pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
     request: freemix.protocol.MixerDeskRequest) -> Result<freemix.protocol.MixerDeskMessage, ControlRefusal> {
     if (try request.validate()).is_err() {
@@ -336,12 +340,13 @@ pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protoco
     if show.inputs.len() > freemix.protocol.MAX_MIXER_STRIPS || show.buses.len() > freemix.protocol.MAX_MIXER_BUSES {
         return .Err(mixer_refusal(.ResourceExhausted, "mixer", "mixer_too_large", "the show has too many strips or buses"))
     }
-    let reply = match request.query {
+    let reply: freemix.protocol.MixerReply = match request.query {
         .Strips { offset } => strip_page(show, offset),
         .Buses { offset } => bus_page(show, offset),
+        .Patch { input } => freemix.protocol.MixerReply.Patch { state: channel_patch_state(show, input)? },
     }
+    let auxiliary: Vec<freemix.protocol.MixerAuxState> = if reply is .Patch { .. } { [] } else { mixer_auxiliary(show) }
     .Ok(freemix.protocol.MixerDeskMessage {
-        request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show),
-        auxiliary: mixer_auxiliary(show), reply,
+        request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show), auxiliary, reply,
     })
 }

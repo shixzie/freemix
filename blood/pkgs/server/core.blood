@@ -396,11 +396,8 @@ pub fn enqueue_server_message_at(
     let kind = classify_server_message(message)
     let web = index < core.sessions.len() && core.sessions[index].web
     if web && !web_receives(message) { return .TelemetryDropped }
-    let encoded: Result<str, freemix.protocol.WireError> = if web && message is .DurableEventBatch(batch) {
-        try freemix.protocol.encode_server_line(.DurableEventBatch(web_event_batch(batch)))
-    } else {
-        try freemix.protocol.encode_server_line(message)
-    }
+    let role: freemix.protocol.Role = if index < core.sessions.len() { core.sessions[index].role ?? .Viewer } else { .Viewer }
+    let encoded = try session_record(message, role, web)
     match encoded {
         .Err(_) => .InvalidMessage,
         .Ok(line) => enqueue_encoded_at(mut core, index, kind, line),

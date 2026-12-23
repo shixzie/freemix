@@ -1,0 +1,477 @@
+namespace freemixd_main
+
+/// The public Ed25519 test identity of Blood's own tls.io tests.
+priv const WT_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const WT_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const WT_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const WT_LISTENER: i32 = 50
+priv const WT_FIRST: i32 = 100
+
+priv struct WirePipe {
+    inbound: std.bytes.Bytes
+    /// The other end will send nothing more.
+    ended: bool = false
+    closed: bool = false
+}
+
+/// Sockets as pairs of byte queues: the server holds the even number of each
+/// pair, the client the odd one. When congested, the server's side takes few
+/// bytes at a time and refuses every other write.
+priv shareable service Pipes {
+    fn dial() -> i32
+    fn accept() -> Option<i32>
+    fn read(raw: i32, max: u64) -> Option<Vec<u8>>
+    fn write(raw: i32, bytes: [u8]) -> u64
+    fn finish(raw: i32)
+    fn close(raw: i32)
+    fn closed(raw: i32) -> bool
+    fn readable(raw: i32) -> bool
+    fn congest(on: bool)
+    fn block(on: bool)
+    fn count() -> i32
+}
+
+priv struct PipeState {
+    pipes: Vec<WirePipe> = []
+    waiting: Vec<i32> = []
+    congested: bool = false
+    blocked: bool = false
+    turn: u64 = 0
+}
+
+priv layer MemPipes: Pipes {
+    let state: std.sync.Mutex<PipeState> = std.sync.Mutex.new(PipeState {})
+    fn dial() -> i32 {
+        state.with { mut s =>
+            let raw = WT_FIRST + s.pipes.len().to_i32()
+            s.pipes.push(WirePipe { inbound: std.bytes.Bytes.new() })
+            s.pipes.push(WirePipe { inbound: std.bytes.Bytes.new() })
+            s.waiting.push(raw)
+            raw + 1
+        }
+    }
+    fn accept() -> Option<i32> { state.with { mut s => s.waiting.try_remove(0) } }
+    fn read(raw: i32, max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let i = (raw - WT_FIRST).to_u64()
+            let n = std.num.min(max, s.pipes[i].inbound.len())
+            if n == 0 { return if s.pipes[i].ended { .Some([]) } else { .None } }
+            let out = s.pipes[i].inbound.view_range(0, n).to_vec()
+            s.pipes[i].inbound.consume(n)
+            .Some(out)
+        }
+    }
+    fn write(raw: i32, bytes: [u8]) -> u64 {
+        state.with { mut s =>
+            let i = (raw - WT_FIRST).to_u64()
+            let server = i % 2 == 0
+            let n = bytes.len()
+            if server && s.blocked { n = 0 }
+            if server && s.congested {
+                s.turn += 1
+                n = if s.turn % 2 == 0 { 0 } else { std.num.min(n, 3_000) }
+            }
+            let to = if server { i + 1 } else { i - 1 }
+            s.pipes[to].inbound.push_bytes(bytes[0..n])
+            n
+        }
+    }
+    fn finish(raw: i32) {
+        state.with { mut s =>
+            let i = (raw - WT_FIRST).to_u64()
+            let to = if i % 2 == 0 { i + 1 } else { i - 1 }
+            s.pipes[to].ended = true
+        }
+    }
+    fn close(raw: i32) {
+        state.with { mut s =>
+            let i = (raw - WT_FIRST).to_u64()
+            let to = if i % 2 == 0 { i + 1 } else { i - 1 }
+            s.pipes[to].ended = true
+            s.pipes[i].closed = true
+        }
+    }
+    fn closed(raw: i32) -> bool { state.with { s => s.pipes[(raw - WT_FIRST).to_u64()].closed } }
+    fn readable(raw: i32) -> bool {
+        state.with { s =>
+            if raw == WT_LISTENER { return s.waiting.len() > 0 }
+            let i = (raw - WT_FIRST).to_u64()
+            s.pipes[i].inbound.len() > 0 || s.pipes[i].ended
+        }
+    }
+    fn congest(on: bool) { state.with { mut s => s.congested = on } }
+    fn block(on: bool) { state.with { mut s => s.blocked = on } }
+    fn count() -> i32 { state.with { s => s.pipes.len().to_i32() } }
+}
+
+priv fn wt_refused() -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "" } }
+priv fn wt_blocked() -> std.sys.IoError { std.sys.IoError { kind: .WouldBlock, path: "" } }
+
+priv layer PipeNet: std.sys.Net needs { Pipes } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail wt_refused() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(WT_LISTENER) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail wt_refused() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let .Some(raw) = Pipes.accept() else { fail wt_blocked() }
+        std.os.from_raw(raw)
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail wt_refused() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail wt_refused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail wt_refused() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 8443 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail wt_refused() }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = Pipes.write(fd.borrow().raw_fd(), tx.view_range(from, tx.len()))
+        if n == 0 { fail wt_blocked() }
+        n
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail wt_refused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let .Some(got) = Pipes.read(fd.borrow().raw_fd(), max) else { fail wt_blocked() }
+        into.push_bytes(got)
+        got.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { Pipes.finish(fd.borrow().raw_fd()) }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail wt_refused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail wt_refused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail wt_refused() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        if raw != WT_LISTENER { Pipes.close(raw) }
+    }
+}
+
+/// Level-triggered like the kernel. Virtual time passes in every wait.
+priv layer PipePoll: std.sys.Poll needs { Pipes, std.sys.Clock } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { provide { std.sys.Poll.Test } { std.sys.Poll.open()? } }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(1))
+        for n in 0..Pipes.count() + 1 {
+            let raw = if n == 0 { WT_LISTENER } else { WT_FIRST + n - 1 }
+            let .Some(want) = std.sys.test_poll_interest(p, raw) else { continue }
+            if want.contains(.Readable) && Pipes.readable(raw) { std.sys.test_poll_ready(mut p, raw, std.sys.ReadySet.of(.Readable))? }
+            if want.contains(.Writable) { std.sys.test_poll_ready(mut p, raw, std.sys.ReadySet.of(.Writable))? }
+        }
+        provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, .Some(0))? }
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? } }
+}
+
+priv fn wt_hex(text: str) -> Vec<u8> { std.text.from_hex(text) ?? [] }
+
+priv fn wt_identity() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw = wt_hex(WT_KEY)
+    let key = tls.ServerKey.ed25519(tls.array32(raw.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [wt_hex(WT_LEAF)], key, names: ["example.test"] }],
+        fallback: .Some(0), alpn: ["http/1.1"],
+    })?
+}
+
+priv enum Dialed {
+    Plain
+    Shaking(tls.io.Handshake)
+    Secure(tls.io.Stream)
+    Over
+}
+
+priv struct Caller {
+    raw: i32
+    line: Dialed
+    unsent: std.bytes.Bytes
+    heard: std.bytes.Bytes
+    /// Ended cleanly: with close_notify if the line is secure.
+    ended: bool = false
+}
+
+/// Browsers on the other end of the pipes, over real TLS 1.3 if asked.
+priv service Browsers {
+    fn open(secure: bool) -> u64
+    fn say(i: u64, bytes: [u8])
+    fn heard(i: u64) -> Vec<u8>
+    fn ended(i: u64) -> bool
+    fn server_closed(i: u64) -> bool
+    fn pump()
+}
+
+priv layer WebBrowsers(state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>): Browsers needs { std.sys.Net, Pipes } {
+    fn open(secure: bool) -> u64 {
+        let raw = Pipes.dial()
+        let line: Dialed = if secure {
+            let roots = tls.TrustStore.new()
+            let _ = try roots.insert_der(wt_hex(WT_ROOT).view_of())
+            let config = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1"] }
+            Dialed.Shaking(tls.io.Handshake.client_manual(config, std.os.from_raw(raw), [raw.to_u8(); 32],
+                std.time.Timestamp { ns: 1800000000i64 * 1000000000 }))
+        } else { Dialed.Plain }
+        state.with_mutex { mut all =>
+            all.push(Caller { raw, line: move line, unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() })
+            all.len_linear() - 1
+        }
+    }
+    fn say(i: u64, bytes: [u8]) { state.with_mutex { mut all => all[i].unsent.push_bytes(bytes) } }
+    fn heard(i: u64) -> Vec<u8> { state.with_mutex { all => all[i].heard.view_of().to_vec() } }
+    fn ended(i: u64) -> bool { state.with_mutex { all => all[i].ended } }
+    fn server_closed(i: u64) -> bool { Pipes.closed(state.with_mutex { all => all[i].raw } - 1) }
+    fn pump() {
+        state.with_mutex { mut all => for i in 0..all.len_linear() { pump_caller(mut all[i]) } }
+    }
+}
+
+priv fn hang_up(move state: std.sync.Shared<std.sync.Mutex<Vec<Caller>>>) needs { std.sys.Net } {
+    std.sync.Shared.release_with<std.sync.Mutex<Vec<Caller>>>(move state, |move all: std.sync.Mutex<Vec<Caller>>| {
+        let callers = std.sync.Mutex.into_inner<Vec<Caller>>(move all)
+        for caller in move callers {
+            let Caller { line, .. } = move caller
+            drop_line(move line)
+        }
+    })
+}
+
+priv fn drop_line(move line: Dialed) needs { std.sys.Net } {
+    match move line {
+        .Plain | .Over => (),
+        .Shaking(hs) => hs.close(),
+        .Secure(stream) => stream.close(),
+    }
+}
+
+priv fn pump_caller(mut c: Caller) needs { std.sys.Net } {
+    let next: Dialed = match std.mem.replace<Dialed>(mut c.line, Dialed.Over) {
+        .Over => Dialed.Over,
+        .Plain => {
+            let fd = std.os.from_raw(c.raw)
+            if c.unsent.len() > 0 {
+                if (try std.sys.Net.send_from(fd, c.unsent, 0)) is .Ok(n) { c.unsent.consume(n) }
+            }
+            if (try std.sys.Net.recv_upto(fd, mut c.heard, 100_000)) is .Ok(0) { c.ended = true }
+            let _ = std.os.into_raw(move fd)
+            Dialed.Plain
+        }
+        .Shaking(hs) => match (try hs.advance()) {
+            .Ok(.Waiting { hs: again }) => Dialed.Shaking(move again),
+            .Ok(.Open { stream }) => Dialed.Secure(move stream),
+            .Err(_) => Dialed.Over,
+        },
+        .Secure(stream) => {
+            let live = stream
+            if c.unsent.len() > 0 {
+                let (after, flow) = live.write(c.unsent.view_of())
+                live = after
+                if flow is .Moved { .. } { c.unsent.clear() }
+            }
+            for _ in 0..8 {
+                let (after, flow) = live.read(mut c.heard)
+                live = after
+                if flow is .Ended { c.ended = true }
+                if !(flow is .Moved { .. }) { break }
+            }
+            Dialed.Secure(move live)
+        }
+    }
+    drop_line(std.mem.replace<Dialed>(mut c.line, move next))
+}
+
+priv layer WtApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/hello", 0)?
+        b.add(.Post, "/length", 1)?
+        b.add(.Get, "/big", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(no) { return no }
+        match req.route_id() {
+            0 => http.Response.text(200, "hello"),
+            1 => http.Response.text(200, "${req.body_bytes().len()}"),
+            _ => http.Response.bytes(200, std.bytes.Bytes.zeroed(300_000).view_of().to_vec()),
+        }
+    }
+}
+
+priv fn wt_tokens() -> Vec<freemix.api.TokenBinding> {
+    [freemix.api.TokenBinding { token: "operator",
+        caller: freemix.ingress.CallerContext { principal_id: 7, session_id: 7, role: .Operator } }].to_vec()
+}
+
+priv fn wt_upgrade(secure: bool) -> str {
+    let scheme = if secure { "https" } else { "http" }
+    let token = freemix.server.web_base64url_encode(std.bytes.of_str("operator").view_of())
+    "GET /v1/control HTTP/1.1\r\nHost: example.test:8443\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: ${scheme}://example.test:8443\r\nSec-WebSocket-Protocol: freemix.control.v1, freemix.bearer.${token}\r\n\r\n"
+}
+
+priv fn wt_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(fin, opcode, payload, .Some([1u8, 2, 3, 4])).view_of().to_vec()
+}
+
+priv fn wt_hello() -> str {
+    freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Web, desired_role: .Operator, resume_cursor: .None,
+    })) ?? ""
+}
+
+priv fn wt_cut(id: str) -> str {
+    freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        payload: .Cut, expected_revision: .None, deadline_ms: .None,
+    })) ?? ""
+}
+
+/// The body length and the rest behind the first response, once it is whole.
+priv fn wt_response(bytes: Vec<u8>) -> Option<(str, Vec<u8>, Vec<u8>)> {
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let end = 0
+    for i in 3..bytes.len() {
+        if bytes[i] == 10 && bytes[i - 1] == 13 && bytes[i - 2] == 10 { end = i + 1; break }
+    }
+    if end == 0 { return .None }
+    let head = std.text.from_utf8_lossy(bytes.view_of()[0..end])
+    let size: u64 = 0
+    for line in std.text.split(head, "\r\n") {
+        if std.text.starts_with(line, "Content-Length: ") { size = std.text.parse_u64(line[16..line.len()]) ?? 0 }
+    }
+    if bytes.len() < end + size { return .None }
+    .Some((head, bytes.view_of()[end..end + size].to_vec(), bytes.view_of()[end + size..bytes.len()].to_vec()))
+}
+
+/// Text records, and the close code if one arrived.
+priv fn wt_records(bytes: Vec<u8>) -> (Vec<str>, u16) {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Frame { frame, consumed } = http.ws_decode_frame(bytes.view_of()[at..bytes.len()], 70_000) else { break }
+        if frame.opcode == 8 { return (out, (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()) }
+        if frame.opcode == 1 { out.push(std.text.from_utf8_lossy(frame.payload.view_of())) }
+        at += consumed
+    }
+    (out, 0)
+}
+
+/// One browser story, told a step per server tick.
+priv shareable service Story {
+    fn advance(at: u64, note: str)
+    fn step() -> u64
+    fn notes() -> Vec<str>
+    fn ticks() -> u64
+}
+
+priv struct Chapter {
+    at: u64 = 0
+    notes: Vec<str> = []
+}
+
+priv layer StoryBook: Story {
+    let state: std.sync.Mutex<Chapter> = std.sync.Mutex.new(Chapter {})
+    let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn advance(at: u64, note: str) {
+        state.with { mut s =>
+            s.at = at
+            s.notes.push(note.clone())
+        }
+    }
+    fn step() -> u64 { state.with { s => s.at } }
+    fn notes() -> Vec<str> { state.with { s => s.notes.clone() } }
+    fn ticks() -> u64 { turns.with { mut n => n += 1; n } }
+}
+
+priv layer SessionStory(secure: bool): http.Ticker
+    needs { Story, Browsers, Pipes, freemix.session_io.SessionIo, freemix.server.SessionServer } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        let _ = freemix.session_io.SessionIo.poll_once(now_ms)
+        if Story.ticks() > 4_000 { return .Stop }
+        match Story.step() {
+            0 => {
+                let first = Browsers.open(secure)
+                // An ordinary request with a body before the upgrade, on the
+                // same connection, and the first record right behind it.
+                Browsers.say(first, std.bytes.of_str("POST /length HTTP/1.1\r\nHost: example.test:8443\r\nContent-Length: 20000\r\n\r\n").view_of())
+                Browsers.say(first, std.bytes.Bytes.zeroed(20_000).view_of())
+                Browsers.say(first, std.bytes.of_str(wt_upgrade(secure)).view_of())
+                Browsers.say(first, wt_frame(true, 1, std.bytes.of_str(wt_hello()).view_of()))
+                Story.advance(1, "")
+            }
+            1 => {
+                let .Some((_, body, rest)) = wt_response(Browsers.heard(0)) else { return .Continue }
+                let .Some((head, _, frames)) = wt_response(rest) else { return .Continue }
+                let (records, _) = wt_records(frames)
+                if records.len() < 2 { return .Continue }
+                Story.advance(2, "${std.text.from_utf8_lossy(body.view_of())} ${head[0..12]} ${head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")} ${head.contains("bearer")} ${records.len()} ${freemix.server.SessionServer.session_count()}")
+                // Commands in fragments, over a congested line, while another
+                // browser downloads a page larger than any buffer.
+                Pipes.congest(true)
+                for n in 0..12 {
+                    let line = std.bytes.of_str(wt_cut("cut${n}"))
+                    Browsers.say(0, wt_frame(false, 1, line.view_of()[0..9]))
+                    Browsers.say(0, wt_frame(true, 9, std.bytes.of_str("p").view_of()))
+                    Browsers.say(0, wt_frame(true, 0, line.view_of()[9..line.len()]))
+                }
+                let page = Browsers.open(secure)
+                Browsers.say(page, std.bytes.of_str("GET /big HTTP/1.1\r\nHost: example.test:8443\r\nConnection: close\r\n\r\n").view_of())
+            }
+            2 => {
+                let .Some((_, _, rest)) = wt_response(Browsers.heard(0)) else { return .Continue }
+                let .Some((_, _, frames)) = wt_response(rest) else { return .Continue }
+                let (records, _) = wt_records(frames)
+                if records.len() < 26 || !Browsers.server_closed(1) || !Browsers.ended(1) { return .Continue }
+                let .Some((_, page, _)) = wt_response(Browsers.heard(1)) else { return .Continue }
+                Story.advance(3, "${records.len()} ${page.len()}")
+                Browsers.say(0, wt_frame(true, 8, [3u8, 232]))
+            }
+            3 => {
+                if !Browsers.server_closed(0) || !Browsers.ended(0) { return .Continue }
+                let .Some((_, _, rest)) = wt_response(Browsers.heard(0)) else { return .Continue }
+                let .Some((_, _, frames)) = wt_response(rest) else { return .Continue }
+                let (records, code) = wt_records(frames)
+                Story.advance(4, "${records.len()} ${code} ${freemix.server.SessionServer.session_count()}")
+            }
+            _ => return .Stop,
+        }
+        .Continue
+    }
+}
+
+test "websocket gateway: one server serves pages and a control session alike over HTTP and TLS" {
+    for secure in [false, true] {
+        provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+            provide { PipeNet, PipePoll } {
+                let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+                defer hang_up(move callers)
+                let table = secure_table()
+                defer close_secure(move table)
+                provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
+                    provide { SecureNet, SecurePoll } {
+                        provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
+                            freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+                            provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, secure),
+                                SessionStory(secure), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                                let _ = freemix.server.SessionServer.mark_ready()?
+                                let config = http.ServerConfig { port: 8443, tick_ms: .Some(1), drain_ms: 50 }
+                                let (server, handle) = if secure { bind_secure(move config, wt_identity()?)? } else { http.BoundServer.bind(move config)? }
+                                handle.release()
+                                server.run()?
+                                SecureSockets.unmount()
+                                freemix.session_io.SessionIo.close()
+                                assert Story.notes() == ["", "20000 HTTP/1.1 101 true false 2 1", "26 300000", "26 1000 0"].to_vec()
+                                assert freemix.ingress.Authority.snapshot()?.revision == 12
+                            }
+                        }
+                    }
+                } } }
+            }
+        }
+    }
+}

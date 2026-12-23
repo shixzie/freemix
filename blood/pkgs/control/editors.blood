@@ -1,0 +1,77 @@
+namespace freemix.control
+
+/// Read while holding the authority lock. An on-air operator can inspect
+/// the exposed fields and take a title without project editing rights.
+pub fn editor_title(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
+    -> Option<freemix.protocol.TitleDeskMessage> {
+    if !caller.role.allows_edit() && !caller.role.allows_transition() { return .None }
+    let public_only = caller.web || !caller.role.allows_edit()
+    match title_query_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), request, public_only) {
+        .Ok(reply) => .Some(move reply),
+        .Err(_) => .None,
+    }
+}
+
+pub fn editor_scene(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
+    -> Option<freemix.protocol.SceneLayoutMessage> {
+    if !caller.role.allows_edit() { return .None }
+    match scene_query_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), request) {
+        .Ok(reply) => .Some(move reply),
+        .Err(_) => .None,
+    }
+}
+
+pub fn editor_mixer(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+    -> Option<freemix.protocol.MixerDeskMessage> {
+    if !caller.role.allows_audio() && !(caller.role.allows_edit() && request.query is .Patch { .. }) { return .None }
+    match mixer_query_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), request) {
+        .Ok(reply) => {
+            if !caller.role.allows_audio() {
+                // A graphics operator may patch the input without reading
+                // levels, labels or the state of the other buses.
+                reply.master = freemix.protocol.MixerMasterState { gain_millidb: 0, muted: false }
+                reply.auxiliary.clear()
+            }
+            .Some(move reply)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The public list contains action kinds, never the saved field values.
+pub fn editor_cue(core: ControlCore, request: freemix.protocol.CueDeskRequest) -> Option<freemix.protocol.CueDeskMessage> {
+    match cue_desk_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), core.now_frame, request) {
+        .Ok(reply) => .Some(move reply),
+        .Err(_) => .None,
+    }
+}
+
+/// The inner projections budget their large fields independently. Only the
+/// complete newline record accounts for other events and JSON escaping.
+/// Keep the revision and history even if a client has to re-read a page.
+priv fn fit_editor_batch(mut batch: freemix.protocol.DurableEventBatch) {
+    if !(batch.events.any { e => e.event_type == "scene_layout_changed" || e.event_type == "title_changed" ||
+        e.event_type == "mixer_changed" || e.event_type == "cue_changed" }) { return }
+    if (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))) is .Err(.LineTooLong { .. }) {
+        for event in mut batch.events {
+            if event.event_type != "scene_layout_changed" && event.event_type != "title_changed" &&
+                event.event_type != "mixer_changed" && event.event_type != "cue_changed" { continue }
+            let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { continue }
+            let small: freemix.protocol.EventPayload = match payload {
+                .SceneLayoutChanged { change, history } => {
+                    change.layout = .None
+                    change.edit = .None
+                    .SceneLayoutChanged { change, history }
+                },
+                .TitleChanged { change, history } => {
+                    change.state = .None
+                    .TitleChanged { change, history }
+                },
+                .MixerChanged { history, .. } => .MixerChanged { change: .Stale, history },
+                .CueChanged { frame, .. } => .CueChanged { status: .None, frame },
+                _ => continue,
+            }
+            event.payload = std.json.encode(small)
+        }
+    }
+}

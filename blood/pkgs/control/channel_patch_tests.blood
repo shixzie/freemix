@@ -1,0 +1,145 @@
+namespace freemix.control
+
+priv fn cq_cmd(change: freemix.protocol.ChannelPatchChange) -> freemix.protocol.ChannelPatchCommand {
+    freemix.protocol.ChannelPatchCommand { input: freemix.protocol.WireInputId { value: 2 }, change: change.clone() }
+}
+
+priv fn cq_run(show: freemix.engine.ShowState, change: freemix.protocol.ChannelPatchChange) -> freemix.engine.ShowState {
+    let .Ok(plan) = channel_patch_plan(cq_cmd(change), show) else { assert false; return show.clone() }
+    assert plan.commands.len() == 1
+    let out = freemix.engine.step(show, plan.commands[0])
+    assert out.accepted() && out.events == [freemix.engine.EngineEvent.StripChanged { input: show.inputs[1].id }].to_vec()
+    out.show
+}
+
+priv fn cq_issue(show: freemix.engine.ShowState, command: freemix.protocol.ChannelPatchCommand) -> str {
+    match channel_patch_plan(command, show) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn cq_label(show: freemix.engine.ShowState) -> str {
+    freemix.protocol.channel_patch_label(channel_patch_summary(show.inputs[1]))
+}
+
+test "channel patch: wire limits are the model's limits" {
+    assert freemix.protocol.MAX_CHANNEL_PATCH_CHANNELS.to_u64() == freemix.model.MAX_AUDIO_CHANNELS
+    assert freemix.protocol.MIN_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() == freemix.model.MIN_CHANNEL_GAIN_MILLIDB
+    assert freemix.protocol.MAX_CHANNEL_PATCH_GAIN_MILLIDB.to_i64() == freemix.model.MAX_CHANNEL_GAIN_MILLIDB
+}
+
+test "channel patch: presets, single crosspoints and reset reach the engine and read back" {
+    let show = freemix.engine.ShowState.demo()
+    assert cq_label(show) == "source layout"
+    show = cq_run(show, .Set { map: freemix.protocol.ChannelPatchMap.embedded(4)? })
+    assert cq_label(show) == "SDI pair 4 (ch 7+8) of 16"
+    show = cq_run(show, .Route { channels: 16, route: freemix.protocol.ChannelPatchRoute {
+        source: 7, side: .Right, gain_millidb: -3_010, inverted: true } })
+    assert cq_label(show) == "SDI pair 4 (ch 7+8) of 16, trimmed, inverted"
+    let saved = freemix.engine.saved_channel_map(show.inputs[1])
+    assert saved is .Some(map) && map.channels == 16 && map.routes == [
+        freemix.model.ChannelCrosspoint { source: 6, side: .Left },
+        freemix.model.ChannelCrosspoint { source: 7, side: .Right, gain_millidb: -3_010, inverted: true }].to_vec()
+    let .Ok(state) = channel_patch_state(show, freemix.protocol.WireInputId { value: 2 }) else { assert false; return }
+    state.validate()?
+    assert state.is_current(channel_patch_summary(show.inputs[1]))
+    show = cq_run(show, .Unroute { channels: 16, source: 7, side: .Right })
+    assert cq_label(show) == "custom 1 left, 0 right of 16, right silent" && !state.is_current(channel_patch_summary(show.inputs[1]))
+    // Removing it again is no error.
+    show = cq_run(show, .Unroute { channels: 16, source: 7, side: .Right })
+    show = cq_run(show, .Set { map: freemix.protocol.ChannelPatchMap.silent(2)? })
+    assert cq_label(show) == "silent of 2"
+    show = cq_run(show, .Reset)
+    assert cq_label(show) == "source layout" && show.inputs[0].saved_strip == freemix.engine.ShowState.demo().inputs[0].saved_strip
+    let undone = freemix.engine.step(show, .Undo { expected_edit: .None })
+    assert undone.accepted() && cq_label(undone.show) == "silent of 2"
+}
+
+test "channel patch: a map in any order is saved in the model's order" {
+    let routes: Vec<freemix.protocol.ChannelPatchRoute> = [freemix.protocol.ChannelPatchRoute { source: 0, side: .Right },
+        freemix.protocol.ChannelPatchRoute { source: 3, side: .Left }, freemix.protocol.ChannelPatchRoute { source: 1, side: .Left }]
+    let show = cq_run(freemix.engine.ShowState.demo(), .Set { map: freemix.protocol.ChannelPatchMap { channels: 4, routes: routes.clone() } })
+    assert channel_patch_map(show.inputs[1]) == .Some(freemix.protocol.ChannelPatchMap.new(4, routes)?)
+}
+
+test "channel patch: stale, unknown and invalid edits are refused before the engine" {
+    let show = freemix.engine.ShowState.demo()
+    let route = freemix.protocol.ChannelPatchRoute { source: 0, side: .Left }
+    assert cq_issue(show, cq_cmd(.Route { channels: 2, route })) == "not_patched"
+    assert cq_issue(show, cq_cmd(.Unroute { channels: 2, source: 0, side: .Left })) == "not_patched"
+    let patched = cq_run(show, .Set { map: freemix.protocol.ChannelPatchMap.pair(8, 0, 1)? })
+    assert cq_issue(patched, cq_cmd(.Route { channels: 16, route })) == "channel_count_changed"
+    assert cq_issue(patched, cq_cmd(.Unroute { channels: 2, source: 0, side: .Left })) == "channel_count_changed"
+    assert cq_issue(show, cq_cmd(.Set { map: freemix.protocol.ChannelPatchMap { channels: 17 } })) == "invalid_channel_patch"
+    let gone = freemix.protocol.ChannelPatchCommand { input: freemix.protocol.WireInputId { value: 99 }, change: .Reset }
+    assert cq_issue(show, gone) == "unknown_input"
+    assert channel_patch_state(show, freemix.protocol.WireInputId { value: 99 }) is .Err(why) && why.issue == "unknown_input"
+    assert channel_patch_state(show, freemix.protocol.WireInputId { value: 0 }).is_err()
+}
+
+test "channel patch: only a project editor rewires, and a padlock still holds" {
+    let policy = freemix.auth.Policy.production()
+    let here = freemix.auth.AccessContext.local()
+    let action = channel_patch_action()
+    assert policy.can_role(.Admin, action, here) && policy.can_role(.Graphics, action, here)
+    for role in [freemix.auth.Role.Audio, freemix.auth.Role.Operator, freemix.auth.Role.Viewer] { assert !policy.can_role(role, action, here) }
+    let show = freemix.engine.ShowState.demo()
+    let locked = freemix.engine.step(show, .SetEditLock { scope: .Input(show.inputs[1].id), locked: true }).show
+    let .Ok(plan) = channel_patch_plan(cq_cmd(.Set { map: freemix.protocol.ChannelPatchMap.mono(2, 0)? }), locked) else { assert false; return }
+    assert !freemix.engine.step(locked, plan.commands[0]).accepted()
+}
+
+test "channel patch: the mixer plans, reports and answers for a patch" {
+    let edit: freemix.protocol.MixerCommand = .Patch { command: cq_cmd(.Set { map: freemix.protocol.ChannelPatchMap.downmix(.FiveOne)? }) }
+    let policy = freemix.auth.Policy.production()
+    let here = freemix.auth.AccessContext.local()
+    assert mixer_action(edit) == .EditProject && !policy.can_role(.Audio, mixer_action(edit), here)
+    let (show, events) = mk_run(freemix.engine.ShowState.demo(), edit)
+    let changes = mixer_changes_from_events(show, events)
+    assert changes.len() == 1
+    let .Some(change) = changes[0].clone() else { assert false; return }
+    change.validate()?
+    let .Strip { state: row } = change else { assert false; return }
+    assert row.input == mk_wire(2) && freemix.protocol.channel_patch_label(row.patch) == "5.1 downmix of 6"
+    let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query: .Patch { input: mk_wire(2) } }
+    let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+    msg.validate()?
+    let .Patch { state } = msg.reply else { assert false; return }
+    assert msg.revision == 4 && msg.auxiliary.is_empty() && state.is_current(row.patch)
+    // A fader keeps the patch, and undoing the patch is a change of the row.
+    let (moved, _) = mk_run(show, mk_on(.Gain { gain_millidb: -6_000 }))
+    assert state.is_current(channel_patch_summary(moved.inputs[1]))
+    let undone = freemix.engine.step(moved, .Undo { expected_edit: .None })
+    let after = mixer_changes_from_events(undone.show, undone.events)
+    assert after.any { c => c is .Some(.Strip { state: s }) && s.patch.is_none() && s.gain_millidb == -6_000 }
+    let gone = freemix.protocol.MixerDeskRequest { request_id: "q1", query: .Patch { input: mk_wire(99) } }
+    assert mixer_query_reply(show, mk_server(), 4, gone) is .Err(why) && why.issue == "unknown_input"
+    let stale: freemix.protocol.MixerCommand = .Patch { command: cq_cmd(.Unroute { channels: 2, source: 0, side: .Left }) }
+    assert mk_issue(show, stale) == "channel_count_changed"
+    assert mk_issue(show, .Patch { command: cq_cmd(.Set { map: freemix.protocol.ChannelPatchMap { channels: 17 } }) }) == "invalid_mixer_command"
+}
+
+test "channel patch: the largest desk still pages and reassembles with every strip patched" {
+    let show = mk_large()
+    let routes: Vec<freemix.model.ChannelCrosspoint> = []
+    for i in 0..16 {
+        for side in [freemix.model.StripSide.Left, freemix.model.StripSide.Right] {
+            routes.push(freemix.model.ChannelCrosspoint { source: i, side, gain_millidb: -95_999, inverted: true })
+        }
+    }
+    let map = freemix.model.InputChannelMap.new(16, routes)?
+    for row in mut show.inputs {
+        let saved = freemix.model.InputAudioStrip { input: row.id }
+        saved.state.channel_map = .Some(map.clone())
+        row.saved_strip = .Some(saved)
+    }
+    let view = freemix.protocol.MixerDeskView.new(mk_server(), 4)
+    let pages: u64 = 0
+    while view.next_query() is .Some(query) && pages < 20 {
+        let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query }
+        let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+        assert std.json.encode(msg).len() < 60 * 1024 && view.install(msg)?
+        pages += 1
+    }
+    assert view.is_complete() && view.strips.len() == 256
+    let .Ok(state) = channel_patch_state(show, mk_wire(256)) else { assert false; return }
+    assert state.is_current(view.strips[255].patch)
+}

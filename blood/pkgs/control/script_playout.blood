@@ -1,0 +1,184 @@
+namespace freemix.control
+
+// The frame clock's side of script playout (RC-011). Each due part becomes
+// one guarded submission. A part that cannot be saved never reaches the
+// picture: its run goes back to where it was and tries again for a while.
+
+/// Later than this the show has moved on, and the run fails instead.
+priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
+
+/// The authority owns the run, the grant and the revision throughout this
+/// turn. New automatic runs can only see publicly exposed title fields.
+priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.TickResult)
+    needs { freemix.persistence.ProjectPersistence } {
+    if tick.script_work.is_empty() {
+        if !tick.show.script_runs.is_empty() && core.script_grants.rows.is_empty() {
+            core.script_grants.capture(tick.show, true)
+        }
+        return
+    }
+    let grants = std.mem.replace(mut core.script_grants, freemix.engine.ScriptGrants {})
+    grants.capture(tick.show, true)
+    let work = freemix.engine.script_work_order(tick.show, tick.script_work)
+    for i in 0..work.len() {
+        let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
+        let intent = Submission {
+            id: step.id.clone(), idempotency_key: step.id.clone(), expected_revision: .Some(step.revision),
+            origin: .ScriptClock(step.audit.clone()),
+        }
+        let now = core.now_ms
+        let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
+            try submit_plan(mut core, intent, step.plan, now)
+        finish_script_step(mut core, mut grants, step, result, mut tick)
+    }
+    // Work beyond the frame budget was made due again without a revision.
+    script_tick_refresh(core, mut tick)
+    grants.capture(tick.show, true)
+    core.script_grants = move grants
+    tick.script_work.clear()
+}
+
+pub struct ScriptStep {
+    pub id: str
+    pub revision: u64
+    pub plan: ControlCommandPlan
+    /// For the journal: ids and counts, never script text.
+    pub audit: str
+    priv part: freemix.engine.ScriptPart
+    /// The run as it was before the part.
+    priv before: freemix.engine.ShowScriptRun
+}
+
+/// Plans the part of `work`, the frame's `position`th, and moves its run on.
+/// Submit every step this returns and pass the result to `finish_script_step`.
+pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, work: freemix.engine.ScriptWork,
+    position: u64) -> Option<ScriptStep> {
+    let frame = core.now_frame
+    if grants.frame != frame {
+        grants.frame = frame
+        grants.used = 0
+    }
+    let show = core.show()
+    let .Some(at) = show.script_run_index(work.run) else {
+        grants.forget(work.run)
+        return .None
+    }
+    let before = show.script_runs[at].clone()
+    let planned = if position >= freemix.engine.MAX_SCRIPT_PARTS_PER_FRAME { freemix.engine.ScriptPlan.Later } else {
+        freemix.engine.plan_script_part(show, grants, work.run, frame, grants.used)
+    }
+    let part = match planned {
+        .Part(part) => part,
+        .Later => {
+            // Keep the old due frame. It puts this run first next time.
+            core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, before.run, before.due_frame) }
+            return .None
+        },
+        .Gone => return .None,
+    }
+    core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, part) }
+    let revision = core.revision()
+    let outcome = match part.next { .Done => "done", .Wait { .. } => "wait", .Fault { .. } => "fault" }
+    .Some(ScriptStep {
+        id: "script-clock-${revision}-${frame}-${part.run}", revision,
+        plan: ControlCommandPlan { commands: [.RunScriptActions { run: part.run, actions: part.actions.clone(), frame }] },
+        audit: "{\"script_clock\":${part.run},\"script\":${part.script},\"frame\":${frame},\"actions\":${part.actions.len()},\"outcome\":\"${outcome}\"}",
+        part, before,
+    })
+}
+
+/// Settles the run by what the authority said, and refreshes `tick` so the
+/// picture shows exactly what was saved.
+pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.ScriptGrants, step: ScriptStep,
+    result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, mut tick: freemix.engine.TickResult) {
+    let run = step.part.run
+    let frame = step.part.frame
+    let again = match result {
+        .Ok(.Accepted { .. }) => {
+            grants.used += step.part.actions.len()
+            match step.part.next {
+                .Wait { .. } => if grants.index(run) is .Some(i) { grants.rows[i].attempts = 0 },
+                .Fault { .. } => grants.forget(run),
+                .Done => {
+                    core.engine.runtime_update { mut s => freemix.engine.drop_script_run(mut s, run) }
+                    grants.forget(run)
+                },
+            }
+            script_tick_refresh(core, mut tick)
+            return
+        },
+        .Ok(.Rejected { code, retryable, .. }) => retryable || code == "conflict" || code == "resource_exhausted",
+        .Err(_) => true,
+    }
+    core.engine.runtime_update { mut s => freemix.engine.restore_script_run(mut s, step.before) }
+    let due: Option<u64> = .None
+    if grants.index(run) is .Some(i) && !grants.rows[i].refused {
+        grants.rows[i].attempts += 1
+        let attempts = grants.rows[i].attempts
+        if again && attempts < MAX_SCRIPT_ATTEMPTS {
+            due = .Some(frame.saturating_add(if attempts <= 4 { 1u64 } else { 25u64 }))
+        } else {
+            // The next frame saves and reports the fault.
+            grants.rows[i].refused = true
+            due = .Some(frame.saturating_add(1))
+        }
+    }
+    if due is .Some(next) {
+        core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, run, next) }
+    } else {
+        // Not even the fault can be saved. End the run here.
+        let lost = step.part.clone()
+        lost.next = .Fault { detail: "script_failed:refused:1:1" }
+        core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, lost) }
+        grants.forget(run)
+    }
+    tick.diagnostics.push(.RefusedWork { frame, detail: "script run ${run} could not be saved" })
+    script_tick_refresh(core, mut tick)
+}
+
+priv fn script_tick_refresh(core: ControlCore, mut tick: freemix.engine.TickResult) {
+    tick.show = core.show()
+    tick.runtime = core.runtime.clone()
+}
+
+priv fn script_wire_failure(token: str) -> freemix.protocol.ScriptFailureKind {
+    freemix.protocol.ScriptFailureKind.from_token(token) ?? .Runtime
+}
+
+priv fn script_wire_position(text: str) -> u32 {
+    let value = std.num.parse_u64(text) ?? 1
+    if value == 0 || value > std.u32.MAX.to_u64() { 1u32 } else { value.to_u32() }
+}
+
+/// What clients are told about `script`. An active script cannot be edited,
+/// so its saved source gives the line of the `wait`.
+pub fn script_playout_status(show: freemix.engine.ShowState, script: u64, frame: u64) -> freemix.protocol.ScriptRunStatus {
+    for row in show.script_runs {
+        if row.script != script { continue }
+        if row.fault is .Some(detail) {
+            let parts = detail.split(":")
+            let exact = parts.len() == 4 && parts[0] == "script_failed"
+            return .Faulted {
+                run: row.run, frame: show.current_frame,
+                failure: if exact { script_wire_failure(parts[1]) } else { .Runtime },
+                line: if exact { script_wire_position(parts[2]) } else { 1u32 },
+                column: if exact { script_wire_position(parts[3]) } else { 1u32 },
+            }
+        }
+        if !row.waiting { continue }
+        let line: u32 = 1
+        if row.suspension is .Some(waiting) && show.script_index(script) is .Some(at) &&
+            freemix.script.parse(show.scripts[at].source) is .Ok(program) && program.wait_at(waiting.state) is .Some(span) {
+            line = span.line
+        }
+        return .Waiting {
+            run: row.run,
+            started_frame: if row.suspension is .Some(w) { row.due_frame.saturating_sub(w.frames.to_u64()) } else { frame },
+            due_frame: row.due_frame,
+            waits: if row.suspension is .Some(w) { w.state.waits } else { 0u32 },
+            wait_frames: if row.suspension is .Some(w) { w.frames } else { 0u32 },
+            line,
+        }
+    }
+    .Idle
+}

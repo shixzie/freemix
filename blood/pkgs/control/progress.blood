@@ -5,6 +5,9 @@ namespace freemix.control
 priv fn journal_position(core: ControlCore) -> Option<freemix.persistence.JournalProgress>
     fails { freemix.persistence.PersistenceError } {
     let show = freemix.engine.authority_show_view(core.engine)
+    // This includes receipt-only appends. Until a regular save records a
+    // recovery hold, another progress sample would spend the held time.
+    if cue_hold_unsaved(core.project_template, show) { return .None }
     let frame = show.playlist.observed_frame
     let movie = show.playlist_movie_position()
     let base = core.project_template.playlist

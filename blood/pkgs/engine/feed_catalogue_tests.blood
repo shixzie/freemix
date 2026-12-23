@@ -1,0 +1,84 @@
+namespace freemix.engine
+
+priv fn feed_add(show: ShowState, input: freemix.types.InputId, feed: freemix.model.MixFeed) -> ShowState {
+    ok(show, .Catalogue { edit: .Create { input, name: "Feed ${input.value}", source: .MixFeed { feed } } }).show
+}
+
+priv fn swap_source(input: freemix.types.InputId, source: freemix.model.InputSourceSpec) -> EngineCommand {
+    .Catalogue { edit: .Replace { input, source: source.clone() } }
+}
+
+test "bus feed: create, replace, duplicate and history keep the chosen bus" {
+    let show = feed_add(ShowState.demo(), input5(), .Program)
+    assert show.inputs[4].saved_kind == .Some(.MixFeed(.Program)) && show.inputs[4].playback.is_none()
+    let copy = ok(show, .Catalogue { edit: .Duplicate { source: input5(), input: input6(), name: .None } }).show
+    assert copy.inputs[5].saved_kind == .Some(.MixFeed(.Program))
+    let next = ok(show, swap_source(input5(), .MixFeed { feed: .Preview })).show
+    assert next.inputs[4].saved_kind == .Some(.MixFeed(.Preview)) && next.inputs[4].generation > show.inputs[4].generation
+    let back = ok(next, .Undo { expected_edit: .None }).show
+    assert back.inputs[4].saved_kind == .Some(.MixFeed(.Program))
+    assert ok(back, .Redo { expected_edit: .None }).show.inputs[4].saved_kind == .Some(.MixFeed(.Preview))
+    let plain = ok(next, swap_source(input5(), .Generator {})).show
+    assert plain.inputs[4].saved_kind is .Some(.Simulated { .. })
+    assert ok(plain, .Undo { expected_edit: .None }).show.inputs[4].saved_kind == .Some(.MixFeed(.Preview))
+    let gone = ok(ok(show, .Undo { expected_edit: .None }).show, .Redo { expected_edit: .None }).show
+    assert gone.inputs[4].saved_kind == .Some(.MixFeed(.Program))
+    // A feed on air keeps its source like any other input.
+    let _ = refused(ok(show, .TakeInput { input: input5() }).show, swap_source(input5(), .Generator {}))
+}
+
+test "bus feed: a Preview feed on air protects the source selected on Preview" {
+    let base = feed_add(ShowState.demo(), input5(), .Preview)
+    // Off air, the previewed source closes as before.
+    let _ = ok(base, close_row(input2()))
+    let air = ok(ok(base, .TakeInput { input: input5() }).show, .SelectPreview { input: input2() }).show
+    for cmd in [close_row(input2()), swap_source(input2(), .Generator {})] {
+        assert refused(air, cmd).show == air
+    }
+    // The guard follows the selection.
+    let moved = ok(air, .SelectPreview { input: input3() }).show
+    let _ = refused(moved, close_row(input3()))
+    let closed = ok(moved, close_row(input2())).show
+    let _ = refused(closed, .SelectPreview { input: input2() })
+    // Through an alias on an overlay as well.
+    let linked = base.clone()
+    linked.inputs[3].saved_kind = .Some(.Alias { target: input5() })
+    let keyed = ok(linked, .TakeOverlay { channel: 1, source: input4() }).show
+    let _ = refused(keyed, close_row(input2()))
+    // A feed cannot go to air over a closed Preview source.
+    let dark = ok(base, close_row(input2())).show
+    let _ = refused(dark, .TakeInput { input: input5() })
+    let _ = refused(dark, .TakeOverlay { channel: 1, source: input5() })
+}
+
+test "bus feed: scenes under Preview are followed and layer edits cannot expose a closed input" {
+    let show = feed_add(ShowState.demo(), input5(), .Preview)
+    let scene = freemix.types.SceneId { value: 7 }
+    show.inputs[1].source = .Scene { scene }
+    show.scenes = [freemix.model.Scene { id: scene, layers: [freemix.model.Layer { source: .Input { id: input3() } }] }]
+    let air = ok(ok(show, .TakeInput { input: input5() }).show, .SelectPreview { input: input2() }).show
+    let _ = refused(air, close_row(input3()))
+    let closed = ok(air, close_row(input4())).show
+    let _ = refused(closed, .UpdateSceneLayer { scene, layer: freemix.model.Layer { source: .Input { id: input4() } } })
+}
+
+test "bus feed: loops through either bus are allowed and every walk ends" {
+    let show = feed_add(feed_add(ShowState.demo(), input5(), .Program), input6(), .Preview)
+    let scene = freemix.types.SceneId { value: 7 }
+    show.inputs[2].source = .Scene { scene }
+    show.scenes = [freemix.model.Scene { id: scene, layers: [
+        freemix.model.Layer { source: .Input { id: input5() } },
+        freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, source: .Input { id: input6() } },
+    ] }]
+    // Program holds both feeds, and Preview selects its own feed.
+    let live = ok(ok(show, .TakeInput { input: input3() }).show, .SelectPreview { input: input6() }).show
+    assert active_sources(live, input3()).len() == 4
+    assert active_sources(live, input6()) == [freemix.model.SourceRef.Input { id: input6() }].to_vec()
+    let _ = refused(live, close_row(input5()))
+    let _ = refused(live, close_row(input6()))
+    // A Program feed on its own protects only what is really on air.
+    let ret = ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Return", source: .MixFeed { feed: .Program } } }).show
+    let shown = ok(ret, .TakeOverlay { channel: 1, source: input5() }).show
+    let _ = ok(shown, close_row(input2()))
+    let _ = refused(shown, close_row(input1()))
+}

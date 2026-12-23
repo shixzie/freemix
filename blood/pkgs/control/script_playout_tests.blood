@@ -1,0 +1,91 @@
+namespace freemix.control
+
+priv fn sp_tick(mut core: ControlCore, frame: u64) -> freemix.engine.TickResult
+    needs { freemix.persistence.ProjectPersistence, std.test.Asserts } {
+    let tick = tick_control(mut core, frame, frame * 33)
+    assert tick.script_work.is_empty()
+    tick
+}
+
+priv fn sp_start(mut core: ControlCore, script: u64, source: str, web: bool = false)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } fails { freemix.ingress.AuthorityError } {
+    let spec = freemix.protocol.ScriptSpec { name: "Script ${script}", source: source.clone() }
+    let set = control_submit_at(mut core, pc_caller(.Admin), pc_cmd("set${script}", "set${script}",
+        .SetScript { script, spec, position: .None }), 1)?
+    assert set is .Accepted { .. }
+    let caller = pc_caller(.Admin)
+    caller.web = web
+    let run = control_submit_at(mut core, caller, pc_cmd("run${script}", "run${script}", .RunScript { script }), 1)?
+    assert run is .Accepted { .. }
+    assert (core.script_grants.rows.any { grant => grant.script == script && grant.public_only == web })
+}
+
+test "script playout: parts are saved before they show, wait on the frame clock and end with a restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "scripts.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\nwait 5\ncut 2\n")?
+        let base = core.revision()
+        provide { NoReturnWrites } {
+            let failed = sp_tick(mut core, 1)
+            assert failed.diagnostics.len() == 1 && failed.show.current_program() == .Some(tk_input(1))
+            assert core.revision() == base && core.show().script_runs[0].waiting
+        }
+        let first = sp_tick(mut core, 2)
+        assert first.show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
+        assert core.receipt_exists("script-clock-${base}-2-1")
+        assert script_playout_status(core.show(), 1, 2) ==
+            .Waiting { run: 1, started_frame: 2, due_frame: 7, waits: 1, wait_frames: 5, line: 2 }
+        assert sp_tick(mut core, 6).show.current_program() == .Some(tk_input(3)) && core.revision() == base + 1
+        let restored = recover_control_core(config, root)?
+        assert restored.show().current_program() == .Some(tk_input(3)) && restored.show().script_runs.is_empty()
+        assert sp_tick(mut core, 7).show.current_program() == .Some(tk_input(2))
+        assert core.revision() == base + 2 && core.show().script_runs.is_empty() && core.script_grants.rows.is_empty()
+        let _ = sp_tick(mut core, 8)
+        assert core.revision() == base + 2
+    }
+}
+
+test "script playout: a run that can never be saved gives up, and a stopped one does not come back" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "broken.freemix"
+        let core = ControlCore.from_project(pc_config(root).with_checkpoint_cadence(0, 0), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\n")?
+        let base = core.revision()
+        provide { NoReturnWrites } {
+            for frame in 1..=120 { let _ = sp_tick(mut core, frame) }
+        }
+        assert core.revision() == base && core.show().current_program() == .Some(tk_input(1)) && core.script_grants.rows.is_empty()
+        assert script_playout_status(core.show(), 1, 120) is .Faulted { failure: .Refused, .. }
+        assert sp_tick(mut core, 121).show.current_program() == .Some(tk_input(1))
+
+        sp_start(mut core, 2, "wait 5\ncut 3\n")?
+        let _ = sp_tick(mut core, 122)
+        let stop = pc_cmd("stop", "stop", .StopScript { runs: [] })
+        assert control_submit_at(mut core, pc_caller(.Operator), stop, 2)? is .Accepted { .. }
+        assert sp_tick(mut core, 127).show.current_program() == .Some(tk_input(1)) && core.script_grants.rows.is_empty()
+    }
+}
+
+test "script playout: a browser's run cannot touch a hidden field, and a busy frame leaves the rest due" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for web in [true, false] {
+            let core = ControlCore.from_config(ControlConfig.demo().with_initial_show(tk_show()))
+            sp_start(mut core, 1, "title_text 2, 1, \"open\"\ntitle_text 2, 3, \"changed\"\n", web)?
+            let _ = sp_tick(mut core, 1)
+            let values = std.json.encode(title_state_from_show(core.show(), tk_input(2), false))
+            assert values.contains("changed") == !web && values.contains("open") == !web
+            assert (script_playout_status(core.show(), 1, 1) is .Faulted { failure: .Refused, line: 2, .. }) == web
+        }
+        let core = ControlCore.from_config(ControlConfig.demo())
+        for script in 1..=6 { sp_start(mut core, script, "wait 90\n")? }
+        let base = core.revision()
+        let _ = sp_tick(mut core, 1)
+        assert core.revision() == base + 4
+        let _ = sp_tick(mut core, 2)
+        assert core.revision() == base + 6 && core.show().script_runs.all { row => row.suspension.is_some() }
+    }
+}

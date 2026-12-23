@@ -1,0 +1,26 @@
+namespace freemix.control
+
+test "bus feed: live edits reach the saved project, need no grant and survive recovery" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "feeds.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        // The native source guard admits feeds: they need no grant.
+        assert core.bind_native_inputs([], [])
+        let editor = pc_caller(.Admin)
+        let id = pc_id(5)
+        let create = input_cmd("create", .Create { input: id, name: "Return", source: .ProgramFeed })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), create, 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, editor, create, 2)?) == 1
+        assert core.project_template.inputs[4].kind == .MixFeed(.Program) && !core.snapshot().inputs[4].movie
+        let swap = input_cmd("swap", .Replace { input: id, source: .PreviewFeed })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, swap, 3)?) == 2
+        assert core.project_template.inputs[4].kind == .MixFeed(.Preview) && core.project_template.validate().is_valid()
+        let rename = input_cmd("rename", .Rename { input: id, name: "Preview return" })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, rename, 4)?) == 3
+        let restored = recover_control_core(cfg, root)?
+        assert restored.project_template.inputs[4].kind == .MixFeed(.Preview)
+        assert restored.snapshot().inputs == core.snapshot().inputs
+    }
+}

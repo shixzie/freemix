@@ -76,7 +76,7 @@ priv fn categories_valid(categories: [InputCategoryStatus]) -> bool {
 priv fn source_valid(source: WireInputSource) -> bool {
     match source {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
-        .Generator { .. } | .Replay => true,
+        .Generator { .. } | .Replay | .ProgramFeed | .PreviewFeed => true,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
         .Sequence { config } => config.is_valid(),
         .Slideshow { config } => config.is_valid(),

@@ -1,0 +1,290 @@
+namespace freemix.control
+
+priv const CC_ROOT: str = "cues.freemix"
+
+priv fn cc_config() -> ControlConfig { pc_config(CC_ROOT).with_checkpoint_cadence(0, 0) }
+
+priv fn cc_core(lists: Vec<Vec<freemix.model.Cue>>) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    for i in 0..lists.len() {
+        project.cue_lists.push(freemix.model.CueList { id: i + 1, name: "List ${i + 1}", cues: lists[i].clone() })
+    }
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    core
+}
+
+/// The runtime half alone, for injection of a per-list refusal.
+priv fn cc_frame(mut core: ControlCore, frame: u64) -> freemix.engine.TickResult {
+    core.tick(frame, frame * 33)
+}
+
+priv fn cc_commit(mut core: ControlCore, key: str, command: freemix.engine.EngineCommand) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let origin: Origin = match command {
+        .SelectPreview { input } => .Peer(.SelectPreview { input: snapshot_wire_input(input) }),
+        .CueControl { list, frame, .. } => .CueClock { list, frame },
+        _ => fail freemix.ingress.AuthorityError.Internal { detail: "unexpected command" },
+    }
+    let intent = Submission { id: key.clone(), idempotency_key: key.clone(), expected_revision: .Some(core.revision()), origin }
+    let now = core.now_ms
+    submit_plan(mut core, intent, ControlCommandPlan { commands: [command.clone()] }, now)?
+}
+
+priv fn cc_run(mut core: ControlCore, frame: u64, mut retries: CueClockRetries) -> freemix.engine.TickResult
+    needs { freemix.persistence.ProjectPersistence } {
+    let tick = tick_control(mut core, frame, frame * 33)
+    retries = core.cue_retries.clone()
+    move tick
+}
+
+priv fn cc_cue(mut core: ControlCore, list: u64, operation: freemix.engine.CueOperation) -> bool
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let frame = core.now_frame
+    let key = "op-${core.revision()}-${list}"
+    cc_commit(mut core, key, .CueControl { list, operation, frame })? is .Accepted { .. }
+}
+
+priv fn cc_recover() -> ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    recover_control_core(cc_config(), CC_ROOT)?
+}
+
+priv fn cc_program(show: freemix.engine.ShowState) -> u64 {
+    if show.current_program() is .Some(id) { id.value } else { 0 }
+}
+
+/// Frames a held wait still has.
+priv fn cc_held(show: freemix.engine.ShowState, list: u64) -> Option<u64> {
+    let .Some(at) = show.cue_list_index(list) else { return .None }
+    if show.cues[at].held is .Some(held) && held.waiting is .Some(w) { return .Some(w.due_frame - held.frame) }
+    .None
+}
+
+priv fn cc_wait_take(frames: u32, input: u64) -> Vec<freemix.model.Cue> {
+    [cw_cue(1, [.Wait { frames }, .Take { input: cw_fix(input) }])]
+}
+
+test "cue clock: due lists commit earliest first, each once and in its own revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([
+            cc_wait_take(3, 3),
+            [cw_cue(1, [.Wait { frames: 1 }, .Take { input: cw_fix(4) }, .Wait { frames: 2 }, .Take { input: cw_fix(1) }])],
+            cc_wait_take(3, 2),
+        ])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 10, mut retries)
+        for list in [3u64, 1, 2] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        assert core.revision() == 3 && freemix.engine.next_cue_frame(core.show()) == .Some(11)
+        // A stalled host comes back with everything overdue.
+        let tick = cc_run(mut core, 20, mut retries)
+        assert core.revision() == 6 && core.journal_sequence == 6 && tick.diagnostics.is_empty()
+        assert core.receipt_exists("cue-clock-3-20-2") && core.receipt_exists("cue-clock-4-20-1") && core.receipt_exists("cue-clock-5-20-3")
+        assert cc_program(tick.show) == 2 && tick.show == core.show()
+        // List 2 waits again from here instead of catching up at once.
+        assert freemix.engine.next_cue_frame(tick.show) == .Some(22)
+        assert cc_program(cc_run(mut core, 21, mut retries).show) == 2 && core.revision() == 6
+        assert cc_program(cc_run(mut core, 22, mut retries).show) == 1 && core.revision() == 7
+        let back = cc_recover()?
+        assert cc_program(back.show()) == 1 && back.revision() == 7
+        assert freemix.engine.next_cue_frame(back.show()).is_none() && back.show().cues[1].held.is_none()
+    }
+}
+
+test "cue clock: a list stopped by an earlier one on the same frame does not run" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        // List 1 fires list 2 again, which restarts that list's wait.
+        let core = cc_core([
+            [cw_cue(1, [.Wait { frames: 1 }, .Cue { list: 2, cue: 1 }])],
+            cc_wait_take(2, 4),
+        ])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 1, mut retries)
+        for list in [1u64, 2] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        let tick = cc_run(mut core, 5, mut retries)
+        assert core.revision() == 3 && tick.diagnostics.is_empty() && cc_program(tick.show) != 4
+        assert freemix.engine.next_cue_frame(tick.show) == .Some(7)
+        assert cc_program(cc_run(mut core, 7, mut retries).show) == 4 && core.revision() == 4
+    }
+}
+
+test "cue clock: a failed append shows nothing, holds later lists back and retries at a bounded rate" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([cc_wait_take(1, 3), cc_wait_take(1, 4)])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 1, mut retries)
+        for list in [1u64, 2] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        let before = core.show()
+        let failures: Vec<u64> = []
+        provide { NoReturnWrites } {
+            for frame in 2..62u64 {
+                let tick = cc_run(mut core, frame, mut retries)
+                assert tick.show == core.show() && tick.show.cues == before.cues && cc_program(tick.show) == cc_program(before)
+                for _ in tick.diagnostics { failures.push(frame) }
+            }
+        }
+        assert failures == [2, 3, 4, 5, 6, 31, 56]
+        assert core.revision() == 2 && core.journal_sequence == 2 && !core.receipt_exists("cue-clock-2-2-1")
+        let disk = cc_recover()?
+        assert disk.revision() == 2 && cc_program(disk.show()) == cc_program(before) && cc_held(disk.show(), 1) == .Some(1)
+        // The disk works again, but the next attempt keeps its place.
+        assert cc_run(mut core, 80, mut retries).diagnostics.is_empty() && core.revision() == 2
+        let tick = cc_run(mut core, 81, mut retries)
+        assert core.revision() == 4 && cc_program(tick.show) == 4 && retries == CueClockRetries {}
+        assert core.receipt_exists("cue-clock-2-81-1") && core.receipt_exists("cue-clock-3-81-2")
+    }
+}
+
+test "cue clock: the shared submission commits a step and reports a failed append" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([cc_wait_take(1, 3)])?
+        let _ = cc_frame(mut core, 1)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        provide { NoReturnWrites } {
+            let tick = tick_control(mut core, 2, 66)
+            assert tick.diagnostics.len() == 1 && core.revision() == 1 && cc_program(tick.show) != 3
+        }
+        let tick = tick_control(mut core, 3, 99)
+        assert core.revision() == 2 && cc_program(tick.show) == 3 && core.batches[core.batches.len() - 1].cursor.revision == 2
+    }
+}
+
+test "cue clock: an append with a lost answer is never run twice" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([cc_wait_take(1, 3)])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 1, mut retries)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        provide { LoseAppendAnswer } {
+            assert cc_program(cc_run(mut core, 2, mut retries).show) != 3 && core.uncertain_checkpoint.is_some()
+        }
+        let back = cc_recover()?
+        assert back.revision() == 2 && cc_program(back.show()) == 3 && back.receipt_exists("cue-clock-1-2-1")
+        assert freemix.engine.next_cue_frame(back.show()).is_none() && cc_held(back.show(), 1).is_none()
+    }
+}
+
+test "cue clock: a refused list waits by itself and a failing step is saved as a fault" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([cc_wait_take(1, 3), [cw_cue(1, [.Wait { frames: 1 }, .Cut, .Cut])], cc_wait_take(1, 4)])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 1, mut retries)
+        for list in [1u64, 2, 3] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        let asked: Vec<u64> = []
+        for frame in 2..40u64 {
+            let tick = cc_frame(mut core, frame)
+            commit_cue_clock(mut core, mut tick, mut retries, { mut c, step =>
+                if step.list == 1 {
+                    asked.push(step.frame)
+                    .Ok(refused_result(cue_step_key(step), ControlRefusal.invalid("events", "too_large", "too large"), c.revision()))
+                } else { try cc_commit(mut c, cue_step_key(step), cue_step_plan(step).commands[0]) }
+            })
+            // The refused list, and on frame 2 the fault as well.
+            if frame == 2 { assert tick.diagnostics.len() == 2 && cc_program(tick.show) == 4 }
+        }
+        assert asked == [2, 3, 4, 5, 6, 31] && core.revision() == 5
+        let back = cc_recover()?
+        assert back.show().cues[1].state.fault is .Some(fault) && fault.cue == 1
+        assert freemix.engine.next_cue_frame(back.show()).is_none() && cc_held(back.show(), 2).is_none()
+    }
+}
+
+test "cue clock: lists past the frame's action budget go first on the next frame" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let steps: Vec<freemix.model.CueAction> = [.Wait { frames: 1 }]
+        for _ in 0..15u64 { steps.push(.AudioMute { input: cw_fix(1), muted: true }) }
+        let lists: Vec<Vec<freemix.model.Cue>> = []
+        for _ in 0..5u64 { lists.push([cw_cue(1, steps)]) }
+        let core = cc_core(lists)?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 1, mut retries)
+        for list in 1..=5u64 { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        for (frame, revision) in [(2u64, 7u64), (3, 9), (4, 10)] {
+            let tick = cc_run(mut core, frame, mut retries)
+            assert core.revision() == revision && !(tick.show.cues.any { row => row.state.fault.is_some() })
+            assert tick.diagnostics.len() == (if frame == 4 { 0u64 } else { 1u64 })
+        }
+        assert freemix.engine.next_cue_frame(core.show()).is_none()
+    }
+}
+
+test "cue clock: restart: idle frames use up a running timer, held time does not run and only Confirm resumes" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = cc_core([cc_wait_take(100, 3)])?
+        let retries = CueClockRetries {}
+        let _ = cc_run(mut core, 10, mut retries)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        assert core.project_template.cue_cursors[0].frame == 10 && !cue_hold_unsaved(core.project_template, core.show())
+        let _ = cc_run(mut core, 50, mut retries)
+        let .Some(mark) = core.idle_position()? else { assert false; return }
+        freemix.persistence.write_journal_progress(CC_ROOT, mark)?
+        let back = cc_recover()?
+        assert cc_held(back.show(), 1) == .Some(60) && back.revision() == 1
+        // The splice base still has the running timer until the next append.
+        assert cue_hold_unsaved(back.project_template, back.show())
+        let again = CueClockRetries {}
+        for frame in [51u64, 200, 900] { assert cc_program(cc_run(mut back, frame, mut again).show) != 3 }
+        assert back.idle_position()?.is_none() && journal_position(back)?.is_none()
+        assert back.revision() == 1 && cc_held(cc_recover()?.show(), 1) == .Some(60)
+        // Any append saves the hold; idle frames after it change nothing.
+        let edit = cc_commit(mut back, "preview", .SelectPreview { input: cw_in(4) })?
+        assert edit is .Accepted { .. } && !cue_hold_unsaved(back.project_template, back.show())
+        assert back.project_template.cue_cursors[0].frame == 0
+        let _ = cc_run(mut back, 1000, mut again)
+        let .Some(later) = back.idle_position()? else { assert false; return }
+        freemix.persistence.write_journal_progress(CC_ROOT, later)?
+        let last = cc_recover()?
+        assert last.show().current_frame == 1000 && cc_held(last.show(), 1) == .Some(60)
+        last.now_frame = 1000
+        assert cc_cue(mut last, 1, .Confirm)? && freemix.engine.next_cue_frame(last.show()) == .Some(1060)
+        assert cc_program(cc_run(mut last, 1059, mut again).show) != 3
+        assert cc_program(cc_run(mut last, 1060, mut again).show) == 3
+    }
+}
+
+test "cue clock: restart: a timer that ran out before the restart still waits for Confirm" {
+    let project = pc_new_project()?
+    project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: cc_wait_take(5, 3) }]
+    let live = freemix.model.CueCursor { list: 1, frame: 10, live: .Some(1), played: [1],
+        waiting: .Some(freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 15 }) }
+    project.cue_cursors = [live.clone()]
+    project.playlist.observed_frame = 40
+    assert hold_saved_cues(mut project) && !hold_saved_cues(mut project)
+    let show = freemix.engine.from_project(project)?
+    assert cc_held(show, 1) == .Some(0) && freemix.engine.due_cue_lists(show, 1_000).is_empty()
+    // A cursor that does not fit is reported and saved back untouched.
+    live.waiting = .Some(freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 4 })
+    project.cue_cursors = [live.clone()]
+    assert !hold_saved_cues(mut project)
+    let bad = freemix.engine.from_project(project)?
+    assert bad.cues[0].unavailable == .Some(.InvalidCursor) && !cue_hold_unsaved(project, bad)
+    let saved = project.clone()
+    assert save_cue_sheets(mut saved, bad).is_ok() && saved.cue_cursors == [live]
+}
+
+test "cue clock: saving: idle lists leave no cursor and a list that cannot be saved changes nothing" {
+    let show = cw_show([cc_wait_take(5, 3), [cw_cue(1, [.Cut]), cw_cue(2, [.Cut])]])
+    let project = freemix.model.Project {}
+    assert save_cue_sheets(mut project, show).is_ok() && project.cue_lists.len() == 2 && project.cue_cursors.is_empty()
+    // A cursor without timers does not change from frame to frame.
+    let moved = freemix.engine.step(show, .CueControl { list: 2, operation: .Skip, frame: 0 }).show
+    assert save_cue_sheets(mut project, moved).is_ok()
+    let first = project.cue_cursors.clone()
+    moved.current_frame = 500
+    assert save_cue_sheets(mut project, moved).is_ok() && project.cue_cursors == first && first.len() == 1 && first[0].frame == 0
+    // An armed GO beside a held wait keeps both times in full.
+    let held = freemix.model.CueCursor { list: 1, live: .Some(1), played: [1],
+        waiting: .Some(freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 3 }) }
+    let mixed = cw_show([cc_wait_take(5, 3)], [held])
+    mixed.current_frame = 100
+    let armed = freemix.engine.step(mixed, .CueControl { list: 1, operation: .Arm { cue: .Some(1), due_frame: 107 }, frame: 100 })
+    assert armed.accepted() && save_cue_sheets(mut project, armed.show).is_ok()
+    let cursor = project.cue_cursors[0].clone()
+    assert cursor.frame == 0 && cursor.waiting is .Some(w) && w.due_frame == 3 && cursor.armed is .Some(a) && a.due_frame == 7
+    // An armed cue id the list does not have could never load again.
+    let before = project.clone()
+    armed.show.cues[0].state.live = .Some(9)
+    assert cue_save_refusal(armed.show) is .Some(why) && why.issue == "invalid_cursor"
+    assert save_cue_sheets(mut project, armed.show).is_err() && project == before
+}

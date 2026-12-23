@@ -1,0 +1,151 @@
+namespace freemix.protocol
+
+// Server records are single-member tuple variants. Read the tag once and
+// let the ordinary derived reader validate the tuple (including duplicate
+// members), keeping the same depth budget as the rest of the wire record.
+@derive(std.Json)
+priv struct ServerTuple<T> {
+    @std.Json(rename: "0") item: T
+}
+
+priv fn server_item<T: std.Json>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    let tuple = std.Json.from_json_at<ServerTuple<T>>(bytes, mut at, depth)?
+    move tuple.item
+}
+
+priv fn server_delimiter(bytes: [u8], mut at: u64, expected: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len || bytes[at] != expected {
+        fail std.json.Bad { at, field: .None, expected: "one server message", found: .Other }
+    }
+    at += 1
+}
+
+// `to_json` gets a short buffer on the first pass; count the whole message
+// even when only the beginning fits. Never copy an image or snapshot to tag it.
+priv fn server_literal(mut out: [u8], mut at: u64, literal: str) {
+    for i in 0..literal.len() {
+        if at < out.len { out[at] = std.text.byte(literal, i) }
+        at = at.saturating_add(1)
+    }
+}
+
+priv fn server_json<T: std.Json>(tag: str, item: T, mut out: [u8], mut at: u64) {
+    server_literal(mut out, mut at, "{\"")
+    server_literal(mut out, mut at, tag)
+    server_literal(mut out, mut at, "\":{\"0\":")
+    std.Json.to_json<T>(item, mut out, mut at)
+    server_literal(mut out, mut at, "}}")
+}
+
+impl std.Json for ServerMessage {
+    fn to_json(message: Self, mut out: [u8], mut at: u64) {
+        match message {
+            .HandshakeResponse(m) => server_json("HandshakeResponse", m, mut out, mut at),
+            .Snapshot(m) => server_json("Snapshot", m, mut out, mut at),
+            .PlaylistState(m) => server_json("PlaylistState", m, mut out, mut at),
+            .Event(m) => server_json("Event", m, mut out, mut at),
+            .RevisionDelta(m) => server_json("RevisionDelta", m, mut out, mut at),
+            .DurableEventBatch(m) => server_json("DurableEventBatch", m, mut out, mut at),
+            .DurableGap(m) => server_json("DurableGap", m, mut out, mut at),
+            .RuntimeEvent(m) => server_json("RuntimeEvent", m, mut out, mut at),
+            .Heartbeat(m) => server_json("Heartbeat", m, mut out, mut at),
+            .MonitorFrame(m) => server_json("MonitorFrame", m, mut out, mut at),
+            .InputThumbnail(m) => server_json("InputThumbnail", m, mut out, mut at),
+            .ScopeReport(m) => server_json("ScopeReport", m, mut out, mut at),
+            .AudioMeters(m) => server_json("AudioMeters", m, mut out, mut at),
+            .StreamStatus(m) => server_json("StreamStatus", m, mut out, mut at),
+            .RecorderStatus(m) => server_json("RecorderStatus", m, mut out, mut at),
+            .SourceSyncStatus(m) => server_json("SourceSyncStatus", m, mut out, mut at),
+            .HealthStatus(m) => server_json("HealthStatus", m, mut out, mut at),
+            .PagedState(m) => server_json("PagedState", m, mut out, mut at),
+            .PagedPage(m) => server_json("PagedPage", m, mut out, mut at),
+            .SlideshowSlides(m) => server_json("SlideshowSlides", m, mut out, mut at),
+            .ReplayStatus(m) => server_json("ReplayStatus", m, mut out, mut at),
+            .ReelStatus(m) => server_json("ReelStatus", m, mut out, mut at),
+            .DiagnosticsResponse(m) => server_json("DiagnosticsResponse", m, mut out, mut at),
+            .TitleRowSourceResponse(m) => server_json("TitleRowSourceResponse", m, mut out, mut at),
+            .SystemAudioDevices(m) => server_json("SystemAudioDevices", m, mut out, mut at),
+            .AudioOutputDevices(m) => server_json("AudioOutputDevices", m, mut out, mut at),
+            .DisplayInventory(m) => server_json("DisplayInventory", m, mut out, mut at),
+            .SceneLayout(m) => server_json("SceneLayout", m, mut out, mut at),
+            .TitleDesk(m) => server_json("TitleDesk", m, mut out, mut at),
+            .MixerDesk(m) => server_json("MixerDesk", m, mut out, mut at),
+            .CueDesk(m) => server_json("CueDesk", m, mut out, mut at),
+            .DisplayOutputStatus(m) => server_json("DisplayOutputStatus", m, mut out, mut at),
+            .SecondaryMixStatus(m) => server_json("SecondaryMixStatus", m, mut out, mut at),
+            .InputAvailability(m) => server_json("InputAvailability", m, mut out, mut at),
+            .ScreenCaptureTargets(m) => server_json("ScreenCaptureTargets", m, mut out, mut at),
+            .WebAccess(m) => server_json("WebAccess", m, mut out, mut at),
+            .MultiviewResponse(m) => server_json("MultiviewResponse", m, mut out, mut at),
+            .MultiviewFrame(m) => server_json("MultiviewFrame", m, mut out, mut at),
+            .LiveLanStatus(m) => server_json("LiveLanStatus", m, mut out, mut at),
+            .PtzPresetsResponse(m) => server_json("PtzPresetsResponse", m, mut out, mut at),
+            .Error(m) => server_json("Error", m, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<ServerMessage>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at, field: .None, expected: "shallower message", found: .Other }
+        }
+        server_delimiter(bytes, mut at, '{')?
+        let inner = depth + 1
+        let tag = std.Json.from_json_at<str>(bytes, mut at, inner)?
+        server_delimiter(bytes, mut at, ':')?
+        let message: ServerMessage = match tag {
+            "HandshakeResponse" => .HandshakeResponse(server_item<HandshakeResponse>(bytes, mut at, inner)?),
+            "Snapshot" => .Snapshot(server_item<SnapshotMessage>(bytes, mut at, inner)?),
+            "PlaylistState" => .PlaylistState(server_item<PlaylistStateMessage>(bytes, mut at, inner)?),
+            "Event" => .Event(server_item<EventMessage>(bytes, mut at, inner)?),
+            "RevisionDelta" => .RevisionDelta(server_item<RevisionDelta>(bytes, mut at, inner)?),
+            "DurableEventBatch" => .DurableEventBatch(server_item<DurableEventBatch>(bytes, mut at, inner)?),
+            "DurableGap" => .DurableGap(server_item<DurableGap>(bytes, mut at, inner)?),
+            "RuntimeEvent" => .RuntimeEvent(server_item<RuntimeEventMessage>(bytes, mut at, inner)?),
+            "Heartbeat" => .Heartbeat(server_item<HeartbeatMessage>(bytes, mut at, inner)?),
+            "MonitorFrame" => .MonitorFrame(server_item<MonitorFrameMessage>(bytes, mut at, inner)?),
+            "InputThumbnail" => .InputThumbnail(server_item<InputThumbnailMessage>(bytes, mut at, inner)?),
+            "ScopeReport" => .ScopeReport(server_item<ScopeReportMessage>(bytes, mut at, inner)?),
+            "AudioMeters" => .AudioMeters(server_item<AudioMetersMessage>(bytes, mut at, inner)?),
+            "StreamStatus" => .StreamStatus(server_item<StreamStatusMessage>(bytes, mut at, inner)?),
+            "RecorderStatus" => .RecorderStatus(server_item<RecorderStatusMessage>(bytes, mut at, inner)?),
+            "SourceSyncStatus" => .SourceSyncStatus(server_item<SourceSyncStatusMessage>(bytes, mut at, inner)?),
+            "HealthStatus" => .HealthStatus(server_item<HealthStatusMessage>(bytes, mut at, inner)?),
+            "PagedState" => .PagedState(server_item<PagedStateMessage>(bytes, mut at, inner)?),
+            "PagedPage" => .PagedPage(server_item<PagedPageMessage>(bytes, mut at, inner)?),
+            "SlideshowSlides" => .SlideshowSlides(server_item<SlideshowSlidesMessage>(bytes, mut at, inner)?),
+            "ReplayStatus" => .ReplayStatus(server_item<ReplayStatusMessage>(bytes, mut at, inner)?),
+            "ReelStatus" => .ReelStatus(server_item<ReelStatusMessage>(bytes, mut at, inner)?),
+            "DiagnosticsResponse" => .DiagnosticsResponse(server_item<DiagnosticsResponse>(bytes, mut at, inner)?),
+            "TitleRowSourceResponse" => .TitleRowSourceResponse(server_item<TitleRowSourceResponse>(bytes, mut at, inner)?),
+            "SystemAudioDevices" => .SystemAudioDevices(server_item<SystemAudioDevicesMessage>(bytes, mut at, inner)?),
+            "AudioOutputDevices" => .AudioOutputDevices(server_item<AudioOutputDevicesMessage>(bytes, mut at, inner)?),
+            "DisplayInventory" => .DisplayInventory(server_item<DisplayInventoryMessage>(bytes, mut at, inner)?),
+            "SceneLayout" => .SceneLayout(server_item<SceneLayoutMessage>(bytes, mut at, inner)?),
+            "TitleDesk" => .TitleDesk(server_item<TitleDeskMessage>(bytes, mut at, inner)?),
+            "MixerDesk" => .MixerDesk(server_item<MixerDeskMessage>(bytes, mut at, inner)?),
+            "CueDesk" => .CueDesk(server_item<CueDeskMessage>(bytes, mut at, inner)?),
+            "DisplayOutputStatus" => .DisplayOutputStatus(server_item<DisplayStatusMessage>(bytes, mut at, inner)?),
+            "SecondaryMixStatus" => .SecondaryMixStatus(server_item<MixStatusMessage>(bytes, mut at, inner)?),
+            "InputAvailability" => .InputAvailability(server_item<InputAvailabilityMessage>(bytes, mut at, inner)?),
+            "ScreenCaptureTargets" => .ScreenCaptureTargets(server_item<ScreenCaptureTargetsMessage>(bytes, mut at, inner)?),
+            "WebAccess" => .WebAccess(server_item<WebAccessMessage>(bytes, mut at, inner)?),
+            "MultiviewResponse" => .MultiviewResponse(server_item<MultiviewResponse>(bytes, mut at, inner)?),
+            "MultiviewFrame" => .MultiviewFrame(server_item<MultiviewFrameMessage>(bytes, mut at, inner)?),
+            "LiveLanStatus" => .LiveLanStatus(server_item<LiveLanStatus>(bytes, mut at, inner)?),
+            "PtzPresetsResponse" => .PtzPresetsResponse(server_item<PtzPresetsResponse>(bytes, mut at, inner)?),
+            "Error" => .Error(server_item<ErrorMessage>(bytes, mut at, inner)?),
+            _ => fail std.json.Bad { at, field: .None, expected: "server message tag", found: .Str },
+        }
+        server_delimiter(bytes, mut at, '}')?
+        move message
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ServerMessage", found: .Missing }
+    }
+}

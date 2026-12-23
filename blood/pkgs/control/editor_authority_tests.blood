@@ -1,0 +1,120 @@
+namespace freemix.control
+
+priv fn desk_core(show: freemix.engine.ShowState) -> ControlCore fails { freemix.model.ModelError } {
+    ControlCore.new(show, project_from_show(pc_new_project()?, show), ControlConfig.demo().with_server(pc_server()))
+}
+
+test "editor authority: read permissions are independent and hidden fields never enter a browser page" {
+    let title = desk_core(tk_show())?
+    let scene = desk_core(sw_show())?
+    let fields = freemix.protocol.TitleDeskRequest { request_id: "title", query: .Title { input: pc_id(2), offset: 0 } }
+    let layout = freemix.protocol.SceneLayoutRequest { request_id: "scene", query: .Layout { scene: freemix.protocol.WireSceneId { value: 1 } } }
+    let strips = freemix.protocol.MixerDeskRequest { request_id: "mixer", query: .Strips { offset: 0 } }
+    for role in [freemix.protocol.Role.Admin, .Graphics, .Operator, .Viewer, .Audio, .Replay] {
+        for web in [true, false] {
+            let caller = pc_caller(role)
+            caller.web = web
+            let page = editor_title(title, caller, fields)
+            assert page.is_some() == (role.allows_edit() || role.allows_transition())
+            if page is .Some(reply) {
+                assert reply.revision == 0 && reply.request_id == "title"
+                assert std.json.encode(reply).contains("secret") == (!web && role.allows_edit())
+                assert reply.reply is .Title { state } && state.is_complete()
+            }
+            assert editor_scene(scene, caller, layout).is_some() == role.allows_edit()
+            assert editor_mixer(scene, caller, strips).is_some() == role.allows_audio()
+        }
+    }
+    assert scene.revision() == 0 && title.revision() == 0
+}
+
+test "editor authority: title edits, air checks and roles are enforced in the same revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = desk_core(tk_show())?
+        let browser = pc_caller(.Admin)
+        browser.web = true
+        let hidden = pc_cmd("hidden", "hidden", .Title { operation: tk_edit(0, .OffAir, 3, "personal") })
+        assert control_submit_at(mut core, browser, hidden, 0)? is .Rejected { .. }
+        let save = pc_cmd("save", "save", .Title { operation: tk_edit(0, .OffAir, 1, "A") })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), save, 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), save, 1)?) == 1
+        let take = pc_cmd("take", "take", .Title { operation: .Take {
+            input: pc_id(2), channel: 2, base_revision: 1, fields: [tk_text(1, "B")],
+        } })
+        for role in [freemix.protocol.Role.Operator, .Graphics, .Audio, .Replay, .Viewer] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), take, 2)?) == "forbidden"
+        }
+        assert core.revision() == 1 && core.show().titles[0].runtime.revision() == 1
+        let accepted = control_submit_at(mut core, browser, take, 2)?
+        assert pc_accepted_revision(accepted) == 2 && control_submit_at(mut core, browser, take, 3)? == accepted
+        assert core.revision() == 2 && core.show().titles[0].runtime.revision() == 2
+        assert core.show().switcher.overlays[1].source == .Some(tk_input(2))
+        assert core.batches.len() == 2 && (core.batches[1].events.any { e => e.event_type == "title_changed" })
+        assert command_payload_to_engine(take.payload, tk_show(), 1).is_err()
+        let off = pc_cmd("off", "off", .Title { operation: .OffAir { input: pc_id(2) } })
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), off, 4)?) == 3
+    }
+}
+
+test "editor authority: a scene revision, mixer move and undo reach a replica intact" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = desk_core(sw_show())?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let edit = pc_cmd("layer", "layer", .Scene { edit: sw_edit(1, .Appearance { enabled: false, opacity: 32 }) })
+        let gain = pc_cmd("gain", "gain", .Mixer { operation: mk_on(.Gain { gain_millidb: -2_000 }) })
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 1 })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Audio), edit, 0)?) == "forbidden"
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Graphics), gain, 0)?) == "forbidden"
+        for (role, cmd) in [(freemix.protocol.Role.Graphics, edit), (.Audio, gain), (.Graphics, undo)] {
+            let n = core.revision()
+            let line = freemix.protocol.encode_client_line(.Command(cmd.clone()))?
+            let .Command(decoded) = freemix.protocol.decode_client_line(line)? else { assert false; return }
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(role), decoded, n + 1)?) == n + 1
+            let batch = core.batches[n].clone()
+            replica.apply_durable_batch(batch)?
+            assert replica.revision == n + 1 && replica.last_edit_history == .Some(core.snapshot().edit_history)
+            assert batch.events[0].event_type == (if n == 1 { "mixer_changed" } else { "scene_layout_changed" })
+        }
+        assert replica.input_audio.lookup(2) is .Some(audio) && audio.gain_millidb == -2_000
+        assert core.show().scenes == sw_show().scenes && core.show().inputs[1].strip.gain_millidb == -2_000
+    }
+}
+
+test "editor authority: running a script requires rights for verbs even in a branch that will not run" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = desk_core(tk_show())?
+        let edit = sc_script("source", "if 1 == 2\ntitle_text 2, 1, \"Private\"\nend\n")
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), edit, 0)?) == 1
+        let start = pc_cmd("start", "start", .RunScript { script: 1 })
+        assert sc_issue(control_submit_at(mut core, pc_caller(.Operator), start, 1)?) == "forbidden:script:permission_denied"
+        assert core.revision() == 1
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), start, 2)?) == 2
+    }
+}
+
+test "editor authority: an oversized mixed revision keeps every invalidation and its edit history" {
+    let (changed, _) = tk_run(tk_show(), tk_edit(0, .OffAir, 1, "Ana"))
+    let .Some(state) = title_state_from_show(changed, tk_input(2), false) else { assert false; return }
+    let history = edit_history_from_show(changed, 1)
+    let batch = freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: pc_server(), revision: 1 }, events: [],
+    }
+    for i in 1..=110 {
+        let id = pc_id(i)
+        let page = freemix.protocol.TitleState { input: id, ..state.clone() }
+        let change = freemix.protocol.TitleChange { input: id, field_revision: page.field_revision, state: .Some(page) }
+        let payload = freemix.protocol.EventPayload.TitleChanged { change, history }
+        batch.events.push(freemix.protocol.DurableEvent {
+            sequence: (i - 1).to_u16(), event_type: payload.kind(), payload: std.json.encode(payload),
+        })
+    }
+    assert (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))) is .Err(.LineTooLong { .. })
+    fit_editor_batch(mut batch)
+    let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+    assert batch.events.len() == 110 && line.len() <= freemix.protocol.MAX_LINE_BYTES && !line.contains("secret")
+    for e in batch.events {
+        let record = std.json.decode<freemix.protocol.EventPayload>(e.payload)?
+        assert record.history() == .Some(history) && record is .TitleChanged { change, .. } && change.state.is_none()
+    }
+}
