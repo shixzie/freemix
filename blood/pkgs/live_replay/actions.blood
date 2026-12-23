@@ -32,7 +32,7 @@ priv fn check_export_path(dir: str, path: str) needs { std.sys.Fs } fails { Live
 priv fn live_point(w: Worker) -> i64 fails { LiveReplayError } {
     let ends: Vec<i64> = []
     let newest: i64 = std.i64.MIN
-    for camera in w.config.store.cameras {
+    for camera in w.recording {
         if freemix.replay.RollingSegmentCatalog.coverage_bounds(w.store.state.catalog, camera) is .Some(r) {
             ends.push(r.end_ns)
             newest = std.num.max<i64>(newest, r.end_ns)
@@ -100,7 +100,7 @@ priv fn save_event(
 ) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
     let angles = wanted.clone()
     if angles.len() == 0 {
-        for camera in w.config.store.cameras {
+        for camera in w.recording {
             let covered = freemix.replay.RollingSegmentCatalog.coverage(w.store.state.catalog, camera, range)
             if covered.gaps.len() == 0 { angles.push(camera) }
         }
@@ -233,9 +233,37 @@ priv fn need_cue(w: Worker, deck: freemix.replay.ReplayChannelId) fails { LiveRe
     if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("the deck has no event cued")? }
 }
 
+priv fn align_live_angles(mut w: Worker) {
+    if w.recording.is_empty() {
+        w.player_a.live = false
+        w.player_b.live = false
+        return
+    }
+    if w.decks.a.mode == .Live && !w.recording.contains(w.decks.a.angle) { w.decks.a.angle = w.recording[0] }
+    if w.decks.b.mode == .Live && !w.recording.contains(w.decks.b.angle) { w.decks.b.angle = w.recording[0] }
+}
+
+priv fn set_recording(mut w: Worker, cameras: Vec<freemix.replay.CameraId>, retention_seconds: u32)
+    -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    check_recording(w.config.store.cameras, cameras)?
+    if retention_seconds < 10 || retention_seconds > 3600 { bad_live_config("retention must be 10..3600 seconds")? }
+    let age = retention_seconds.to_u64() * 1_000_000_000
+    if age < w.config.store.segment_ns { bad_live_config("retention is shorter than a segment")? }
+    for id in w.recording {
+        if !cameras.contains(id) {
+            if (try w.store.finish_camera(id)) is .Err(error) { fail LiveReplayError.Store { error } }
+        }
+    }
+    w.recording = cameras.clone()
+    w.store.state.catalog.cache_duration_ns = age.to_i64()
+    align_live_angles(mut w)
+    .Done
+}
+
 priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } fails { LiveReplayError } {
     match action {
+        .SetRecording { cameras, retention_seconds } => set_recording(mut w, cameras, retention_seconds)?,
         .MarkIn { deck } => {
             let at = deck_position(w, deck)?
             freemix.replay.ReplayMarks.set_in(mut w.marks, at)
@@ -315,7 +343,7 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         }
         .Angle { deck, camera } => {
             if deck_player(w, deck).live {
-                if !w.config.store.cameras.contains(camera) { refuse("camera ${camera.value} is not recorded")? }
+                if !w.recording.contains(camera) { refuse("camera ${camera.value} is not recorded")? }
                 freemix.replay.ReplayDecks.select_angle(mut w.decks, deck, camera)
                 return .Done
             }

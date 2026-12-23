@@ -336,6 +336,17 @@ pub fn ReplayStore.interrupt(mut s: ReplayStore, camera: freemix.replay.CameraId
     } catch { error => fail ReplayIoError.Replay { error } }
 }
 
+/// A disabled camera may not supply another frame to close its current
+/// segment. Finish it now so highlights can use it and retention can age it.
+pub fn ReplayStore.finish_camera(mut s: ReplayStore, camera: freemix.replay.CameraId)
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    if newest(s, camera.value) is .Some(i) && s.media[i].open {
+        let end = s.media[i].end_ns
+        finish_segment(mut s, i, end)?
+        s.interrupt(camera, "recording stopped")?
+    }
+}
+
 /// Durably publishes `state` and flushes the media it refers to.
 pub fn ReplayStore.save(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
     for m in s.media {

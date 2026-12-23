@@ -20,6 +20,10 @@ pub struct LiveReplayConfig {
     /// Rate at which decks produce pictures and audio.
     pub fps_num: u64
     pub fps_den: u64
+    /// Ordered subset of the granted cameras to record. None records every
+    /// grant; an explicit empty list leaves playback and exports available.
+    pub recording: Option<Vec<freemix.replay.CameraId>> = .None
+    pub resample_audio: bool = false
     /// Frames each camera may have waiting for the disk.
     pub queue_frames: u64 = 60
     /// Bytes all cameras together may have waiting. The worker holds one more frame.
@@ -67,6 +71,9 @@ pub enum ReplayOffer {
 /// write files: only accept them from an administrator or operator session.
 @derive(Eq, Show)
 pub enum ReplayAction {
+    /// Reconcile a committed project edit in the same order as incoming
+    /// frames. This cannot extend the worker's original camera grants.
+    SetRecording { cameras: Vec<freemix.replay.CameraId>, retention_seconds: u32 }
     /// Marks the deck's position, or the newest time all running cameras have when it is live.
     MarkIn { deck: freemix.replay.ReplayChannelId }
     MarkOut { deck: freemix.replay.ReplayChannelId }
@@ -262,6 +269,8 @@ pub fn CameraHealth.lost(c: CameraHealth) -> u64 {
 /// The worker's side of the health report, refreshed about ten times a second.
 @derive(Eq, Show)
 pub struct ReplayView {
+    pub recording: Vec<freemix.replay.CameraId> = []
+    pub retention_ns: u64 = 0
     pub store: Option<freemix.replay_io.ReplayStoreStatus> = .None
     pub mount: Option<freemix.replay_io.ReplayMountReport> = .None
     pub live_edge_ns: Option<i64> = .None
@@ -346,4 +355,14 @@ pub fn check_live_replay_config(c: LiveReplayConfig) fails { LiveReplayError } {
     if c.queue_actions == 0 || c.queue_actions > 1000 { bad_live_config("queue_actions must be 1 to 1000")? }
     if c.minimum_free_bytes > 1_125_899_906_842_624 { bad_live_config("minimum_free_bytes must be at most 1 PiB")? }
     if c.drain_ms > 600_000 { bad_live_config("drain_ms must be at most 10 minutes")? }
+    if c.recording is .Some(cameras) { check_recording(c.store.cameras, cameras)? }
+}
+
+priv fn check_recording(grants: Vec<freemix.replay.CameraId>, cameras: Vec<freemix.replay.CameraId>)
+    fails { LiveReplayError } {
+    if cameras.len() > grants.len() { bad_live_config("too many active cameras")? }
+    for i in 0..cameras.len() {
+        if !grants.contains(cameras[i]) { bad_live_config("camera is not granted")? }
+        for j in 0..i { if cameras[i] == cameras[j] { bad_live_config("camera appears twice")? } }
+    }
 }

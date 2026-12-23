@@ -2,6 +2,7 @@ namespace freemix.live_replay
 
 priv struct Worker {
     config: LiveReplayConfig
+    recording: Vec<freemix.replay.CameraId>
     store: freemix.replay_io.ReplayStore
     mount: freemix.replay_io.ReplayMountReport
     exporter: freemix.replay_io.ReplayExporter
@@ -54,25 +55,32 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
     let start_ns = first_time(wall_ns, read_edge(path)?, mounted.store.live_edge_ns())?
     let sequences: Vec<Option<u64>> = []
     for _ in c.store.cameras { sequences.push(.None) }
-    let first = c.store.cameras[0]
+    let recording = c.recording.clone() ?? c.store.cameras.clone()
+    let first = recording.get_cloned(0) ?? c.store.cameras[0]
     let decks = freemix.replay.ReplayDecks.new(first, first, start_ns)
+    if c.resample_audio {
+        decks.a.audio.variable_speed = .Resample
+        decks.b.audio.variable_speed = .Resample
+    }
     let empty = SavedDecks {
         last_event: 0, linked: false, mark_in_ns: .None, mark_out_ns: .None
         a: saved_deck(decks.a, ReplayPlayer {}), b: saved_deck(decks.b, ReplayPlayer {})
     }
     let w = Worker {
-        config: c.clone(), store: mounted.store, mount: mounted.report, exporter
+        config: c.clone(), recording, store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
         decks, marks: freemix.replay.ReplayMarks.new(), sequences
         rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
     resume_decks(mut w)
+    align_live_angles(mut w)
     w
 }
 
 /// Records one frame and says what became of it.
 priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    if !w.recording.contains(f.camera) { return .Rejected }
     let result = try {
         let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
         // An old time is refused before it can count as a restart.
@@ -235,6 +243,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
         w.stale = false
     }
     ReplayFeed.publish(ReplayView {
+        recording: w.recording.clone(), retention_ns: w.store.state.catalog.cache_duration_ns.to_u64()
         store: .Some(w.store.status()), mount: .Some(w.mount.clone()), live_edge_ns: w.store.live_edge_ns()
         decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved || w.decks_unsaved, skipped_ticks: w.skipped
         player_a: w.player_a.clone(), player_b: w.player_b.clone(), sources: source_infos(w)

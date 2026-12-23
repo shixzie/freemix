@@ -1,0 +1,35 @@
+namespace freemix.live_replay
+
+test "recording edits are ordered with frames and cannot exceed the launch grants" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        c.recording = .Some([cam(2)])
+        c.resample_audio = true
+        check_live_replay_config(c)?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert w.decks.a.angle == cam(2) && w.decks.b.audio.variable_speed == .Resample
+            assert record_frame(mut w, picture(1, 0, 0)) == .Rejected
+            assert tell(mut w, .Live { input: wid(11), live: true }) == .Done(.Done)
+            assert ReplayDesk.offer(picture(2, 0, 0)) == .Queued
+            let ticket = ReplayDesk.submit(.SetRecording { cameras: [cam(1)], retention_seconds: 15 })?
+            assert ReplayDesk.offer(picture(2, 1, FRAME)) == .Queued
+            assert ReplayDesk.offer(picture(1, 1, FRAME)) == .Queued
+            assert settled(mut w, ticket) == .Done(.Done)
+            let h = ReplayDesk.health()
+            assert h.cameras[1].stored == 1 && h.cameras[1].rejected == 1 && h.cameras[0].stored == 1
+            assert h.view.recording == [cam(1)].to_vec() && h.view.retention_ns == 15_000_000_000
+            assert w.decks.a.angle == cam(1)
+            for s in w.store.state.catalog.segments { if s.camera_id == cam(2) { assert s.state == .Closed } }
+            assert !did(mut w, .SetRecording { cameras: [cam(3)], retention_seconds: 60 })
+            assert !did(mut w, .SetRecording { cameras: [cam(2), cam(2)], retention_seconds: 60 })
+            assert !did(mut w, .SetRecording { cameras: [cam(1)], retention_seconds: 1 })
+            assert w.recording == [cam(1)].to_vec()
+            assert did(mut w, .SetRecording { cameras: [], retention_seconds: 60 })
+            assert !w.player_a.live && !did(mut w, .MarkLive { out: false })
+            assert !did(mut w, .ShowLive { deck: .A, live: true })
+        }
+        c.recording = .Some([cam(77)])
+        assert (try check_live_replay_config(c)).is_err()
+    }
+}

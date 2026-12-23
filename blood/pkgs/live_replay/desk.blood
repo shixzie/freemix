@@ -16,6 +16,21 @@ pub shareable service ReplayDesk {
     fn shutdown()
 }
 
+/// Hosts without explicit recording and storage grants have no worker.
+pub layer ReplayDesk.Off: ReplayDesk {
+    fn offer(move frame: ReplayInput) -> ReplayOffer { .NotRunning }
+    fn submit(action: ReplayAction) -> u64 fails { LiveReplayError } { fail LiveReplayError.NotRunning }
+    fn answer(ticket: u64) -> ReplayAnswer { .Unknown }
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput> { .None }
+    fn health() -> ReplayHealth {
+        ReplayHealth {
+            phase: .Stopped, cameras: [], queued_bytes: 0, queued_actions: 0, faults: 0, last_fault: "", view: ReplayView {}
+        }
+    }
+    fn library() -> ReplayLibrary { ReplayLibrary {} }
+    fn shutdown() {}
+}
+
 priv struct Request { ticket: u64, action: ReplayAction }
 
 priv enum Item {
