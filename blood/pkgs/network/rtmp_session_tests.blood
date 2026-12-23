@@ -1,0 +1,274 @@
+namespace freemix.network
+
+test "RTMPS refuses a plaintext link before sending even the handshake" {
+    provide { std.sys.Net.Live, RtmpLink.Tcp } {
+        let config = RtmpPublishConfig.from_url("rtmps://localhost/live/private")?
+        let p = RtmpPublisher.new(config, rtmp_test_random())?
+        let queued = p.queued_bytes()
+        let denied = try {
+            let _ = p.pump()?
+            false
+        } catch {
+            RtmpLinkError.TlsRequired => true,
+            _ => false,
+        }
+        assert denied && p.queued_bytes() == queued
+    }
+}
+
+priv fn rtmp_test_sps() -> Vec<u8> { [0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xBF, 0xE5] }
+priv fn rtmp_test_pps() -> Vec<u8> { [0x68, 0xCE, 0x3C, 0x80] }
+
+priv fn rtmp_test_random() -> Vec<u8> { Vec.filled(1_528, 0x5A) }
+
+priv fn rtmp_test_config() -> RtmpPublishConfig fails { RtmpSessionError, RtmpDestinationError, RtmpConfigError } {
+    RtmpPublishConfig.from_url("rtmp://127.0.0.1:1935/live/secretkey")?
+}
+
+priv fn rtmp_test_ingest(key: str) -> RtmpIngest fails { RtmpConfigError } {
+    RtmpIngest.new(RtmpIngestConfig {
+        app: "live",
+        key: RtmpStreamKey.new(key)?,
+        limits: RtmpChunkLimits.default_limits(),
+    })
+}
+
+/// Shuttle bytes both ways in pieces of at most `piece` bytes until quiet.
+priv fn rtmp_test_exchange(
+    mut p: RtmpPublisher,
+    mut s: RtmpIngest,
+    piece: u64,
+) -> Vec<RtmpIngestEvent> fails { RtmpSessionError, RtmpIngestError, RtmpChunkError, RtmpAmfError, RtmpControlError, RtmpMediaError, RtmpConfigError } {
+    let events: Vec<RtmpIngestEvent> = []
+    while p.queued_bytes() > 0 || s.pending().len() > 0 {
+        let up = p.pending().to_vec()
+        p.sent(up.len())
+        let at: u64 = 0
+        while at < up.len() {
+            let end = if at + piece < up.len() { at + piece } else { up.len() }
+            for event in s.feed(up[at..end])? { events.push(event.clone()) }
+            at = end
+        }
+        let down = s.pending().to_vec()
+        s.sent(down.len())
+        at = 0
+        while at < down.len() {
+            let end = if at + piece < down.len() { at + piece } else { down.len() }
+            let _ = p.feed(down[at..end])?
+            at = end
+        }
+    }
+    events
+}
+
+test "rtmp chunk decoder reassembles interleaved spec fixtures" {
+    // Audio on csid 3 and a 200-byte video on csid 4 interleaved at 128 bytes.
+    let wire: Vec<u8> = [0x04, 0, 3, 0xE8, 0, 0, 200, 9, 1, 0, 0, 0]
+    for i in 0..128 { wire.push_byte(i.to_u8()) }
+    wire.push_bytes([0x03, 0, 3, 0xE8, 0, 0, 2, 8, 1, 0, 0, 0, 0xAA, 0xBB])
+    wire.push_byte(0xC4)
+    for i in 128..200 { wire.push_byte(i.to_u8()) }
+    // Type 2 with delta 20, then type 3 repeating it.
+    wire.push_bytes([0x83, 0, 0, 20, 1, 2, 0xC3, 3, 4])
+    let whole = RtmpChunkDecoder.new()
+    let expected = whole.feed(wire)?
+    whole.finish()?
+    assert expected.len() == 4
+    assert expected[0].payload == [0xAA, 0xBB]
+    assert expected[1].payload.len() == 200 && expected[1].payload[199] == 199
+    assert expected[2].timestamp == 1_020 && expected[3].timestamp == 1_040
+    // Every fragment size yields the same messages.
+    for piece in 1..40 {
+        let d = RtmpChunkDecoder.new()
+        let got: Vec<RtmpMessage> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = if at + piece < wire.len() { at + piece } else { wire.len() }
+            for m in d.feed(wire[at..end])? { got.push(m.clone()) }
+            at = end
+        }
+        assert got == expected
+        assert d.in_flight_bytes() == 0 && d.pending_bytes() == 0
+    }
+}
+
+test "rtmp type 3 after type 0 adds the absolute timestamp" {
+    let d = RtmpChunkDecoder.new()
+    let got = d.feed([0x03, 0, 0, 10, 0, 0, 1, 8, 1, 0, 0, 0, 7, 0xC3, 8])?
+    assert got.len() == 2 && got[1].timestamp == 20
+    let e = RtmpChunkEncoder.new()
+    let first = e.encode_compressed(RtmpMessage.new(3, 10, 8, 1, [7])?)?
+    let second = e.encode_compressed(RtmpMessage.new(3, 20, 8, 1, [8])?)?
+    assert first == [0x03, 0, 0, 10, 0, 0, 1, 8, 1, 0, 0, 0, 7]
+    assert second == [0xC3, 8]
+}
+
+test "rtmp chunk roundtrip under random sizes, ids and timestamps" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let e = RtmpChunkEncoder.new()
+        let d = RtmpChunkDecoder.new()
+        let ids: Vec<u32> = [3, 63, 64, 319, 320, 65_599]
+        for _ in 0..12 {
+            if t.uint_span(0, 4) == 0 {
+                let size = t.uint_span(1, 700).to_u32()
+                let set = RtmpMessage.new(2, 0, 1, 0, RtmpSetChunkSize.new(size)?.encode()?)?
+                let _ = d.feed(e.encode(set)?)?
+                assert d.chunk_size() == size && e.chunk_size() == size
+            }
+            let base: u64 = if t.uint_span(0, 1) == 0 { 0 } else { 0xFF_FFF0 }
+            let body: Vec<u8> = Vec.filled(t.uint_span(0, 900), t.uint_span(0, 255).to_u8())
+            let m = RtmpMessage.new(ids[t.uint_span(0, 5)], (base + t.uint_span(0, 40)).to_u32(), 9, 1, move body)?
+            let wire = e.encode_compressed(m)?
+            let cut = t.uint_span(0, wire.len())
+            let got = d.feed(wire[0..cut])?
+            for x in d.feed(wire[cut..])? { got.push(x.clone()) }
+            assert got.len() == 1 && got[0] == m
+        }
+        d.finish()?
+    }
+}
+
+test "rtmp chunk decoder bounds hostile input" {
+    let limits = RtmpChunkLimits.default_limits()
+    limits.max_message_bytes = 1_000
+    limits.max_in_flight_bytes = 1_500
+    limits.max_streams = 3
+    let big = RtmpChunkDecoder.new_with_limits(limits)
+    let r1 = try big.feed([0x03, 0, 0, 0, 0, 4, 0, 9, 1, 0, 0, 0])
+    assert r1 is .Err(.MessageTooLarge { length: 1_024, limit: 1_000 })
+    assert (try big.feed([])) is .Err(.Poisoned)
+
+    // Two 900-byte messages in flight exceed the aggregate.
+    let part: Vec<u8> = [0x03, 0, 0, 0, 0, 3, 0x84, 9, 1, 0, 0, 0]
+    part.push_bytes(Vec.filled<u8>(128, 1))
+    let two = RtmpChunkDecoder.new_with_limits(limits)
+    let _ = two.feed(part)?
+    assert two.in_flight_bytes() == 900
+    part[0] = 0x04
+    assert (try two.feed(part)) is .Err(.InFlightLimit { limit: 1_500 })
+
+    // Abort releases the partial message.
+    let gone = RtmpChunkDecoder.new_with_limits(limits)
+    part[0] = 0x03
+    let _ = gone.feed(part)?
+    assert (try gone.finish()) is .Err(.IncompleteMessage { chunk_stream_id: 3, received: 128, expected: 900 })
+    let _ = gone.feed([0x02, 0, 0, 0, 0, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 3])?
+    assert gone.in_flight_bytes() == 0
+    gone.finish()?
+
+    let orphan = RtmpChunkDecoder.new()
+    assert (try orphan.feed([0xC5])) is .Err(.MissingHeader { chunk_stream_id: 5 })
+    let zero = RtmpChunkDecoder.new()
+    assert (try zero.feed([0x02, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0])) is .Err(.ChunkSizeZero)
+}
+
+test "rtmp amf0 command matches wire fixture and enforces bounds" {
+    let command = RtmpAmfCommand.new("connect", 1.0, [.Object([rtmp_amf_text_property("app", "live")]), .Null, .Boolean(true)])?
+    let wire: Vec<u8> = [
+        2, 0, 7, 'c', 'o', 'n', 'n', 'e', 'c', 't', 0, 0x3F, 0xF0, 0, 0, 0, 0, 0, 0,
+        3, 0, 3, 'a', 'p', 'p', 2, 0, 4, 'l', 'i', 'v', 'e', 0, 0, 9, 5, 1, 1,
+    ]
+    assert command.encode()? == wire
+    let limits = RtmpAmfLimits.default_limits()
+    assert RtmpAmfCommand.decode(wire, limits)? == command
+    for cut in 0..wire.len() {
+        // Cuts between trailing values are shorter valid commands.
+        if cut != 10 && cut != 19 && cut != 35 && cut != 36 {
+            assert (try RtmpAmfCommand.decode(wire[0..cut], limits)).is_err()
+        }
+    }
+    assert RtmpAmfCommand.decode(wire[0..10], limits)? == RtmpAmfCommand.new("connect", 0.0, [])?
+    let nested: Vec<u8> = []
+    for _ in 0..40 { nested.push_bytes([10, 0, 0, 0, 1]) }
+    nested.push_byte(5)
+    assert (try RtmpAmf.decode_exact(nested, limits)) is .Err(.DepthExceeded { limit: 32 })
+    assert (try RtmpAmf.decode_exact([10, 0xFF, 0xFF, 0xFF, 0xFF], limits)) is .Err(.CollectionTooLarge { .. })
+    let date = RtmpAmfValue.Date { millis: 5.0, timezone: -60 }
+    assert RtmpAmf.decode_exact(date.encode()?, limits)? == date
+}
+
+test "rtmp avc and aac packets match FLV fixtures" {
+    let config = RtmpAvcConfig.new([rtmp_test_sps()], [rtmp_test_pps()])?
+    let record = config.encode()?
+    assert record == [
+        1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 9, 0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xBF, 0xE5,
+        1, 0, 4, 0x68, 0xCE, 0x3C, 0x80,
+    ]
+    assert RtmpAvcConfig.decode(record)? == config
+    let unit = RtmpAvcAccessUnit.from_annexb([
+        0, 0, 0, 1, 9, 0xF0, 0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 1, 2,
+    ])?
+    assert unit.keyframe && unit.sps.len() == 1 && unit.pps == [[0x68, 0xCE]]
+    assert unit.data == [0, 0, 0, 3, 0x65, 1, 2]
+    let packet = RtmpVideoPacket.Nalus { keyframe: true, composition_ms: -40, data: unit.data.clone() }
+    let body = packet.encode()?
+    assert body == [0x17, 1, 0xFF, 0xFF, 0xD8, 0, 0, 0, 3, 0x65, 1, 2]
+    assert RtmpVideoPacket.decode(body)? == packet
+    assert (try RtmpVideoPacket.decode([0x17, 1, 0, 0, 0, 0, 0, 0, 9, 1])) is .Err(.InvalidNalLength)
+    assert (try RtmpVideoPacket.decode([0x90, 'h', 'v', 'c', '1'])) is .Err(.UnsupportedVideo { header: 0x90 })
+
+    assert RtmpAacConfig.lc(48_000, 2)?.encode() == [0x11, 0x90]
+    assert RtmpAacConfig.lc(44_100, 2)?.encode() == [0x12, 0x10]
+    assert RtmpAudioPacket.SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? }.encode()? == [0xAF, 0, 0x11, 0x90]
+    // ADTS: AAC-LC, 48 kHz, stereo, 9-byte frame.
+    let frames = rtmp_adts_frames([0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x3F, 0xFC, 0x21, 0x10])?
+    assert frames.len() == 1 && frames[0].data == [0x21, 0x10]
+    assert frames[0].config == RtmpAacConfig.lc(48_000, 2)?
+    assert (try rtmp_adts_frames([0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x3F, 0xFC, 0x21])) is .Err(.Truncated { .. })
+}
+
+test "rtmp publisher negotiates and delivers media in any fragmentation" {
+    for piece in [1u64, 7, 1_537, 100_000] {
+        let p = RtmpPublisher.new(rtmp_test_config()?, rtmp_test_random())?
+        let s = rtmp_test_ingest("secretkey")?
+        let opened = rtmp_test_exchange(mut p, mut s, piece)?
+        assert p.state() == .Live && p.stream_id() == 1
+        assert opened == [.Connected { app: "live" }, .Publishing]
+
+        let video = RtmpVideoPacket.Nalus { keyframe: true, composition_ms: 0, data: [0, 0, 0, 2, 0x65, 1] }
+        assert try { let _ = p.send_video(0, video)?; false } catch { RtmpSessionError.SequenceHeaderRequired => true, _ => false }
+        p.send_metadata(RtmpStreamMetadata { width: 640, height: 360, frame_rate: 25.0, video_kbps: 800, audio_kbps: 128, sample_rate: 48_000, channels: 2 })?
+        let config = RtmpAvcConfig.new([rtmp_test_sps()], [rtmp_test_pps()])?
+        p.send_video(0, .SequenceHeader { config: config.clone() })?
+        let delta = RtmpVideoPacket.Nalus { keyframe: false, composition_ms: 0, data: [0, 0, 0, 2, 0x41, 1] }
+        assert try { let _ = p.send_video(0, delta)?; false } catch { RtmpSessionError.KeyframeRequired => true, _ => false }
+        p.send_video(0, video)?
+        p.send_audio(0, .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? })?
+        p.send_audio(21, .Raw { data: Vec.filled(9_000, 3) })?
+        p.finish()?
+        let got = rtmp_test_exchange(mut p, mut s, piece)?
+        assert got.len() == 6
+        let width = match got[0] { .Metadata { value } => value.number_property("width") ?? 0.0, _ => 0.0 }
+        assert width == 640.0
+        assert got[1] == .Video { timestamp: 0, packet: .SequenceHeader { config: config.clone() } }
+        assert got[2] == .Video { timestamp: 0, packet: video }
+        assert got[4] == .Audio { timestamp: 21, packet: .Raw { data: Vec.filled(9_000, 3) } }
+        assert got[5] == .Ended
+        assert s.state() == .Closed && p.state() == .Closed
+    }
+}
+
+test "rtmp publisher rejection redacts the key and queue is bounded" {
+    let p = RtmpPublisher.new(rtmp_test_config()?, rtmp_test_random())?
+    let s = rtmp_test_ingest("otherkey")?
+    assert try { let _ = rtmp_test_exchange(mut p, mut s, 4_096)?; false } catch { RtmpIngestError.Refused { .. } => true, _ => false }
+    let refused = try { let _ = p.feed(s.pending())?; "" } catch { RtmpSessionError.Rejected { code, .. } => code, _ => "other" }
+    assert refused == "NetStream.Publish.BadName"
+    assert p.state() == .Failed
+    let leak = rtmp_publish_rejection(p, RtmpAmfCommand.new("_error", 1.0, [rtmp_ingest_status("error", "x", "bad secretkey")])?)
+    assert leak == RtmpSessionError.Rejected { code: "x", description: "bad ****" }
+    assert !std.text.show(rtmp_test_config()?).contains("secretkey")
+
+    let config = rtmp_test_config()?
+    config.max_outbox_bytes = 65_536
+    let q = RtmpPublisher.new(config, rtmp_test_random())?
+    let peer = rtmp_test_ingest("secretkey")?
+    let _ = rtmp_test_exchange(mut q, mut peer, 4_096)?
+    q.send_audio(0, .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? })?
+    let before = q.queued_bytes()
+    assert try { let _ = q.send_audio(1, .Raw { data: Vec.filled(65_536, 1) })?; false } catch { RtmpSessionError.OutboxFull { .. } => true, _ => false }
+    assert q.queued_bytes() == before && q.state() == .Live
+    // The stream still decodes after a refused message.
+    q.send_audio(2, .Raw { data: [9, 9] })?
+    assert rtmp_test_exchange(mut q, mut peer, 4_096)?.len() == 2
+}

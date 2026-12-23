@@ -1,0 +1,350 @@
+namespace freemix.network
+
+/// Largest chunk size accepted from the 31-bit Set Chunk Size field.
+pub const RTMP_MAX_CHUNK_SIZE: u32 = 0x7FFF_FFFF
+/// User control event type codes.
+pub const RTMP_USER_CONTROL_STREAM_BEGIN: u16 = 0
+pub const RTMP_USER_CONTROL_STREAM_EOF: u16 = 1
+pub const RTMP_USER_CONTROL_STREAM_DRY: u16 = 2
+pub const RTMP_USER_CONTROL_SET_BUFFER_LENGTH: u16 = 3
+pub const RTMP_USER_CONTROL_STREAM_IS_RECORDED: u16 = 4
+pub const RTMP_USER_CONTROL_PING_REQUEST: u16 = 6
+pub const RTMP_USER_CONTROL_PING_RESPONSE: u16 = 7
+/// Limit types carried by Set Peer Bandwidth.
+pub const RTMP_BANDWIDTH_LIMIT_HARD: u8 = 0
+pub const RTMP_BANDWIDTH_LIMIT_SOFT: u8 = 1
+pub const RTMP_BANDWIDTH_LIMIT_DYNAMIC: u8 = 2
+
+@derive(Eq, Show)
+pub enum RtmpControlError {
+    InvalidLength { message: str, expected: u64, actual: u64 }
+    InvalidChunkSize { value: u32 }
+    InvalidChunkStreamId { value: u32 }
+    InvalidBandwidthLimit { value: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RtmpBandwidthLimit { Hard, Soft, Dynamic }
+
+pub fn RtmpBandwidthLimit.token(l: RtmpBandwidthLimit) -> u8 {
+    match l {
+        .Hard => RTMP_BANDWIDTH_LIMIT_HARD,
+        .Soft => RTMP_BANDWIDTH_LIMIT_SOFT,
+        .Dynamic => RTMP_BANDWIDTH_LIMIT_DYNAMIC,
+    }
+}
+
+pub fn RtmpBandwidthLimit.from_token(token: u8) -> Option<RtmpBandwidthLimit> {
+    match token {
+        RTMP_BANDWIDTH_LIMIT_HARD => .Some(.Hard),
+        RTMP_BANDWIDTH_LIMIT_SOFT => .Some(.Soft),
+        RTMP_BANDWIDTH_LIMIT_DYNAMIC => .Some(.Dynamic),
+        _ => .None,
+    }
+}
+
+priv fn rtmp_control_expect(payload: [u8], expected: u64, label: str) -> () fails { RtmpControlError } {
+    if payload.len() != expected {
+        fail RtmpControlError.InvalidLength {
+            message: label.clone(),
+            expected,
+            actual: payload.len(),
+        }
+    }
+}
+
+priv fn rtmp_control_read_u32(payload: [u8], at: u64) -> u32 {
+    payload[at].to_u32() * 16_777_216
+        + payload[at + 1].to_u32() * 65_536
+        + payload[at + 2].to_u32() * 256
+        + payload[at + 3].to_u32()
+}
+
+priv fn rtmp_control_write_u32(mut out: Vec<u8>, value: u32) {
+    out.push_byte(((value >> 24) & 0xFF).to_u8())
+    out.push_byte(((value >> 16) & 0xFF).to_u8())
+    out.push_byte(((value >> 8) & 0xFF).to_u8())
+    out.push_byte((value & 0xFF).to_u8())
+}
+
+priv fn rtmp_control_check_stream_id(csid: u32) -> () fails { RtmpControlError } {
+    if csid < 2 || csid > 65_599 {
+        fail RtmpControlError.InvalidChunkStreamId { value: csid }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpSetChunkSize { pub size: u32 }
+
+pub fn RtmpSetChunkSize.new(size: u32) -> RtmpSetChunkSize fails { RtmpControlError } {
+    if size == 0 || size > RTMP_MAX_CHUNK_SIZE {
+        fail RtmpControlError.InvalidChunkSize { value: size }
+    }
+    RtmpSetChunkSize { size }
+}
+
+pub fn RtmpSetChunkSize.encode(m: RtmpSetChunkSize) -> Vec<u8> fails { RtmpControlError } {
+    if m.size == 0 || m.size > RTMP_MAX_CHUNK_SIZE {
+        fail RtmpControlError.InvalidChunkSize { value: m.size }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(4)
+    rtmp_control_write_u32(mut out, m.size)
+    out
+}
+
+pub fn RtmpSetChunkSize.decode(payload: [u8]) -> RtmpSetChunkSize fails { RtmpControlError } {
+    rtmp_control_expect(payload, 4, "set chunk size")?
+    let raw = rtmp_control_read_u32(payload, 0)
+    // The high bit is reserved and must be zero (31-bit positive value).
+    if raw & 0x8000_0000 != 0 || raw == 0 {
+        fail RtmpControlError.InvalidChunkSize { value: raw }
+    }
+    RtmpSetChunkSize { size: raw }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpAbort { pub chunk_stream_id: u32 }
+
+pub fn RtmpAbort.new(chunk_stream_id: u32) -> RtmpAbort fails { RtmpControlError } {
+    rtmp_control_check_stream_id(chunk_stream_id)?
+    RtmpAbort { chunk_stream_id }
+}
+
+pub fn RtmpAbort.encode(m: RtmpAbort) -> Vec<u8> fails { RtmpControlError } {
+    rtmp_control_check_stream_id(m.chunk_stream_id)?
+    let out: Vec<u8> = Vec.with_capacity_u8(4)
+    rtmp_control_write_u32(mut out, m.chunk_stream_id)
+    out
+}
+
+pub fn RtmpAbort.decode(payload: [u8]) -> RtmpAbort fails { RtmpControlError } {
+    rtmp_control_expect(payload, 4, "abort")?
+    let csid = rtmp_control_read_u32(payload, 0)
+    rtmp_control_check_stream_id(csid)?
+    RtmpAbort { chunk_stream_id: csid }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpAcknowledgement { pub sequence_number: u32 }
+
+pub fn RtmpAcknowledgement.new(sequence_number: u32) -> RtmpAcknowledgement {
+    RtmpAcknowledgement { sequence_number }
+}
+
+pub fn RtmpAcknowledgement.encode(m: RtmpAcknowledgement) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(4)
+    rtmp_control_write_u32(mut out, m.sequence_number)
+    out
+}
+
+pub fn RtmpAcknowledgement.decode(payload: [u8]) -> RtmpAcknowledgement fails { RtmpControlError } {
+    rtmp_control_expect(payload, 4, "acknowledgement")?
+    RtmpAcknowledgement { sequence_number: rtmp_control_read_u32(payload, 0) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpWindowAckSize { pub size: u32 }
+
+pub fn RtmpWindowAckSize.new(size: u32) -> RtmpWindowAckSize {
+    RtmpWindowAckSize { size }
+}
+
+pub fn RtmpWindowAckSize.encode(m: RtmpWindowAckSize) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(4)
+    rtmp_control_write_u32(mut out, m.size)
+    out
+}
+
+pub fn RtmpWindowAckSize.decode(payload: [u8]) -> RtmpWindowAckSize fails { RtmpControlError } {
+    rtmp_control_expect(payload, 4, "window acknowledgement size")?
+    RtmpWindowAckSize { size: rtmp_control_read_u32(payload, 0) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpSetPeerBandwidth {
+    pub size: u32
+    pub limit: RtmpBandwidthLimit
+}
+
+pub fn RtmpSetPeerBandwidth.new(size: u32, limit: RtmpBandwidthLimit) -> RtmpSetPeerBandwidth {
+    RtmpSetPeerBandwidth { size, limit }
+}
+
+pub fn RtmpSetPeerBandwidth.encode(m: RtmpSetPeerBandwidth) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(5)
+    rtmp_control_write_u32(mut out, m.size)
+    out.push_byte(m.limit.token())
+    out
+}
+
+pub fn RtmpSetPeerBandwidth.decode(payload: [u8]) -> RtmpSetPeerBandwidth fails { RtmpControlError } {
+    rtmp_control_expect(payload, 5, "set peer bandwidth")?
+    let size = rtmp_control_read_u32(payload, 0)
+    let token = payload[4]
+    let .Some(limit) = RtmpBandwidthLimit.from_token(token) else {
+        fail RtmpControlError.InvalidBandwidthLimit { value: token }
+    }
+    RtmpSetPeerBandwidth { size, limit }
+}
+
+@derive(Eq, Show)
+pub enum RtmpUserControlEvent {
+    StreamBegin { stream_id: u32 }
+    StreamEof { stream_id: u32 }
+    StreamDry { stream_id: u32 }
+    SetBufferLength { stream_id: u32, buffer_ms: u32 }
+    StreamIsRecorded { stream_id: u32 }
+    PingRequest { timestamp: u32 }
+    PingResponse { timestamp: u32 }
+    Unknown { event_type: u16, data: Vec<u8> }
+}
+
+pub fn RtmpUserControlEvent.encode(e: RtmpUserControlEvent) -> Vec<u8> fails { RtmpControlError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(10)
+    match e {
+        .StreamBegin { stream_id } => {
+            out.push_u16_be(RTMP_USER_CONTROL_STREAM_BEGIN)
+            rtmp_control_write_u32(mut out, stream_id)
+        }
+        .StreamEof { stream_id } => {
+            out.push_u16_be(RTMP_USER_CONTROL_STREAM_EOF)
+            rtmp_control_write_u32(mut out, stream_id)
+        }
+        .StreamDry { stream_id } => {
+            out.push_u16_be(RTMP_USER_CONTROL_STREAM_DRY)
+            rtmp_control_write_u32(mut out, stream_id)
+        }
+        .SetBufferLength { stream_id, buffer_ms } => {
+            out.push_u16_be(RTMP_USER_CONTROL_SET_BUFFER_LENGTH)
+            rtmp_control_write_u32(mut out, stream_id)
+            rtmp_control_write_u32(mut out, buffer_ms)
+        }
+        .StreamIsRecorded { stream_id } => {
+            out.push_u16_be(RTMP_USER_CONTROL_STREAM_IS_RECORDED)
+            rtmp_control_write_u32(mut out, stream_id)
+        }
+        .PingRequest { timestamp } => {
+            out.push_u16_be(RTMP_USER_CONTROL_PING_REQUEST)
+            rtmp_control_write_u32(mut out, timestamp)
+        }
+        .PingResponse { timestamp } => {
+            out.push_u16_be(RTMP_USER_CONTROL_PING_RESPONSE)
+            rtmp_control_write_u32(mut out, timestamp)
+        }
+        .Unknown { event_type, data } => {
+            out.push_u16_be(event_type)
+            out.push_bytes(data)
+        }
+    }
+    out
+}
+
+pub fn RtmpUserControlEvent.decode(payload: [u8]) -> RtmpUserControlEvent fails { RtmpControlError } {
+    if payload.len() < 2 {
+        fail RtmpControlError.InvalidLength {
+            message: "user control event type".clone(),
+            expected: 2,
+            actual: payload.len(),
+        }
+    }
+    let event_type = payload[0].to_u16() * 256 + payload[1].to_u16()
+    let data_len = payload.len() - 2
+    if event_type == RTMP_USER_CONTROL_STREAM_BEGIN {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "stream begin".clone(), expected: 6, actual: payload.len() }
+        }
+        return .StreamBegin { stream_id: rtmp_control_read_u32(payload, 2) }
+    }
+    if event_type == RTMP_USER_CONTROL_STREAM_EOF {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "stream eof".clone(), expected: 6, actual: payload.len() }
+        }
+        return .StreamEof { stream_id: rtmp_control_read_u32(payload, 2) }
+    }
+    if event_type == RTMP_USER_CONTROL_STREAM_DRY {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "stream dry".clone(), expected: 6, actual: payload.len() }
+        }
+        return .StreamDry { stream_id: rtmp_control_read_u32(payload, 2) }
+    }
+    if event_type == RTMP_USER_CONTROL_STREAM_IS_RECORDED {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "stream is recorded".clone(), expected: 6, actual: payload.len() }
+        }
+        return .StreamIsRecorded { stream_id: rtmp_control_read_u32(payload, 2) }
+    }
+    if event_type == RTMP_USER_CONTROL_SET_BUFFER_LENGTH {
+        if data_len != 8 {
+            fail RtmpControlError.InvalidLength { message: "set buffer length".clone(), expected: 10, actual: payload.len() }
+        }
+        return .SetBufferLength {
+            stream_id: rtmp_control_read_u32(payload, 2),
+            buffer_ms: rtmp_control_read_u32(payload, 6),
+        }
+    }
+    if event_type == RTMP_USER_CONTROL_PING_REQUEST {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "ping request".clone(), expected: 6, actual: payload.len() }
+        }
+        return .PingRequest { timestamp: rtmp_control_read_u32(payload, 2) }
+    }
+    if event_type == RTMP_USER_CONTROL_PING_RESPONSE {
+        if data_len != 4 {
+            fail RtmpControlError.InvalidLength { message: "ping response".clone(), expected: 6, actual: payload.len() }
+        }
+        return .PingResponse { timestamp: rtmp_control_read_u32(payload, 2) }
+    }
+    .Unknown { event_type, data: payload[2..].to_vec() }
+}
+
+/// A complete protocol control payload with its RTMP message type id.
+@derive(Eq, Show)
+pub enum RtmpProtocolControl {
+    SetChunkSize(RtmpSetChunkSize)
+    Abort(RtmpAbort)
+    Acknowledgement(RtmpAcknowledgement)
+    UserControl(RtmpUserControlEvent)
+    WindowAckSize(RtmpWindowAckSize)
+    SetPeerBandwidth(RtmpSetPeerBandwidth)
+}
+
+pub fn RtmpProtocolControl.message_type_id(c: RtmpProtocolControl) -> u8 {
+    match c {
+        .SetChunkSize(_) => RTMP_MSG_SET_CHUNK_SIZE,
+        .Abort(_) => RTMP_MSG_ABORT,
+        .Acknowledgement(_) => RTMP_MSG_ACK,
+        .UserControl(_) => RTMP_MSG_USER_CONTROL,
+        .WindowAckSize(_) => RTMP_MSG_WINDOW_ACK_SIZE,
+        .SetPeerBandwidth(_) => RTMP_MSG_SET_PEER_BANDWIDTH,
+    }
+}
+
+pub fn RtmpProtocolControl.encode(c: RtmpProtocolControl) -> Vec<u8> fails { RtmpControlError } {
+    match c {
+        .SetChunkSize(m) => m.encode()?,
+        .Abort(m) => m.encode()?,
+        .Acknowledgement(m) => m.encode(),
+        .UserControl(e) => e.encode()?,
+        .WindowAckSize(m) => m.encode(),
+        .SetPeerBandwidth(m) => m.encode(),
+    }
+}
+
+pub fn RtmpProtocolControl.decode(
+    message_type_id: u8,
+    payload: [u8],
+) -> RtmpProtocolControl fails { RtmpControlError } {
+    match message_type_id {
+        RTMP_MSG_SET_CHUNK_SIZE => .SetChunkSize(RtmpSetChunkSize.decode(payload)?),
+        RTMP_MSG_ABORT => .Abort(RtmpAbort.decode(payload)?),
+        RTMP_MSG_ACK => .Acknowledgement(RtmpAcknowledgement.decode(payload)?),
+        RTMP_MSG_USER_CONTROL => .UserControl(RtmpUserControlEvent.decode(payload)?),
+        RTMP_MSG_WINDOW_ACK_SIZE => .WindowAckSize(RtmpWindowAckSize.decode(payload)?),
+        RTMP_MSG_SET_PEER_BANDWIDTH => .SetPeerBandwidth(RtmpSetPeerBandwidth.decode(payload)?),
+        _ => fail RtmpControlError.InvalidLength {
+            message: "not a protocol control message".clone(),
+            expected: 0,
+            actual: payload.len(),
+        },
+    }
+}

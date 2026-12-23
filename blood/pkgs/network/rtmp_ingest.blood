@@ -1,0 +1,254 @@
+namespace freemix.network
+
+// Server side of a publishing session, also socket-free. It accepts one
+// publisher for one application and stream key.
+
+@derive(Eq, Show)
+pub struct RtmpIngestConfig {
+    pub app: str
+    pub key: RtmpStreamKey
+    pub limits: RtmpChunkLimits
+}
+
+@derive(Eq, Show)
+pub enum RtmpIngestEvent {
+    Connected { app: str }
+    Publishing
+    Metadata { value: RtmpAmfValue }
+    Video { timestamp: u32, packet: RtmpVideoPacket }
+    Audio { timestamp: u32, packet: RtmpAudioPacket }
+    Ended
+}
+
+@derive(Eq, Show)
+pub enum RtmpIngestError {
+    HandshakeVersion { version: u8 }
+    UnexpectedCommand { name: str }
+    MediaBeforePublish
+    /// The rejection status is queued; flush it before closing.
+    Refused { reason: str }
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum RtmpIngestState { Hello, HelloReply, Connect, Ready, Publishing, Closed }
+
+pub struct RtmpIngest {
+    priv config: RtmpIngestConfig
+    priv state: RtmpIngestState
+    priv hello: Vec<u8>
+    priv decoder: RtmpChunkDecoder
+    priv encoder: RtmpChunkEncoder
+    priv outbox: Vec<u8>
+    priv received: u64
+    priv acknowledged: u64
+}
+
+priv const RTMP_INGEST_STREAM_ID: u32 = 1
+
+pub fn RtmpIngest.new(config: RtmpIngestConfig) -> RtmpIngest {
+    RtmpIngest {
+        config: config.clone(),
+        state: .Hello,
+        hello: [],
+        decoder: RtmpChunkDecoder.new_with_limits(config.limits),
+        encoder: RtmpChunkEncoder.new(),
+        outbox: [],
+        received: 0,
+        acknowledged: 0,
+    }
+}
+
+pub fn RtmpIngest.state(s: RtmpIngest) -> RtmpIngestState { s.state }
+pub fn RtmpIngest.pending(s: RtmpIngest) -> [u8] { s.outbox.view_of() }
+pub fn RtmpIngest.sent(mut s: RtmpIngest, count: u64) {
+    s.outbox.consume(if count < s.outbox.len() { count } else { s.outbox.len() })
+}
+
+priv fn rtmp_ingest_queue(
+    mut s: RtmpIngest,
+    csid: u32,
+    kind: u8,
+    stream_id: u32,
+    move payload: Vec<u8>,
+) -> () fails { RtmpChunkError } {
+    let message = RtmpMessage.new(csid, 0, kind, stream_id, move payload)?
+    let bytes = s.encoder.encode(message)?
+    s.outbox.push_bytes(bytes)
+}
+
+priv fn rtmp_ingest_command(
+    mut s: RtmpIngest,
+    stream_id: u32,
+    name: str,
+    transaction: f64,
+    move values: Vec<RtmpAmfValue>,
+) -> () fails { RtmpChunkError, RtmpAmfError } {
+    let payload = RtmpAmfCommand.new(name, transaction, move values)?.encode()?
+    rtmp_ingest_queue(mut s, RTMP_CSID_COMMAND, RTMP_MSG_AMF0_COMMAND, stream_id, move payload)?
+}
+
+priv fn rtmp_ingest_status(level: str, code: str, description: str) -> RtmpAmfValue {
+    .Object([
+        rtmp_amf_text_property("level", level),
+        rtmp_amf_text_property("code", code),
+        rtmp_amf_text_property("description", description),
+    ])
+}
+
+/// Accept bytes from the publisher. Any failure closes the session.
+pub fn RtmpIngest.feed(
+    mut s: RtmpIngest,
+    bytes: [u8],
+) -> Vec<RtmpIngestEvent> fails { RtmpIngestError, RtmpChunkError, RtmpAmfError, RtmpControlError, RtmpMediaError, RtmpConfigError } {
+    if s.state == .Closed { fail RtmpIngestError.Closed }
+    let before = s.state
+    s.state = .Closed
+    let events: Vec<RtmpIngestEvent> = []
+    let state = before
+    let from: u64 = 0
+    if state == .Hello {
+        let missing = 1 + RTMP_HELLO_BYTES - s.hello.len()
+        from = if bytes.len() < missing { bytes.len() } else { missing }
+        s.hello.push_bytes(bytes[0..from])
+        if s.hello.len() > 0 && !RtmpHandshake.validate_version(s.hello[0]) {
+            fail RtmpIngestError.HandshakeVersion { version: s.hello[0] }
+        }
+        if from == missing {
+            let reply = RtmpHandshake.server_response(s.hello[1..])?
+            s.outbox.push_byte(reply.s0)
+            s.outbox.push_bytes(reply.s1)
+            s.outbox.push_bytes(reply.s2)
+            s.hello = []
+            state = .HelloReply
+        }
+    }
+    if state == .HelloReply {
+        // C2 is consumed but, as in common servers, not enforced.
+        let missing = RTMP_HELLO_BYTES - s.hello.len()
+        let available = bytes.len() - from
+        let taken = if available < missing { available } else { missing }
+        s.hello.push_bytes(bytes[from..from + taken])
+        from += taken
+        if taken == missing {
+            s.hello = []
+            state = .Connect
+        }
+    }
+    if from < bytes.len() {
+        s.received += bytes.len() - from
+        let messages = s.decoder.feed(bytes[from..])?
+        for message in messages {
+            if state == .Closed { break }
+            state = rtmp_ingest_message(mut s, message, state, mut events)?
+        }
+        if state != .Closed && s.received - s.acknowledged >= RTMP_WINDOW_ACK_BYTES.to_u64() {
+            let ack = RtmpAcknowledgement.new((s.received & 0xFFFF_FFFF).to_u32()).encode()
+            rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_ACK, 0, move ack)?
+            s.acknowledged = s.received
+        }
+    }
+    s.state = state
+    events
+}
+
+priv fn rtmp_ingest_message(
+    mut s: RtmpIngest,
+    message: RtmpMessage,
+    state: RtmpIngestState,
+    mut events: Vec<RtmpIngestEvent>,
+) -> RtmpIngestState fails { RtmpIngestError, RtmpChunkError, RtmpAmfError, RtmpControlError, RtmpMediaError } {
+    let kind = message.message_type_id
+    if kind == RTMP_MSG_AMF0_COMMAND {
+        let command = RtmpAmfCommand.decode(message.payload, RtmpAmfLimits.default_limits())?
+        return rtmp_ingest_dispatch(mut s, command, state, mut events)?
+    }
+    if kind == RTMP_MSG_USER_CONTROL {
+        if RtmpUserControlEvent.decode(message.payload)? is .PingRequest { timestamp } {
+            let reply = RtmpUserControlEvent.PingResponse { timestamp }.encode()?
+            rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_USER_CONTROL, 0, move reply)?
+        }
+        return state
+    }
+    if kind != RTMP_MSG_AUDIO && kind != RTMP_MSG_VIDEO && kind != RTMP_MSG_AMF0_DATA { return state }
+    if state != .Publishing { fail RtmpIngestError.MediaBeforePublish }
+    // FFmpeg may send empty audio or video messages; they carry nothing.
+    if message.payload.len() == 0 { return state }
+    if kind == RTMP_MSG_VIDEO {
+        events.push(.Video { timestamp: message.timestamp, packet: RtmpVideoPacket.decode(message.payload)? })
+    } else if kind == RTMP_MSG_AUDIO {
+        events.push(.Audio { timestamp: message.timestamp, packet: RtmpAudioPacket.decode(message.payload)? })
+    } else {
+        let values = RtmpAmf.decode_all(message.payload, RtmpAmfLimits.default_limits())?
+        let at: u64 = if values.len() > 0 && values[0] == RtmpAmfValue.String("@setDataFrame") { 1 } else { 0 }
+        if values.len() > at + 1 && values[at] == RtmpAmfValue.String("onMetaData") {
+            events.push(.Metadata { value: values[at + 1].clone() })
+        }
+    }
+    state
+}
+
+priv fn rtmp_ingest_dispatch(
+    mut s: RtmpIngest,
+    command: RtmpAmfCommand,
+    state: RtmpIngestState,
+    mut events: Vec<RtmpIngestEvent>,
+) -> RtmpIngestState fails { RtmpIngestError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let transaction = command.transaction_id
+    if state == .Connect {
+        if command.name != "connect" { fail RtmpIngestError.UnexpectedCommand { name: command.name.clone() } }
+        let app = match command.object_property(0, "app") {
+            .Some(value) => value.as_string() ?? "",
+            .None => "",
+        }
+        if app != s.config.app {
+            rtmp_ingest_command(mut s, 0, "_error", transaction, [
+                .Null,
+                rtmp_ingest_status("error", "NetConnection.Connect.Rejected", "Unknown application."),
+            ])?
+            fail RtmpIngestError.Refused { reason: "application" }
+        }
+        rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_WINDOW_ACK_SIZE, 0, RtmpWindowAckSize.new(RTMP_WINDOW_ACK_BYTES).encode())?
+        rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_SET_PEER_BANDWIDTH, 0, RtmpSetPeerBandwidth.new(RTMP_WINDOW_ACK_BYTES, .Dynamic).encode())?
+        let size = RtmpSetChunkSize.new(RTMP_PUBLISH_DEFAULT_CHUNK_SIZE)?.encode()?
+        rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_SET_CHUNK_SIZE, 0, move size)?
+        rtmp_ingest_command(mut s, 0, "_result", transaction, [
+            .Object([
+                rtmp_amf_text_property("fmsVer", "FMS/3,0,1,123"),
+                rtmp_amf_number_property("capabilities", 31.0),
+            ]),
+            rtmp_ingest_status("status", "NetConnection.Connect.Success", "Connection succeeded."),
+        ])?
+        events.push(.Connected { app })
+        return .Ready
+    }
+    if command.name == "createStream" {
+        rtmp_ingest_command(mut s, 0, "_result", transaction, [.Null, .Number(RTMP_INGEST_STREAM_ID.to_f64())])?
+        return state
+    }
+    if command.name == "publish" {
+        if state != .Ready { fail RtmpIngestError.UnexpectedCommand { name: "publish" } }
+        let name = command.string_arg(1) ?? ""
+        if name != s.config.key.expose() {
+            rtmp_ingest_command(mut s, RTMP_INGEST_STREAM_ID, "onStatus", 0.0, [
+                .Null,
+                rtmp_ingest_status("error", "NetStream.Publish.BadName", "Stream key rejected."),
+            ])?
+            fail RtmpIngestError.Refused { reason: "stream key" }
+        }
+        let begin = RtmpUserControlEvent.StreamBegin { stream_id: RTMP_INGEST_STREAM_ID }.encode()?
+        rtmp_ingest_queue(mut s, RTMP_CSID_CONTROL, RTMP_MSG_USER_CONTROL, 0, move begin)?
+        rtmp_ingest_command(mut s, RTMP_INGEST_STREAM_ID, "onStatus", 0.0, [
+            .Null,
+            rtmp_ingest_status("status", "NetStream.Publish.Start", "Publishing."),
+        ])?
+        events.push(.Publishing)
+        return .Publishing
+    }
+    if command.name == "deleteStream" || command.name == "closeStream" {
+        if state == .Publishing { events.push(.Ended) }
+        return .Closed
+    }
+    // releaseStream, FCPublish and FCUnpublish need no answer.
+    state
+}

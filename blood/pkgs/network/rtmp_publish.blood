@@ -1,0 +1,451 @@
+namespace freemix.network
+
+// Publisher side of an RTMP session as a bounded, socket-free state machine.
+// Bytes from the server go into `feed`; bytes for the server wait in the
+// outbox until the transport reports how many it took.
+
+pub const RTMP_PUBLISH_DEFAULT_CHUNK_SIZE: u32 = 4_096
+pub const RTMP_PUBLISH_DEFAULT_MAX_OUTBOX: u64 = 8 * 1024 * 1024
+pub const RTMP_WINDOW_ACK_BYTES: u32 = 2_500_000
+
+pub const RTMP_CSID_CONTROL: u32 = 2
+pub const RTMP_CSID_COMMAND: u32 = 3
+pub const RTMP_CSID_AUDIO: u32 = 4
+pub const RTMP_CSID_VIDEO: u32 = 6
+pub const RTMP_CSID_STREAM: u32 = 8
+
+priv const RTMP_HELLO_BYTES: u64 = 1_536
+priv const RTMP_TXN_CONNECT: f64 = 1.0
+priv const RTMP_TXN_RELEASE: f64 = 2.0
+priv const RTMP_TXN_FC_PUBLISH: f64 = 3.0
+priv const RTMP_TXN_CREATE: f64 = 4.0
+priv const RTMP_TXN_PUBLISH: f64 = 5.0
+
+@derive(Copy, Eq, Show)
+pub enum RtmpPublishState {
+    Handshake
+    Connecting
+    CreatingStream
+    Publishing
+    Live
+    Closed
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum RtmpSessionError {
+    InvalidConfig
+    HandshakeVersion { version: u8 }
+    /// Server text with the stream key removed.
+    Rejected { code: str, description: str }
+    InvalidState { state: RtmpPublishState }
+    OutboxFull { queued: u64, limit: u64 }
+    InvalidStreamId
+    SequenceHeaderRequired
+    KeyframeRequired
+}
+
+@derive(Eq, Show)
+pub enum RtmpPublishEvent {
+    HandshakeComplete
+    Connected
+    StreamCreated { stream_id: u32 }
+    Live
+    /// The server ended the stream or announced its end.
+    Ended { code: str }
+}
+
+/// `Show` output never contains the key because `RtmpStreamKey` redacts it.
+@derive(Eq, Show)
+pub struct RtmpPublishConfig {
+    pub app: str
+    pub tc_url: str
+    pub key: RtmpStreamKey
+    pub chunk_size: u32
+    pub max_outbox_bytes: u64
+}
+
+pub fn RtmpPublishConfig.new(
+    app: str,
+    tc_url: str,
+    key: RtmpStreamKey,
+) -> RtmpPublishConfig fails { RtmpSessionError } {
+    if app.is_empty() || app.len() > 1_024 || tc_url.is_empty() || tc_url.len() > RTMP_MAX_DESTINATION_BYTES {
+        fail RtmpSessionError.InvalidConfig
+    }
+    RtmpPublishConfig {
+        app: app.clone(),
+        tc_url: tc_url.clone(),
+        key: key.clone(),
+        chunk_size: RTMP_PUBLISH_DEFAULT_CHUNK_SIZE,
+        max_outbox_bytes: RTMP_PUBLISH_DEFAULT_MAX_OUTBOX,
+    }
+}
+
+pub fn RtmpPublishConfig.from_url(
+    url: str,
+) -> RtmpPublishConfig fails { RtmpSessionError, RtmpDestinationError, RtmpConfigError } {
+    let parts = RtmpUrlParts.parse(url)?
+    let key = RtmpStreamKey.new(parts.playpath)?
+    RtmpPublishConfig.new(parts.app, parts.tc_url, key)?
+}
+
+/// Values announced in `onMetaData`. Codec ids are fixed to AVC and AAC.
+@derive(Copy, Eq, Show)
+pub struct RtmpStreamMetadata {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: f64
+    pub video_kbps: u32
+    pub audio_kbps: u32
+    pub sample_rate: u32
+    pub channels: u32
+}
+
+pub struct RtmpPublisher {
+    priv config: RtmpPublishConfig
+    priv state: RtmpPublishState
+    priv hello: Vec<u8>
+    priv decoder: RtmpChunkDecoder
+    priv encoder: RtmpChunkEncoder
+    priv outbox: Vec<u8>
+    priv stream_id: u32
+    priv received: u64
+    priv acknowledged: u64
+    priv ack_window: u64
+    priv video_ready: bool
+    priv video_started: bool
+    priv audio_ready: bool
+}
+
+/// Start a session. `random` is the 1528-byte C1 filler; C0 and C1 are queued.
+pub fn RtmpPublisher.new(
+    config: RtmpPublishConfig,
+    random: [u8],
+) -> RtmpPublisher fails { RtmpSessionError } {
+    if random.len() != RTMP_HELLO_BYTES - 8 || config.app.is_empty() || config.tc_url.is_empty() || config.chunk_size < RTMP_DEFAULT_CHUNK_SIZE || config.chunk_size > RTMP_MAX_MESSAGE_LENGTH || config.max_outbox_bytes < 65_536 {
+        fail RtmpSessionError.InvalidConfig
+    }
+    let outbox: Vec<u8> = Vec.with_capacity_u8(4_096)
+    outbox.push_byte(RTMP_HANDSHAKE_VERSION)
+    outbox.push_u32_be(0)
+    outbox.push_u32_be(0)
+    outbox.push_bytes(random)
+    RtmpPublisher {
+        config: config.clone(),
+        state: .Handshake,
+        hello: [],
+        decoder: RtmpChunkDecoder.new(),
+        encoder: RtmpChunkEncoder.new(),
+        outbox,
+        stream_id: 0,
+        received: 0,
+        acknowledged: 0,
+        ack_window: RTMP_WINDOW_ACK_BYTES.to_u64(),
+        video_ready: false,
+        video_started: false,
+        audio_ready: false,
+    }
+}
+
+pub fn RtmpPublisher.state(p: RtmpPublisher) -> RtmpPublishState { p.state }
+pub fn RtmpPublisher.stream_id(p: RtmpPublisher) -> u32 { p.stream_id }
+pub fn RtmpPublisher.queued_bytes(p: RtmpPublisher) -> u64 { p.outbox.len() }
+/// Bytes to write next; report progress with `sent`.
+pub fn RtmpPublisher.pending(p: RtmpPublisher) -> [u8] { p.outbox.view_of() }
+pub fn RtmpPublisher.sent(mut p: RtmpPublisher, count: u64) {
+    p.outbox.consume(if count < p.outbox.len() { count } else { p.outbox.len() })
+}
+
+priv fn rtmp_publish_queue(
+    mut p: RtmpPublisher,
+    csid: u32,
+    kind: u8,
+    stream_id: u32,
+    timestamp: u32,
+    move payload: Vec<u8>,
+) -> () fails { RtmpSessionError, RtmpChunkError } {
+    // Refuse before encoding so header compression state stays in step.
+    let wire = payload.len() + (payload.len() / p.encoder.chunk_size().to_u64() + 1) * 7 + 18
+    if p.outbox.len() + wire > p.config.max_outbox_bytes {
+        fail RtmpSessionError.OutboxFull { queued: p.outbox.len(), limit: p.config.max_outbox_bytes }
+    }
+    let message = RtmpMessage.new(csid, timestamp, kind, stream_id, move payload)?
+    let bytes = p.encoder.encode_compressed(message)?
+    p.outbox.push_bytes(bytes)
+}
+
+priv fn rtmp_publish_command(
+    mut p: RtmpPublisher,
+    csid: u32,
+    stream_id: u32,
+    name: str,
+    transaction: f64,
+    move values: Vec<RtmpAmfValue>,
+) -> () fails { RtmpSessionError, RtmpChunkError, RtmpAmfError } {
+    let payload = RtmpAmfCommand.new(name, transaction, move values)?.encode()?
+    rtmp_publish_queue(mut p, csid, RTMP_MSG_AMF0_COMMAND, stream_id, 0, move payload)?
+}
+
+priv fn rtmp_amf_text_property(name: str, value: str) -> RtmpAmfProperty {
+    RtmpAmfProperty { name: name.clone(), value: .String(value.clone()) }
+}
+
+priv fn rtmp_amf_number_property(name: str, value: f64) -> RtmpAmfProperty {
+    RtmpAmfProperty { name: name.clone(), value: .Number(value) }
+}
+
+/// Accept bytes from the server. Any failure ends the session.
+pub fn RtmpPublisher.feed(
+    mut p: RtmpPublisher,
+    bytes: [u8],
+) -> Vec<RtmpPublishEvent> fails { RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    if p.state == .Closed || p.state == .Failed {
+        fail RtmpSessionError.InvalidState { state: p.state }
+    }
+    let before = p.state
+    p.state = .Failed
+    let events = rtmp_publish_feed(mut p, bytes, before)?
+    events
+}
+
+// Restores `p.state` on success; the caller has already marked it failed.
+priv fn rtmp_publish_feed(
+    mut p: RtmpPublisher,
+    bytes: [u8],
+    before: RtmpPublishState,
+) -> Vec<RtmpPublishEvent> fails { RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let events: Vec<RtmpPublishEvent> = []
+    let state = before
+    let from: u64 = 0
+    if state == .Handshake {
+        let missing = 1 + RTMP_HELLO_BYTES * 2 - p.hello.len()
+        from = if bytes.len() < missing { bytes.len() } else { missing }
+        p.hello.push_bytes(bytes[0..from])
+        if p.hello.len() > 0 && !RtmpHandshake.validate_version(p.hello[0]) {
+            fail RtmpSessionError.HandshakeVersion { version: p.hello[0] }
+        }
+        if from < missing {
+            p.state = state
+            return events
+        }
+        // C2 echoes S1. S2 is not compared: some servers answer digest-style.
+        p.outbox.push_bytes(p.hello[1..1 + RTMP_HELLO_BYTES])
+        p.hello = []
+        let size = RtmpSetChunkSize.new(p.config.chunk_size)?.encode()?
+        rtmp_publish_queue(mut p, RTMP_CSID_CONTROL, RTMP_MSG_SET_CHUNK_SIZE, 0, 0, move size)?
+        let target: Vec<RtmpAmfProperty> = [
+            rtmp_amf_text_property("app", p.config.app),
+            rtmp_amf_text_property("type", "nonprivate"),
+            rtmp_amf_text_property("flashVer", "FMLE/3.0 (compatible; FreeMix)"),
+            rtmp_amf_text_property("tcUrl", p.config.tc_url),
+        ]
+        rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "connect", RTMP_TXN_CONNECT, [.Object(move target)])?
+        state = .Connecting
+        events.push(.HandshakeComplete)
+    }
+    p.received += bytes.len() - from
+    let messages = p.decoder.feed(bytes[from..])?
+    for message in messages {
+        state = rtmp_publish_message(mut p, message, state, mut events)?
+    }
+    if state != .Closed && p.received - p.acknowledged >= p.ack_window {
+        // The sequence number wraps at 32 bits by design.
+        let ack = RtmpAcknowledgement.new((p.received & 0xFFFF_FFFF).to_u32()).encode()
+        rtmp_publish_queue(mut p, RTMP_CSID_CONTROL, RTMP_MSG_ACK, 0, 0, move ack)?
+        p.acknowledged = p.received
+    }
+    p.state = state
+    events
+}
+
+priv fn rtmp_publish_message(
+    mut p: RtmpPublisher,
+    message: RtmpMessage,
+    state: RtmpPublishState,
+    mut events: Vec<RtmpPublishEvent>,
+) -> RtmpPublishState fails { RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let kind = message.message_type_id
+    if kind == RTMP_MSG_WINDOW_ACK_SIZE {
+        let window = RtmpWindowAckSize.decode(message.payload)?
+        if window.size > 0 { p.ack_window = window.size.to_u64() }
+        return state
+    }
+    if kind == RTMP_MSG_SET_PEER_BANDWIDTH {
+        let limit = RtmpSetPeerBandwidth.decode(message.payload)?
+        let reply = RtmpWindowAckSize.new(limit.size).encode()
+        rtmp_publish_queue(mut p, RTMP_CSID_CONTROL, RTMP_MSG_WINDOW_ACK_SIZE, 0, 0, move reply)?
+        return state
+    }
+    if kind == RTMP_MSG_USER_CONTROL {
+        if RtmpUserControlEvent.decode(message.payload)? is .PingRequest { timestamp } {
+            let reply = RtmpUserControlEvent.PingResponse { timestamp }.encode()?
+            rtmp_publish_queue(mut p, RTMP_CSID_CONTROL, RTMP_MSG_USER_CONTROL, 0, 0, move reply)?
+        }
+        return state
+    }
+    if kind == RTMP_MSG_AMF0_COMMAND {
+        let command = RtmpAmfCommand.decode(message.payload, RtmpAmfLimits.default_limits())?
+        return rtmp_publish_reply(mut p, command, state, mut events)?
+    }
+    // An AMF3 command message is a zero byte followed by AMF0 values.
+    if kind == RTMP_MSG_AMF3_COMMAND && message.payload.len() > 1 && message.payload[0] == 0 {
+        let command = RtmpAmfCommand.decode(message.payload[1..], RtmpAmfLimits.default_limits())?
+        return rtmp_publish_reply(mut p, command, state, mut events)?
+    }
+    state
+}
+
+priv fn rtmp_publish_rejection(p: RtmpPublisher, command: RtmpAmfCommand) -> RtmpSessionError {
+    let code = "${command.name}"
+    let description: str = ""
+    for value in command.values {
+        if value.string_property("code") is .Some(found) { code = found }
+        if value.string_property("description") is .Some(found) { description = found }
+    }
+    let secret = p.config.key.expose()
+    RtmpSessionError.Rejected {
+        code: std.text.replace(code, secret, "****"),
+        description: std.text.replace(description, secret, "****"),
+    }
+}
+
+priv fn rtmp_publish_reply(
+    mut p: RtmpPublisher,
+    command: RtmpAmfCommand,
+    state: RtmpPublishState,
+    mut events: Vec<RtmpPublishEvent>,
+) -> RtmpPublishState fails { RtmpSessionError, RtmpChunkError, RtmpAmfError } {
+    let is_result = command.name == "_result"
+    if is_result || command.name == "_error" {
+        if state == .Connecting && command.transaction_id == RTMP_TXN_CONNECT {
+            if !is_result { fail rtmp_publish_rejection(p, command) }
+            let name = p.config.key.expose()
+            rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "releaseStream", RTMP_TXN_RELEASE, [.Null, .String(name.clone())])?
+            rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "FCPublish", RTMP_TXN_FC_PUBLISH, [.Null, .String(name)])?
+            rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "createStream", RTMP_TXN_CREATE, [.Null])?
+            events.push(.Connected)
+            return .CreatingStream
+        }
+        if state == .CreatingStream && command.transaction_id == RTMP_TXN_CREATE {
+            if !is_result { fail rtmp_publish_rejection(p, command) }
+            let .Some(.Number(id)) = command.arg(1) else { fail RtmpSessionError.InvalidStreamId }
+            if !(id >= 1.0 && id <= 4_294_967_295.0) { fail RtmpSessionError.InvalidStreamId }
+            p.stream_id = id.to_u32()
+            let name = p.config.key.expose()
+            let target = p.stream_id
+            rtmp_publish_command(mut p, RTMP_CSID_STREAM, target, "publish", RTMP_TXN_PUBLISH, [.Null, .String(name), .String("live")])?
+            events.push(.StreamCreated { stream_id: target })
+            return .Publishing
+        }
+        if state == .Publishing && command.transaction_id == RTMP_TXN_PUBLISH && !is_result {
+            fail rtmp_publish_rejection(p, command)
+        }
+        // releaseStream and FCPublish are optional; many servers refuse them.
+        return state
+    }
+    if command.name == "onStatus" {
+        let .Some(info) = command.arg(1) else { return state }
+        let code = info.string_property("code") ?? ""
+        if (info.string_property("level") ?? "") == "error" {
+            fail rtmp_publish_rejection(p, command)
+        }
+        if code == "NetStream.Publish.Start" && state == .Publishing {
+            events.push(.Live)
+            return .Live
+        }
+        if code == "NetStream.Unpublish.Success" || code == "NetConnection.Connect.Closed" {
+            events.push(.Ended { code })
+            return .Closed
+        }
+        return state
+    }
+    if command.name == "close" {
+        events.push(.Ended { code: "close" })
+        return .Closed
+    }
+    state
+}
+
+priv fn rtmp_publish_require_live(p: RtmpPublisher) -> () fails { RtmpSessionError } {
+    if p.state != .Live { fail RtmpSessionError.InvalidState { state: p.state } }
+}
+
+pub fn RtmpPublisher.send_metadata(
+    mut p: RtmpPublisher,
+    m: RtmpStreamMetadata,
+) -> () fails { RtmpSessionError, RtmpChunkError, RtmpAmfError } {
+    rtmp_publish_require_live(p)?
+    let properties: Vec<RtmpAmfProperty> = [
+        rtmp_amf_number_property("width", m.width.to_f64()),
+        rtmp_amf_number_property("height", m.height.to_f64()),
+        rtmp_amf_number_property("framerate", m.frame_rate),
+        rtmp_amf_number_property("videocodecid", RTMP_FLV_CODEC_AVC.to_f64()),
+        rtmp_amf_number_property("videodatarate", m.video_kbps.to_f64()),
+        rtmp_amf_number_property("audiocodecid", RTMP_FLV_FORMAT_AAC.to_f64()),
+        rtmp_amf_number_property("audiodatarate", m.audio_kbps.to_f64()),
+        rtmp_amf_number_property("audiosamplerate", m.sample_rate.to_f64()),
+        rtmp_amf_number_property("audiochannels", m.channels.to_f64()),
+        RtmpAmfProperty { name: "stereo", value: .Boolean(m.channels >= 2) },
+        rtmp_amf_text_property("encoder", "FreeMix"),
+    ]
+    let payload = RtmpAmfValue.String("@setDataFrame").encode()?
+    payload.push_bytes(RtmpAmfValue.String("onMetaData").encode()?)
+    payload.push_bytes(RtmpAmfValue.EcmaArray(move properties).encode()?)
+    let target = p.stream_id
+    rtmp_publish_queue(mut p, RTMP_CSID_AUDIO, RTMP_MSG_AMF0_DATA, target, 0, move payload)?
+}
+
+/// Queue one video message. The sequence header must come first, then a
+/// keyframe. `timestamp` is the decode time in milliseconds.
+pub fn RtmpPublisher.send_video(
+    mut p: RtmpPublisher,
+    timestamp: u32,
+    packet: RtmpVideoPacket,
+) -> () fails { RtmpSessionError, RtmpChunkError, RtmpMediaError } {
+    rtmp_publish_require_live(p)?
+    if !(packet is .SequenceHeader { .. }) && !p.video_ready {
+        fail RtmpSessionError.SequenceHeaderRequired
+    }
+    if packet is .Nalus { keyframe, .. } && !keyframe && !p.video_started {
+        fail RtmpSessionError.KeyframeRequired
+    }
+    let payload = packet.encode()?
+    let target = p.stream_id
+    rtmp_publish_queue(mut p, RTMP_CSID_VIDEO, RTMP_MSG_VIDEO, target, timestamp, move payload)?
+    match packet {
+        .SequenceHeader { .. } => {
+            p.video_ready = true
+            // New parameters need a new keyframe.
+            p.video_started = false
+        }
+        .Nalus { .. } => p.video_started = true,
+        .EndOfSequence => p.video_ready = false,
+    }
+}
+
+pub fn RtmpPublisher.send_audio(
+    mut p: RtmpPublisher,
+    timestamp: u32,
+    packet: RtmpAudioPacket,
+) -> () fails { RtmpSessionError, RtmpChunkError, RtmpMediaError } {
+    rtmp_publish_require_live(p)?
+    let header = packet is .SequenceHeader { .. }
+    if !header && !p.audio_ready { fail RtmpSessionError.SequenceHeaderRequired }
+    let payload = packet.encode()?
+    let target = p.stream_id
+    rtmp_publish_queue(mut p, RTMP_CSID_AUDIO, RTMP_MSG_AUDIO, target, timestamp, move payload)?
+    if header { p.audio_ready = true }
+}
+
+/// Queue the unpublish commands. Flush `pending` before closing the socket.
+pub fn RtmpPublisher.finish(
+    mut p: RtmpPublisher,
+) -> () fails { RtmpSessionError, RtmpChunkError, RtmpAmfError } {
+    rtmp_publish_require_live(p)?
+    let name = p.config.key.expose()
+    let target = p.stream_id.to_f64()
+    rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "FCUnpublish", 6.0, [.Null, .String(name)])?
+    rtmp_publish_command(mut p, RTMP_CSID_COMMAND, 0, "deleteStream", 7.0, [.Null, .Number(target)])?
+    p.state = .Closed
+}

@@ -1,0 +1,698 @@
+namespace freemix.network
+
+/// Default upper bound on reassembled RTMP message bytes.
+pub const RTMP_DEFAULT_MAX_MESSAGE_BYTES: u32 = RTMP_MAX_MESSAGE_LENGTH
+/// Default accepted chunk size from a peer. Larger Set Chunk Size values are
+/// refused before any buffer is reserved.
+pub const RTMP_DEFAULT_MAX_CHUNK_SIZE: u32 = 16_777_215
+/// Default aggregate cap on bytes of partially assembled messages.
+pub const RTMP_DEFAULT_MAX_IN_FLIGHT_BYTES: u64 = 32 * 1024 * 1024
+/// Default cap on simultaneous chunk streams in one session.
+pub const RTMP_DEFAULT_MAX_CHUNK_STREAMS: u64 = 64
+/// Default cap on unparsed input bytes held by one decoder.
+pub const RTMP_DEFAULT_MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub struct RtmpChunkLimits {
+    pub max_message_bytes: u32
+    pub max_chunk_size: u32
+    pub max_in_flight_bytes: u64
+    pub max_streams: u64
+    pub max_pending_bytes: u64
+}
+
+pub fn RtmpChunkLimits.default_limits() -> RtmpChunkLimits {
+    RtmpChunkLimits {
+        max_message_bytes: RTMP_DEFAULT_MAX_MESSAGE_BYTES,
+        max_chunk_size: RTMP_DEFAULT_MAX_CHUNK_SIZE,
+        max_in_flight_bytes: RTMP_DEFAULT_MAX_IN_FLIGHT_BYTES,
+        max_streams: RTMP_DEFAULT_MAX_CHUNK_STREAMS,
+        max_pending_bytes: RTMP_DEFAULT_MAX_PENDING_BYTES,
+    }
+}
+
+@derive(Eq, Show)
+pub enum RtmpChunkError {
+    InvalidChunkStreamId { chunk_stream_id: u32 }
+    InvalidFormat { format: u8 }
+    MessageTooLarge { length: u32, limit: u32 }
+    InFlightLimit { limit: u64 }
+    TooManyChunkStreams { limit: u64 }
+    PendingLimit { limit: u64 }
+    MissingHeader { chunk_stream_id: u32 }
+    HeaderWhileInProgress { chunk_stream_id: u32 }
+    ChunkSizeZero
+    ChunkSizeInvalid { value: u32 }
+    ChunkSizeTooLarge { size: u32, limit: u32 }
+    InvalidControlLength { message_type_id: u8, expected: u64, actual: u64 }
+    TruncatedChunk { available: u64 }
+    IncompleteMessage { chunk_stream_id: u32, received: u64, expected: u32 }
+    /// The connection already failed; chunk framing cannot be resynchronized.
+    Poisoned
+}
+
+/// One reassembled RTMP message. Timestamps are the absolute message
+/// timestamps in milliseconds (delta headers are already accumulated).
+@derive(Eq, Show)
+pub struct RtmpMessage {
+    pub chunk_stream_id: u32
+    pub timestamp: u32
+    pub message_type_id: u8
+    pub message_stream_id: u32
+    pub payload: Vec<u8>
+}
+
+pub fn RtmpMessage.new(
+    chunk_stream_id: u32,
+    timestamp: u32,
+    message_type_id: u8,
+    message_stream_id: u32,
+    move payload: Vec<u8>,
+) -> RtmpMessage fails { RtmpChunkError } {
+    if chunk_stream_id < 2 || chunk_stream_id > 65_599 {
+        fail RtmpChunkError.InvalidChunkStreamId { chunk_stream_id }
+    }
+    if payload.len() > RTMP_MAX_MESSAGE_LENGTH.to_u64() {
+        fail RtmpChunkError.MessageTooLarge {
+            length: RTMP_MAX_MESSAGE_LENGTH,
+            limit: RTMP_MAX_MESSAGE_LENGTH,
+        }
+    }
+    RtmpMessage { chunk_stream_id, timestamp, message_type_id, message_stream_id, payload }
+}
+
+pub fn RtmpMessage.length(m: RtmpMessage) -> u64 { m.payload.len() }
+
+// ---------------------------------------------------------------------------
+// Per chunk stream state
+
+/// Header state of one inbound chunk stream. Partial payload bytes live in the
+/// decoder, so planning a chunk never copies them.
+@derive(Copy, Eq, Show)
+pub struct RtmpInboundChunkState {
+    pub initialized: bool
+    pub in_progress: bool
+    pub timestamp: u32
+    pub delta: u32
+    pub message_length: u32
+    pub message_type_id: u8
+    pub message_stream_id: u32
+    pub extended_timestamp: bool
+    pub extended_value: u32
+    pub last_format: u8
+    pub received: u32
+}
+
+pub fn RtmpInboundChunkState.empty() -> RtmpInboundChunkState {
+    RtmpInboundChunkState {
+        initialized: false,
+        in_progress: false,
+        timestamp: 0,
+        delta: 0,
+        message_length: 0,
+        message_type_id: 0,
+        message_stream_id: 0,
+        extended_timestamp: false,
+        extended_value: 0,
+        last_format: 0,
+        received: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpOutboundChunkState {
+    pub initialized: bool
+    pub timestamp: u32
+    pub delta: u32
+    pub message_length: u32
+    pub message_type_id: u8
+    pub message_stream_id: u32
+    pub extended_timestamp: bool
+    pub extended_value: u32
+    pub format: u8
+}
+
+pub fn RtmpOutboundChunkState.empty() -> RtmpOutboundChunkState {
+    RtmpOutboundChunkState {
+        initialized: false,
+        timestamp: 0,
+        delta: 0,
+        message_length: 0,
+        message_type_id: 0,
+        message_stream_id: 0,
+        extended_timestamp: false,
+        extended_value: 0,
+        format: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming chunk decoder
+
+@derive(Copy)
+priv struct RtmpChunkStep {
+    csid: u32
+    state: RtmpInboundChunkState
+    header_len: u64
+    payload_len: u64
+    new_message: bool
+}
+
+priv fn rtmp_chunk_read_basic(data: [u8], at: u64) -> Option<(u8, u32, u64)> {
+    let available = data.len() - at
+    if available < 1 { return .None }
+    let first = data[at]
+    let fmt = first >> 6
+    let low = (first & 0x3F).to_u64()
+    if low == 0 {
+        if available < 2 { return .None }
+        return .Some((fmt, 64 + data[at + 1].to_u32(), 2))
+    }
+    if low == 1 {
+        if available < 3 { return .None }
+        let csid = 64 + data[at + 1].to_u32() + data[at + 2].to_u32() * 256
+        return .Some((fmt, csid, 3))
+    }
+    .Some((fmt, low.to_u32(), 1))
+}
+
+priv fn rtmp_chunk_read_u24(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() * 65_536 + data[at + 1].to_u32() * 256 + data[at + 2].to_u32()
+}
+
+priv fn rtmp_chunk_read_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() * 16_777_216
+        + data[at + 1].to_u32() * 65_536
+        + data[at + 2].to_u32() * 256
+        + data[at + 3].to_u32()
+}
+
+priv fn rtmp_chunk_read_stream_id(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        + data[at + 1].to_u32() * 256
+        + data[at + 2].to_u32() * 65_536
+        + data[at + 3].to_u32() * 16_777_216
+}
+
+priv fn rtmp_chunk_check_length(length: u32, limits: RtmpChunkLimits) -> () fails { RtmpChunkError } {
+    if length > limits.max_message_bytes {
+        fail RtmpChunkError.MessageTooLarge { length, limit: limits.max_message_bytes }
+    }
+}
+
+priv fn rtmp_chunk_plan(
+    data: [u8],
+    at: u64,
+    fmt: u8,
+    csid: u32,
+    basic_len: u64,
+    existing: Option<RtmpInboundChunkState>,
+    chunk_size: u32,
+    limits: RtmpChunkLimits,
+) -> Option<RtmpChunkStep> fails { RtmpChunkError } {
+    let available = data.len() - at
+    let chunk_limit = chunk_size.to_u64()
+    if fmt == 0 {
+        if existing is .Some(prev) {
+            if prev.initialized && prev.in_progress {
+                fail RtmpChunkError.HeaderWhileInProgress { chunk_stream_id: csid }
+            }
+        }
+        if available < basic_len + 11 { return .None }
+        let ts_field = rtmp_chunk_read_u24(data, at + basic_len)
+        let length = rtmp_chunk_read_u24(data, at + basic_len + 3)
+        let type_id = data[at + basic_len + 6]
+        let stream_id = rtmp_chunk_read_stream_id(data, at + basic_len + 7)
+        rtmp_chunk_check_length(length, limits)?
+        let extended = ts_field == 0xFF_FFFF
+        let header_len = basic_len + 11 + if extended { 4 } else { 0 }
+        if available < header_len { return .None }
+        let ext_value: u32 = if extended { rtmp_chunk_read_u32(data, at + basic_len + 11) } else { 0 }
+        let timestamp = if extended { ext_value } else { ts_field }
+        let state = RtmpInboundChunkState {
+            initialized: true,
+            in_progress: length > 0,
+            timestamp,
+            // A type 3 chunk that starts a message right after a type 0 chunk
+            // uses this absolute timestamp as its delta (RTMP 1.0, 5.3.1.2.4).
+            delta: timestamp,
+            message_length: length,
+            message_type_id: type_id,
+            message_stream_id: stream_id,
+            extended_timestamp: extended,
+            extended_value: ext_value,
+            last_format: 0,
+            received: 0,
+        }
+        let payload_len = if length.to_u64() < chunk_limit { length.to_u64() } else { chunk_limit }
+        return .Some(RtmpChunkStep { csid, state, header_len, payload_len, new_message: true })
+    }
+    let .Some(prev) = existing else {
+        fail RtmpChunkError.MissingHeader { chunk_stream_id: csid }
+    }
+    if !prev.initialized {
+        fail RtmpChunkError.MissingHeader { chunk_stream_id: csid }
+    }
+    if fmt == 1 {
+        if prev.in_progress {
+            fail RtmpChunkError.HeaderWhileInProgress { chunk_stream_id: csid }
+        }
+        if available < basic_len + 7 { return .None }
+        let ts_field = rtmp_chunk_read_u24(data, at + basic_len)
+        let length = rtmp_chunk_read_u24(data, at + basic_len + 3)
+        let type_id = data[at + basic_len + 6]
+        rtmp_chunk_check_length(length, limits)?
+        let extended = ts_field == 0xFF_FFFF
+        let header_len = basic_len + 7 + if extended { 4 } else { 0 }
+        if available < header_len { return .None }
+        let delta = if extended { rtmp_chunk_read_u32(data, at + basic_len + 7) } else { ts_field }
+        let timestamp = prev.timestamp.wrapping_add(delta)
+        let state = RtmpInboundChunkState {
+            initialized: true,
+            in_progress: length > 0,
+            timestamp,
+            delta,
+            message_length: length,
+            message_type_id: type_id,
+            message_stream_id: prev.message_stream_id,
+            extended_timestamp: extended,
+            extended_value: if extended { delta } else { 0 },
+            last_format: 1,
+            received: 0,
+        }
+        let payload_len = if length.to_u64() < chunk_limit { length.to_u64() } else { chunk_limit }
+        return .Some(RtmpChunkStep { csid, state, header_len, payload_len, new_message: true })
+    }
+    if fmt == 2 {
+        if prev.in_progress {
+            fail RtmpChunkError.HeaderWhileInProgress { chunk_stream_id: csid }
+        }
+        if available < basic_len + 3 { return .None }
+        let ts_field = rtmp_chunk_read_u24(data, at + basic_len)
+        let extended = ts_field == 0xFF_FFFF
+        let header_len = basic_len + 3 + if extended { 4 } else { 0 }
+        if available < header_len { return .None }
+        let delta = if extended { rtmp_chunk_read_u32(data, at + basic_len + 3) } else { ts_field }
+        let timestamp = prev.timestamp.wrapping_add(delta)
+        rtmp_chunk_check_length(prev.message_length, limits)?
+        let state = RtmpInboundChunkState {
+            initialized: true,
+            in_progress: prev.message_length > 0,
+            timestamp,
+            delta,
+            message_length: prev.message_length,
+            message_type_id: prev.message_type_id,
+            message_stream_id: prev.message_stream_id,
+            extended_timestamp: extended,
+            extended_value: if extended { delta } else { 0 },
+            last_format: 2,
+            received: 0,
+        }
+        let payload_len = if prev.message_length.to_u64() < chunk_limit {
+            prev.message_length.to_u64()
+        } else {
+            chunk_limit
+        }
+        return .Some(RtmpChunkStep { csid, state, header_len, payload_len, new_message: true })
+    }
+    // Format 3: continuation of the current message, or a new message reusing
+    // the previous header fields and timestamp delta.
+    let header_len = basic_len + if prev.extended_timestamp { 4 } else { 0 }
+    if available < header_len { return .None }
+    if prev.in_progress {
+        let received = prev.received.to_u64()
+        let expected = prev.message_length.to_u64()
+        if received >= expected {
+            fail RtmpChunkError.IncompleteMessage {
+                chunk_stream_id: csid,
+                received,
+                expected: prev.message_length,
+            }
+        }
+        let remaining = expected - received
+        let payload_len = if remaining < chunk_limit { remaining } else { chunk_limit }
+        return .Some(RtmpChunkStep {
+            csid,
+            state: prev,
+            header_len,
+            payload_len,
+            new_message: false,
+        })
+    }
+    // A new message repeats the extended field; its wire value is the delta.
+    let delta = if prev.extended_timestamp {
+        rtmp_chunk_read_u32(data, at + basic_len)
+    } else {
+        prev.delta
+    }
+    let timestamp = prev.timestamp.wrapping_add(delta)
+    let state = RtmpInboundChunkState {
+        initialized: true,
+        in_progress: prev.message_length > 0,
+        timestamp,
+        delta,
+        message_length: prev.message_length,
+        message_type_id: prev.message_type_id,
+        message_stream_id: prev.message_stream_id,
+        extended_timestamp: prev.extended_timestamp,
+        extended_value: if prev.extended_timestamp { delta } else { 0 },
+        last_format: 3,
+        received: 0,
+    }
+    let payload_len = if prev.message_length.to_u64() < chunk_limit {
+        prev.message_length.to_u64()
+    } else {
+        chunk_limit
+    }
+    .Some(RtmpChunkStep { csid, state, header_len, payload_len, new_message: true })
+}
+
+pub struct RtmpChunkDecoder {
+    priv buffer: Vec<u8>
+    priv chunk_size: u32
+    priv limits: RtmpChunkLimits
+    priv streams: Map<u32, RtmpInboundChunkState>
+    priv partials: Map<u32, Vec<u8>>
+    priv in_flight_bytes: u64
+    priv poisoned: bool
+}
+
+pub fn RtmpChunkDecoder.new() -> RtmpChunkDecoder {
+    RtmpChunkDecoder.new_with_limits(RtmpChunkLimits.default_limits())
+}
+
+pub fn RtmpChunkDecoder.new_with_limits(limits: RtmpChunkLimits) -> RtmpChunkDecoder {
+    RtmpChunkDecoder {
+        buffer: [],
+        chunk_size: RTMP_DEFAULT_CHUNK_SIZE,
+        limits,
+        streams: Map.new(),
+        partials: Map.new(),
+        in_flight_bytes: 0,
+        poisoned: false,
+    }
+}
+
+pub fn RtmpChunkDecoder.chunk_size(d: RtmpChunkDecoder) -> u32 { d.chunk_size }
+pub fn RtmpChunkDecoder.pending_bytes(d: RtmpChunkDecoder) -> u64 { d.buffer.len() }
+pub fn RtmpChunkDecoder.in_flight_bytes(d: RtmpChunkDecoder) -> u64 { d.in_flight_bytes }
+pub fn RtmpChunkDecoder.stream_count(d: RtmpChunkDecoder) -> u64 { d.streams.len() }
+
+pub fn RtmpChunkDecoder.stream_state(
+    d: RtmpChunkDecoder,
+    chunk_stream_id: u32,
+) -> Option<RtmpInboundChunkState> {
+    d.streams.lookup(chunk_stream_id)
+}
+
+/// Chunk sizes above the 24-bit message limit all mean "never split".
+priv fn rtmp_chunk_effective_size(size: u32, limits: RtmpChunkLimits) -> u32 fails { RtmpChunkError } {
+    if size == 0 { fail RtmpChunkError.ChunkSizeZero }
+    if size & 0x8000_0000 != 0 { fail RtmpChunkError.ChunkSizeInvalid { value: size } }
+    let effective = if size > RTMP_MAX_MESSAGE_LENGTH { RTMP_MAX_MESSAGE_LENGTH } else { size }
+    if effective > limits.max_chunk_size {
+        fail RtmpChunkError.ChunkSizeTooLarge { size, limit: limits.max_chunk_size }
+    }
+    effective
+}
+
+priv fn rtmp_chunk_control_u32(message: RtmpMessage) -> u32 fails { RtmpChunkError } {
+    if message.payload.len() != 4 {
+        fail RtmpChunkError.InvalidControlLength {
+            message_type_id: message.message_type_id,
+            expected: 4,
+            actual: message.payload.len(),
+        }
+    }
+    rtmp_chunk_read_u32(message.payload, 0)
+}
+
+pub fn RtmpChunkDecoder.set_chunk_size(mut d: RtmpChunkDecoder, size: u32) -> () fails { RtmpChunkError } {
+    let effective = rtmp_chunk_effective_size(size, d.limits)?
+    d.chunk_size = effective
+}
+
+/// Discard a partially received message on one chunk stream.
+pub fn RtmpChunkDecoder.abort(mut d: RtmpChunkDecoder, chunk_stream_id: u32) -> bool {
+    let .Some(st) = d.streams.lookup(chunk_stream_id) else { return false }
+    if !st.in_progress { return false }
+    d.in_flight_bytes -= st.message_length.to_u64()
+    st.in_progress = false
+    st.received = 0
+    d.streams.insert(chunk_stream_id, st)
+    let _ = d.partials.remove(chunk_stream_id)
+    true
+}
+
+/// Accept any fragment of the byte stream and return the messages it completes.
+/// Set Chunk Size and Abort are applied here and also returned. Any error is
+/// fatal to the connection: later calls fail with `Poisoned`.
+pub fn RtmpChunkDecoder.feed(mut d: RtmpChunkDecoder, bytes: [u8]) -> Vec<RtmpMessage> fails { RtmpChunkError } {
+    if d.poisoned { fail RtmpChunkError.Poisoned }
+    d.poisoned = true
+    let messages = rtmp_chunk_feed(mut d, bytes)?
+    d.poisoned = false
+    messages
+}
+
+priv fn rtmp_chunk_feed(mut d: RtmpChunkDecoder, bytes: [u8]) -> Vec<RtmpMessage> fails { RtmpChunkError } {
+    if d.buffer.len() + bytes.len() > d.limits.max_pending_bytes {
+        fail RtmpChunkError.PendingLimit { limit: d.limits.max_pending_bytes }
+    }
+    d.buffer.push_bytes(bytes)
+    let messages: Vec<RtmpMessage> = []
+    let pos: u64 = 0
+    while pos < d.buffer.len() {
+        let .Some((fmt, csid, basic_len)) = rtmp_chunk_read_basic(d.buffer, pos) else { break }
+        let existing = d.streams.lookup(csid)
+        if existing is .None && d.streams.len() >= d.limits.max_streams {
+            fail RtmpChunkError.TooManyChunkStreams { limit: d.limits.max_streams }
+        }
+        let .Some(step) = rtmp_chunk_plan(d.buffer, pos, fmt, csid, basic_len, existing, d.chunk_size, d.limits)? else {
+            break
+        }
+        let next = step.state
+        let length = next.message_length.to_u64()
+        if step.new_message && d.in_flight_bytes + length > d.limits.max_in_flight_bytes {
+            fail RtmpChunkError.InFlightLimit { limit: d.limits.max_in_flight_bytes }
+        }
+        let start = pos + step.header_len
+        let end = start + step.payload_len
+        if end > d.buffer.len() { break }
+        if step.new_message { d.in_flight_bytes += length }
+        let part: Vec<u8> = d.partials.remove(csid) ?? []
+        part.push_bytes(d.buffer[start..end])
+        pos = end
+        next.received = part.len().to_u32()
+        if part.len() < length {
+            d.partials.insert(csid, move part)
+            d.streams.insert(csid, next)
+            continue
+        }
+        d.in_flight_bytes -= length
+        next.in_progress = false
+        next.received = 0
+        d.streams.insert(csid, next)
+        let message = RtmpMessage {
+            chunk_stream_id: csid,
+            timestamp: next.timestamp,
+            message_type_id: next.message_type_id,
+            message_stream_id: next.message_stream_id,
+            payload: move part,
+        }
+        if message.message_type_id == RTMP_MSG_SET_CHUNK_SIZE {
+            let size = rtmp_chunk_effective_size(rtmp_chunk_control_u32(message)?, d.limits)?
+            d.chunk_size = size
+        } else if message.message_type_id == RTMP_MSG_ABORT {
+            let target = rtmp_chunk_control_u32(message)?
+            if target < 2 || target > 65_599 {
+                fail RtmpChunkError.InvalidChunkStreamId { chunk_stream_id: target }
+            }
+            let _ = d.abort(target)
+        }
+        messages.push(move message)
+    }
+    if pos > 0 { d.buffer.consume(pos) }
+    messages
+}
+
+/// Assert the stream ended cleanly: no buffered header/chunk bytes and no
+/// partially assembled message.
+pub fn RtmpChunkDecoder.finish(d: RtmpChunkDecoder) -> () fails { RtmpChunkError } {
+    for csid in d.streams.keys() {
+        let .Some(st) = d.streams.lookup(csid) else { continue }
+        if st.in_progress {
+            fail RtmpChunkError.IncompleteMessage {
+                chunk_stream_id: csid,
+                received: st.received.to_u64(),
+                expected: st.message_length,
+            }
+        }
+    }
+    if d.buffer.len() > 0 {
+        fail RtmpChunkError.TruncatedChunk { available: d.buffer.len() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful chunk encoder
+
+priv fn rtmp_chunk_push_basic(mut out: Vec<u8>, fmt: u8, csid: u32) {
+    let fmt_bits = fmt & 3
+    if csid < 64 {
+        out.push_byte((fmt_bits << 6) | csid.to_u8())
+    } else if csid < 320 {
+        out.push_byte(fmt_bits << 6)
+        out.push_byte((csid - 64).to_u8())
+    } else {
+        out.push_byte((fmt_bits << 6) | 1)
+        let v = csid - 64
+        out.push_byte((v & 0xFF).to_u8())
+        out.push_byte(((v >> 8) & 0xFF).to_u8())
+    }
+}
+
+pub struct RtmpChunkEncoder {
+    priv chunk_size: u32
+    priv limits: RtmpChunkLimits
+    priv streams: Map<u32, RtmpOutboundChunkState>
+}
+
+pub fn RtmpChunkEncoder.new() -> RtmpChunkEncoder {
+    RtmpChunkEncoder {
+        chunk_size: RTMP_DEFAULT_CHUNK_SIZE,
+        limits: RtmpChunkLimits.default_limits(),
+        streams: Map.new(),
+    }
+}
+
+pub fn RtmpChunkEncoder.new_with_limits(limits: RtmpChunkLimits) -> RtmpChunkEncoder {
+    RtmpChunkEncoder {
+        chunk_size: RTMP_DEFAULT_CHUNK_SIZE,
+        limits,
+        streams: Map.new(),
+    }
+}
+
+pub fn RtmpChunkEncoder.chunk_size(e: RtmpChunkEncoder) -> u32 { e.chunk_size }
+pub fn RtmpChunkEncoder.stream_count(e: RtmpChunkEncoder) -> u64 { e.streams.len() }
+
+pub fn RtmpChunkEncoder.stream_state(
+    e: RtmpChunkEncoder,
+    chunk_stream_id: u32,
+) -> Option<RtmpOutboundChunkState> {
+    e.streams.lookup(chunk_stream_id)
+}
+
+pub fn RtmpChunkEncoder.set_chunk_size(mut e: RtmpChunkEncoder, size: u32) -> () fails { RtmpChunkError } {
+    let effective = rtmp_chunk_effective_size(size, e.limits)?
+    e.chunk_size = effective
+}
+
+/// Encode one message starting a fresh format-0 header on its chunk stream.
+pub fn RtmpChunkEncoder.encode(mut e: RtmpChunkEncoder, message: RtmpMessage) -> Vec<u8> fails { RtmpChunkError } {
+    rtmp_chunk_encode_message(mut e, message, false)?
+}
+
+/// Encode one message compressing its header against the previous message on
+/// the same chunk stream: fmt 0 when stream id changes, fmt 1 for type/length
+/// changes, fmt 2 for a new delta and fmt 3 when the previous delta repeats.
+/// A Set Chunk Size message takes effect right after it is encoded.
+pub fn RtmpChunkEncoder.encode_compressed(
+    mut e: RtmpChunkEncoder,
+    message: RtmpMessage,
+) -> Vec<u8> fails { RtmpChunkError } {
+    rtmp_chunk_encode_message(mut e, message, true)?
+}
+
+priv fn rtmp_chunk_encode_message(
+    mut e: RtmpChunkEncoder,
+    message: RtmpMessage,
+    compressed: bool,
+) -> Vec<u8> fails { RtmpChunkError } {
+    let csid = message.chunk_stream_id
+    if csid < 2 || csid > 65_599 {
+        fail RtmpChunkError.InvalidChunkStreamId { chunk_stream_id: csid }
+    }
+    let payload_u64 = message.payload.len()
+    if payload_u64 > RTMP_MAX_MESSAGE_LENGTH.to_u64() || payload_u64 > e.limits.max_message_bytes.to_u64() {
+        let reported = if payload_u64 > RTMP_MAX_MESSAGE_LENGTH.to_u64() {
+            RTMP_MAX_MESSAGE_LENGTH
+        } else {
+            payload_u64.to_u32()
+        }
+        fail RtmpChunkError.MessageTooLarge { length: reported, limit: e.limits.max_message_bytes }
+    }
+    if !e.streams.contains(csid) && e.streams.len() >= e.limits.max_streams {
+        fail RtmpChunkError.TooManyChunkStreams { limit: e.limits.max_streams }
+    }
+    let previous = e.streams.lookup(csid)
+    let length = payload_u64.to_u32()
+    let format: u8 = 0
+    let delta: u32 = 0
+    // Deltas are unsigned, so a backwards timestamp needs a full header.
+    if compressed && previous is .Some(prev) && prev.message_stream_id == message.message_stream_id && message.timestamp >= prev.timestamp {
+        delta = message.timestamp - prev.timestamp
+        format = if length != prev.message_length || message.message_type_id != prev.message_type_id {
+            1
+        } else if delta != prev.delta {
+            2
+        } else {
+            3
+        }
+    }
+    let field = if format == 0 { message.timestamp } else { delta }
+    let extended = field >= 0xFF_FFFF
+    let ext_value: u32 = if extended { field } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity_u8(64 + if payload_u64 < 4096 { payload_u64 } else { 4096 })
+    rtmp_chunk_push_basic(mut out, format, csid)
+    if format == 0 {
+        let ts_field = if extended { 0xFF_FFFF } else { message.timestamp }
+        out.push_u24_be(ts_field)
+        out.push_u24_be(length)
+        out.push_byte(message.message_type_id)
+        out.push_u32_le(message.message_stream_id)
+        if extended { out.push_u32_be(ext_value) }
+    } else if format == 1 {
+        let ts_field = if extended { 0xFF_FFFF } else { delta }
+        out.push_u24_be(ts_field)
+        out.push_u24_be(length)
+        out.push_byte(message.message_type_id)
+        if extended { out.push_u32_be(ext_value) }
+    } else if format == 2 {
+        let ts_field = if extended { 0xFF_FFFF } else { delta }
+        out.push_u24_be(ts_field)
+        if extended { out.push_u32_be(ext_value) }
+    } else {
+        if extended { out.push_u32_be(ext_value) }
+    }
+    let chunk_len = e.chunk_size.to_u64()
+    let first = if payload_u64 < chunk_len { payload_u64 } else { chunk_len }
+    out.push_bytes(message.payload[0..first])
+    let offset = first
+    while offset < payload_u64 {
+        rtmp_chunk_push_basic(mut out, 3, csid)
+        if extended { out.push_u32_be(ext_value) }
+        let end = if offset + chunk_len < payload_u64 { offset + chunk_len } else { payload_u64 }
+        out.push_bytes(message.payload[offset..end])
+        offset = end
+    }
+    let state = RtmpOutboundChunkState {
+        initialized: true,
+        timestamp: message.timestamp,
+        delta: field,
+        message_length: length,
+        message_type_id: message.message_type_id,
+        message_stream_id: message.message_stream_id,
+        extended_timestamp: extended,
+        extended_value: ext_value,
+        format,
+    }
+    e.streams.insert(csid, state)
+    // The new size governs every chunk after this message.
+    if message.message_type_id == RTMP_MSG_SET_CHUNK_SIZE {
+        let size = rtmp_chunk_effective_size(rtmp_chunk_control_u32(message)?, e.limits)?
+        e.chunk_size = size
+    }
+    out
+}

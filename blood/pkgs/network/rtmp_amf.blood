@@ -1,0 +1,577 @@
+namespace freemix.network
+
+/// AMF0 type markers used by RTMP commands, data and metadata frames.
+pub const RTMP_AMF0_NUMBER: u8 = 0x00
+pub const RTMP_AMF0_BOOLEAN: u8 = 0x01
+pub const RTMP_AMF0_STRING: u8 = 0x02
+pub const RTMP_AMF0_OBJECT: u8 = 0x03
+pub const RTMP_AMF0_MOVIECLIP: u8 = 0x04
+pub const RTMP_AMF0_NULL: u8 = 0x05
+pub const RTMP_AMF0_UNDEFINED: u8 = 0x06
+pub const RTMP_AMF0_REFERENCE: u8 = 0x07
+pub const RTMP_AMF0_ECMA_ARRAY: u8 = 0x08
+pub const RTMP_AMF0_OBJECT_END: u8 = 0x09
+pub const RTMP_AMF0_STRICT_ARRAY: u8 = 0x0A
+pub const RTMP_AMF0_DATE: u8 = 0x0B
+pub const RTMP_AMF0_LONG_STRING: u8 = 0x0C
+pub const RTMP_AMF0_UNSUPPORTED: u8 = 0x0D
+pub const RTMP_AMF0_XML_DOCUMENT: u8 = 0x0F
+pub const RTMP_AMF0_TYPED_OBJECT: u8 = 0x10
+
+/// Default nesting bound for untrusted AMF0 graphs.
+pub const RTMP_AMF_DEFAULT_MAX_DEPTH: u64 = 32
+/// Default bound on properties in a single object / array.
+pub const RTMP_AMF_DEFAULT_MAX_ENTRIES: u64 = 1_024
+/// Default bound on values decoded in one command or data payload.
+pub const RTMP_AMF_DEFAULT_MAX_VALUES: u64 = 4_096
+/// Default bound on one encoded/decoded string (1 MiB).
+pub const RTMP_AMF_DEFAULT_MAX_STRING_BYTES: u64 = 1_048_576
+
+/// Bounds applied by [`RtmpAmfDecoder`] to every untrusted AMF0 payload.
+@derive(Copy, Eq, Show)
+pub struct RtmpAmfLimits {
+    pub max_depth: u64
+    pub max_entries: u64
+    pub max_values: u64
+    pub max_string_bytes: u64
+}
+
+pub fn RtmpAmfLimits.default_limits() -> RtmpAmfLimits {
+    RtmpAmfLimits {
+        max_depth: RTMP_AMF_DEFAULT_MAX_DEPTH,
+        max_entries: RTMP_AMF_DEFAULT_MAX_ENTRIES,
+        max_values: RTMP_AMF_DEFAULT_MAX_VALUES,
+        max_string_bytes: RTMP_AMF_DEFAULT_MAX_STRING_BYTES,
+    }
+}
+
+@derive(Eq, Show)
+pub enum RtmpAmfError {
+    Truncated { offset: u64, needed: u64, available: u64 }
+    UnknownMarker { marker: u8 }
+    UnexpectedObjectEnd
+    InvalidBoolean { value: u8 }
+    InvalidObjectEnd { marker: u8 }
+    InvalidUtf8 { offset: u64 }
+    StringTooLong { bytes: u64, limit: u64 }
+    CollectionTooLarge { entries: u64, limit: u64 }
+    TooManyValues { limit: u64 }
+    DepthExceeded { limit: u64 }
+    TrailingBytes { count: u64 }
+    MissingCommandFields
+    InvalidCommandName
+    InvalidTransactionId
+}
+
+/// One ordered AMF0 object property. Duplicate names are preserved as sent.
+@derive(Eq, Show)
+pub struct RtmpAmfProperty {
+    pub name: str
+    pub value: RtmpAmfValue
+}
+
+@derive(Eq, Show)
+pub enum RtmpAmfValue {
+    Number(f64)
+    Boolean(bool)
+    String(str)
+    Object(Vec<RtmpAmfProperty>)
+    MovieClip
+    Null
+    Undefined
+    Reference(u16)
+    EcmaArray(Vec<RtmpAmfProperty>)
+    StrictArray(Vec<RtmpAmfValue>)
+    Date { millis: f64, timezone: i16 }
+    LongString(str)
+    Unsupported
+    Xml(str)
+    TypedObject { class_name: str, properties: Vec<RtmpAmfProperty> }
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+
+priv fn rtmp_amf_push_short_text(mut out: Vec<u8>, text: str) -> () fails { RtmpAmfError } {
+    if text.len() > 65_535 {
+        fail RtmpAmfError.StringTooLong { bytes: text.len(), limit: 65_535 }
+    }
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn rtmp_amf_push_long_text(mut out: Vec<u8>, text: str, limit: u64) -> () fails { RtmpAmfError } {
+    if text.len() > limit {
+        fail RtmpAmfError.StringTooLong { bytes: text.len(), limit }
+    }
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn rtmp_amf_push_properties(
+    mut out: Vec<u8>,
+    properties: Vec<RtmpAmfProperty>,
+    depth: u64,
+    limits: RtmpAmfLimits,
+) -> () fails { RtmpAmfError } {
+    if properties.len() > limits.max_entries {
+        fail RtmpAmfError.CollectionTooLarge { entries: properties.len(), limit: limits.max_entries }
+    }
+    for p in properties {
+        if p.name.len() > 65_535 {
+            fail RtmpAmfError.StringTooLong { bytes: p.name.len(), limit: 65_535 }
+        }
+        rtmp_amf_push_short_text(mut out, p.name)?
+        rtmp_amf_encode_value(mut out, p.value, depth + 1, limits)?
+    }
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(RTMP_AMF0_OBJECT_END)
+}
+
+priv fn rtmp_amf_encode_value(
+    mut out: Vec<u8>,
+    value: RtmpAmfValue,
+    depth: u64,
+    limits: RtmpAmfLimits,
+) -> () fails { RtmpAmfError } {
+    if depth > limits.max_depth {
+        fail RtmpAmfError.DepthExceeded { limit: limits.max_depth }
+    }
+    match value {
+        .Number(n) => {
+            out.push_byte(RTMP_AMF0_NUMBER)
+            out.push_u64_be(std.f64.to_bits(n))
+        }
+        .Boolean(b) => {
+            out.push_byte(RTMP_AMF0_BOOLEAN)
+            out.push_byte(if b { 1 } else { 0 })
+        }
+        .String(text) => {
+            if text.len() > 65_535 {
+                fail RtmpAmfError.StringTooLong { bytes: text.len(), limit: 65_535 }
+            }
+            out.push_byte(RTMP_AMF0_STRING)
+            rtmp_amf_push_short_text(mut out, text)?
+        }
+        .Object(properties) => {
+            out.push_byte(RTMP_AMF0_OBJECT)
+            rtmp_amf_push_properties(mut out, properties, depth, limits)?
+        }
+        .MovieClip => out.push_byte(RTMP_AMF0_MOVIECLIP),
+        .Null => out.push_byte(RTMP_AMF0_NULL),
+        .Undefined => out.push_byte(RTMP_AMF0_UNDEFINED),
+        .Reference(index) => {
+            out.push_byte(RTMP_AMF0_REFERENCE)
+            out.push_u16_be(index)
+        }
+        .EcmaArray(properties) => {
+            out.push_byte(RTMP_AMF0_ECMA_ARRAY)
+            // The approximate count is advisory; the terminator is authoritative.
+            out.push_u32_be(properties.len().to_u32())
+            rtmp_amf_push_properties(mut out, properties, depth, limits)?
+        }
+        .StrictArray(values) => {
+            if values.len() > limits.max_entries {
+                fail RtmpAmfError.CollectionTooLarge { entries: values.len(), limit: limits.max_entries }
+            }
+            out.push_byte(RTMP_AMF0_STRICT_ARRAY)
+            out.push_u32_be(values.len().to_u32())
+            for item in values {
+                rtmp_amf_encode_value(mut out, item, depth + 1, limits)?
+            }
+        }
+        .Date { millis, timezone } => {
+            out.push_byte(RTMP_AMF0_DATE)
+            out.push_u64_be(std.f64.to_bits(millis))
+            out.push_u16_be(timezone.to_u16())
+        }
+        .LongString(text) => {
+            out.push_byte(RTMP_AMF0_LONG_STRING)
+            rtmp_amf_push_long_text(mut out, text, limits.max_string_bytes)?
+        }
+        .Unsupported => out.push_byte(RTMP_AMF0_UNSUPPORTED),
+        .Xml(text) => {
+            out.push_byte(RTMP_AMF0_XML_DOCUMENT)
+            rtmp_amf_push_long_text(mut out, text, limits.max_string_bytes)?
+        }
+        .TypedObject { class_name, properties } => {
+            if class_name.len() > 65_535 {
+                fail RtmpAmfError.StringTooLong { bytes: class_name.len(), limit: 65_535 }
+            }
+            out.push_byte(RTMP_AMF0_TYPED_OBJECT)
+            rtmp_amf_push_short_text(mut out, class_name)?
+            rtmp_amf_push_properties(mut out, properties, depth, limits)?
+        }
+    }
+}
+
+pub fn RtmpAmfValue.encode(v: RtmpAmfValue) -> Vec<u8> fails { RtmpAmfError } {
+    RtmpAmfValue.encode_with_limits(v, RtmpAmfLimits.default_limits())?
+}
+
+pub fn RtmpAmfValue.encode_with_limits(
+    v: RtmpAmfValue,
+    limits: RtmpAmfLimits,
+) -> Vec<u8> fails { RtmpAmfError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(32)
+    rtmp_amf_encode_value(mut out, v, 0, limits)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounded decoder
+
+pub struct RtmpAmfDecoder {
+    priv bytes: Vec<u8>
+    priv pos: u64
+    priv limits: RtmpAmfLimits
+    priv values_read: u64
+}
+
+pub fn RtmpAmfDecoder.new(move bytes: Vec<u8>, limits: RtmpAmfLimits) -> RtmpAmfDecoder {
+    RtmpAmfDecoder {
+        bytes,
+        pos: 0,
+        limits,
+        values_read: 0,
+    }
+}
+
+pub fn RtmpAmfDecoder.from_slice(bytes: [u8], limits: RtmpAmfLimits) -> RtmpAmfDecoder {
+    RtmpAmfDecoder.new(bytes.to_vec(), limits)
+}
+
+pub fn RtmpAmfDecoder.position(d: RtmpAmfDecoder) -> u64 { d.pos }
+pub fn RtmpAmfDecoder.remaining(d: RtmpAmfDecoder) -> u64 { d.bytes.len() - d.pos }
+pub fn RtmpAmfDecoder.limits(d: RtmpAmfDecoder) -> RtmpAmfLimits { d.limits }
+
+priv fn rtmp_amf_require(d: RtmpAmfDecoder, need: u64) -> () fails { RtmpAmfError } {
+    let available = d.bytes.len() - d.pos
+    if available < need {
+        fail RtmpAmfError.Truncated { offset: d.pos, needed: need, available }
+    }
+}
+
+priv fn rtmp_amf_read_u8(mut d: RtmpAmfDecoder) -> u8 fails { RtmpAmfError } {
+    rtmp_amf_require(d, 1)?
+    let v = d.bytes[d.pos]
+    d.pos += 1
+    v
+}
+
+priv fn rtmp_amf_read_u16(mut d: RtmpAmfDecoder) -> u16 fails { RtmpAmfError } {
+    rtmp_amf_require(d, 2)?
+    let v = d.bytes[d.pos].to_u16() * 256 + d.bytes[d.pos + 1].to_u16()
+    d.pos += 2
+    v
+}
+
+priv fn rtmp_amf_read_u32(mut d: RtmpAmfDecoder) -> u32 fails { RtmpAmfError } {
+    rtmp_amf_require(d, 4)?
+    let v = d.bytes[d.pos].to_u32() * 16_777_216
+        + d.bytes[d.pos + 1].to_u32() * 65_536
+        + d.bytes[d.pos + 2].to_u32() * 256
+        + d.bytes[d.pos + 3].to_u32()
+    d.pos += 4
+    v
+}
+
+priv fn rtmp_amf_read_f64(mut d: RtmpAmfDecoder) -> f64 fails { RtmpAmfError } {
+    rtmp_amf_require(d, 8)?
+    let bits = d.bytes[d.pos].to_u64() * 72_057_594_037_927_936
+        + d.bytes[d.pos + 1].to_u64() * 281_474_976_710_656
+        + d.bytes[d.pos + 2].to_u64() * 1_099_511_627_776
+        + d.bytes[d.pos + 3].to_u64() * 4_294_967_296
+        + d.bytes[d.pos + 4].to_u64() * 16_777_216
+        + d.bytes[d.pos + 5].to_u64() * 65_536
+        + d.bytes[d.pos + 6].to_u64() * 256
+        + d.bytes[d.pos + 7].to_u64()
+    d.pos += 8
+    std.f64.from_bits(bits)
+}
+
+priv fn rtmp_amf_read_text(mut d: RtmpAmfDecoder, length: u64) -> str fails { RtmpAmfError } {
+    if length > d.limits.max_string_bytes {
+        fail RtmpAmfError.StringTooLong { bytes: length, limit: d.limits.max_string_bytes }
+    }
+    let offset = d.pos
+    rtmp_amf_require(d, length)?
+    let raw = d.bytes[d.pos..d.pos + length].to_vec()
+    d.pos += length
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail RtmpAmfError.InvalidUtf8 { offset }
+    }
+}
+
+priv fn rtmp_amf_read_short_text(mut d: RtmpAmfDecoder) -> str fails { RtmpAmfError } {
+    let len = rtmp_amf_read_u16(mut d)?.to_u64()
+    rtmp_amf_read_text(mut d, len)?
+}
+
+priv fn rtmp_amf_read_long_text(mut d: RtmpAmfDecoder) -> str fails { RtmpAmfError } {
+    let len = rtmp_amf_read_u32(mut d)?.to_u64()
+    rtmp_amf_read_text(mut d, len)?
+}
+
+priv fn rtmp_amf_charge_value(mut d: RtmpAmfDecoder, depth: u64) -> () fails { RtmpAmfError } {
+    if depth > d.limits.max_depth {
+        fail RtmpAmfError.DepthExceeded { limit: d.limits.max_depth }
+    }
+    if d.values_read >= d.limits.max_values {
+        fail RtmpAmfError.TooManyValues { limit: d.limits.max_values }
+    }
+    d.values_read += 1
+}
+
+priv fn rtmp_amf_read_properties(
+    mut d: RtmpAmfDecoder,
+    depth: u64,
+) -> Vec<RtmpAmfProperty> fails { RtmpAmfError } {
+    let properties: Vec<RtmpAmfProperty> = []
+    loop {
+        rtmp_amf_require(d, 2)?
+        let key_len = d.bytes[d.pos].to_u64() * 256 + d.bytes[d.pos + 1].to_u64()
+        if key_len == 0 {
+            rtmp_amf_require(d, 3)?
+            let marker = d.bytes[d.pos + 2]
+            if marker != RTMP_AMF0_OBJECT_END {
+                fail RtmpAmfError.InvalidObjectEnd { marker }
+            }
+            d.pos += 3
+            break
+        }
+        if properties.len() >= d.limits.max_entries {
+            fail RtmpAmfError.CollectionTooLarge { entries: properties.len() + 1, limit: d.limits.max_entries }
+        }
+        if key_len > d.limits.max_string_bytes {
+            fail RtmpAmfError.StringTooLong { bytes: key_len, limit: d.limits.max_string_bytes }
+        }
+        let key = rtmp_amf_read_short_text(mut d)?
+        let value = rtmp_amf_read_value(mut d, depth + 1)?
+        properties.push(RtmpAmfProperty { name: key, value })
+    }
+    properties
+}
+
+priv fn rtmp_amf_read_value(mut d: RtmpAmfDecoder, depth: u64) -> RtmpAmfValue fails { RtmpAmfError } {
+    rtmp_amf_charge_value(mut d, depth)?
+    let marker = rtmp_amf_read_u8(mut d)?
+    match marker {
+        RTMP_AMF0_NUMBER => .Number(rtmp_amf_read_f64(mut d)?),
+        RTMP_AMF0_BOOLEAN => {
+            let raw = rtmp_amf_read_u8(mut d)?
+            if raw > 1 { fail RtmpAmfError.InvalidBoolean { value: raw } }
+            .Boolean(raw == 1)
+        }
+        RTMP_AMF0_STRING => .String(rtmp_amf_read_short_text(mut d)?),
+        RTMP_AMF0_OBJECT => .Object(rtmp_amf_read_properties(mut d, depth)?),
+        RTMP_AMF0_MOVIECLIP => .MovieClip,
+        RTMP_AMF0_NULL => .Null,
+        RTMP_AMF0_UNDEFINED => .Undefined,
+        RTMP_AMF0_REFERENCE => .Reference(rtmp_amf_read_u16(mut d)?),
+        RTMP_AMF0_ECMA_ARRAY => {
+            let _approximate = rtmp_amf_read_u32(mut d)?
+            let properties = rtmp_amf_read_properties(mut d, depth)?
+            .EcmaArray(properties)
+        }
+        RTMP_AMF0_OBJECT_END => fail RtmpAmfError.UnexpectedObjectEnd,
+        RTMP_AMF0_STRICT_ARRAY => {
+            let count = rtmp_amf_read_u32(mut d)?.to_u64()
+            if count > d.limits.max_entries {
+                fail RtmpAmfError.CollectionTooLarge { entries: count, limit: d.limits.max_entries }
+            }
+            let values: Vec<RtmpAmfValue> = Vec.with_capacity(count)
+            for _ in 0..count {
+                values.push(rtmp_amf_read_value(mut d, depth + 1)?)
+            }
+            .StrictArray(values)
+        }
+        RTMP_AMF0_DATE => {
+            let millis = rtmp_amf_read_f64(mut d)?
+            let raw_tz = rtmp_amf_read_u16(mut d)?
+            let tz: i16 = if raw_tz >= 32_768 {
+                (raw_tz.to_i64() - 65_536).to_i16()
+            } else {
+                raw_tz.to_i16()
+            }
+            .Date { millis, timezone: tz }
+        }
+        RTMP_AMF0_LONG_STRING => .LongString(rtmp_amf_read_long_text(mut d)?),
+        RTMP_AMF0_UNSUPPORTED => .Unsupported,
+        RTMP_AMF0_XML_DOCUMENT => .Xml(rtmp_amf_read_long_text(mut d)?),
+        RTMP_AMF0_TYPED_OBJECT => {
+            let class_name = rtmp_amf_read_short_text(mut d)?
+            let properties = rtmp_amf_read_properties(mut d, depth)?
+            .TypedObject { class_name, properties }
+        }
+        other => fail RtmpAmfError.UnknownMarker { marker: other },
+    }
+}
+
+pub fn RtmpAmfDecoder.decode_value(mut d: RtmpAmfDecoder) -> RtmpAmfValue fails { RtmpAmfError } {
+    rtmp_amf_read_value(mut d, 0)?
+}
+
+pub fn RtmpAmfDecoder.decode_all(mut d: RtmpAmfDecoder) -> Vec<RtmpAmfValue> fails { RtmpAmfError } {
+    let values: Vec<RtmpAmfValue> = []
+    while d.pos < d.bytes.len() {
+        values.push(rtmp_amf_read_value(mut d, 0)?)
+    }
+    values
+}
+
+pub fn RtmpAmfDecoder.decode_exact(mut d: RtmpAmfDecoder) -> RtmpAmfValue fails { RtmpAmfError } {
+    let value = rtmp_amf_read_value(mut d, 0)?
+    if d.pos != d.bytes.len() {
+        fail RtmpAmfError.TrailingBytes { count: d.bytes.len() - d.pos }
+    }
+    value
+}
+
+/// Decode every AMF0 value in a frame payload under explicit bounds.
+pub fn RtmpAmf.decode_all(payload: [u8], limits: RtmpAmfLimits) -> Vec<RtmpAmfValue> fails { RtmpAmfError } {
+    let decoder = RtmpAmfDecoder.from_slice(payload, limits)
+    decoder.decode_all()?
+}
+
+/// Decode exactly one AMF0 value; trailing bytes are an error.
+pub fn RtmpAmf.decode_exact(payload: [u8], limits: RtmpAmfLimits) -> RtmpAmfValue fails { RtmpAmfError } {
+    let decoder = RtmpAmfDecoder.from_slice(payload, limits)
+    decoder.decode_exact()?
+}
+
+// ---------------------------------------------------------------------------
+// Typed value helpers
+
+priv fn rtmp_amf_find_property(properties: Vec<RtmpAmfProperty>, key: str) -> Option<RtmpAmfValue> {
+    for p in properties {
+        if p.name == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+pub fn RtmpAmfValue.properties(v: RtmpAmfValue) -> Option<Vec<RtmpAmfProperty>> {
+    match v.clone() {
+        .Object(props) => .Some(props),
+        .EcmaArray(props) => .Some(props),
+        .TypedObject { class_name: _, properties } => .Some(properties),
+        _ => .None,
+    }
+}
+
+pub fn RtmpAmfValue.property(v: RtmpAmfValue, key: str) -> Option<RtmpAmfValue> {
+    let properties = v.properties()?
+    rtmp_amf_find_property(properties, key)
+}
+
+pub fn RtmpAmfValue.as_number(v: RtmpAmfValue) -> Option<f64> {
+    match v { .Number(n) => .Some(n), _ => .None }
+}
+
+pub fn RtmpAmfValue.as_string(v: RtmpAmfValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        .LongString(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn RtmpAmfValue.as_boolean(v: RtmpAmfValue) -> Option<bool> {
+    match v { .Boolean(b) => .Some(b), _ => .None }
+}
+
+pub fn RtmpAmfValue.number_property(v: RtmpAmfValue, key: str) -> Option<f64> {
+    let found = v.property(key)?
+    found.as_number()
+}
+
+pub fn RtmpAmfValue.string_property(v: RtmpAmfValue, key: str) -> Option<str> {
+    let found = v.property(key)?
+    found.as_string()
+}
+
+pub fn RtmpAmfValue.boolean_property(v: RtmpAmfValue, key: str) -> Option<bool> {
+    let found = v.property(key)?
+    found.as_boolean()
+}
+
+// ---------------------------------------------------------------------------
+// RTMP command frame (AMF0 command array: name, transaction id, ...arguments)
+
+@derive(Eq, Show)
+pub struct RtmpAmfCommand {
+    pub name: str
+    pub transaction_id: f64
+    pub values: Vec<RtmpAmfValue>
+}
+
+pub fn RtmpAmfCommand.new(
+    name: str,
+    transaction_id: f64,
+    move values: Vec<RtmpAmfValue>,
+) -> RtmpAmfCommand fails { RtmpAmfError } {
+    if name.is_empty() { fail RtmpAmfError.InvalidCommandName }
+    if !std.f64.is_finite(transaction_id) || transaction_id < 0.0 {
+        fail RtmpAmfError.InvalidTransactionId
+    }
+    RtmpAmfCommand { name: name.clone(), transaction_id, values }
+}
+
+pub fn RtmpAmfCommand.encode(c: RtmpAmfCommand) -> Vec<u8> fails { RtmpAmfError } {
+    let limits = RtmpAmfLimits.default_limits()
+    if c.name.is_empty() { fail RtmpAmfError.InvalidCommandName }
+    if c.name.len() > 65_535 {
+        fail RtmpAmfError.StringTooLong { bytes: c.name.len(), limit: 65_535 }
+    }
+    if !std.f64.is_finite(c.transaction_id) || c.transaction_id < 0.0 {
+        fail RtmpAmfError.InvalidTransactionId
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(64)
+    rtmp_amf_encode_value(mut out, .String(c.name.clone()), 0, limits)?
+    rtmp_amf_encode_value(mut out, .Number(c.transaction_id), 0, limits)?
+    for v in c.values {
+        rtmp_amf_encode_value(mut out, v, 0, limits)?
+    }
+    out
+}
+
+pub fn RtmpAmfCommand.decode(payload: [u8], limits: RtmpAmfLimits) -> RtmpAmfCommand fails { RtmpAmfError } {
+    let values = RtmpAmf.decode_all(payload, limits)?
+    if values.len() == 0 { fail RtmpAmfError.MissingCommandFields }
+    let name = match values[0].clone() {
+        .String(s) if !s.is_empty() => s,
+        _ => fail RtmpAmfError.InvalidCommandName,
+    }
+    // FFmpeg's listener sends `onFCPublish` as a bare name; read it as
+    // transaction zero, which expects no reply.
+    if values.len() == 1 { return RtmpAmfCommand { name, transaction_id: 0.0, values: [] } }
+    let transaction_id = match values[1].clone() {
+        .Number(n) if std.f64.is_finite(n) && n >= 0.0 => n,
+        _ => fail RtmpAmfError.InvalidTransactionId,
+    }
+    let rest: Vec<RtmpAmfValue> = []
+    let i: u64 = 2
+    while i < values.len() {
+        rest.push(values[i].clone())
+        i += 1
+    }
+    RtmpAmfCommand { name, transaction_id, values: rest }
+}
+
+pub fn RtmpAmfCommand.arg(c: RtmpAmfCommand, index: u64) -> Option<RtmpAmfValue> {
+    if index >= c.values.len() { return .None }
+    .Some(c.values[index].clone())
+}
+
+pub fn RtmpAmfCommand.string_arg(c: RtmpAmfCommand, index: u64) -> Option<str> {
+    let v = c.arg(index)?
+    v.as_string()
+}
+
+pub fn RtmpAmfCommand.object_property(c: RtmpAmfCommand, arg_index: u64, key: str) -> Option<RtmpAmfValue> {
+    let v = c.arg(arg_index)?
+    v.property(key)
+}

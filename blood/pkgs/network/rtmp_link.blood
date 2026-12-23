@@ -1,0 +1,181 @@
+namespace freemix.network
+
+// Byte transport effect for RTMP and the driver that joins it to a publisher.
+
+@derive(Eq, Show)
+pub enum RtmpLinkError {
+    /// The host must be an IP address or `localhost`; names are not resolved.
+    InvalidAddress { host: str }
+    AlreadyOpen
+    NotOpen
+    TlsRequired
+    Io { detail: str }
+    PeerClosed
+    Timeout { state: RtmpPublishState }
+}
+
+@derive(Eq, Show)
+pub enum RtmpLinkRead {
+    Data { bytes: Vec<u8> }
+    Idle
+    Closed
+}
+
+/// One non-blocking byte stream.
+pub service RtmpLink {
+    fn open(host: str, port: u16) fails { RtmpLinkError }
+    /// True only after authenticating the peer for the requested host.
+    fn authenticated_tls() -> bool
+    /// How many leading bytes were taken; zero means try again later.
+    fn send(bytes: [u8]) -> u64 fails { RtmpLinkError }
+    fn recv(max_bytes: u64) -> RtmpLinkRead fails { RtmpLinkError }
+    fn close()
+}
+
+priv fn rtmp_link_io(error: std.sys.IoError) -> RtmpLinkError {
+    RtmpLinkError.Io { detail: std.sys.IoKind.message(error.kind) }
+}
+
+priv fn rtmp_link_connect(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    let switched: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.None
+    } catch { error => Option.Some(error) }
+    if switched is .Some(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error
+    }
+    std.os.into_raw(move fd)
+}
+
+/// Plain TCP. `rtmps` needs a TLS layer, which this package does not have.
+/// The descriptor is a raw integer because a linear `Fd` cannot sit in a
+/// mutex; -1 means closed. Call `close` when done.
+pub layer RtmpLink.Tcp: RtmpLink needs { std.sys.Net } {
+    let socket: std.sync.Mutex<i32> = std.sync.Mutex.new(-1)
+    defer close_link(socket)
+
+    fn authenticated_tls() -> bool { false }
+
+    fn open(host: str, port: u16) fails { RtmpLinkError } {
+        socket.with_try { mut raw =>
+            if raw >= 0 { fail RtmpLinkError.AlreadyOpen }
+            let ip = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+            let address = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+                _ => fail RtmpLinkError.InvalidAddress { host: host.clone() }
+            }
+            raw = try { rtmp_link_connect(address)? } catch { error => fail rtmp_link_io(error) }
+        }
+    }
+
+    fn send(bytes: [u8]) -> u64 fails { RtmpLinkError } {
+        socket.with_try { mut raw =>
+            if raw < 0 { fail RtmpLinkError.NotOpen }
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            let empty: [u8; 0] = []
+            let result: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.send_vectored2(fd, bytes, empty)?)
+            } catch { error => Result.Err(error) }
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(count) => count,
+                .Err(error) => {
+                    if !(error.kind is .WouldBlock) { fail rtmp_link_io(error) }
+                    0
+                }
+            }
+        }
+    }
+
+    fn recv(max_bytes: u64) -> RtmpLinkRead fails { RtmpLinkError } {
+        socket.with_try { mut raw =>
+            if raw < 0 { fail RtmpLinkError.NotOpen }
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            let into = std.bytes.Bytes.with_capacity(max_bytes)
+            let result: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+            } catch { error => Result.Err(error) }
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(0) => RtmpLinkRead.Closed,
+                .Ok(_) => RtmpLinkRead.Data { bytes: std.bytes.Bytes.into_vec(move into) },
+                .Err(error) => {
+                    if !(error.kind is .WouldBlock) { fail rtmp_link_io(error) }
+                    RtmpLinkRead.Idle
+                }
+            }
+        }
+    }
+
+    fn close() { close_link(socket) }
+}
+
+priv fn close_link(socket: std.sync.Mutex<i32>) needs { std.sys.Net } {
+    socket.with { mut raw =>
+        if raw >= 0 {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            raw = -1
+        }
+    }
+}
+
+/// Move what the link can take or give right now, without waiting.
+/// Returns the new events and whether any bytes moved.
+pub fn RtmpPublisher.pump(
+    mut p: RtmpPublisher,
+) -> (Vec<RtmpPublishEvent>, bool) needs { RtmpLink } fails { RtmpLinkError, RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    if !p.config.tc_url.starts_with("rtmp://") && !RtmpLink.authenticated_tls() {
+        fail RtmpLinkError.TlsRequired
+    }
+    let events: Vec<RtmpPublishEvent> = []
+    let moved = false
+    if p.queued_bytes() > 0 {
+        let count = RtmpLink.send(p.pending())?
+        p.sent(count)
+        moved = count > 0
+    }
+    if p.state() != .Closed {
+        match RtmpLink.recv(65_536)? {
+            .Data { bytes } => {
+                events = p.feed(bytes)?
+                moved = true
+            }
+            .Idle => {}
+            .Closed => fail RtmpLinkError.PeerClosed,
+        }
+    }
+    (events, moved)
+}
+
+/// Pump until the server confirms publishing or the deadline passes.
+pub fn RtmpPublisher.negotiate(
+    mut p: RtmpPublisher,
+    timeout_ms: u64,
+) needs { RtmpLink, std.sys.Clock } fails { RtmpLinkError, RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let start = std.sys.Clock.now()
+    while p.state() != .Live {
+        let (_, moved) = p.pump()?
+        if p.state() == .Closed { fail RtmpLinkError.PeerClosed }
+        if (std.sys.Clock.now() - start) / 1_000_000 >= timeout_ms {
+            fail RtmpLinkError.Timeout { state: p.state() }
+        }
+        if !moved { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+/// Pump until the outbox is empty or the deadline passes.
+pub fn RtmpPublisher.flush(
+    mut p: RtmpPublisher,
+    timeout_ms: u64,
+) needs { RtmpLink, std.sys.Clock } fails { RtmpLinkError, RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError } {
+    let start = std.sys.Clock.now()
+    while p.queued_bytes() > 0 {
+        let (_, moved) = p.pump()?
+        if p.queued_bytes() > 0 && (std.sys.Clock.now() - start) / 1_000_000 >= timeout_ms {
+            fail RtmpLinkError.Timeout { state: p.state() }
+        }
+        if !moved { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}

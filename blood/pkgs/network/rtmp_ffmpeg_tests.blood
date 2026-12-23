@@ -1,0 +1,206 @@
+namespace freemix.network
+
+// Loopback interoperability with a real FFmpeg in both directions. Skipped
+// without ffmpeg unless FM_REQUIRE_FFMPEG=1.
+
+priv fn rtmp_ffmpeg() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let found = std.sys.which("ffmpeg", .BinaryOnly)
+    assert found is .Some(_) || std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
+    found
+}
+
+priv fn rtmp_ffmpeg_command(program: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(program)
+    command.args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    command.args.append_cloned(args)
+    command.timeout_ns = 30_000_000_000
+    command
+}
+
+priv fn rtmp_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+test "rtmp publisher streams AVC and AAC to a real ffmpeg listener" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(ffmpeg) = rtmp_ffmpeg() else { return }
+        let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/fm-rtmp-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let _ = std.sys.Process.run(rtmp_ffmpeg_command(ffmpeg, [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2",
+            "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p", "-bf", "0", "-g", "25", "-x264-params", "slices=1:sliced-threads=0",
+            "-f", "h264", "${dir}/v.h264",
+        ]))?
+        let _ = std.sys.Process.run(rtmp_ffmpeg_command(ffmpeg, [
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-ac", "2", "-c:a", "aac", "-f", "adts", "${dir}/a.aac",
+        ]))?
+        let nals = rtmp_annexb_nals(std.sys.Fs.read("${dir}/v.h264")?)?
+        let audio = rtmp_adts_frames(std.sys.Fs.read("${dir}/a.aac")?)?
+
+        let port = rtmp_free_port()?
+        let url = "rtmp://127.0.0.1:${port}/live/secretkey"
+        let child = std.sys.spawn_io(rtmp_ffmpeg_command(ffmpeg, [
+            "-listen", "1", "-i", url.clone(), "-c", "copy", "${dir}/out.flv",
+        ]), std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_u64()
+        let sent: Option<u64> = try rtmp_test_publish(url, port, nals, audio)
+        if sent is .None { let _ = try std.sys.Process.kill(pid, 9) }
+        let output = child.close()?
+        // FFmpeg's listener reports every publisher disconnect this way, also
+        // for an FFmpeg publisher, and still exits zero.
+        if output.stderr != "" {
+            assert output.stderr.ends_with("Error during demuxing: Input/output error\n")
+            assert omt_find(output.stderr, "\n") == .Some(output.stderr.len() - 1)
+        }
+        assert sent == .Some(50)
+        assert output.status is std.sys.Exit.Code { code: 0 }
+
+        let probe = std.sys.command(std.text.replace(ffmpeg, "ffmpeg", "ffprobe"))
+        probe.args = [
+            "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,profile,width,height,sample_rate,channels,nb_read_frames",
+            "-of", "default=noprint_wrappers=1", "${dir}/out.flv",
+        ]
+        let report = std.sys.Process.run(probe)?
+        assert report.stderr == ""
+        for line in ["codec_name=h264", "profile=High", "width=320", "height=180", "nb_read_frames=50", "codec_name=aac", "sample_rate=48000", "channels=2", "nb_read_frames=${audio.len()}"] {
+            assert report.stdout.contains(line)
+        }
+    }
+}
+
+/// Returns the number of video frames sent.
+priv fn rtmp_test_publish(
+    url: str,
+    port: u16,
+    nals: Vec<Vec<u8>>,
+    audio: Vec<RtmpAdtsFrame>,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails {
+    RtmpLinkError, RtmpSessionError, RtmpChunkError, RtmpAmfError, RtmpControlError,
+    RtmpMediaError, RtmpDestinationError, RtmpConfigError, std.os.Errno,
+} {
+    provide { RtmpLink.Tcp } {
+        defer { RtmpLink.close() }
+        // The listener needs a moment to bind.
+        let tries: u64 = 0
+        while (try RtmpLink.open("127.0.0.1", port)).is_err() {
+            tries += 1
+            if tries > 200 { fail RtmpLinkError.NotOpen }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        let p = RtmpPublisher.new(RtmpPublishConfig.from_url(url)?, std.sys.Random.bytes(1_528)?)?
+        p.negotiate(10_000)?
+        p.send_metadata(RtmpStreamMetadata { width: 320, height: 180, frame_rate: 25.0, video_kbps: 800, audio_kbps: 128, sample_rate: 48_000, channels: 2 })?
+        let sps: Vec<Vec<u8>> = []
+        let pps: Vec<Vec<u8>> = []
+        for nal in nals {
+            if sps.len() == 0 && nal[0] & 0x1F == 7 { sps.push(nal.clone()) }
+            if pps.len() == 0 && nal[0] & 0x1F == 8 { pps.push(nal.clone()) }
+        }
+        p.send_video(0, .SequenceHeader { config: RtmpAvcConfig.new(move sps, move pps)? })?
+        p.send_audio(0, .SequenceHeader { config: audio[0].config })?
+        let frames: u64 = 0
+        let next: u64 = 0
+        for nal in nals {
+            let kind = nal[0] & 0x1F
+            if kind != 1 && kind != 5 { continue }
+            let at = frames * 40
+            while next < audio.len() && next * 1_024 / 48 <= at {
+                p.send_audio((next * 1_024 / 48).to_u32(), .Raw { data: audio[next].data.clone() })?
+                next += 1
+            }
+            let data: Vec<u8> = []
+            data.push_u32_be(nal.len().to_u32())
+            data.push_bytes(nal)
+            p.send_video(at.to_u32(), .Nalus { keyframe: kind == 5, composition_ms: 0, data })?
+            frames += 1
+            p.flush(5_000)?
+        }
+        while next < audio.len() {
+            p.send_audio((next * 1_024 / 48).to_u32(), .Raw { data: audio[next].data.clone() })?
+            next += 1
+        }
+        p.finish()?
+        p.flush(5_000)?
+        frames
+    }
+}
+
+test "rtmp ingest accepts a real ffmpeg publisher" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live } {
+        let .Some(ffmpeg) = rtmp_ffmpeg() else { return }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let child = std.sys.spawn_io(rtmp_ffmpeg_command(ffmpeg, [
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "25", "-c:a", "aac", "-ac", "2",
+            "-f", "flv", "rtmp://127.0.0.1:${port}/live/secretkey",
+        ]), std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_u64()
+        let got: Option<Vec<RtmpIngestEvent>> = try rtmp_test_receive(listener)
+        if got is .None { let _ = try std.sys.Process.kill(pid, 9) }
+        let output = child.close()?
+        assert output.stderr == ""
+        assert got is .Some(_)
+        assert output.status is std.sys.Exit.Code { code: 0 }
+        let events = got ?? []
+        let frames: u64 = 0
+        let keys: u64 = 0
+        let reordered = false
+        let sound: u64 = 0
+        let last: u32 = 0
+        for event in events {
+            if event is .Video { timestamp, packet } && packet is .Nalus { keyframe, composition_ms, .. } {
+                assert timestamp >= last
+                last = timestamp
+                frames += 1
+                if keyframe { keys += 1 }
+                if composition_ms > 0 { reordered = true }
+            }
+            if event is .Audio { packet, .. } && packet is .Raw { .. } { sound += 1 }
+        }
+        assert frames == 50 && keys >= 2 && reordered
+        assert sound >= 93
+        assert events[0] == .Connected { app: "live" } && events[1] == .Publishing
+        assert events[events.len() - 1] == .Ended
+    }
+}
+
+priv fn rtmp_test_receive(
+    listener: std.os.Fd,
+) -> Vec<RtmpIngestEvent> needs { std.sys.Net, std.sys.Clock } fails {
+    std.sys.IoError, RtmpLinkError, RtmpIngestError, RtmpChunkError, RtmpAmfError,
+    RtmpControlError, RtmpMediaError, RtmpConfigError,
+} {
+    let start = std.sys.Clock.now()
+    let raw: i32 = -1
+    while raw < 0 {
+        raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch { _ => -1 }
+        if raw < 0 {
+            if std.sys.Clock.now() - start > 10_000_000_000 { fail RtmpLinkError.NotOpen }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    let peer: std.os.Fd = std.os.from_raw(raw)
+    defer { std.sys.Net.close_quiet(move peer) }
+    std.sys.Net.set_nonblocking(peer, false)?
+    let ingest = rtmp_test_ingest("secretkey")?
+    let events: Vec<RtmpIngestEvent> = []
+    while ingest.state() != .Closed {
+        let into = std.bytes.Bytes.with_capacity(16_384)
+        // An odd read size keeps chunk boundaries unaligned with reads.
+        if std.sys.Net.recv_upto(peer, mut into, 1_009)? == 0 { fail RtmpLinkError.PeerClosed }
+        let bytes = std.bytes.Bytes.into_vec(move into)
+        for event in ingest.feed(bytes)? { events.push(event.clone()) }
+        let count = ingest.pending().len()
+        if count > 0 {
+            std.sys.Net.send(peer, ingest.pending())?
+            ingest.sent(count)
+        }
+    }
+    events
+}

@@ -1,0 +1,461 @@
+namespace freemix.network
+
+// FLV-style AAC and AVC message bodies carried by RTMP audio and video
+// messages, plus Annex B and ADTS conversion for encoder output.
+
+pub const RTMP_FLV_CODEC_AVC: u8 = 7
+pub const RTMP_FLV_FORMAT_AAC: u8 = 10
+/// Bound on NAL units in one access unit and ADTS frames in one buffer.
+pub const RTMP_MAX_MEDIA_UNITS: u64 = 4_096
+
+@derive(Eq, Show)
+pub enum RtmpMediaError {
+    Truncated { needed: u64, available: u64 }
+    UnsupportedVideo { header: u8 }
+    UnsupportedAudio { header: u8 }
+    UnknownPacketType { value: u8 }
+    InvalidAvcConfig
+    InvalidParameterSet
+    InvalidCompositionTime { value: i64 }
+    InvalidAnnexB
+    MissingSlice
+    InvalidNalLength
+    InvalidAudioConfig
+    InvalidAdts { offset: u64 }
+    TooManyUnits { limit: u64 }
+}
+
+priv fn rtmp_media_need(data: [u8], needed: u64) -> () fails { RtmpMediaError } {
+    if data.len() < needed {
+        fail RtmpMediaError.Truncated { needed, available: data.len() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AVC configuration (ISO/IEC 14496-15 AVCDecoderConfigurationRecord)
+
+@derive(Eq, Show)
+pub struct RtmpAvcConfig {
+    pub sps: Vec<Vec<u8>>
+    pub pps: Vec<Vec<u8>>
+}
+
+/// Chroma format and bit depths a High profile record must repeat.
+@derive(Copy, Eq, Show)
+pub struct RtmpAvcChroma {
+    pub format_idc: u8
+    pub luma_depth_minus8: u8
+    pub chroma_depth_minus8: u8
+}
+
+priv fn rtmp_avc_is_high(profile: u8) -> bool {
+    profile == 100 || profile == 110 || profile == 122 || profile == 244
+}
+
+priv fn rtmp_bits_take(data: [u8], mut at: u64) -> u64 fails { RtmpMediaError } {
+    if at / 8 >= data.len() { fail RtmpMediaError.InvalidParameterSet }
+    let bit = (data[at / 8].to_u64() >> (7 - at % 8)) & 1
+    at += 1
+    bit
+}
+
+priv fn rtmp_bits_ue(data: [u8], mut at: u64) -> u64 fails { RtmpMediaError } {
+    let zeros: u64 = 0
+    while rtmp_bits_take(data, mut at)? == 0 {
+        zeros += 1
+        if zeros > 31 { fail RtmpMediaError.InvalidParameterSet }
+    }
+    let value: u64 = 1
+    for _ in 0..zeros {
+        value = value * 2 + rtmp_bits_take(data, mut at)?
+    }
+    value - 1
+}
+
+/// Read the chroma fields of a High profile SPS.
+pub fn rtmp_avc_chroma(sps: [u8]) -> RtmpAvcChroma fails { RtmpMediaError } {
+    if sps.len() < 5 || !rtmp_avc_is_high(sps[1]) { fail RtmpMediaError.InvalidParameterSet }
+    // Remove emulation prevention bytes; the fields sit near the front.
+    let raw: Vec<u8> = []
+    let i: u64 = 4
+    let zeros: u64 = 0
+    while i < sps.len() && raw.len() < 32 {
+        if zeros >= 2 && sps[i] == 3 {
+            zeros = 0
+        } else {
+            zeros = if sps[i] == 0 { zeros + 1 } else { 0 }
+            raw.push_byte(sps[i])
+        }
+        i += 1
+    }
+    let at: u64 = 0
+    let _ = rtmp_bits_ue(raw, mut at)?
+    let format = rtmp_bits_ue(raw, mut at)?
+    if format > 3 { fail RtmpMediaError.InvalidParameterSet }
+    if format == 3 { let _ = rtmp_bits_take(raw, mut at)? }
+    let luma = rtmp_bits_ue(raw, mut at)?
+    let chroma = rtmp_bits_ue(raw, mut at)?
+    if luma > 6 || chroma > 6 { fail RtmpMediaError.InvalidParameterSet }
+    RtmpAvcChroma {
+        format_idc: format.to_u8(),
+        luma_depth_minus8: luma.to_u8(),
+        chroma_depth_minus8: chroma.to_u8(),
+    }
+}
+
+priv fn rtmp_avc_check_set(nal: [u8], kind: u8, min: u64) -> () fails { RtmpMediaError } {
+    if nal.len() < min || nal.len() > 65_535 || nal[0] & 0x1F != kind {
+        fail RtmpMediaError.InvalidParameterSet
+    }
+}
+
+/// Build from raw SPS and PPS NAL units (no start codes).
+pub fn RtmpAvcConfig.new(
+    move sps: Vec<Vec<u8>>,
+    move pps: Vec<Vec<u8>>,
+) -> RtmpAvcConfig fails { RtmpMediaError } {
+    if sps.len() == 0 || sps.len() > 31 || pps.len() == 0 || pps.len() > 255 {
+        fail RtmpMediaError.InvalidAvcConfig
+    }
+    for nal in sps { rtmp_avc_check_set(nal, 7, 4)? }
+    for nal in pps { rtmp_avc_check_set(nal, 8, 2)? }
+    RtmpAvcConfig { sps, pps }
+}
+
+pub fn RtmpAvcConfig.encode(c: RtmpAvcConfig) -> Vec<u8> fails { RtmpMediaError } {
+    if c.sps.len() == 0 || c.sps.len() > 31 || c.pps.len() == 0 || c.pps.len() > 255 {
+        fail RtmpMediaError.InvalidAvcConfig
+    }
+    for nal in c.sps { rtmp_avc_check_set(nal, 7, 4)? }
+    for nal in c.pps { rtmp_avc_check_set(nal, 8, 2)? }
+    let out: Vec<u8> = Vec.with_capacity_u8(64)
+    out.push_byte(1)
+    out.push_byte(c.sps[0][1])
+    out.push_byte(c.sps[0][2])
+    out.push_byte(c.sps[0][3])
+    // Four-byte NAL lengths.
+    out.push_byte(0xFF)
+    out.push_byte(0xE0 | c.sps.len().to_u8())
+    for nal in c.sps {
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+    }
+    out.push_byte(c.pps.len().to_u8())
+    for nal in c.pps {
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+    }
+    if rtmp_avc_is_high(c.sps[0][1]) {
+        let chroma = rtmp_avc_chroma(c.sps[0])?
+        out.push_byte(0xFC | chroma.format_idc)
+        out.push_byte(0xF8 | chroma.luma_depth_minus8)
+        out.push_byte(0xF8 | chroma.chroma_depth_minus8)
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn rtmp_avc_read_sets(
+    data: [u8],
+    mut at: u64,
+    count: u64,
+) -> Vec<Vec<u8>> fails { RtmpMediaError } {
+    let sets: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        rtmp_media_need(data, at + 2)?
+        let length = data[at].to_u64() * 256 + data[at + 1].to_u64()
+        at += 2
+        rtmp_media_need(data, at + length)?
+        sets.push(data[at..at + length].to_vec())
+        at += length
+    }
+    sets
+}
+
+/// Accepts records with four-byte NAL lengths; the optional High profile tail
+/// is not required because some encoders omit it.
+pub fn RtmpAvcConfig.decode(data: [u8]) -> RtmpAvcConfig fails { RtmpMediaError } {
+    rtmp_media_need(data, 7)?
+    if data[0] != 1 || data[4] & 3 != 3 { fail RtmpMediaError.InvalidAvcConfig }
+    let at: u64 = 6
+    let sps = rtmp_avc_read_sets(data, mut at, (data[5] & 0x1F).to_u64())?
+    rtmp_media_need(data, at + 1)?
+    let count = data[at].to_u64()
+    at += 1
+    let pps = rtmp_avc_read_sets(data, mut at, count)?
+    RtmpAvcConfig.new(move sps, move pps)?
+}
+
+// ---------------------------------------------------------------------------
+// Annex B conversion
+
+priv fn rtmp_annexb_start(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Split an Annex B buffer into raw NAL units.
+pub fn rtmp_annexb_nals(data: [u8]) -> Vec<Vec<u8>> fails { RtmpMediaError } {
+    let nals: Vec<Vec<u8>> = []
+    let .Some(first) = rtmp_annexb_start(data, 0) else { fail RtmpMediaError.InvalidAnnexB }
+    for i in 0..first {
+        if data[i] != 0 { fail RtmpMediaError.InvalidAnnexB }
+    }
+    let start = first + 3
+    loop {
+        let next = rtmp_annexb_start(data, start)
+        let end = next ?? data.len()
+        // Zeros before a start code are padding, never NAL payload.
+        while end > start && data[end - 1] == 0 { end -= 1 }
+        if end > start {
+            if nals.len() >= RTMP_MAX_MEDIA_UNITS {
+                fail RtmpMediaError.TooManyUnits { limit: RTMP_MAX_MEDIA_UNITS }
+            }
+            nals.push(data[start..end].to_vec())
+        }
+        let .Some(at) = next else { break }
+        start = at + 3
+    }
+    nals
+}
+
+/// One access unit ready for a video message. Parameter sets are separated
+/// because they travel in the sequence header.
+@derive(Eq, Show)
+pub struct RtmpAvcAccessUnit {
+    pub keyframe: bool
+    pub sps: Vec<Vec<u8>>
+    pub pps: Vec<Vec<u8>>
+    /// NAL units with four-byte big-endian length prefixes.
+    pub data: Vec<u8>
+}
+
+pub fn RtmpAvcAccessUnit.from_annexb(bytes: [u8]) -> RtmpAvcAccessUnit fails { RtmpMediaError } {
+    let nals = rtmp_annexb_nals(bytes)?
+    let unit = RtmpAvcAccessUnit { keyframe: false, sps: [], pps: [], data: [] }
+    let slices: u64 = 0
+    for nal in nals {
+        let kind = nal[0] & 0x1F
+        if kind == 7 {
+            unit.sps.push(nal.clone())
+        } else if kind == 8 {
+            unit.pps.push(nal.clone())
+        } else if kind != 9 {
+            if kind == 5 { unit.keyframe = true }
+            if kind >= 1 && kind <= 5 { slices += 1 }
+            unit.data.push_u32_be(nal.len().to_u32())
+            unit.data.push_bytes(nal)
+        }
+    }
+    if slices == 0 { fail RtmpMediaError.MissingSlice }
+    unit
+}
+
+/// Check that four-byte length prefixes tile the buffer exactly.
+pub fn rtmp_avc_check_lengths(data: [u8]) -> u64 fails { RtmpMediaError } {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 4 { fail RtmpMediaError.InvalidNalLength }
+        let length = rtmp_chunk_read_u32(data, at).to_u64()
+        at += 4
+        if length == 0 || length > data.len() - at { fail RtmpMediaError.InvalidNalLength }
+        at += length
+        count += 1
+        if count > RTMP_MAX_MEDIA_UNITS { fail RtmpMediaError.TooManyUnits { limit: RTMP_MAX_MEDIA_UNITS } }
+    }
+    if count == 0 { fail RtmpMediaError.InvalidNalLength }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Video message body
+
+@derive(Eq, Show)
+pub enum RtmpVideoPacket {
+    SequenceHeader { config: RtmpAvcConfig }
+    /// `data` holds length-prefixed NAL units; the decode timestamp is the
+    /// message timestamp and presentation adds `composition_ms`.
+    Nalus { keyframe: bool, composition_ms: i64, data: Vec<u8> }
+    EndOfSequence
+}
+
+pub fn RtmpVideoPacket.encode(p: RtmpVideoPacket) -> Vec<u8> fails { RtmpMediaError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(64)
+    match p {
+        .SequenceHeader { config } => {
+            out.push_byte(0x17)
+            out.push_byte(0)
+            out.push_u24_be(0)
+            out.push_bytes(config.encode()?)
+        }
+        .Nalus { keyframe, composition_ms, data } => {
+            if composition_ms < -8_388_608 || composition_ms > 8_388_607 {
+                fail RtmpMediaError.InvalidCompositionTime { value: composition_ms }
+            }
+            let _ = rtmp_avc_check_lengths(data)?
+            let wire = if composition_ms < 0 { composition_ms + 16_777_216 } else { composition_ms }
+            out.push_byte(if keyframe { 0x17 } else { 0x27 })
+            out.push_byte(1)
+            out.push_u24_be(wire.to_u32())
+            out.push_bytes(data)
+        }
+        .EndOfSequence => {
+            out.push_byte(0x17)
+            out.push_byte(2)
+            out.push_u24_be(0)
+        }
+    }
+    out
+}
+
+pub fn RtmpVideoPacket.decode(body: [u8]) -> RtmpVideoPacket fails { RtmpMediaError } {
+    rtmp_media_need(body, 5)?
+    let frame = body[0] >> 4
+    // Bit 7 marks an enhanced RTMP FourCC header, which is not AVC over FLV.
+    if body[0] & 0x0F != RTMP_FLV_CODEC_AVC || frame == 0 || frame > 5 {
+        fail RtmpMediaError.UnsupportedVideo { header: body[0] }
+    }
+    match body[1] {
+        0 => .SequenceHeader { config: RtmpAvcConfig.decode(body[5..])? },
+        1 => {
+            let _ = rtmp_avc_check_lengths(body[5..])?
+            let raw = rtmp_chunk_read_u24(body, 2).to_i64()
+            .Nalus {
+                keyframe: frame == 1,
+                composition_ms: if raw >= 8_388_608 { raw - 16_777_216 } else { raw },
+                data: body[5..].to_vec(),
+            }
+        }
+        2 => .EndOfSequence,
+        value => fail RtmpMediaError.UnknownPacketType { value },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AAC
+
+/// The leading AudioSpecificConfig fields (ISO/IEC 14496-3).
+@derive(Copy, Eq, Show)
+pub struct RtmpAacConfig {
+    pub object_type: u8
+    pub sample_rate_index: u8
+    pub channel_configuration: u8
+}
+
+pub fn RtmpAacConfig.new(
+    object_type: u8,
+    sample_rate_index: u8,
+    channel_configuration: u8,
+) -> RtmpAacConfig fails { RtmpMediaError } {
+    if object_type == 0 || object_type > 30 || sample_rate_index > 12 || channel_configuration == 0 || channel_configuration > 7 {
+        fail RtmpMediaError.InvalidAudioConfig
+    }
+    RtmpAacConfig { object_type, sample_rate_index, channel_configuration }
+}
+
+/// AAC-LC at one of the thirteen standard sample rates.
+pub fn RtmpAacConfig.lc(sample_rate: u32, channels: u8) -> RtmpAacConfig fails { RtmpMediaError } {
+    let rates: Vec<u32> = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+    // Configuration 7 means eight channels; seven has no code.
+    let layout: u8 = if channels == 8 { 7 } else if channels == 7 { 0 } else { channels }
+    for i in 0..rates.len() {
+        if rates[i] == sample_rate { return RtmpAacConfig.new(2, i.to_u8(), layout)? }
+    }
+    fail RtmpMediaError.InvalidAudioConfig
+}
+
+pub fn RtmpAacConfig.encode(c: RtmpAacConfig) -> Vec<u8> {
+    [
+        (c.object_type << 3) | (c.sample_rate_index >> 1),
+        ((c.sample_rate_index & 1) << 7) | (c.channel_configuration << 3),
+    ]
+}
+
+/// Trailing SBR/PS or GASpecificConfig bits are ignored.
+pub fn RtmpAacConfig.decode(data: [u8]) -> RtmpAacConfig fails { RtmpMediaError } {
+    rtmp_media_need(data, 2)?
+    RtmpAacConfig.new(
+        data[0] >> 3,
+        ((data[0] & 7) << 1) | (data[1] >> 7),
+        (data[1] >> 3) & 0x0F,
+    )?
+}
+
+@derive(Eq, Show)
+pub struct RtmpAdtsFrame {
+    pub config: RtmpAacConfig
+    pub data: Vec<u8>
+}
+
+/// Split complete ADTS frames into raw AAC access units.
+pub fn rtmp_adts_frames(data: [u8]) -> Vec<RtmpAdtsFrame> fails { RtmpMediaError } {
+    let frames: Vec<RtmpAdtsFrame> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if frames.len() >= RTMP_MAX_MEDIA_UNITS {
+            fail RtmpMediaError.TooManyUnits { limit: RTMP_MAX_MEDIA_UNITS }
+        }
+        rtmp_media_need(data, at + 7)?
+        if data[at] != 0xFF || data[at + 1] & 0xF6 != 0xF0 {
+            fail RtmpMediaError.InvalidAdts { offset: at }
+        }
+        let header: u64 = if data[at + 1] & 1 == 1 { 7 } else { 9 }
+        let length = (data[at + 3] & 3).to_u64() * 2_048 + data[at + 4].to_u64() * 8 + (data[at + 5] >> 5).to_u64()
+        // RTMP carries one access unit per message, so one raw block only.
+        if length <= header || data[at + 6] & 3 != 0 {
+            fail RtmpMediaError.InvalidAdts { offset: at }
+        }
+        rtmp_media_need(data, at + length)?
+        let config = RtmpAacConfig.new(
+            (data[at + 2] >> 6) + 1,
+            (data[at + 2] >> 2) & 0x0F,
+            ((data[at + 2] & 1) << 2) | (data[at + 3] >> 6),
+        )?
+        frames.push(RtmpAdtsFrame { config, data: data[at + header..at + length].to_vec() })
+        at += length
+    }
+    frames
+}
+
+// ---------------------------------------------------------------------------
+// Audio message body
+
+@derive(Eq, Show)
+pub enum RtmpAudioPacket {
+    SequenceHeader { config: RtmpAacConfig }
+    Raw { data: Vec<u8> }
+}
+
+pub fn RtmpAudioPacket.encode(p: RtmpAudioPacket) -> Vec<u8> fails { RtmpMediaError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(16)
+    // AAC always declares 44 kHz, 16-bit, stereo here; the real format is in
+    // the AudioSpecificConfig.
+    out.push_byte(0xAF)
+    match p {
+        .SequenceHeader { config } => {
+            out.push_byte(0)
+            out.push_bytes(config.encode())
+        }
+        .Raw { data } => {
+            if data.len() == 0 { fail RtmpMediaError.Truncated { needed: 1, available: 0 } }
+            out.push_byte(1)
+            out.push_bytes(data)
+        }
+    }
+    out
+}
+
+pub fn RtmpAudioPacket.decode(body: [u8]) -> RtmpAudioPacket fails { RtmpMediaError } {
+    rtmp_media_need(body, 3)?
+    if body[0] >> 4 != RTMP_FLV_FORMAT_AAC { fail RtmpMediaError.UnsupportedAudio { header: body[0] } }
+    match body[1] {
+        0 => .SequenceHeader { config: RtmpAacConfig.decode(body[2..])? },
+        1 => .Raw { data: body[2..].to_vec() },
+        value => fail RtmpMediaError.UnknownPacketType { value },
+    }
+}
