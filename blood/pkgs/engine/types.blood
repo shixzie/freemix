@@ -311,6 +311,10 @@ pub struct ShowTitle {
 pub struct ShowMedia {
     pub input: freemix.types.InputId
     pub playback: freemix.playback.MediaPlayback
+    /// A decoder consumes ticks only when it delivered a complete block.
+    pub provider_clock: bool = false
+    /// Increment on a discontinuity even if several commands land between frames.
+    pub cue_generation: u64 = 0
 }
 
 /// A cue list definition + run state (freemix.automation.CueStack).

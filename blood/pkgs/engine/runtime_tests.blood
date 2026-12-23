@@ -1,5 +1,25 @@
 namespace freemix.engine
 
+test "a provider clock advances on delivery and distinguishes repeated cues between ticks" {
+    let input = r_input(5)
+    let show = r_ok(ShowState.demo(), .AddInput { input, name: "Delayed", source: .Media { asset_uri: "asset://clip" } })
+    let show = r_ok(show, .MediaConfigure { input, config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30,
+        available_frames: 100, complete: true, audio_tracks: [], selected_audio: .None,
+    } })
+    show.media[0].provider_clock = true
+    let show = r_ok(show, .MediaControl { input, operation: .Play })
+    let pending = tick_frame(show, EngineRuntime.new(), 1, 33).show
+    assert pending.media[0].playback.output_tick == 0
+    let _ = pending.media[0].playback.tick()
+    assert pending.media[0].playback.position().value == 1
+    let seek = r_ok(pending, .MediaControl { input, operation: .Seek { frame: 1 } })
+    let restart = r_ok(seek, .MediaControl { input, operation: .Restart })
+    assert restart.media[0].cue_generation == 2
+    assert restart.media[0].playback.position().value == 0
+    assert tick_frame(restart, EngineRuntime.new(), 99, 3300).show.media[0].playback.position().value == 0
+}
+
 priv fn r_input(id: u64) -> freemix.types.InputId {
     freemix.types.InputId { value: id }
 }

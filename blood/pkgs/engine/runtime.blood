@@ -367,6 +367,10 @@ pub fn tick_frame(
     // 3. Media transports.
     let m = 0
     while m < draft.media.len() {
+        if draft.media[m].provider_clock {
+            m += 1
+            continue
+        }
         let playback = draft.media[m].playback.clone()
         let before = playback.state
         let tick = playback.tick()

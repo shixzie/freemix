@@ -1103,9 +1103,17 @@ fn apply_command_body(
                 .None => return .Err(reject_not_found("input", "unknown_media", "input ${input.value} has no configured media"))
             }
             let playback = show.media[index].playback.clone()
+            let cue = match operation {
+                .Stop | .Restart | .Seek { .. } => true,
+                .Play => playback.state == .Ended,
+                _ => false,
+            }
             apply_media_operation(mut playback, operation)?
             let new_state = media_state_token(playback.state)
             show.media[index].playback = playback
+            if cue {
+                show.media[index].cue_generation = show.media[index].cue_generation.wrapping_add(1)
+            }
             events.push(EngineEvent.MediaStateChanged {
                 input
                 state: new_state

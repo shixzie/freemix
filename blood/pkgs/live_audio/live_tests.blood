@@ -42,6 +42,24 @@ test "fractional frames carry exact phase and persistent loudness across blocks"
     assert measured
 }
 
+test "changing strip order keeps the encoder sample clock at fractional frame rates" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_2997
+    let p = tone_project()
+    let mixer = LiveAudio.new(p, show)?
+    for i in 0..10 {
+        let before = i * 48000 * 1001 / 30000
+        let after = (i + 1) * 48000 * 1001 / 30000
+        if i % 2 == 1 {
+            let first = show.inputs.try_remove(0) ?? show.inputs[0].clone()
+            show.inputs.push(move first)
+            mixer = mixer.rebuild(p, show)?
+        }
+        assert mixer.next_frames() == after - before
+        assert mixer.render(show, [])?.first_sample == before
+    }
+}
+
 test "bad source refuses atomically; explicit silence overrides the configured tone" {
     let show = tiny()
     let a = LiveAudio.new(tone_project(), show)?

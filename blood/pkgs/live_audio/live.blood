@@ -285,6 +285,18 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
 
 pub fn LiveAudio.next_frames(a: LiveAudio) -> u64 { (a.remainder + RATE * a.rate.den) / a.rate.num }
 
+/// Rebuild after a topology edit without resetting the fractional block clock.
+/// Encoder queues that straddle the edit retain sample-exact A/V alignment.
+pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState)
+    -> LiveAudio fails { RenderError } {
+    let next = LiveAudio.new(p, show)?
+    if a.rate == next.rate {
+        next.remainder = a.remainder
+        next.position = a.position
+    }
+    move next
+}
+
 pub fn LiveAudio.master(a: LiveAudio) -> [f32] { a.mixes[0].samples[0..a.length] }
 
 pub fn LiveAudio.monitor(a: LiveAudio) -> [f32] { a.monitor[0..a.length] }
