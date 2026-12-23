@@ -367,8 +367,10 @@ pub fn media_list_play_order(len: u64, seed: Option<u64>, cycle: u64) -> Vec<u64
             let index = len
             while index > 1 {
                 index -= 1
-                s = splitmix64_next(s)
-                let pick = s % (index + 1)
+                // The generator advances its counter by the Weyl increment;
+                // the mixed output selects an item but is never the next seed.
+                let pick = splitmix64_next(s) % (index + 1)
+                s += 0x9E37_79B9_7F4A_7C15
                 let a = order[index]
                 order[index] = order[pick]
                 order[pick] = a
@@ -402,6 +404,38 @@ pub fn MediaList.position(list: MediaList) -> Option<u64> {
         i += 1
     }
     Option.None
+}
+
+/// The next reader can be primed without mutating the show's current item.
+/// A cycle is part of the saved state, including when the list has one item.
+@derive(Copy, Eq, Show)
+pub struct MediaListStep {
+    pub item: u32
+    pub cycle: u64
+    pub playing: bool
+}
+
+/// An automatic advance obeys Auto Next and may cue the first item paused.
+/// Manual Next always leaves the play/pause choice to its caller.
+pub fn MediaList.forward(list: MediaList, automatic: bool) -> Option<MediaListStep> {
+    if automatic && !list.options.auto_next { return .None }
+    let order = list.play_order()
+    for i in 0..order.len() {
+        if order[i] != list.active { continue }
+        if i + 1 < order.len() {
+            return .Some(MediaListStep { item: order[i + 1], cycle: list.cycle, playing: true })
+        }
+        if list.options.loop_list {
+            let cycle = list.cycle.wrapping_add(1)
+            let next = media_list_play_order(order.len(), list.options.shuffle_seed, cycle)
+            return .Some(MediaListStep { item: list.items[next[0]].id, cycle, playing: true })
+        }
+        if automatic && list.options.auto_first {
+            return .Some(MediaListStep { item: order[0], cycle: list.cycle, playing: false })
+        }
+        return .None
+    }
+    .None
 }
 
 pub fn MediaList.next_item_id(list: MediaList) -> u32 {

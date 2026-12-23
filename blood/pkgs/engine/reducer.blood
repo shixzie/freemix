@@ -1989,7 +1989,7 @@ fn apply_media_operation(
 ) -> Result<(), freemix.command.Rejection> {
     match operation {
         .Play => playback.play(),
-        .Next | .Previous => return .Err(reject_unavailable("operation", "not_a_media_list", "only a media list has a next or previous item")),
+        .Next | .Previous | .Advance { .. } => return .Err(reject_unavailable("operation", "not_a_media_list", "only a media list has a next or previous item")),
         .Pause => playback.pause(),
         .Stop => playback.stop(),
         .Restart => {
@@ -2200,11 +2200,8 @@ pub fn cue_action_to_command(
                 .Stop => .Ok(.MediaControl { input: id, operation: .Stop }),
                 .Restart => .Ok(.MediaControl { input: id, operation: .Restart }),
                 .Seek { frame } => .Ok(.MediaControl { input: id, operation: .Seek { frame } }),
-                .Next | .Previous => .Err(reject_unavailable(
-                    "operation",
-                    "media_navigation_unsupported",
-                    "media next/previous is not available as a cue action",
-                )),
+                .Next => .Ok(.MediaControl { input: id, operation: .Next }),
+                .Previous => .Ok(.MediaControl { input: id, operation: .Previous }),
             }
         }
         .Page { .. } => .Err(reject_unavailable(

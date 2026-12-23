@@ -9,6 +9,7 @@ fn media_operation_to_engine(operation: freemix.protocol.MediaOperation) -> free
         .Seek { frame } => .Seek { frame },
         .Next => .Next,
         .Previous => .Previous,
+        .Advance { from } => .Advance { from },
     }
 }
 

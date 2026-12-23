@@ -15,10 +15,15 @@ pub enum MediaOperation {
     /// The next or previous item of a media list input.
     Next
     Previous
+    /// At an out point, advance only if this item is still on the reader.
+    Advance { from: u32 }
 }
 
 pub fn MediaOperation.validate(operation: MediaOperation) -> () fails { WireError } {
     if operation is .Seek { frame } { check_media_frame("frame", frame)? }
+    if operation is .Advance { from } && (from == 0 || from > MAX_MEDIA_LIST_ITEM_ID) {
+        fail WireError.OutOfBounds { field: "from", value: from.to_u64(), maximum: MAX_MEDIA_LIST_ITEM_ID.to_u64() }
+    }
 }
 
 @derive(Copy, Eq, Show, std.Json)

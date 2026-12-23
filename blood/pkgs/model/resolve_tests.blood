@@ -125,6 +125,7 @@ test "media list play order is deterministic and shuffles" {
     let a = media_list_play_order(8, Option.Some(42), 0)
     let b = media_list_play_order(8, Option.Some(42), 0)
     assert a == b
+    assert a == [3u64, 1, 6, 2, 4, 0, 7, 5]
     assert a.len() == 8
     let seen: Vec<u64> = []
     for i in 0..8 { seen.push(0) }
@@ -134,5 +135,16 @@ test "media list play order is deterministic and shuffles" {
     }
     for c in seen { assert c == 1 }
     let next = media_list_play_order(8, Option.Some(42), 1)
-    assert next.len() == 8
+    assert next == [4u64, 2, 5, 0, 1, 6, 7, 3]
+}
+
+test "media list: auto first cues paused and a shuffled loop starts the next cycle" {
+    let list = MediaList { active: 6, options: MediaListOptions { shuffle_seed: .Some(42), auto_first: true } }
+    for i in 1..=8 { list.items.push(MediaListItem { id: i.to_u32(), asset_uri: "asset://${i}.mp4" }) }
+    assert list.forward(false) is .None && list.forward(true) is .None
+    list.options.auto_next = true
+    assert list.forward(true) == .Some(MediaListStep { item: 4, cycle: 0, playing: false })
+    list.options.loop_list = true
+    assert list.forward(true) == .Some(MediaListStep { item: 5, cycle: 1, playing: true })
+    assert list.active == 6 && list.cycle == 0 && list.forward(false) == list.forward(true)
 }

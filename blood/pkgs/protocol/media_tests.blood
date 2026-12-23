@@ -13,6 +13,7 @@ test "media: transport and settings commands round-trip and refuse bad bounds" {
         .Media { input, operation: .Pause },
         .Media { input, operation: .Seek { frame: 30 } },
         .Media { input, operation: .Previous },
+        .Media { input, operation: .Advance { from: 3 } },
         .ConfigureMedia { input, patch: MediaSettingsPatch { trim_out: .Some(90), end_action: .Some(.Loop) } },
         .ConfigureMedia { input, patch: MediaSettingsPatch { clear_trim_out: true, default_audio: true } },
     ]
@@ -22,6 +23,7 @@ test "media: transport and settings commands round-trip and refuse bad bounds" {
     }
     let bad: Vec<CommandPayload> = [
         .Media { input, operation: .Seek { frame: MAX_MEDIA_FRAME + 1 } },
+        .Media { input, operation: .Advance { from: 0 } },
         .ConfigureMedia { input, patch: MediaSettingsPatch {} },
         .ConfigureMedia { input, patch: MediaSettingsPatch { trim_out: .Some(9), clear_trim_out: true } },
         .ConfigureMedia { input, patch: MediaSettingsPatch { speed_basis_points: .Some(2_499) } },

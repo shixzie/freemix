@@ -60,8 +60,17 @@ test "media lists: stepping needs a player, follows play order and stops or wrap
     let _ = refused(next.show, .MediaControl { input: input5(), operation: .Seek { frame: 1 } })
     next.show.media_lists[0].list.options.loop_list = true
     let wrapped = ok(next.show, .MediaControl { input: input5(), operation: .Next }).show
-    assert wrapped.media_lists[0].list.active == 4
+    assert wrapped.media_lists[0].list.active == 4 && wrapped.media_lists[0].list.cycle == 1
     let paused = ok(wrapped, .MediaControl { input: input5(), operation: .Pause }).show
     assert !paused.media_lists[0].playing
     assert ok(paused, .MediaControl { input: input5(), operation: .Previous }).show.media_lists[0].list.active == 9
+    let advance = EngineCommand.MediaControl { input: input5(), operation: .Advance { from: 9 } }
+    let _ = refused(next.show, advance)
+    next.show.media_lists[0].list.options.auto_next = true
+    let _ = refused(next.show, .MediaControl { input: input5(), operation: .Advance { from: 4 } })
+    next.show.media_lists[0].list.options.loop_list = false
+    next.show.media_lists[0].list.options.auto_first = true
+    let cued = ok(next.show, advance).show
+    assert cued.media_lists[0].list.active == 4 && !cued.media_lists[0].playing
+    let _ = refused(cued, .MediaControl { input: input5(), operation: .Advance { from: 4 } })
 }

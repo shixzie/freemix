@@ -9,7 +9,7 @@ fn apply_media_control(
     let row = require_input_index(show, input)?
     check_input_open(show, input)?
     // The input's own pause holds the reader whatever the transport says.
-    if show.inputs[row].lifecycle.paused && operation is .Play | .Restart {
+    if show.inputs[row].lifecycle.paused && operation is .Play | .Restart | .Advance { .. } {
         return .Err(reject_conflict("input", "input_paused", "input ${input.value} is paused; resume the input first"))
     }
     if show.media_list_index(input) is .Some(i) {
@@ -58,18 +58,31 @@ fn apply_list_control(
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaStateChanged { input: slot.input, state: "playing" })
         }
-        .Next | .Previous => {
+        .Next | .Advance { .. } => {
+            let automatic = operation is .Advance { .. }
+            if operation is .Advance { from } && (slot.list.active != from || !slot.playing) {
+                return .Err(reject_conflict("from", "stale_advance", "the requested item is no longer playing"))
+            }
+            let .Some(next) = slot.list.forward(automatic) else {
+                return .Err(reject_conflict("operation", "no_next_item", "the media list cannot advance"))
+            }
+            slot.list.active = next.item
+            slot.list.cycle = next.cycle
+            if automatic { slot.playing = next.playing }
+            slot.cue_generation = slot.cue_generation.wrapping_add(1)
+            events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
+            if automatic && !next.playing {
+                events.push(EngineEvent.MediaStateChanged { input: slot.input, state: "paused" })
+            }
+        }
+        .Previous => {
             let order = slot.list.play_order()
             let .Some(at) = slot.list.position() else {
                 return .Err(reject_conflict("input", "no_active_item", "the media list has no active item"))
             }
             let wraps = slot.list.options.loop_list
             let to = at
-            if operation == .Next {
-                if at + 1 < order.len() { to = at + 1 }
-                else if wraps { to = 0 }
-                else { return .Err(reject_conflict("operation", "no_next_item", "the last item is active")) }
-            } else if at > 0 {
+            if at > 0 {
                 to = at - 1
             } else if wraps {
                 to = order.len() - 1
@@ -121,7 +134,7 @@ pub fn ShowState.media_reload_inputs(show: ShowState) -> Vec<freemix.types.Input
 }
 
 /// Applies settings to a source of known length, or fails without a partial change.
-fn configured_playback(
+pub fn configured_playback(
     current: freemix.playback.MediaPlayback,
     settings: freemix.model.MediaPlaybackSettings,
 ) -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
