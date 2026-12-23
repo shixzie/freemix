@@ -111,6 +111,9 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     validate_grants(config, project)?
     prepare_destinations(mut live, mut prepared, project, config, cwd)?
     prepare_inputs(mut live, mut prepared, project, config)?
+    if !core.bind_native_inputs(config.capture_inputs.view_of(), config.network_inputs.view_of()) {
+        fail MediaError { message: "capture and network grants must match the loaded sources" }
+    }
     core.engine.runtime_update { mut show =>
         show.media = prepared.media.clone()
         show.media_lists = prepared.media_lists.clone()

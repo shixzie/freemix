@@ -142,6 +142,7 @@ pub struct ControlCore {
     pub engine: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
+    priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project

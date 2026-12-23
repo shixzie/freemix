@@ -1,0 +1,41 @@
+namespace freemix.control
+
+/// Bind the launcher's grants once. A newly created input must never inherit
+/// the open reader of an earlier input with the same number. In particular,
+/// removal and replacement may occur between two media ticks or via history.
+pub fn ControlCore.bind_native_inputs(mut core: ControlCore, capture: [u64], network: [u64]) -> bool {
+    if core.native_inputs.is_some() { return false }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let ids: Vec<freemix.types.InputId> = []
+    for local in [true, false] {
+        let requested = if local { capture } else { network }
+        for number in requested {
+            let id = freemix.types.InputId { value: number }
+            if number == 0 || ids.contains(id) || show.input_index(id).is_none() { return false }
+            let .Some(row) = core.project_template.input(id) else { return false }
+            match row.kind {
+                .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } => if !local { return false },
+                .NetworkStream { .. } => if local { return false },
+                _ => return false,
+            }
+            ids.push(id)
+        }
+    }
+    core.native_inputs = .Some(move ids)
+    true
+}
+
+priv fn native_input_restriction(core: ControlCore, draft: freemix.engine.ShowState) -> Option<ControlRefusal> {
+    let .Some(ids) = core.native_inputs else { return .None }
+    let current = freemix.engine.authority_show_view(core.engine)
+    for id in ids {
+        if current.input_index(id) is .Some(a) && draft.input_index(id) is .Some(b) &&
+            current.inputs[a].source == draft.inputs[b].source { continue }
+        return .Some(ControlRefusal {
+            code: "conflict", field: "input", issue: "source_granted",
+            message: "restart without this input's capture or network grant before removing or replacing it",
+            retryable: false, reason: .Some(.Conflict),
+        })
+    }
+    .None
+}

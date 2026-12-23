@@ -1,0 +1,35 @@
+namespace freemix.control
+
+test "native input grants are scoped to the original source and do not survive restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "native-inputs.freemix"
+        let config = pc_config(root)
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Device { stable_key: "private-camera", capture: freemix.model.CaptureConfig {} }
+        project.inputs[3].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "http://127.0.0.1:9000/input" } }
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        assert !core.bind_native_inputs([0], [])
+        assert !core.bind_native_inputs([5], [])
+        assert !core.bind_native_inputs([1], [])
+        assert !core.bind_native_inputs([4], [3])
+        assert !core.bind_native_inputs([3, 3], [4])
+        assert core.bind_native_inputs([3], [4])
+        assert !core.bind_native_inputs([], [])
+        let draft = freemix.engine.authority_show(core.engine)
+        draft.inputs[2].name = "Camera with a new label"
+        assert native_input_restriction(core, draft).is_none()
+        draft.inputs[2].source = .Device { stable_key: "other" }
+        assert native_input_restriction(core, draft).is_some()
+        let edit = pc_caller(.Graphics)
+        let remove = pc_cmd("remove", "remove", .RemoveInput { input: pc_id(3) })
+        let denied = control_submit_at(mut core, edit, remove, 1)?
+        assert refusal_of(denied) == "conflict"
+        assert !std.json.encode(denied).contains("private-camera")
+        let remote = pc_cmd("remote", "remote", .RemoveInput { input: pc_id(4) })
+        assert refusal_of(control_submit_at(mut core, edit, remote, 2)?) == "conflict"
+        assert core.journal_sequence == 0 && core.revision() == 0
+        let back = recover_control_core(config, root)?
+        assert control_submit_at(mut back, edit, remove, 3)? is .Accepted { revision: 1, .. }
+    }
+}
