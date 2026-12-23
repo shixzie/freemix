@@ -1,0 +1,572 @@
+namespace freemix_studio_main
+
+// Replay and reel commands for the console, over their own control session.
+// Inputs, events, lists, reels and jobs are named by the IDs `replay` and
+// `reel` print.
+
+/// Changes to the replay settings. An omitted one keeps the saved value.
+@derive(Eq, Show)
+pub struct DeckSettingsEdit {
+    pub sources: Option<Vec<freemix.protocol.WireInputId>> = .None
+    pub retention: Option<u32> = .None
+    /// `Some(None)` turns automatic return off.
+    pub auto_return: Option<Option<u32>> = .None
+    pub transition: Option<freemix.protocol.ReplayTransition> = .None
+}
+
+@derive(Eq, Show)
+pub enum DeckCommand {
+    Status
+    Reels
+    Help
+    Do(freemix.protocol.ReplayOperation)
+    DoReel(freemix.protocol.ReelOperation)
+    Settings(DeckSettingsEdit)
+    /// Reel 0 is a new reel; its ID is chosen from what the daemon lists.
+    SaveReel { reel: u64, name: str, clips: Vec<freemix.protocol.ReelClip> }
+    Export { reel: u64, destination: str }
+    /// A deletion typed without `confirm`.
+    Unconfirmed(str)
+    Usage(str)
+}
+
+pub const DECK_USAGE: str = "  replay                             storage, marks, players and events (needs --control)\n  replay in | out                    mark in or out at the live point\n  replay capture [name]              save the marked range as an event\n  replay last <5|10|20>              save the last seconds as an event\n  replay cue <input> <event> [angle] | angle <input> <angle>\n  replay play <input> [25|50|75|100] | pause <input> | step <input> <-600..600>\n  replay live <input> <on|off>       show live video, or go back to the cued event\n  replay return <input> <to>         take Program from a Replay input to another input\n  replay playlist <input> <EVENT[:ANGLE][@SPEED] ...|clear|list ID>\n  replay next <input> | prev <input> | link <input> <other> | unlink <input>\n  replay rename <event> <name> | delete <event> confirm\n  replay settings [sources=<1,2|none>] [retention=<10-3600 s>] [return=<off|0-300 frames>]\n                  [transition=<cut|fade:FRAMES>]\n  reel                               reels and export progress\n  reel create <EVENT:ANGLE[,OPTION]> ... name=<rest of the line>\n                                     options: speed=<25|50|75|100>, trim-in=F, trim-out=F,\n                                     dissolve=F, reverse (F in frames)\n  reel replace <reel> <clips> name=<name> | delete <reel> confirm\n  reel export <reel> <file.mp4|file.mkv> | cancel <job> | forget <job>\n"
+
+priv const DECK_SEE_HELP: str = "see `replay help`"
+
+priv fn deck_num(words: Vec<str>, at: u64, most: u64 = std.u64.MAX) -> Option<u64> {
+    if at >= words.len() { return .None }
+    let n = std.num.parse_u64(words[at]) ?? 0
+    if n >= 1 && n <= most { .Some(n) } else { .None }
+}
+
+priv fn deck_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn deck_speed_of(text: str) -> Option<freemix.protocol.ReplaySpeed> {
+    match text { "25" => .Some(.Quarter), "50" => .Some(.Half), "75" => .Some(.ThreeQuarters), "100" => .Some(.Full), _ => .None }
+}
+
+/// The line after its first `skip` words, with the spaces inside it kept.
+priv fn deck_tail(line: str, skip: u64) -> str {
+    let rest = std.text.trim(line)
+    for _ in 0..skip {
+        let end: u64 = 0
+        while end < rest.len() && std.text.byte(rest, end) > ' ' { end += 1 }
+        rest = std.text.trim(rest[end..].clone())
+    }
+    rest
+}
+
+/// `EVENT[:ANGLE][@SPEED]`
+priv fn deck_entry(text: str) -> Option<freemix.protocol.ReplayPlaylistEntry> {
+    let halves = text.split("@")
+    let speed: freemix.protocol.ReplaySpeed = .Full
+    if halves.len() > 2 { return .None }
+    if halves.len() == 2 {
+        let .Some(given) = deck_speed_of(halves[1]) else { return .None }
+        speed = given
+    }
+    let ids = halves[0].split(":")
+    if ids.len() > 2 { return .None }
+    let .Some(event) = deck_num(ids, 0, 4_294_967_295) else { return .None }
+    let angle: Option<freemix.protocol.WireInputId> = .None
+    if ids.len() == 2 {
+        let .Some(id) = deck_num(ids, 1) else { return .None }
+        angle = .Some(deck_wire(id))
+    }
+    .Some(freemix.protocol.ReplayPlaylistEntry { event: event.to_u32(), angle, speed })
+}
+
+/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse]`
+priv fn deck_reel_clip(text: str) -> Option<freemix.protocol.ReelClip> {
+    let parts = text.split(",")
+    let ids = parts[0].split(":")
+    if ids.len() != 2 { return .None }
+    let .Some(event) = deck_num(ids, 0, 4_294_967_295) else { return .None }
+    let .Some(angle) = deck_num(ids, 1) else { return .None }
+    let clip = freemix.protocol.ReelClip {
+        event: event.to_u32(), angle: deck_wire(angle), trim_in_frames: 0, trim_out_frames: 0,
+        speed_percent: 100, reverse: false, dissolve_frames: 0,
+    }
+    for i in 1..parts.len() {
+        if parts[i] == "reverse" {
+            clip.reverse = true
+            continue
+        }
+        let pair = parts[i].split("=")
+        if pair.len() != 2 { return .None }
+        if pair[0] == "speed" {
+            let .Some(speed) = deck_speed_of(pair[1]) else { return .None }
+            clip.speed_percent = speed.percent()
+            continue
+        }
+        let frames = std.num.parse_u64(pair[1]) catch { _ => return .None }
+        let most = if pair[0] == "dissolve" { freemix.protocol.MAX_REEL_DISSOLVE_FRAMES } else { freemix.protocol.MAX_REEL_TRIM_FRAMES }
+        if frames > most.to_u64() { return .None }
+        match pair[0] {
+            "trim-in" => clip.trim_in_frames = frames.to_u32(),
+            "trim-out" => clip.trim_out_frames = frames.to_u32(),
+            "dissolve" => clip.dissolve_frames = frames.to_u32(),
+            _ => return .None,
+        }
+    }
+    .Some(clip)
+}
+
+/// The daemon chooses the directory, so only a file name is accepted.
+priv fn deck_export_path(text: str) -> Option<str> {
+    let file = if text.starts_with("/exports/") { text[9..].clone() } else { text.clone() }
+    if file.len() == 0 || file.len() > 200 || file.starts_with(".") || !(file.ends_with(".mp4") || file.ends_with(".mkv")) { return .None }
+    for b in std.bytes.of_str(file) { if b < 32 || b == 127 || b == '/' || b == '\\' { return .None } }
+    .Some("/exports/${file}")
+}
+
+priv fn deck_settings_line(words: Vec<str>) -> DeckCommand {
+    let edit = DeckSettingsEdit {}
+    for i in 2..words.len() {
+        let bad = DeckCommand.Usage("invalid setting `${words[i]}`; ${DECK_SEE_HELP}")
+        let pair = words[i].split("=")
+        if pair.len() != 2 { return bad }
+        let number = std.num.parse_u64(pair[1]) ?? std.u64.MAX
+        match pair[0] {
+            "sources" => {
+                let ids: Vec<freemix.protocol.WireInputId> = []
+                if pair[1] != "none" {
+                    let list = pair[1].split(",")
+                    for k in 0..list.len() {
+                        let .Some(id) = deck_num(list, k) else { return bad }
+                        ids.push(deck_wire(id))
+                    }
+                }
+                edit.sources = .Some(ids)
+            }
+            "retention" => {
+                if number < freemix.protocol.MIN_REPLAY_RETENTION_SECONDS.to_u64() || number > freemix.protocol.MAX_REPLAY_RETENTION_SECONDS.to_u64() { return bad }
+                edit.retention = .Some(number.to_u32())
+            }
+            "return" => {
+                if pair[1] == "off" { edit.auto_return = .Some(.None) }
+                else if number <= freemix.protocol.MAX_REPLAY_AUTO_RETURN_FRAMES.to_u64() { edit.auto_return = .Some(.Some(number.to_u32())) }
+                else { return bad }
+            }
+            "transition" => {
+                if pair[1] == "cut" { edit.transition = .Some(freemix.protocol.ReplayTransition.cut()) }
+                else {
+                    let fade = pair[1].split(":")
+                    if fade.len() != 2 || fade[0] != "fade" { return bad }
+                    let .Some(frames) = deck_num(fade, 1, freemix.protocol.MAX_REPLAY_TRANSITION_FRAMES.to_u64()) else { return bad }
+                    edit.transition = .Some(freemix.protocol.ReplayTransition { kind: .Fade, duration_frames: frames.to_u32() })
+                }
+            }
+            _ => return bad,
+        }
+    }
+    if edit == (DeckSettingsEdit {}) { .Status } else { .Settings(edit) }
+}
+
+/// The saved settings with `edit` applied. The storage directory is the
+/// daemon's own and is never sent.
+priv fn deck_merge(base: freemix.protocol.ReplaySettings, edit: DeckSettingsEdit) -> freemix.protocol.ReplaySettings {
+    let next = base.clone()
+    if edit.sources is .Some(ids) { next.sources = ids.clone() }
+    if edit.retention is .Some(seconds) { next.retention_seconds = seconds }
+    if edit.auto_return is .Some(frames) { next.auto_return = frames }
+    if edit.transition is .Some(transition) { next.transition = transition }
+    next.storage_root = .None
+    next
+}
+
+priv fn parse_replay_line(line: str, words: Vec<str>) -> DeckCommand {
+    let count = words.len()
+    if count == 1 { return .Status }
+    let verb = words[1].clone()
+    let usage = DeckCommand.Usage("invalid `replay ${verb}` command; ${DECK_SEE_HELP}")
+    let first = deck_num(words, 2)
+    let second = deck_num(words, 3)
+    let input = deck_wire(first ?? 0)
+    let other = deck_wire(second ?? 0)
+    // How many words the command has, unless its last part is free text.
+    let size: u64 = 3
+    let op: freemix.protocol.ReplayOperation = match verb {
+        "status" => return if count == 2 { .Status } else { usage },
+        "help" => return .Help,
+        "settings" => return deck_settings_line(words),
+        "in" | "out" => {
+            size = 2
+            if verb == "in" { .MarkIn } else { .MarkOut }
+        }
+        "capture" => {
+            size = count
+            .CaptureMarks { name: if count > 2 { .Some(deck_tail(line, 2)) } else { .None } }
+        }
+        "last" => .CaptureLast { seconds: (deck_num(words, 2, 20) ?? 0).to_u8() },
+        "rename" => {
+            size = count
+            .RenameEvent { event: (deck_num(words, 2, 4_294_967_295) ?? 0).to_u32(), name: deck_tail(line, 3) }
+        }
+        "delete" => {
+            let .Some(event) = deck_num(words, 2, 4_294_967_295) else { return usage }
+            if count == 3 { return .Unconfirmed("replay delete ${event} confirm") }
+            size = if words[3] == "confirm" { 4 } else { 0 }
+            .DeleteEvent { event: event.to_u32() }
+        }
+        "cue" => {
+            size = if count == 5 { 5 } else { 4 }
+            let angle: Option<freemix.protocol.WireInputId> = if count == 5 { .Some(deck_wire(deck_num(words, 4) ?? 0)) } else { .None }
+            .Cue { input, event: (deck_num(words, 3, 4_294_967_295) ?? 0).to_u32(), angle }
+        }
+        "angle" => {
+            size = 4
+            .Angle { input, angle: other }
+        }
+        "play" => {
+            let speed: freemix.protocol.ReplaySpeed = .Full
+            if count == 4 {
+                size = 4
+                let .Some(given) = deck_speed_of(words[3]) else { return usage }
+                speed = given
+            }
+            .Play { input, speed }
+        }
+        "pause" => .Pause { input },
+        "step" => {
+            size = 4
+            let frames = if count == 4 { std.num.parse_i64(words[3]) ?? 0 } else { 0 }
+            if frames < -600 || frames > 600 { return usage }
+            .Step { input, frames: frames.to_i32() }
+        }
+        "live" => {
+            size = if count == 4 && (words[3] == "on" || words[3] == "off") { 4 } else { 0 }
+            .Live { input, live: count == 4 && words[3] == "on" }
+        }
+        "return" => {
+            size = 4
+            .Return { input, to: other }
+        }
+        "link" => {
+            size = 4
+            .Link { input, linked: .Some(other) }
+        }
+        "unlink" => .Link { input, linked: .None },
+        "next" => .PlaylistNext { input },
+        "prev" => .PlaylistPrev { input },
+        "playlist" => {
+            size = count
+            if count < 4 { return usage }
+            if words[3] == "list" {
+                size = 5
+                .PlaylistFromList { input, list: (deck_num(words, 4, 4_294_967_295) ?? 0).to_u32() }
+            } else {
+                let entries: Vec<freemix.protocol.ReplayPlaylistEntry> = []
+                if !(count == 4 && words[3] == "clear") {
+                    for i in 3..count {
+                        let .Some(entry) = deck_entry(words[i]) else { return usage }
+                        entries.push(entry)
+                    }
+                }
+                .PlaylistSet { input, entries }
+            }
+        }
+        _ => return usage,
+    }
+    if count != size || !op.is_valid() { usage } else { .Do(op) }
+}
+
+priv fn parse_reel_line(line: str, words: Vec<str>) -> DeckCommand {
+    let count = words.len()
+    if count == 1 { return .Reels }
+    let verb = words[1].clone()
+    let usage = DeckCommand.Usage("invalid `reel ${verb}` command; ${DECK_SEE_HELP}")
+    let id = deck_num(words, 2) ?? 0
+    match verb {
+        "status" => if count == 2 { .Reels } else { usage },
+        "help" => .Help,
+        "create" | "replace" => {
+            let at: u64 = if verb == "create" { 2 } else { 3 }
+            if at == 3 && id == 0 { return usage }
+            let clips: Vec<freemix.protocol.ReelClip> = []
+            let name = ""
+            for i in at..count {
+                if words[i].starts_with("name=") {
+                    name = std.text.trim(deck_tail(line, i)[5..].clone())
+                    break
+                }
+                let .Some(clip) = deck_reel_clip(words[i]) else { return .Usage("invalid clip `${words[i]}`; ${DECK_SEE_HELP}") }
+                clips.push(clip)
+            }
+            let spec = freemix.protocol.ReelSpec { id: 1, name: name.clone(), clips: clips.clone(), music: .None }
+            if (try spec.validate()).is_err() { return .Usage("a reel needs 1 to 64 clips, no dissolve on the first one, and name=<1 to 64 bytes>") }
+            .SaveReel { reel: if at == 3 { id } else { 0 }, name, clips }
+        }
+        "delete" => {
+            if id == 0 || count > 4 || (count == 4 && words[3] != "confirm") { return usage }
+            if count == 3 { .Unconfirmed("reel delete ${id} confirm") } else { .DoReel(.Delete { reel: id }) }
+        }
+        "export" => {
+            if id == 0 || count != 4 { return usage }
+            let .Some(destination) = deck_export_path(words[3]) else { return .Usage("export to a new FILE.mp4 or FILE.mkv; the daemon chooses the directory") }
+            .Export { reel: id, destination }
+        }
+        "cancel" => if id > 0 && count == 3 { .DoReel(.CancelExport { job: id }) } else { usage },
+        "forget" => if id > 0 && count == 3 { .DoReel(.ForgetExport { job: id }) } else { usage },
+        _ => usage,
+    }
+}
+
+/// `None` means the line is not a replay or reel command.
+pub fn parse_deck_line(line: str) -> Option<DeckCommand> {
+    let words = std.text.split_whitespace(line.trim())
+    if words.is_empty() { return .None }
+    match words[0] {
+        "replay" => .Some(parse_replay_line(line, words)),
+        "reel" => .Some(parse_reel_line(line, words)),
+        _ => .None,
+    }
+}
+
+/// `m:ss.t` for a number of frames.
+priv fn deck_span(rate: freemix.types.FrameRate, frames: u64) -> str {
+    let tenths = if rate.num == 0 { 0 } else { frames * 10 * rate.den / rate.num }
+    "${tenths / 600}:${two(tenths / 10 % 60)}.${tenths % 10}"
+}
+
+priv fn deck_ago(view: DeckView, live: Option<u64>, frame: Option<u64>) -> str {
+    let .Some(at) = frame else { return "not set" }
+    let .Some(now) = live else { return "set" }
+    "${deck_span(view.rate, now.saturating_sub(at))} ago"
+}
+
+priv fn deck_input_name(view: DeckView, id: u64) -> str {
+    for row in view.inputs { if row.id == id { return "${id}: ${row.name}" } }
+    "${id}: missing input"
+}
+
+priv fn deck_event_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage, event: freemix.protocol.ReplayEventStatus) -> str {
+    let missing = if event.complete { "" } else { ", INCOMPLETE" }
+    "${event.id}: ${event.name} (${deck_span(view.rate, event.out_frame - event.in_frame)}, ${deck_ago(view, status.live_frame, .Some(event.in_frame))}${missing})"
+}
+
+pub fn deck_marks_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
+    let text = "In ${deck_ago(view, status.live_frame, status.mark_in)}, out ${deck_ago(view, status.live_frame, status.mark_out)}"
+    if status.mark_in is .Some(from) && status.mark_out is .Some(to) {
+        text.push(if to > from { ", length ${deck_span(view.rate, to - from)}" } else { ", OUT IS NOT AFTER IN" })
+    }
+    text
+}
+
+pub fn deck_storage_text(status: freemix.protocol.ReplayStatusMessage) -> str {
+    let text = if status.settings.sources.is_empty() { "NOT RECORDING: no replay sources selected" }
+        else if status.live_frame is .None { "Nothing recorded yet" }
+        else { "Recording ${status.settings.sources.len()} sources, keeping ${time_text(status.settings.retention_seconds.to_u64())}" }
+    let .Some(disk) = status.storage else {
+        text.push("; storage unknown")
+        return text
+    }
+    text.push("; storage ${if disk.level == .Ok { "ok" } else { std.text.upper(disk.level.token()) }}, ${bytes_text(disk.free_bytes)} free")
+    if disk.remaining_seconds is .Some(left) { text.push(", about ${time_text(left)} left") }
+    if disk.smart is .Some(smart) && smart.health is .Warning | .Failed { text.push(", DRIVE HEALTH ${std.text.upper(smart.health.token())}") }
+    text
+}
+
+pub fn deck_player_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage, p: freemix.protocol.ReplayPlayerStatus) -> str {
+    let state = if p.live { "LIVE VIDEO" } else if p.playing { "PLAYING ${p.speed.percent()}%" } else if p.event is .Some(_) { "Paused" } else { "Empty" }
+    if view.program == p.input.value { state = "ON PROGRAM, ${state}" }
+    if p.event is .Some(id) {
+        state.push(", event ${id}")
+        for event in status.events {
+            if event.id != id { continue }
+            state.push(" ${event.name}")
+            if p.frame is .Some(at) && !p.live {
+                state.push(" ${deck_span(view.rate, at.saturating_sub(event.in_frame))} of ${deck_span(view.rate, event.out_frame - event.in_frame)}")
+            }
+        }
+    }
+    if p.angle is .Some(angle) { state.push(", angle ${deck_input_name(view, angle.value)}") }
+    if p.linked is .Some(other) { state.push(", linked to ${other.value}") }
+    state
+}
+
+pub fn deck_playlist_text(p: freemix.protocol.ReplayPlayerStatus) -> str {
+    if p.playlist.is_empty() { return "Playlist empty" }
+    let rows: Vec<str> = []
+    for i in 0..p.playlist.len() {
+        let e = p.playlist[i]
+        let angle = match e.angle { .Some(id) => ":${id.value}", .None => "" }
+        let here = p.playlist_index is .Some(at) && at.to_u64() == i
+        rows.push("${if here { ">" } else { "" }}${e.event}${angle}@${e.speed.percent()}")
+    }
+    "Playlist ${std.text.join(rows, " ")}"
+}
+
+priv fn deck_settings_text(view: DeckView, settings: freemix.protocol.ReplaySettings) -> str {
+    let names = settings.sources.map { id => deck_input_name(view, id.value) }
+    let back = match settings.auto_return { .Some(0) => "cut", .Some(frames) => "${frames}-frame mix", .None => "off" }
+    let take = if settings.transition.kind == .Cut { "cut" } else { "${settings.transition.duration_frames}-frame fade" }
+    "sources ${if names.is_empty() { "none" } else { std.text.join(names, ", ") }}; retention ${settings.retention_seconds} s; automatic return ${back}; to Program by ${take}"
+}
+
+pub fn deck_text(view: DeckView, status: freemix.protocol.ReplayStatusMessage) -> str {
+    let out = "Replay of \"${view.show}\", revision ${view.revision}, role ${view.role}\n"
+    if status.feed == .Synthetic { out.push("SYNTHETIC replay feed\n") }
+    out.push("${deck_storage_text(status)}\n")
+    out.push("Settings: ${deck_settings_text(view, status.settings)}\n")
+    for row in status.recorded {
+        let held = if row.first_frame is .Some(from) && row.last_frame is .Some(to) { deck_span(view.rate, to.saturating_sub(from)) } else { "nothing" }
+        out.push("Source ${deck_input_name(view, row.input.value)}: ${held} recorded, ${bytes_text(row.bytes)}\n")
+    }
+    out.push("Marks: ${deck_marks_text(view, status)}\n")
+    if status.players.is_empty() { out.push("Players: this show has no Replay input\n") }
+    for p in status.players {
+        out.push("Player ${deck_input_name(view, p.input.value)}: ${deck_player_text(view, status, p)}\n")
+        if !p.playlist.is_empty() { out.push("  ${deck_playlist_text(p)}\n") }
+    }
+    if status.events.is_empty() { out.push("Events: none\n") }
+    for event in status.events {
+        let angles = event.angles.map { id => "${id.value}" }
+        out.push("Event ${deck_event_text(view, status, event)} angles ${std.text.join(angles, ",")}\n")
+    }
+    for list in status.lists { out.push("List ${list.id}: ${list.name}, ${list.entries.len()} events\n") }
+    out
+}
+
+pub fn deck_export_text(x: freemix.protocol.ReelExportStatus) -> str {
+    let text = "Export ${x.job}: ${std.text.upper(x.state.token())}"
+    if x.total_frames is .Some(total) && total > 0 && x.state is .Running | .Finalizing { text.push(" ${x.completed_frames * 100 / total}%") }
+    text.push(", reel ${x.reel}, ${x.destination}")
+    if x.bytes is .Some(bytes) { text.push(", ${bytes_text(bytes)}") }
+    if x.failure is .Some(why) { text.push(", ${why}") }
+    text
+}
+
+priv fn deck_reel_text(view: DeckView, reel: freemix.protocol.ReelStatus) -> str {
+    let clips = reel.spec.clips.map { c =>
+        let text = "${c.event}:${c.angle.value}"
+        if c.speed_percent != 100 { text.push(",speed=${c.speed_percent}") }
+        if c.trim_in_frames > 0 { text.push(",trim-in=${c.trim_in_frames}") }
+        if c.trim_out_frames > 0 { text.push(",trim-out=${c.trim_out_frames}") }
+        if c.dissolve_frames > 0 { text.push(",dissolve=${c.dissolve_frames}") }
+        if c.reverse { text.push(",reverse") }
+        text
+    }
+    let length = match reel.total_frames { .Some(frames) => deck_span(view.rate, frames), .None => "unknown length" }
+    let problem = match reel.error { .Some(why) => ", CANNOT EXPORT: ${why}", .None => "" }
+    "Reel ${reel.id}: ${reel.spec.name}, ${length}, ${std.text.join(clips, " ")}${problem}"
+}
+
+pub fn deck_reels_text(view: DeckView, reels: freemix.protocol.ReelStatusMessage) -> str {
+    let out = "Reels of \"${view.show}\"\n"
+    if reels.reels.is_empty() { out.push("Reels: none\n") }
+    for reel in reels.reels { out.push("${deck_reel_text(view, reel)}\n") }
+    if reels.exports.is_empty() { out.push("Exports: none\n") }
+    for x in reels.exports { out.push("${deck_export_text(x)}\n") }
+    out
+}
+
+/// The next unused ID, so that a new reel or job never replaces another.
+priv fn deck_free_id(used: Vec<u64>) -> u64 {
+    let most: u64 = 0
+    for id in used { most = std.num.max<u64>(most, id) }
+    most.saturating_add(1)
+}
+
+priv fn deck_new_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 { deck_free_id(reels.reels.map { r => r.id }) }
+
+priv fn deck_new_job(reels: freemix.protocol.ReelStatusMessage) -> u64 { deck_free_id(reels.exports.map { x => x.job }) }
+
+priv fn deck_until(mut s: DeckSession, target: DeckTarget, limit_ms: u64, done: fn(DeckSession) -> bool) -> bool
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() / 1_000_000 + limit_ms
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        s.step(target, now)
+        if done(s) { return true }
+        if now >= until || s.refused() { return false }
+        std.tasks.sleep(std.time.millis(3)) catch { _ => return false }
+    }
+}
+
+/// The part of the new status that shows what `action` changed.
+priv fn deck_outcome(view: DeckView, action: DeckAction) -> str {
+    if action is .Reel(_) {
+        let .Some(reels) = view.reels else { return "" }
+        return deck_reels_text(view, reels)
+    }
+    let .Some(status) = view.status else { return "" }
+    match action {
+        .Settings { .. } => "Settings: ${deck_settings_text(view, status.settings)}\n",
+        .Replay(op) => match op {
+            .MarkIn | .MarkOut => "Marks: ${deck_marks_text(view, status)}\n",
+            .CaptureMarks { .. } | .CaptureLast { .. } | .RenameEvent { .. } | .DeleteEvent { .. } => {
+                let out = "Events: ${status.events.len()}\n"
+                for event in status.events { out.push("  ${deck_event_text(view, status, event)}\n") }
+                out
+            }
+            _ => {
+                let out = ""
+                for p in status.players {
+                    out.push("Player ${deck_input_name(view, p.input.value)}: ${deck_player_text(view, status, p)}\n")
+                    if !p.playlist.is_empty() { out.push("  ${deck_playlist_text(p)}\n") }
+                }
+                out
+            }
+        },
+        _ => "",
+    }
+}
+
+/// Runs one command over its own control session. Exit codes match `--once`.
+pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> StudioRunResult
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    match command {
+        .Help => return StudioRunResult { exit_code: 0, stdout: DECK_USAGE.clone(), stderr: "" },
+        .Usage(text) => return failed(2, text),
+        .Unconfirmed(text) => return failed(1, "nothing was changed; use `${text}`"),
+        _ => (),
+    }
+    let .Some(target) = control else {
+        return failed(1, "replay needs --control 127.0.0.1:PORT and FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN")
+    }
+    let nonce = std.Uuid.v4() catch { _ => return failed(1, "no random numbers available") }
+    let s = DeckSession.new(nonce.text())
+    defer s.close()
+    if !deck_until(mut s, target, 5_000, |s| s.settled()) {
+        return failed(1, if s.view().online { "the daemon did not report its replay status in time" } else { s.view().link })
+    }
+    let view = s.view()
+    let .Some(status) = view.status else { return failed(1, view.problem) }
+    let action: DeckAction = match command {
+        .Do(op) => .Replay(op.clone()),
+        .DoReel(op) => .Reel(op.clone()),
+        .Settings(edit) => {
+            let settings = deck_merge(status.settings, edit)
+            if !settings.is_valid() { return failed(1, "at most 8 different sources can be recorded; nothing was changed") }
+            .Settings { settings, base: status.settings.clone() }
+        }
+        .Status => return StudioRunResult { exit_code: 0, stdout: deck_text(view, status), stderr: "" },
+        _ => {
+            let .Some(reels) = view.reels else { return failed(1, "the daemon did not report its reels") }
+            match command {
+                .SaveReel { reel, name, clips } => {
+                    let music: Option<freemix.protocol.ReelMusic> = .None
+                    let known = reel == 0
+                    for row in reels.reels {
+                        if row.id != reel { continue }
+                        known = true
+                        music = row.spec.music.clone()
+                    }
+                    if !known { return failed(1, "there is no reel ${reel}; nothing was changed") }
+                    let id = if reel == 0 { deck_new_reel(reels) } else { reel }
+                    .Reel(.Set { spec: freemix.protocol.ReelSpec { id, name: name.clone(), clips: clips.clone(), music } })
+                }
+                .Export { reel, destination } => .Reel(.Export { job: deck_new_job(reels), reel, destination: destination.clone() }),
+                _ => return StudioRunResult { exit_code: 0, stdout: deck_reels_text(view, reels), stderr: "" },
+            }
+        }
+    }
+    if s.act(action, std.sys.Clock.now() / 1_000_000) { let _ = deck_until(mut s, target, 7_000, |s| !s.view().busy) }
+    let answered = s.view()
+    let out = "${answered.note}\n"
+    let good = answered.tone == .Good
+    if good && deck_until(mut s, target, 2_000, |s| s.settled()) { out.push(deck_outcome(s.view(), action)) }
+    StudioRunResult { exit_code: if good { 0 } else { 1 }, stdout: out, stderr: "" }
+}

@@ -791,7 +791,8 @@ pub fn studio_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
 
 /// Runs the real console: initial connect, then `--once` or the interactive
 /// REPL over stdio until quit or EOF. Returns the process exit status.
-pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget> = .None) -> u8
+pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget> = .None,
+    deck: Option<DeckTarget> = .None) -> u8
     needs { StudioHttp, freemix.studio_admin.AdminLink, std.sys.Stdio, freemix.client.ClientTransport, SecretInput,
         std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     // Device commands do not need the HTTP session or its token.
@@ -810,6 +811,12 @@ pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studi
     if opts.once is .Some(line) {
         if parse_wall_line(line) is .Some(command) {
             let outcome = run_wall_command(command, control)
+            return if studio_write_stdout(outcome.stdout) { outcome.exit_code } else { 1u8 }
+        }
+    }
+    if opts.once is .Some(line) {
+        if parse_deck_line(line) is .Some(command) {
+            let outcome = run_deck_command(command, deck)
             return if studio_write_stdout(outcome.stdout) { outcome.exit_code } else { 1u8 }
         }
     }
@@ -857,6 +864,10 @@ pub fn run_console_session(opts: StudioCliOptions, control: Option<freemix.studi
                         }
                         if parse_wall_line(line) is .Some(command) {
                             if !studio_write_stdout(run_wall_command(command, control).stdout) { return 1u8 }
+                            continue
+                        }
+                        if parse_deck_line(line) is .Some(command) {
+                            if !studio_write_stdout(run_deck_command(command, deck).stdout) { return 1u8 }
                             continue
                         }
                         let result = handle_operator_line(current.clone(), line)

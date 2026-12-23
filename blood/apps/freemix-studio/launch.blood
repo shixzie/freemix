@@ -93,6 +93,11 @@ pub fn LaunchPlan.target(plan: LaunchPlan) -> freemix.studio_admin.AdminTarget f
     freemix.studio_admin.AdminTarget.open("127.0.0.1:${plan.control_port}", plan.keys.admin)?
 }
 
+/// The same endpoint and credential, for a replay session.
+pub fn LaunchPlan.deck(plan: LaunchPlan) -> DeckTarget fails { freemix.studio_admin.AdminError } {
+    DeckTarget.open("127.0.0.1:${plan.control_port}", plan.keys.admin)?
+}
+
 pub fn LaunchPlan.operator_key(plan: LaunchPlan) -> str { plan.keys.operator.clone() }
 
 // The end of the daemon's log, without this launch's keys.

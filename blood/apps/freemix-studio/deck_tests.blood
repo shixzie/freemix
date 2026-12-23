@@ -1,0 +1,259 @@
+namespace freemix_studio_main
+
+priv fn td_op(line: str) -> Option<freemix.protocol.ReplayOperation> {
+    if parse_deck_line(line) is .Some(.Do(op)) { .Some(op) } else { .None }
+}
+
+test "replay: command lines parse strictly" {
+    assert parse_deck_line("cut") is .None && parse_deck_line("replay") == .Some(.Status) && parse_deck_line("reel") == .Some(.Reels)
+    assert td_op("replay in") == .Some(.MarkIn) && td_op("replay last 10") == .Some(.CaptureLast { seconds: 10 })
+    assert td_op("replay capture Late  goal") == .Some(.CaptureMarks { name: .Some("Late  goal") })
+    assert td_op("replay rename 4 Second half") == .Some(.RenameEvent { event: 4, name: "Second half" })
+    assert td_op("replay cue 5 3 2") == .Some(.Cue { input: deck_wire(5), event: 3, angle: .Some(deck_wire(2)) })
+    assert td_op("replay cue 5 3") == .Some(.Cue { input: deck_wire(5), event: 3, angle: .None })
+    assert td_op("replay play 5 50") == .Some(.Play { input: deck_wire(5), speed: .Half })
+    assert td_op("replay step 5 -10") == .Some(.Step { input: deck_wire(5), frames: -10 })
+    assert td_op("replay return 5 1") == .Some(.Return { input: deck_wire(5), to: deck_wire(1) })
+    assert td_op("replay delete 4 confirm") == .Some(.DeleteEvent { event: 4 }) && parse_deck_line("replay delete 4") is .Some(.Unconfirmed(_))
+    let entry = freemix.protocol.ReplayPlaylistEntry { event: 1, angle: .Some(deck_wire(2)), speed: .Half }
+    assert td_op("replay playlist 5 1:2@50") == .Some(.PlaylistSet { input: deck_wire(5), entries: [entry] })
+    assert td_op("replay playlist 5 clear") == .Some(.PlaylistSet { input: deck_wire(5), entries: [] })
+    assert td_op("replay playlist 5 list 7") == .Some(.PlaylistFromList { input: deck_wire(5), list: 7 })
+    for bad in ["replay in 2", "replay last 7", "replay last", "replay cue 5", "replay cue 5 3 0", "replay play 5 60", "replay play", "replay step 5 0",
+        "replay step 5 601", "replay live 5", "replay live 5 maybe", "replay return 5 5", "replay return 5", "replay link 5 5", "replay playlist 5",
+        "replay playlist 5 1@50@50", "replay delete 4 yes", "replay jump", "replay settings retention=5", "replay settings return=301",
+        "replay settings transition=fade:0", "replay settings root=/tmp", "reel create 1:2", "reel create 1:2,dissolve=5 name=A",
+        "reel create 1 name=A", "reel export 1 ../a.mp4", "reel export 1 a.mov", "reel export 0 a.mp4", "reel delete", "reel cancel x"] {
+        assert parse_deck_line(bad) is .Some(.Usage(_))
+    }
+    let .Some(.SaveReel { reel, name, clips }) = parse_deck_line("reel create 1:2 3:1,speed=50,dissolve=5,reverse name=First  half") else { assert false; return }
+    assert reel == 0 && name == "First  half" && clips.len() == 2 && clips[1].speed_percent == 50 && clips[1].dissolve_frames == 5 && clips[1].reverse
+    assert parse_deck_line("reel export 2 /exports/a.mkv") == .Some(.Export { reel: 2, destination: "/exports/a.mkv" })
+}
+
+test "replay: a settings line keeps what it omits and never sends a directory" {
+    let base = freemix.protocol.ReplaySettings.default()
+    base.sources = [deck_wire(1)]
+    base.storage_root = .Some("/private/replay")
+    let .Some(.Settings(edit)) = parse_deck_line("replay settings return=0 transition=fade:12") else { assert false; return }
+    let next = deck_merge(base, edit)
+    assert next.sources == base.sources && next.retention_seconds == base.retention_seconds && next.storage_root is .None
+    assert next.auto_return == .Some(0) && next.transition.duration_frames == 12 && next.is_valid()
+    let .Some(.Settings(off)) = parse_deck_line("replay settings sources=none return=off") else { assert false; return }
+    assert deck_merge(next, off).sources.is_empty() && deck_merge(next, off).auto_return is .None
+}
+
+test "replay: launch grants are complete, unique and only for a supervised daemon" {
+    let all = ["--project", "a.freemix", "--allow-replay", "1", "--allow-replay", "2", "--replay-dir", "r", "--replay-export-dir", "e", "--replay"].to_vec()
+    let run = t_options(all)?
+    assert run.replay && run.grants.native_media && run.grants.args.len() == 8
+    let argv = freemix.studio.studio_daemon_argv("a.freemix", 1, 2, run.grants)
+    assert argv.contains("--native-media") && argv.contains("--replay-export-dir")
+    for bad in [["--replay"].to_vec(), ["--project", "a.freemix", "--allow-replay", "1"].to_vec(), ["--allow-replay", "1"].to_vec(),
+        ["--project", "a.freemix", "--allow-replay", "1", "--replay-dir", "r", "--replay-export-dir", "r/"].to_vec(),
+        ["--project", "a.freemix", "--allow-replay", "1", "--allow-replay", "1", "--replay-dir", "r", "--replay-export-dir", "e"].to_vec(),
+        ["--project", "a.freemix", "--replay-max-mib", "64"].to_vec(), ["--project", "a.freemix", "--replay-dir", "r", "--replay-export-dir", "e"].to_vec(),
+        ["--replay", "--outputs", "--control", "127.0.0.1:1"].to_vec()] { assert (try parse_args(bad)).is_err() }
+    assert t_options(["--replay-snapshot", "a.png", "--control", "127.0.0.1:9100"].to_vec())?.replay_snapshot == .Some("a.png")
+}
+
+priv fn td_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "7", state_epoch: 1, log_id: "log" }
+}
+
+priv fn td_target() -> DeckTarget fails { freemix.studio_admin.AdminError } { DeckTarget.open("127.0.0.1:9100", "local-secret")? }
+
+priv fn td_inject(message: freemix.protocol.ServerMessage) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    freemix.client.ClientTransport.inject_inbound(freemix.protocol.encode_server_line(message)?)?
+}
+
+priv fn td_answer(result: freemix.protocol.CommandResult) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    freemix.client.ClientTransport.inject_inbound(freemix.client.encode_command_result_line(result)?)?
+}
+
+priv fn td_batch(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.ServerMessage {
+    .DurableEventBatch(freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: td_server(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) }],
+    })
+}
+
+priv fn td_program(revision: u64, program: u64) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .DesiredSwitcher {
+        program: deck_wire(program), preview: deck_wire(1), manual_transition: .Inactive, overlays: [],
+        fade_to_black: freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() },
+    })
+}
+
+priv fn td_hello(role: freemix.protocol.Role) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: role, permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary { digest: "test", total: 0, available: 0, degraded: 0, unavailable: 0 },
+        server: td_server(), current_revision: 5, outcome: .Snapshot { reason: .NoCursor },
+    }))?
+    let ftb = freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() }
+    td_inject(.Snapshot(freemix.protocol.SnapshotMessage {
+        engine: td_server().engine_identity(), revision: 5, show_name: "Match", outputs: [],
+        inputs: [1u64, 2, 5, 6].to_vec().map { id => freemix.protocol.InputStatus { input: deck_wire(id), name: "Input", lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "", paused: false, closed: false, offline: .None } } },
+        desired_program: deck_wire(2), desired_preview: deck_wire(1), realized_program: deck_wire(2), realized_preview: deck_wire(1),
+        desired_manual_transition: .Inactive, realized_manual_transition: .Inactive, desired_fade_to_black: ftb, realized_fade_to_black: ftb,
+        streams: [], recordings: [], edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(), input_video_delays: [], frame_rate: freemix.types.FPS_25,
+        playlist_follows: false, media_states: 0, paged_states: 0, frozen_inputs: [],
+    }))?
+}
+
+priv fn td_sent() -> Vec<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError } {
+    let out: Vec<freemix.protocol.ClientMessage> = []
+    while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+        if !line.starts_with("Bearer ") { out.push(freemix.protocol.decode_client_line(line)?) }
+    }
+    out
+}
+
+/// A session that has the status of `check_status`.
+priv fn td_start(role: freemix.protocol.Role) -> DeckSession needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = DeckSession.new("run1")
+    s.scrub = false
+    s.step(td_target()?, 1)
+    td_hello(role)?
+    s.step(td_target()?, 2)
+    for message in td_sent()? {
+        match message {
+            .ReplayStatusRequest(ask) => {
+                let status = check_status(td_server())
+                status.request_id = .Some(ask.request_id.clone())
+                td_inject(.ReplayStatus(status))?
+            }
+            .ReelStatusRequest(ask) => td_inject(.ReelStatus(freemix.protocol.ReelStatusMessage {
+                server: td_server(), sequence: 1, request_id: .Some(ask.request_id.clone()), reels: [], exports: [],
+            }))?,
+            _ => (),
+        }
+    }
+    s.step(td_target()?, 3)
+    s
+}
+
+priv fn td_command() -> freemix.protocol.CommandMessage needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError } {
+    for message in td_sent()? { if message is .Command(command) { return command.clone() } }
+    fail freemix.studio_admin.AdminError { message: "no command was sent" }
+}
+
+test "replay: a command is reported done only by its own answer and then refreshes the status" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Operator)?
+        assert s.settled() && s.view().status is .Some(_) && s.view().reels is .Some(_) && s.view().last_live == .Some(2)
+        assert s.act(.Replay(.MarkIn), 4)
+        let command = td_command()?
+        assert command.id.starts_with("run1-") && command.idempotency_key == command.id && command.payload == .Replay { operation: .MarkIn }
+        assert !s.act(.Replay(.MarkOut), 5) && s.view().note.contains("still waiting for Mark in") && s.view().busy
+        td_answer(.Accepted { id: "other", revision: 5, scheduled_frame: .None })?
+        s.step(td_target()?, 6)
+        assert s.view().busy && s.view().tone != .Good
+        td_answer(.Accepted { id: command.id.clone(), revision: 5, scheduled_frame: .None })?
+        s.step(td_target()?, 7)
+        assert !s.view().busy && s.view().tone == .Good && !s.settled()
+        assert td_sent()?.any { message => message is .ReplayStatusRequest(_) }
+        // An unknown outcome is not a refusal, and nothing is sent again.
+        assert s.act(.Replay(.CaptureLast { seconds: 5 }), 8)
+        let next = td_command()?
+        td_answer(.Rejected { id: next.id.clone(), code: "unavailable", message: "replay outcome unknown; inspect status before issuing another command",
+            fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(td_target()?, 9)
+        assert s.view().tone == .Bad && s.view().note.contains("UNCONFIRMED")
+        assert s.act(.Replay(.MarkOut), 10)
+        let _ = td_command()?
+        s.step(td_target()?, 5_010)
+        assert !s.view().online && s.view().status is .None && s.view().note.contains("Mark out UNCONFIRMED")
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "replay: roles are checked before anything is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let settings = check_status(td_server()).settings
+        let edit = DeckAction.Settings { settings: settings.clone(), base: settings.clone() }
+        let give_back = DeckAction.Replay(.Return { input: deck_wire(5), to: deck_wire(2) })
+        let viewer = td_start(.Viewer)?
+        assert !viewer.act(.Replay(.MarkIn), 4) && !viewer.act(give_back, 4) && !viewer.act(edit, 4)
+        viewer.close()
+        let replay = td_start(.Replay)?
+        assert !replay.act(give_back, 4) && replay.view().note.contains("operator role") && !replay.act(edit, 4)
+        assert !replay.act(.Reel(.Delete { reel: 1 }), 4) && freemix.client.ClientTransport.outbound_len() == 0
+        assert replay.act(.Reel(.CancelExport { job: 1 }), 4)
+        let _ = td_sent()?
+        replay.close()
+        let graphics = td_start(.Graphics)?
+        assert !graphics.act(.Replay(.MarkIn), 4)
+        // Someone else's newer settings are not overwritten.
+        let old = settings.clone()
+        old.retention_seconds = 60
+        assert !graphics.act(.Settings { settings: settings.clone(), base: old }, 4) && graphics.view().note.contains("another session")
+        assert graphics.act(edit, 4)
+        assert td_command()?.expected_revision == .Some(5)
+        graphics.close()
+        let operator = td_start(.Operator)?
+        assert operator.act(give_back, 4)
+    }
+}
+
+test "replay: Program, stale reports and a daemon without replay are shown as they are" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = td_start(.Operator)?
+        td_inject(td_program(6, 5))?
+        s.step(td_target()?, 4)
+        assert s.view().program == 5 && s.view().last_live == .Some(2) && s.view().revision == 6
+        let .Some(status) = s.view().status else { assert false; return }
+        assert deck_player_text(s.view(), status, status.players[0]).starts_with("ON PROGRAM, PLAYING 50%, event 3 Goal 0:02.0 of 0:04.0")
+        assert deck_marks_text(s.view(), status) == "In 0:08.0 ago, out 0:03.0 ago, length 0:05.0"
+        assert deck_storage_text(status).contains("storage unknown")
+        s.step(td_target()?, 6_100)
+        assert s.view().online && s.view().status is .None && s.view().problem.contains("stopped reporting")
+        assert !s.act(.Replay(.MarkIn), 6_101)
+        s.close()
+        let _ = td_sent()?
+        let bare = DeckSession.new("run2")
+        bare.scrub = false
+        bare.step(td_target()?, 1)
+        td_hello(.Operator)?
+        bare.step(td_target()?, 2)
+        for message in td_sent()? {
+            let id = match message { .ReplayStatusRequest(ask) => ask.request_id.clone(), .ReelStatusRequest(ask) => ask.request_id.clone(), _ => continue }
+            td_inject(.Error(freemix.protocol.ErrorMessage {
+                request_id: .Some(id), current_revision: .None, error: freemix.protocol.StructuredError.new("unavailable", "replay is not enabled", false),
+            }))?
+        }
+        bare.step(td_target()?, 3)
+        assert bare.settled() && bare.view().problem.contains("replay is not enabled")
+        assert !bare.act(.Replay(.MarkIn), 4) && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "replay: commands without a credential or a confirmation change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, freemix.client.ClientTransport.Memory } {
+        assert run_deck_command(.Status, .None).stdout.contains("--control")
+        assert run_deck_command(.Help, .None).exit_code == 0 && run_deck_command(.Usage("usage"), .None).exit_code == 2
+        assert run_deck_command(.Unconfirmed("reel delete 1 confirm"), .Some(td_target()?)).stdout.contains("nothing was changed")
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        assert (try DeckTarget.open("192.168.1.4:9100", "secret")).is_err()
+    }
+}
+
+test "replay: a playlist becomes a new reel with a named angle for each clip" {
+    let status = check_status(td_server())
+    let reel = freemix.protocol.ReelStatus {
+        id: 4, total_frames: .None, error: .None, spec: freemix.protocol.ReelSpec { id: 4, name: "Old", music: .None, clips: [] },
+    }
+    let view = DeckView { online: true, status: .Some(status.clone()),
+        reels: .Some(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 1, request_id: .None, reels: [reel], exports: [] }) }
+    let .Ok(spec) = playlist_reel(view, status.players[1], "Best") else { assert false; return }
+    assert spec.id == 5 && spec.clips.len() == 1 && spec.clips[0].angle == deck_wire(1) && spec.clips[0].speed_percent == 50
+    assert playlist_reel(view, status.players[0], "Best") is .Err(_) && playlist_reel(view, status.players[1], "") is .Err(_)
+}

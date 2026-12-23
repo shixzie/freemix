@@ -42,6 +42,9 @@ pub struct StudioCliOptions {
     /// The Multiview window, over the same control session.
     pub multiview: bool = false,
     pub multiview_snapshot: Option<str> = .None,
+    /// The Replay window, over its own control session.
+    pub replay: bool = false,
+    pub replay_snapshot: Option<str> = .None,
     /// Start and supervise a local daemon for this `.freemix` bundle.
     pub project: Option<str> = .None,
     pub daemon: Option<str> = .None,
@@ -182,6 +185,51 @@ pub fn bundle_path(path: str) -> str {
     path[0..end].clone()
 }
 
+/// Takes one replay grant, as `StudioDaemonGrants.take` does for the others.
+priv fn take_replay_grant(mut grants: freemix.studio.StudioDaemonGrants, args: Vec<str>, at: u64) -> Option<u64> fails { StudioUsageError } {
+    let option = args[at].clone()
+    let repeats = option == "--allow-replay"
+    if !repeats && option != "--replay-dir" && option != "--replay-export-dir" && option != "--replay-max-mib" { return .None }
+    if !repeats && grants.has(option) { fail StudioUsageError { message: "option ${option} was provided more than once" } }
+    if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+        fail StudioUsageError { message: "missing value for ${option}" }
+    }
+    let value = args[at + 1].clone()
+    let number = std.num.parse_u64(value) ?? 0
+    if repeats && number == 0 { fail StudioUsageError { message: "--allow-replay requires a positive input ID" } }
+    if option == "--replay-max-mib" && (number < 16 || number > 1_073_741_824) {
+        fail StudioUsageError { message: "--replay-max-mib requires a number from 16 to 1073741824" }
+    }
+    grants.native_media = true
+    grants.args.push(option)
+    grants.args.push(value)
+    .Some(at + 2)
+}
+
+/// The daemon needs all of them together. It checks the directories itself.
+priv fn check_replay_grants(grants: freemix.studio.StudioDaemonGrants) fails { StudioUsageError } {
+    let cameras: Vec<u64> = []
+    let dirs: Vec<str> = []
+    let any = false
+    for i in 0..grants.args.len() {
+        match grants.args[i] {
+            "--allow-replay" => {
+                let id = std.num.parse_u64(grants.args[i + 1]) ?? 0
+                if cameras.contains(id) { fail StudioUsageError { message: "--allow-replay ${id} was provided more than once" } }
+                cameras.push(id)
+            }
+            "--replay-dir" | "--replay-export-dir" => dirs.push(bundle_path(grants.args[i + 1])),
+            "--replay-max-mib" => any = true,
+            _ => (),
+        }
+    }
+    if cameras.is_empty() && dirs.is_empty() && !any { return }
+    if cameras.is_empty() || cameras.len() > 8 || dirs.len() != 2 {
+        fail StudioUsageError { message: "replay requires --replay-dir, --replay-export-dir and --allow-replay for 1 to 8 inputs" }
+    }
+    if dirs[0] == dirs[1] { fail StudioUsageError { message: "--replay-dir and --replay-export-dir must be different directories" } }
+}
+
 pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
     let url: str = DEFAULT_STUDIO_URL.clone()
     let token: Option<str> = .None
@@ -197,6 +245,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let outputs_snapshot: Option<str> = .None
     let multiview = false
     let multiview_snapshot: Option<str> = .None
+    let replay = false
+    let replay_snapshot: Option<str> = .None
     let project: Option<str> = .None
     let daemon: Option<str> = .None
     let grants = freemix.studio.StudioDaemonGrants {}
@@ -255,7 +305,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             admin_control = .Some(args[at + 1].clone())
             at += 2
-        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--multiview-snapshot" || arg == "--project" || arg == "--daemon" {
+        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--multiview-snapshot" || arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
                 fail StudioUsageError { message: "missing value for ${arg}" }
             }
@@ -264,6 +314,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
                 "--control" => control = .Some(value),
                 "--outputs-snapshot" => outputs_snapshot = .Some(value),
                 "--multiview-snapshot" => multiview_snapshot = .Some(value),
+                "--replay-snapshot" => replay_snapshot = .Some(value),
                 "--project" => project = .Some(value),
                 _ => daemon = .Some(value),
             }
@@ -273,6 +324,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             at += 1
         } else if arg == "--multiview" {
             multiview = true
+            at += 1
+        } else if arg == "--replay" {
+            replay = true
             at += 1
         } else if arg == "--devices" {
             devices = true
@@ -310,6 +364,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             once = .Some(line.clone())
             at = args.len()
+        } else if take_replay_grant(mut grants, args, at)? is .Some(next) {
+            at = next
         } else if (grants.take(args, at) catch { e => fail StudioUsageError { message: e.message } }) is .Some(next) {
             at = next
         } else {
@@ -330,10 +386,10 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         fail StudioUsageError { message: "--window requires a live interactive session" }
     }
     let panels: u64 = 0
-    for chosen in [outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_)] { if chosen { panels += 1 } }
+    for chosen in [outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_), replay, replay_snapshot is .Some(_)] { if chosen { panels += 1 } }
     let console = panels > 0
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
-        fail StudioUsageError { message: "--outputs, --multiview and their snapshots open one window and cannot be combined with other modes" }
+        fail StudioUsageError { message: "--outputs, --multiview, --replay and their snapshots open one window and cannot be combined with other modes" }
     }
     if project is .Some(path) {
         if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
@@ -343,12 +399,13 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             fail StudioUsageError { message: "--project requires a .freemix bundle" }
         }
         grants.validate() catch { e => fail StudioUsageError { message: e.message } }
+        check_replay_grants(grants)?
     } else {
         if !grants.is_empty() || daemon is .Some(_) {
-            fail StudioUsageError { message: "daemon options such as --daemon, --native-media, --live-lan-listen and --record-program require --project" }
+            fail StudioUsageError { message: "daemon options such as --daemon, --native-media, --live-lan-listen, --record-program and --allow-replay require --project" }
         }
         if console && control is .None && admin_control is .None {
-            fail StudioUsageError { message: "--outputs and --multiview require --control 127.0.0.1:PORT or --project" }
+            fail StudioUsageError { message: "--outputs, --multiview and --replay require --control 127.0.0.1:PORT or --project" }
         }
     }
     let supervised = project is .Some(_)
@@ -363,7 +420,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, multiview, multiview_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -404,10 +461,16 @@ pub fn help_text() -> str {
     out.push("                     cell for Preview, and edit the two saved grids\n")
     out.push("  --multiview-snapshot <png>\n")
     out.push("                     Write the live Multiview window as a PNG without opening it\n\n")
+    out.push("Replay (needs --control or --project):\n")
+    out.push("  --replay           Open the macOS Replay window: marks and captures, both players,\n")
+    out.push("                     playlists, reels and exports\n")
+    out.push("  --replay-snapshot <png>\n")
+    out.push("                     Write the live Replay window as a PNG without opening it\n\n")
     out.push("Local daemon (stops when Studio exits; restarts after a crash):\n")
     out.push("  --project <show.freemix>\n")
     out.push("                     Start freemixd for this bundle with new random keys. Add\n")
-    out.push("                     --outputs, --multiview, --window or --once, or use the prompt\n")
+    out.push("                     --outputs, --multiview, --replay, --window or --once, or use\n")
+    out.push("                     the prompt\n")
     out.push("  --daemon <path>    freemixd program [default: next to freemix-studio]\n")
     out.push("  Nothing below is allowed unless named. Any of them except --web-state-dir\n")
     out.push("  starts native media. See freemixd --help for each option:\n")
@@ -416,7 +479,9 @@ pub fn help_text() -> str {
     out.push("    --record-segment-seconds[-2] <n>, --record-bitrate-kbps[-2] <n>,\n")
     out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
     out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
-    out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>\n")
+    out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")
+    out.push("    --allow-replay <id> (up to 8), --replay-dir <dir>, --replay-export-dir <dir>,\n")
+    out.push("    --replay-max-mib <n>. The export directory must exist\n")
     out.push("  An existing movie is kept: the daemon records to <name>-2, then <name>-3\n")
     out.push("  --web-state-dir also turns on device pairing for --devices\n\n")
     out.push("Session options:\n")
@@ -458,6 +523,7 @@ pub fn help_text() -> str {
     out.push("  lan pin <set|clear>\n")
     out.push("                     Change LiveLAN; `pin set` asks for the PIN without echo\n")
     out.push("  multiview          Show both saved grids; `multiview help` lists its commands\n")
+    out.push("  replay, reel       Show replay or reel status; `replay help` lists the commands\n")
     out.push("  undo, redo         Undo or redo the last show edit\n")
     out.push("  help               Show operator command help\n")
     out.push("  quit, exit         Exit cleanly (EOF on stdin also exits 0)\n")
@@ -486,6 +552,7 @@ pub fn operator_help_text() -> str {
     out.push("  stream <start|stop> <target>       control a stream target\n")
     out.push("  lan <on|off> | lan source <program|output> | lan viewers <1-32> | lan pin <set|clear>\n")
     out.push(WALL_USAGE)
+    out.push(DECK_USAGE)
     out.push("  undo | redo                        undo or redo the last show edit\n")
     out.push("  help                               this help\n")
     out.push("  quit | exit                        leave the console\n")

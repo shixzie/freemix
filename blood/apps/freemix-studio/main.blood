@@ -38,6 +38,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                 } else {
                     let control: Option<freemix.studio_admin.AdminTarget> = .None
+                    let deck: Option<DeckTarget> = .None
                     let endpoint: Option<str> = match opts.control { .Some(value) => .Some(value.clone()), .None => opts.admin_control.clone() }
                     if endpoint is .Some(address) {
                         let key = match opts.control {
@@ -50,6 +51,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                             return refuse(names)
                         }
                         control = .Some(freemix.studio_admin.AdminTarget.session(address, secret) catch { error => return refuse(error.message) })
+                        deck = .Some(DeckTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
                     let admin: Option<freemix.studio_admin.AdminTarget> = .None
                     if opts.admin_control is .Some(address) {
@@ -58,7 +60,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
-                    provide { std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } { run_modes(opts, control, admin) }
+                    provide { std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } { run_modes(opts, control, admin, deck) }
                 }
             },
         },
@@ -81,6 +83,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
     needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let plan = plan_launch(project, opts.daemon, opts.grants) catch { error => return refuse(error.message) }
     let control = plan.target() catch { error => return refuse(error.message) }
+    let deck = plan.deck() catch { error => return refuse(error.message) }
     let stop = std.sync.Channel.new<bool>(1)
     let reports = std.sync.Channel.new<LaunchReport>(4)
     let code = scope {
@@ -95,7 +98,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
             let session = opts.clone()
             session.url = "http://127.0.0.1:${plan.http_port}"
             session.token = .Some(plan.operator_key())
-            result = run_modes(session, .Some(control.clone()), .Some(control))
+            result = run_modes(session, .Some(control.clone()), .Some(control), .Some(deck))
         }
         stop.close()
         child.join_ok()
@@ -107,7 +110,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 }
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
-    admin: Option<freemix.studio_admin.AdminTarget>) -> u8 needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8 needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
         return match (try run_outputs_window(target, opts.outputs_snapshot)) {
@@ -128,18 +131,28 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
             }
         }
     }
+    if opts.replay || opts.replay_snapshot is .Some(_) {
+        let .Some(target) = deck else { return refuse("--replay requires --control") }
+        return match (try run_deck_window(target, opts.replay_snapshot)) {
+            .Ok(()) => 0u8,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("freemix-studio: replay window failed: ${error}")
+                1u8
+            }
+        }
+    }
     provide { freemix.client.ClientTransport.Tcp } {
         provide { SecretInput.Terminal } {
             if admin is .Some(target) {
-                provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control) }
+                provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control, deck) }
             } else {
-                provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control) }
+                provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control, deck) }
             }
         }
     }
 }
 
-priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>) -> u8
+priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
     needs { freemix.client.ClientTransport, SecretInput, std.sys.Host,
         freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -161,7 +174,7 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
                 },
             }
         } else {
-            run_console_session(opts.clone(), control)
+            run_console_session(opts.clone(), control, deck)
         }
     }
 }

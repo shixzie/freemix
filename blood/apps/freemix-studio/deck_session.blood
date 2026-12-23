@@ -1,0 +1,478 @@
+namespace freemix_studio_main
+
+// One control session for the replay console and window. It follows the
+// daemon's replay and reel reports and sends one command at a time. It never
+// repeats a command whose outcome is unknown, and reports a command as done
+// only after the daemon has answered it.
+
+priv const DECK_ANSWER_MS: u64 = 5_000
+priv const DECK_SILENCE_MS: u64 = 16_000
+priv const DECK_RESYNC_MS: u64 = 1_000
+// The daemon reports about once a second. After this long, ask.
+priv const DECK_ASK_MS: u64 = 2_500
+// Older reports are shown as out of date and cannot be acted on.
+priv const DECK_STALE_MS: u64 = 6_000
+
+/// Where the control credential is sent. Not `Show`: it holds the credential.
+pub struct DeckTarget { priv endpoint: str, priv token: str }
+
+/// The address and credential rules are those of `AdminTarget.session`.
+pub fn DeckTarget.open(endpoint: str, token: str) -> DeckTarget fails { freemix.studio_admin.AdminError } {
+    let _ = freemix.studio_admin.AdminTarget.session(endpoint, token)?
+    DeckTarget { endpoint: endpoint.clone(), token: token.clone() }
+}
+
+@derive(Eq, Show)
+pub enum DeckAction {
+    Replay(freemix.protocol.ReplayOperation)
+    Reel(freemix.protocol.ReelOperation)
+    /// `base` is the configuration the operator started from: the edit is
+    /// refused if it changed since.
+    Settings { settings: freemix.protocol.ReplaySettings, base: freemix.protocol.ReplaySettings }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeckPhase { Idle, Greeting, Live }
+
+@derive(Eq)
+priv struct DeckSent { id: str, label: str, at: u64 }
+
+@derive(Eq)
+priv struct DeckAsk { id: str, at: u64 }
+
+/// Everything a replay surface shows. It carries no credential or path. A
+/// `*_refusal` says why a group of controls is unavailable.
+@derive(Eq, Show)
+pub struct DeckView {
+    pub online: bool = false
+    pub link: str = "Connecting"
+    pub role: str = ""
+    pub show: str = ""
+    pub revision: u64 = 0
+    pub rate: freemix.types.FrameRate = freemix.types.FPS_25
+    pub inputs: Vec<freemix.studio_admin.OutputChoice> = []
+    pub program: u64 = 0
+    /// The last input on Program that is not a Replay input, seen here.
+    pub last_live: Option<u64> = .None
+    pub status: Option<freemix.protocol.ReplayStatusMessage> = .None
+    pub reels: Option<freemix.protocol.ReelStatusMessage> = .None
+    /// Why there is no current replay status, or empty.
+    pub problem: str = ""
+    pub replay_refusal: Option<str> = .None
+    pub return_refusal: Option<str> = .None
+    pub edit_refusal: Option<str> = .None
+    pub busy: bool = false
+    pub note: str = ""
+    pub tone: freemix.studio_admin.OutputTone = .Quiet
+}
+
+pub struct DeckSession {
+    view: DeckView = DeckView {}
+    phase: DeckPhase = .Idle
+    role: freemix.protocol.Role = .Viewer
+    nonce: str
+    serial: u64 = 0
+    // The TCP transport keeps every sent line for inspection. A live session
+    // drops them at once, because the first one is the credential.
+    scrub: bool = true
+    denied: bool = false
+    retry_at: u64 = 0
+    attempts: u64 = 0
+    heard_at: u64 = 0
+    began_at: u64 = 0
+    synced_at: u64 = 0
+    resync: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    sent: Option<DeckSent> = .None
+    asked: Option<DeckAsk> = .None
+    asked_reels: Option<DeckAsk> = .None
+    replay_at: u64 = 0
+    reels_at: u64 = 0
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+pub fn DeckSession.new(nonce: str) -> DeckSession { DeckSession { nonce: nonce.clone() } }
+
+/// Whether the daemon refused this credential or Studio version.
+pub fn DeckSession.refused(s: DeckSession) -> bool { s.phase == .Idle && s.denied }
+
+/// Synchronized, with nothing unanswered. Replay itself may be unavailable.
+pub fn DeckSession.settled(s: DeckSession) -> bool {
+    s.phase == .Live && s.sent is .None && s.asked is .None && s.asked_reels is .None && !s.resync
+}
+
+pub fn DeckSession.view(s: DeckSession) -> DeckView {
+    let v = s.view.clone()
+    v.busy = s.sent is .Some(_)
+    v
+}
+
+priv fn deck_say(mut s: DeckSession, tone: freemix.studio_admin.OutputTone, text: str) {
+    s.view.tone = tone
+    s.view.note = text.clone()
+}
+
+priv fn deck_send(mut s: DeckSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.close()
+    if s.sent is .Some(sent) {
+        let text = "${sent.label} UNCONFIRMED: ${reason}. Check the status before repeating it."
+        deck_say(mut s, .Bad, text)
+    }
+    s.sent = .None
+    s.asked = .None
+    s.asked_reels = .None
+    s.phase = .Idle
+    s.denied = slow
+    s.resync = false
+    s.attempts += 1
+    s.retry_at = now_ms + if slow || s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) }
+    s.view.online = false
+    s.view.link = reason.clone()
+    s.view.role = ""
+    s.view.status = .None
+    s.view.reels = .None
+    s.view.problem = ""
+}
+
+priv fn deck_greet(mut s: DeckSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.asked = .None
+    s.asked_reels = .None
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return deck_offline(mut s, "the daemon's control port is unreachable", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return deck_offline(mut s, "invalid handshake", now_ms, true) }
+    if !deck_send(mut s, "Bearer ${target.token}\n") || !deck_send(mut s, hello) {
+        deck_offline(mut s, "the control connection was lost", now_ms)
+    }
+}
+
+/// Advances the session without blocking. Call it every few milliseconds.
+pub fn DeckSession.step(mut s: DeckSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if now_ms < s.retry_at { return }
+        deck_greet(mut s, target, now_ms)
+    }
+    for _ in 0..256 {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch {
+            _ => return deck_offline(mut s, "the control connection was lost", now_ms)
+        }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            deck_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server is .None {
+                return deck_offline(mut s, "the daemon refused the credential", now_ms, true)
+            }
+            return deck_offline(mut s, "the daemon closed the control session", now_ms)
+        }
+        break
+    }
+    if s.sent is .Some(sent) && now_ms >= sent.at + DECK_ANSWER_MS {
+        return deck_offline(mut s, "the daemon did not answer in time", now_ms)
+    }
+    if now_ms >= s.heard_at + DECK_SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + DECK_ANSWER_MS) {
+        return deck_offline(mut s, "the daemon stopped responding", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.resync && s.sent is .None && now_ms >= s.synced_at + DECK_RESYNC_MS {
+        // Only a new handshake returns a snapshot.
+        freemix.client.ClientTransport.close()
+        return deck_greet(mut s, target, now_ms)
+    }
+    if s.view.status is .Some(_) && now_ms >= s.replay_at + DECK_STALE_MS {
+        s.view.status = .None
+        s.view.problem = "The daemon stopped reporting replay status"
+    }
+    if s.view.reels is .Some(_) && now_ms >= s.reels_at + DECK_STALE_MS { s.view.reels = .None }
+    deck_ask_due(mut s, now_ms)
+}
+
+pub fn DeckSession.close(mut s: DeckSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.close()
+    s.phase = .Idle
+}
+
+priv fn deck_overdue(asked: Option<DeckAsk>, heard: u64, now_ms: u64) -> bool {
+    match asked { .Some(ask) => now_ms >= ask.at + DECK_ASK_MS, .None => now_ms >= heard + DECK_ASK_MS }
+}
+
+priv fn deck_ask_due(mut s: DeckSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if deck_overdue(s.asked, s.replay_at, now_ms) { deck_ask_one(mut s, false, now_ms) }
+    if s.phase == .Live && deck_overdue(s.asked_reels, s.reels_at, now_ms) { deck_ask_one(mut s, true, now_ms) }
+}
+
+priv fn deck_ask_one(mut s: DeckSession, reels: bool, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    let id = "${s.nonce}-q${s.serial}"
+    let request: freemix.protocol.ClientMessage = if reels {
+        .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone() })
+    } else { .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone() }) }
+    let line = freemix.protocol.encode_client_line(request) catch { _ => return }
+    if reels { s.asked_reels = .Some(DeckAsk { id, at: now_ms }) } else { s.asked = .Some(DeckAsk { id, at: now_ms }) }
+    if !deck_send(mut s, line) { deck_offline(mut s, "the control connection was lost", now_ms) }
+}
+
+priv fn deck_answers(asked: Option<DeckAsk>, id: Option<str>) -> bool {
+    if asked is .Some(ask) && id is .Some(got) { ask.id == got } else { false }
+}
+
+priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => deck_receipt(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return deck_offline(mut s, "the daemon rejected this Studio version", now_ms, true)
+                }
+                s.server = .Some(response.server.clone())
+                s.role = response.granted_role
+                s.view.role = response.granted_role.token()
+            }
+            .Snapshot(snapshot) => deck_install(mut s, snapshot, now_ms),
+            .DurableEventBatch(batch) => deck_commit(mut s, batch),
+            .DurableGap(_) => s.resync = true,
+            .Heartbeat(beat) => {
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !deck_send(mut s, answer) { deck_offline(mut s, "the control connection was lost", now_ms) }
+            }
+            .ReplayStatus(status) => {
+                if s.phase != .Live || s.server != .Some(status.server.clone()) { return }
+                if deck_answers(s.asked, status.request_id) { s.asked = .None }
+                // A report made before a newer one may arrive after it.
+                if s.view.status is .Some(old) && status.sequence < old.sequence { return }
+                s.replay_at = now_ms
+                s.view.problem = ""
+                s.view.status = .Some(move status)
+                deck_note_live(mut s)
+            }
+            .ReelStatus(status) => {
+                if s.phase != .Live || s.server != .Some(status.server.clone()) { return }
+                if deck_answers(s.asked_reels, status.request_id) { s.asked_reels = .None }
+                if s.view.reels is .Some(old) && status.sequence < old.sequence { return }
+                s.reels_at = now_ms
+                s.view.reels = .Some(move status)
+            }
+            .Error(error) => {
+                if s.phase == .Greeting { return deck_offline(mut s, "the daemon refused the control session", now_ms, true) }
+                deck_error(mut s, error, now_ms)
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn deck_error(mut s: DeckSession, error: freemix.protocol.ErrorMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if deck_answers(s.asked, error.request_id) {
+        s.asked = .None
+        // Ask again at the usual pace.
+        s.replay_at = now_ms
+        if error.error.code != "resource_exhausted" {
+            s.view.status = .None
+            s.view.problem = "Replay is not available: ${error.error.message}"
+        }
+    } else if deck_answers(s.asked_reels, error.request_id) {
+        s.asked_reels = .None
+        s.reels_at = now_ms
+        if error.error.code != "resource_exhausted" { s.view.reels = .None }
+    } else if s.sent is .Some(sent) && error.request_id == .Some(sent.id.clone()) {
+        let limited = error.error.code == "resource_exhausted"
+        let text = if limited { "${sent.label}: refused, too many commands; try again" }
+            else { "${sent.label} UNCONFIRMED: ${error.error.message}. Check the status before repeating it." }
+        s.sent = .None
+        deck_say(mut s, if limited { .Warn } else { .Bad }, text)
+    }
+}
+
+priv fn deck_install(mut s: DeckSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let known = match s.server { .Some(server) => server.engine_identity() == snapshot.engine, .None => false }
+    if !known { return deck_offline(mut s, "the daemon sent a snapshot of another show", now_ms, true) }
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.attempts = 0
+    s.denied = false
+    s.view.online = true
+    s.view.link = ""
+    s.view.show = snapshot.show_name.clone()
+    s.view.revision = snapshot.revision
+    s.view.rate = snapshot.frame_rate
+    s.view.program = snapshot.desired_program.value
+    s.view.inputs = snapshot.inputs.map { row => freemix.studio_admin.OutputChoice { id: row.input.value, name: row.name.clone() } }
+    s.view.replay_refusal = if s.role.allows_replay() { .None } else { .Some("needs the replay or operator role") }
+    s.view.return_refusal = if s.role.allows_transition() { .None } else { .Some("needs the operator role") }
+    s.view.edit_refusal = if s.role.allows_edit() { .None } else { .Some("needs the graphics or admin role") }
+    deck_note_live(mut s)
+    deck_ask_one(mut s, false, now_ms)
+    if s.phase == .Live { deck_ask_one(mut s, true, now_ms) }
+}
+
+// Remembers where Program was before a Replay input went on it.
+priv fn deck_note_live(mut s: DeckSession) {
+    let .Some(status) = s.view.status else { return }
+    let program = s.view.program
+    if !(status.players.any { player => player.input.value == program }) { s.view.last_live = .Some(program) }
+    if s.view.last_live is .Some(id) && !(s.view.inputs.any { row => row.id == id }) { s.view.last_live = .None }
+}
+
+priv fn deck_commit(mut s: DeckSession, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision != s.view.revision + 1 {
+        s.resync = true
+        return
+    }
+    s.view.revision = revision
+    for event in batch.events {
+        match event.event_type {
+            "undo" | "redo" | "project_replaced" | "show_renamed" => s.resync = true,
+            _ => (),
+        }
+        let payload = std.json.decode<freemix.protocol.EventPayload>(event.payload) catch { _ => continue }
+        match payload {
+            .DesiredSwitcher { program, .. } => {
+                s.view.program = program.value
+                deck_note_live(mut s)
+            }
+            .InputAdded { .. } | .InputRenamed { .. } | .InputRemoved { .. } | .InputOrderChanged { .. } => s.resync = true,
+            .ReplayChanged { operation, .. } if operation == "replay_return" => s.resync = true,
+            _ => (),
+        }
+    }
+}
+
+priv fn deck_receipt(mut s: DeckSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(sent) = s.sent else { return }
+    if freemix.client.command_result_id(result) != sent.id { return }
+    let label = sent.label.clone()
+    s.sent = .None
+    match result {
+        .Accepted { revision, .. } => deck_say(mut s, .Good, "${label}: accepted at revision ${revision}"),
+        .Rejected { code, message, .. } => {
+            // The daemon says so when its store may or may not have acted.
+            if message.contains("outcome unknown") {
+                deck_say(mut s, .Bad, "${label} UNCONFIRMED: the daemon could not confirm it. Check the status before repeating it.")
+            } else {
+                let why = if code == "revision_conflict" { "the show changed; check it and try again" } else { message.clone() }
+                deck_say(mut s, .Warn, "${label}: refused, ${why}")
+            }
+        }
+    }
+    // Show the result without waiting for the next regular report.
+    deck_ask_one(mut s, false, now_ms)
+    if s.phase == .Live { deck_ask_one(mut s, true, now_ms) }
+}
+
+priv fn deck_label(action: DeckAction) -> str {
+    match action {
+        .Settings { .. } => "Replay settings",
+        .Replay(op) => match op {
+            .Configure { .. } => "Replay settings",
+            .MarkIn => "Mark in",
+            .MarkOut => "Mark out",
+            .CaptureMarks { .. } => "Capture between marks",
+            .CaptureLast { seconds } => "Capture last ${seconds} s",
+            .RenameEvent { event, .. } => "Rename event ${event}",
+            .DeleteEvent { event } => "Delete event ${event}",
+            .Cue { input, event, .. } => "Cue event ${event} on ${input.value}",
+            .Angle { input, angle } => "Angle ${angle.value} on ${input.value}",
+            .Play { input, speed } => "Play ${input.value} at ${speed.percent()}%",
+            .Pause { input } => "Pause ${input.value}",
+            .Step { input, frames } => "Step ${input.value} by ${frames}",
+            .Link { input, linked } => if linked is .Some(other) { "Link ${input.value} and ${other.value}" } else { "Unlink ${input.value}" },
+            .Live { input, live } => if live { "Live video on ${input.value}" } else { "Replay on ${input.value}" },
+            .PlaylistSet { input, entries } => if entries.is_empty() { "Clear playlist of ${input.value}" } else { "Playlist of ${input.value}" },
+            .PlaylistFromList { input, list } => "List ${list} on ${input.value}",
+            .PlaylistNext { input } => "Next on ${input.value}",
+            .PlaylistPrev { input } => "Previous on ${input.value}",
+            .Return { input, to } => "Return Program from ${input.value} to ${to.value}",
+        },
+        .Reel(op) => match op {
+            .Set { spec } => "Save reel ${spec.id}",
+            .Delete { reel } => "Delete reel ${reel}",
+            .Export { job, reel, .. } => "Queue export ${job} of reel ${reel}",
+            .CancelExport { job } => "Cancel export ${job}",
+            .ForgetExport { job } => "Forget export ${job}",
+        },
+    }
+}
+
+/// Why this session's role may not run `action`. The daemon decides again.
+priv fn deck_refusal(view: DeckView, action: DeckAction) -> Option<str> {
+    match action {
+        .Settings { .. } | .Replay(.Configure { .. }) | .Reel(.Set { .. }) | .Reel(.Delete { .. }) => view.edit_refusal.clone(),
+        .Replay(.Return { .. }) => view.return_refusal.clone(),
+        _ => view.replay_refusal.clone(),
+    }
+}
+
+/// Sends `action` once. Returns whether it was sent; the note says why not.
+pub fn DeckSession.act(mut s: DeckSession, action: DeckAction, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    let label = deck_label(action)
+    let why = if s.sent is .Some(sent) { "still waiting for ${sent.label}" }
+        else if s.phase != .Live { "the daemon is offline" }
+        else if deck_refusal(s.view, action) is .Some(reason) { reason }
+        else if s.view.status is .None { if s.view.problem.len() > 0 { s.view.problem.clone() } else { "waiting for the replay status" } }
+        else { "" }
+    if why.len() > 0 {
+        deck_say(mut s, .Warn, "${label}: not sent, ${why}")
+        return false
+    }
+    let expected: Option<u64> = .None
+    let payload: freemix.protocol.CommandPayload = match action {
+        .Replay(op) => .Replay { operation: op.clone() },
+        .Reel(op) => .Reel { operation: op.clone() },
+        .Settings { settings, base } => {
+            if s.view.status is .Some(status) && status.settings != base {
+                deck_say(mut s, .Warn, "${label}: not sent, another session changed them; review and try again")
+                return false
+            }
+            // This replaces every setting, so it applies only to this revision.
+            expected = .Some(s.view.revision)
+            .Replay { operation: .Configure { settings: settings.clone() } }
+        }
+    }
+    s.serial += 1
+    let id = "${s.nonce}-c${s.serial}"
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: expected, deadline_ms: .None, payload,
+    })) catch {
+        _ => {
+            deck_say(mut s, .Warn, "${label}: not sent, the command is invalid")
+            return false
+        }
+    }
+    s.sent = .Some(DeckSent { id, label: label.clone(), at: now_ms })
+    deck_say(mut s, .Quiet, "${label}: sending")
+    if !deck_send(mut s, line) {
+        deck_offline(mut s, "the control connection was lost", now_ms)
+        return false
+    }
+    true
+}
