@@ -106,16 +106,53 @@ fn playlist_operation_to_engine(
     }
 }
 
+/// A client can choose inputs, retention and transitions. The path is local
+/// to the host; a round trip through the public settings preserves it.
+pub fn public_replay_settings(settings: freemix.model.ReplaySettings) -> freemix.protocol.ReplaySettings {
+    freemix.protocol.ReplaySettings {
+        sources: settings.sources.map { id => snapshot_wire_input(id) },
+        retention_seconds: settings.retention_seconds,
+        storage_root: .None,
+        auto_return: settings.auto_return_frames,
+        transition: freemix.protocol.ReplayTransition {
+            kind: match settings.transition_kind { .Cut => .Cut, .Fade => .Fade },
+            duration_frames: settings.transition_frames,
+        },
+    }
+}
+
+priv fn replay_plan(
+    operation: freemix.protocol.ReplayOperation,
+    show: freemix.engine.ShowState,
+) -> Result<ControlCommandPlan, ControlRefusal> {
+    let command: freemix.engine.EngineCommand = match operation {
+        .Configure { settings } => {
+            if settings.storage_root.is_some() {
+                return .Err(ControlRefusal.invalid("storage_root", "local_only", "only the daemon can choose replay storage"))
+            }
+            if !settings.is_valid() {
+                return .Err(ControlRefusal.invalid("settings", "invalid_replay", "invalid replay settings"))
+            }
+            .SetReplaySettings { settings: freemix.model.ReplaySettings {
+                sources: wire_inputs(settings.sources.clone())?,
+                retention_seconds: settings.retention_seconds,
+                storage_root: show.replay_settings.storage_root.clone(),
+                auto_return_frames: settings.auto_return,
+                transition_kind: match settings.transition.kind { .Cut => .Cut, .Fade => .Fade },
+                transition_frames: settings.transition.duration_frames,
+            } }
+        }
+        .Return { input, to } => .ReplayReturn { input: wire_input(input)?, to: wire_input(to)? },
+        _ => .ReplayControl { operation: replay_operation_to_engine(operation, show)? },
+    }
+    .Ok(ControlCommandPlan { commands: [command] })
+}
+
 fn replay_operation_to_engine(
     operation: freemix.protocol.ReplayOperation,
     show: freemix.engine.ShowState,
 ) -> Result<freemix.engine.ReplayOperation, ControlRefusal> {
     match operation {
-        .Configure { .. } => .Err(ControlRefusal.unsupported(
-            "operation",
-            "replay_configure_unsupported",
-            "replay settings are not persisted in the engine ShowReplay model",
-        )),
         .Play { input, speed } => {
             match wire_input(input) {
                 .Err(error) => return .Err(error),
@@ -169,7 +206,7 @@ fn replay_operation_to_engine(
                 .Ok(freemix.engine.ReplayOperation.SetMode { mode: .ReplayOutput })
             }
         }
-        .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. }
+        .Configure { .. } | .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. }
         | .RenameEvent { .. } | .DeleteEvent { .. } | .Cue { .. } | .Angle { .. }
         | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. }
         | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } => {
@@ -399,12 +436,7 @@ pub fn command_payload_to_engine_plan(
                 }),
             }
         }
-        .Replay { operation } => match replay_operation_to_engine(operation.clone(), show.clone()) {
-            .Err(error) => .Err(error),
-            .Ok(engine_op) => .Ok(ControlCommandPlan {
-                commands: [freemix.engine.EngineCommand.ReplayControl { operation: engine_op }].to_vec(),
-            }),
-        },
+        .Replay { operation } => replay_plan(operation, show),
         .Reel { .. } => .Err(ControlRefusal.unsupported(
             "operation",
             "reel_unsupported",

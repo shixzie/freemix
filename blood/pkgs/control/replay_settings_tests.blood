@@ -1,0 +1,39 @@
+namespace freemix.control
+
+test "replay camera edits round trip privately, and a recovery during return lands on the live source" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "replay.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Replay
+        project.replay.storage_root = .Some("/home/private")
+        freemix.persistence.save_project_bundle(root, project)?
+        let core = recover_control_core(config, root)?
+        let settings = freemix.protocol.ReplaySettings.default()
+        settings.sources = [pc_id(1), pc_id(2)]
+        settings.auto_return = .Some(7)
+        settings.transition = freemix.protocol.ReplayTransition { kind: .Fade, duration_frames: 11 }
+        let cmd = pc_cmd("configure", "settings", .Replay { operation: .Configure { settings: settings.clone() } })
+        assert control_submit_at(mut core, pc_caller(.Replay), cmd, 1)? is .Rejected { code: "forbidden", .. }
+        assert control_submit_at(mut core, pc_caller(.Operator), cmd, 1)? is .Rejected { code: "forbidden", .. }
+        assert control_submit_at(mut core, pc_caller(.Graphics), cmd, 1)? is .Accepted { revision: 1, .. }
+        assert public_replay_settings(core.project_template.replay) == settings
+        assert core.project_template.replay.storage_root == .Some("/home/private")
+        settings.storage_root = .Some("/tmp/injected")
+        let bad = pc_cmd("local", "local", .Replay { operation: .Configure { settings } })
+        assert control_submit_at(mut core, pc_caller(.Admin), bad, 1)? is .Rejected { code: "invalid_command", .. }
+        let op = pc_caller(.Operator)
+        let preview = pc_cmd("select", "select", .SelectPreview { input: pc_id(3) })
+        assert control_submit_at(mut core, op, preview, 2)? is .Accepted { .. }
+        assert control_submit_at(mut core, op, pc_cmd("cut", "cut", .Cut), 3)? is .Accepted { .. }
+        let back = pc_cmd("return", "return", .Replay { operation: .Return { input: pc_id(3), to: pc_id(1) } })
+        assert control_submit_at(mut core, pc_caller(.Replay), back, 4)? is .Rejected { code: "forbidden", .. }
+        assert control_submit_at(mut core, op, back, 4)? is .Accepted { revision: 4, .. }
+        let snap = core.snapshot()
+        assert snap.desired_program == pc_id(1) && snap.realized_program == pc_id(3) && snap.transition_duration_frames == 7
+        let restored = recover_control_core(config, root)?
+        assert restored.snapshot().realized_program == pc_id(1) && restored.snapshot().desired_preview == pc_id(3)
+        assert restored.show().replay_settings == core.project_template.replay
+        assert control_submit_at(mut restored, op, back, 99)? is .Accepted { revision: 4, .. }
+    }
+}

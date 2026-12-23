@@ -147,6 +147,7 @@ fn template_bus(template: freemix.model.Project, id: freemix.types.BusId, name: 
 }
 
 fn project_main_mix(show: freemix.engine.ShowState) -> Option<freemix.model.MainMix> {
+    if show.destination() is .Some(mix) { return .Some(mix) }
     if show.inputs.len() < 2 {
         return Option.None
     }
@@ -197,6 +198,7 @@ pub fn project_from_show(
     project.settings.frame_rate = show.frame_rate
     project.settings.video.rate = show.frame_rate
     project.live_lan = show.live_lan.clone()
+    project.replay = show.replay_settings.clone()
     project.multiviews = show.multiviews.clone()
 
     let inputs: Vec<freemix.model.Input> = Vec.new()

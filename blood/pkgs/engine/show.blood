@@ -183,6 +183,16 @@ pub fn ShowState.current_preview(show: ShowState) -> Option<freemix.types.InputI
     }
 }
 
+/// After a restart an accepted automatic transition must land on its
+/// destination. A partially moved T-bar still belongs to the operator.
+pub fn ShowState.destination(show: ShowState) -> Option<freemix.model.MainMix> {
+    if show.switcher.mix(1) is .Some(main) && main.transition is .Some(run) &&
+        run.from is .Input(from) && run.to is .Input(to) && from != to {
+        return .Some(freemix.model.MainMix { desired_program: to, desired_preview: from })
+    }
+    .None
+}
+
 /// Finds the overlay channel currently showing `input`, if any.
 pub fn ShowState.overlay_channel_of(show: ShowState, input: freemix.types.InputId) -> Option<u8> {
     let i = 0
@@ -408,6 +418,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         script_runs: []
         shortcuts: project.shortcuts.clone()
         replay: ShowReplay.default()
+        replay_settings: project.replay.clone()
         clocks: []
         recording_desired: project.recording_desired.clone()
         deferred_streams

@@ -656,6 +656,8 @@ pub enum EngineCommand {
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     SetLiveLan { config: freemix.model.LiveLanConfig }
     SetMultiview { slot: u8, definition: Option<freemix.model.MultiviewDefinition> }
+    SetReplaySettings { settings: freemix.model.ReplaySettings }
+    ReplayReturn { input: freemix.types.InputId, to: freemix.types.InputId }
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
 
@@ -710,6 +712,8 @@ pub enum EngineEvent {
     LiveLanChanged
     MultiviewChanged { slot: u8 }
     ReplayChanged
+    ReplayConfigured
+    ReplayReturned { input: freemix.types.InputId, to: freemix.types.InputId }
     ClockChanged { name: str }
     CueListSet { list: u64 }
     CueFired { list: u64, cue: u64 }
@@ -795,6 +799,8 @@ pub struct ShowState {
     pub script_runs: Vec<ShowScriptRun>
     pub shortcuts: Vec<freemix.model.Shortcut>
     pub replay: ShowReplay
+    /// Durable recording intent. Storage grants and live decks belong to the host.
+    pub replay_settings: freemix.model.ReplaySettings = freemix.model.default_replay_settings()
     pub clocks: Vec<ShowClock>
     pub recording_desired: Vec<bool>
     /// Saved requests awaiting a startup policy and an explicit publisher grant.

@@ -1,0 +1,49 @@
+namespace freemix.engine
+
+test "replay settings are protected edits with an exact inverse and no camera feedback" {
+    let s = ShowState.demo()
+    let cmd = EngineCommand.SetReplaySettings { settings: freemix.model.ReplaySettings {
+        sources: [h_input3()], retention_seconds: 35, storage_root: .Some("/local"), auto_return_frames: .Some(5)
+    } }
+    let changed = h_ok(s, cmd)
+    assert changed.events[0] == .ReplayConfigured
+    assert changed.show.replay_settings.sources == [h_input3()].to_vec()
+    let undone = h_ok(changed.show, .Undo { expected_edit: .Some(1) })
+    assert undone.show.replay_settings == s.replay_settings
+    assert h_ok(undone.show, .Redo { expected_edit: .Some(1) }).show.replay_settings == changed.show.replay_settings
+    let _ = h_refused(changed.show, .RemoveInput { input: h_input3() })
+    let _ = h_refused(s, .SetReplaySettings { settings: freemix.model.ReplaySettings { sources: [h_input5()] } })
+    let _ = h_refused(s, .SetReplaySettings { settings: freemix.model.ReplaySettings { retention_seconds: 9 } })
+    s.inputs[2].source = .Replay
+    let _ = h_refused(s, cmd)
+    s.inputs[3].source = .Replay
+    let _ = h_refused(s, .AddInput { input: h_input5(), source: .Replay, name: "Third" })
+    s.project_locked = true
+    let _ = h_refused(s, .SetReplaySettings { settings: freemix.model.default_replay_settings() })
+}
+
+test "a replay return checks the actual on-air deck and never interrupts a transition" {
+    let s = ShowState.demo()
+    s.inputs[2].source = .Replay
+    s.inputs[3].source = .Replay
+    let back = EngineCommand.ReplayReturn { input: h_input3(), to: h_input1() }
+    let _ = h_refused(s, back)
+    let _ = h_refused(s, .ReplayReturn { input: h_input1(), to: h_input3() })
+    let on = h_ok(s, .TakeInput { input: h_input3() }).show
+    let _ = h_refused(on, .ReplayReturn { input: h_input3(), to: h_input4() })
+    let _ = h_refused(on, .ReplayReturn { input: h_input4(), to: h_input1() })
+    let cut = h_ok(on, back)
+    assert cut.show.current_program() == .Some(h_input1())
+    assert cut.events[cut.events.len()-1] == .ReplayReturned { input: h_input3(), to: h_input1() }
+    on.replay_settings.auto_return_frames = .Some(7)
+    let fade = h_ok(on, back).show
+    assert fade.current_program() == .Some(h_input3()) && fade.destination() is .Some(m) && m.desired_program == h_input1()
+    assert fade.switcher.mix(1) is .Some(m) && m.transition is .Some(r) && r.duration_frames == 7
+    let _ = h_refused(fade, back)
+    on.inputs[0].lifecycle.closed = true
+    let _ = h_refused(on, back)
+    s.replay_settings.transition_kind = .Fade
+    s.replay_settings.transition_frames = 11
+    let enter = h_ok(s, .TakeInput { input: h_input3() }).show
+    assert enter.switcher.mix(1) is .Some(m) && m.transition is .Some(r) && r.duration_frames == 11 && r.to == .Input(h_input3())
+}

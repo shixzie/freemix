@@ -485,8 +485,8 @@ test "mapping: page navigate playlist replay reel and scripts" {
             settings: freemix.protocol.ReplaySettings.default()
         }
     }) {
-        .Err(refusal) => assert refusal.issue == "replay_configure_unsupported",
-        .Ok(_) => assert false,
+        .Ok(plan) => assert plan.commands[0] == .SetReplaySettings { settings: freemix.model.default_replay_settings() },
+        .Err(_) => assert false,
     }
     // Reel commands all honest unsupported.
     let reel_ops = [

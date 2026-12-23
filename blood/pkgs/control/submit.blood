@@ -404,6 +404,7 @@ pub fn control_submit_at(
                         .None => {
                             // In-memory hosts also render and hit-test the committed layout.
                             core.project_template.multiviews = draft_show.multiviews.clone()
+                            core.project_template.replay = draft_show.replay_settings.clone()
                         }
                     }
 

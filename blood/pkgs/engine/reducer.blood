@@ -353,6 +353,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.script_runs = source.script_runs.clone()
     target.shortcuts = source.shortcuts.clone()
     target.replay = source.replay.clone()
+    target.replay_settings = source.replay_settings.clone()
     target.clocks = source.clocks.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
@@ -414,7 +415,12 @@ fn apply_command_body(
             .Ok(.None)
         }
         .TakeInput { input } => {
-            take_to_program(mut show, input, mut events)?
+            let settings = show.replay_settings
+            if settings.transition_kind == .Fade && show.input_by_id(input) is .Some(row) && row.source is .Replay {
+                take_with_transition(mut show, input, .Fade, settings.transition_frames, mut events)?
+            } else {
+                take_to_program(mut show, input, mut events)?
+            }
             .Ok(.None)
         }
         .TakeWithTransition { input, kind, duration_frames } => {
@@ -716,6 +722,9 @@ fn apply_command_body(
         }
         .RemoveInput { input } => {
             let index = require_input_index(show, input)?
+            if show.replay_settings.sources.contains(input) {
+                return .Err(reject_invalid("input", "replay_reference", "remove the input from replay recording first"))
+            }
             for entry in show.multiviews {
                 if entry.definition.uses_input(input) {
                     return .Err(reject_invalid("input", "multiview_reference", "input is used by multiview ${entry.slot}"))
@@ -1153,6 +1162,37 @@ fn apply_command_body(
             events.push(.LiveLanChanged)
             .Ok(.None)
         }
+        .SetReplaySettings { settings } => {
+            let inputs = show.inputs.map { row => row.id }
+            if (try settings.validate(inputs.view_of())).is_err() {
+                return .Err(reject_invalid("settings", "invalid_replay", "invalid replay settings or unknown camera"))
+            }
+            for id in settings.sources {
+                let index = require_input_index(show, id)?
+                if show.inputs[index].source is .Replay {
+                    return .Err(reject_invalid("sources", "replay_feedback", "a Replay input cannot record itself"))
+                }
+            }
+            show.replay_settings = settings.clone()
+            events.push(.ReplayConfigured)
+            .Ok(.None)
+        }
+        .ReplayReturn { input, to } => {
+            let deck = require_input_index(show, input)?
+            let destination = require_input_index(show, to)?
+            if !(show.inputs[deck].source is .Replay) || show.inputs[destination].source is .Replay {
+                return .Err(reject_invalid("input", "invalid_return", "return requires a Replay input and a live destination"))
+            }
+            if program_input(show) != .Some(input) || !(show.switcher.mix(1) is .Some(main) &&
+                main.transition.is_none() && main.t_bar.is_none()) {
+                return .Err(reject_conflict("input", "return_stale", "Replay input is no longer alone on Program"))
+            }
+            let duration = show.replay_settings.auto_return_frames ?? 0
+            if duration == 0 { take_to_program(mut show, to, mut events)? }
+            else { take_with_transition(mut show, to, .Fade, duration, mut events)? }
+            events.push(.ReplayReturned { input, to })
+            .Ok(.None)
+        }
         .ReplayControl { operation } => {
             apply_replay_operation(mut show, operation, mut events)?
             .Ok(.None)
@@ -1301,6 +1341,13 @@ fn add_input_impl(
     }
     if show.inputs.len() >= MAX_SHOW_INPUTS {
         return .Err(reject_conflict("input", "too_many_inputs", "show already holds the maximum of ${MAX_SHOW_INPUTS} inputs"))
+    }
+    if source is .Replay {
+        let decks = 0u64
+        for row in show.inputs { if row.source is .Replay { decks += 1 } }
+        if decks >= freemix.model.MAX_REPLAY_INPUTS {
+            return .Err(reject_conflict("input", "too_many_players", "both replay decks are in use"))
+        }
     }
     validate_input_name(show, name.clone(), .None)?
     apply_switcher(mut show, freemix.switcher.SwitcherCommand.AddInput { input }, mut events)?

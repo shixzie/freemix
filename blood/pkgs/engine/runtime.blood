@@ -65,7 +65,8 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
         .SetPlaylist { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
         | .MediaControl { .. } | .SetMediaPlayback { .. } => [EngineDomain.Playback].to_vec(),
-        .ReplayControl { .. } => [EngineDomain.Replay].to_vec(),
+        .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
+        .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
         .SetCueList { .. } | .CueControl { .. } | .SetShortcut { .. }
         | .RemoveShortcut { .. } | .FireShortcut { .. } => [EngineDomain.Automation, EngineDomain.Cues].to_vec(),
         .SetScript { .. } | .RemoveScript { .. } | .RunScript { .. }

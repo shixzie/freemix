@@ -140,6 +140,7 @@ pub fn snapshot_first_input(show: freemix.engine.ShowState) -> freemix.types.Inp
 }
 
 pub fn desired_program_wire(show: freemix.engine.ShowState) -> freemix.protocol.WireInputId {
+    if show.destination() is .Some(mix) { return snapshot_wire_input(mix.desired_program) }
     let program = match show.current_program() {
         .Some(id) => id,
         .None => snapshot_first_input(show),
@@ -148,6 +149,7 @@ pub fn desired_program_wire(show: freemix.engine.ShowState) -> freemix.protocol.
 }
 
 pub fn desired_preview_wire(show: freemix.engine.ShowState) -> freemix.protocol.WireInputId {
+    if show.destination() is .Some(mix) { return snapshot_wire_input(mix.desired_preview) }
     let program = match show.current_program() {
         .Some(id) => id,
         .None => snapshot_first_input(show),
@@ -466,8 +468,8 @@ pub fn snapshot_from_show(
         outputs: snapshot_outputs(show)
         desired_program: program.clone()
         desired_preview: preview.clone()
-        realized_program: program
-        realized_preview: preview
+        realized_program: if show.current_program() is .Some(id) { snapshot_wire_input(id) } else { program }
+        realized_preview: if show.current_preview() is .Some(id) { snapshot_wire_input(id) } else { preview }
         desired_manual_transition: manual.clone()
         realized_manual_transition: manual
         desired_fade_to_black: fade.clone()

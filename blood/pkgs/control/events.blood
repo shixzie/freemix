@@ -107,6 +107,8 @@ pub fn engine_event_to_payload(
         | .LiveLanChanged
         | .MultiviewChanged { .. }
         | .ReplayChanged
+        | .ReplayConfigured
+        | .ReplayReturned { .. }
         | .ClockChanged { .. }
         | .CueListSet { .. }
         | .CueFired { .. }
@@ -217,6 +219,12 @@ pub fn engine_event_to_payload_in(
         }),
         .LiveLanChanged => .Some(.LiveLanChanged { config: public_live_lan(show.live_lan) }),
         .MultiviewChanged { .. } => .Some(.MultiviewChanged { slots: public_multiviews(show.multiviews) }),
+        .ReplayConfigured => .Some(.ReplayChanged {
+            input: .None, operation: "replay_configure", frame: show.current_frame
+        }),
+        .ReplayReturned { input, .. } => .Some(.ReplayChanged {
+            input: .Some(snapshot_wire_input(input)), operation: "replay_return", frame: show.current_frame
+        }),
         .ReplayChanged => .Some(freemix.protocol.EventPayload.ReplayChanged {
             input: .None
             operation: "changed".clone()
@@ -270,7 +278,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MediaSettingsChanged { .. } => "media_settings_changed".clone(),
         .LiveLanChanged => "live_lan_changed",
         .MultiviewChanged { .. } => "multiview_changed",
-        .ReplayChanged => "replay_changed".clone(),
+        .ReplayChanged | .ReplayConfigured | .ReplayReturned { .. } => "replay_changed".clone(),
         .ClockChanged { .. } => "clock_changed".clone(),
         .CueListSet { .. } => "cue_list_set".clone(),
         .CueFired { .. } => "cue_fired".clone(),
