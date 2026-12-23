@@ -1,0 +1,406 @@
+namespace freemix.gateway
+
+// The handlers against the real control core and engine, all in memory. The
+// session around them is the gateway's own and has its own tests.
+
+/// Different bytes on every call, the same on every run.
+priv layer MixerBytes: std.sys.Random {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call = calls.with { mut c =>
+            c += 1
+            c
+        }
+        let out: Vec<u8> = []
+        for i in 0..n { out.push(((if i == 0 { call } else { i }) % 256).to_u8()) }
+        out
+    }
+}
+
+priv fn mix_value(html: str, key: str) -> str {
+    let parts = std.text.split(html, "name='${key}' value='")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[1], "'")[0].clone()
+}
+
+priv struct MixerStage {
+    sent: Vec<freemix.protocol.CommandMessage>
+    asked: u64
+    /// Every query and command by a page was marked as a browser's.
+    web: bool
+    /// Other people's commands that land just before the next ones.
+    rivals: u64
+    moved: bool
+    refuse: str
+}
+
+priv service MixerProbe {
+    fn sent() -> Vec<freemix.protocol.CommandMessage>
+    fn asked() -> u64
+    fn all_web() -> bool
+    fn show() -> freemix.engine.ShowState
+    fn revision() -> u64
+    fn rivals(count: u64)
+    fn new_project()
+    fn refuse(code: str)
+}
+
+priv fn mix_rival(id: str, operation: freemix.protocol.MixerCommand) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None, payload: .Mixer { operation: operation.clone() },
+    }
+}
+
+/// `down` answers nothing, and `foreign` answers another request.
+priv layer MixerFixture(config: freemix.control.ControlConfig, mode: str): freemix.ingress.Editors, freemix.ingress.Authority, MixerProbe
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let core: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_state_from_config(config)
+    let stage: std.sync.Mutex<MixerStage> = std.sync.Mutex.new(MixerStage { sent: [], asked: 0, web: true, rivals: 0, moved: false, refuse: "" })
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(core, caller, req) }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(core) }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(core, after_revision, max_batches)
+    }
+
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        if caller.principal_id == 99 { return freemix.control.control_submit(core, caller, cmd)? }
+        let (rival, refuse) = stage.with { mut s =>
+            s.sent.push(cmd.clone())
+            if !caller.web { s.web = false }
+            let left = s.rivals
+            if left > 0 { s.rivals = left - 1 }
+            (left, s.refuse.clone())
+        }
+        if !refuse.is_empty() {
+            return .Rejected {
+                id: cmd.id.clone(), code: refuse, message: "/private/device-key is busy", fields: [],
+                current_revision: 0, retryable: false, reason: .None,
+            }
+        }
+        if rival > 0 {
+            let other = freemix.ingress.CallerContext { role: .Admin, principal_id: 99, session_id: 99 }
+            let _ = freemix.control.control_submit(core, other, mix_rival("churn-${rival}", .Bus {
+                bus: freemix.protocol.WireBusId { value: 1 }, change: .Gain { gain_millidb: -(rival.to_i32()) },
+            }))?
+        }
+        freemix.control.control_submit(core, caller, cmd)?
+    }
+
+    fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> { .None }
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> { .None }
+    fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> { .None }
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> {
+        let moved = stage.with { mut s =>
+            s.asked += 1
+            if !caller.web { s.web = false }
+            s.moved
+        }
+        if mode == "down" { return .None }
+        let .Some(reply) = core.with({ c => freemix.control.editor_mixer(c, caller, request) }) else { return .None }
+        if moved { reply.server.log_id = "another-log" }
+        if mode == "foreign" { reply.request_id = "someone-else" }
+        .Some(reply)
+    }
+
+    fn sent() -> Vec<freemix.protocol.CommandMessage> { stage.with { s => s.sent.clone() } }
+    fn asked() -> u64 { stage.with { s => s.asked } }
+    fn all_web() -> bool { stage.with { s => s.web } }
+    fn show() -> freemix.engine.ShowState { core.with { c => c.show() } }
+    fn revision() -> u64 { core.with { c => c.revision() } }
+    fn rivals(count: u64) { stage.with { mut s => s.rivals = count } }
+    fn new_project() { stage.with { mut s => s.moved = true } }
+    fn refuse(code: str) { stage.with { mut s => s.refuse = code.clone() } }
+}
+
+priv layer MixerMeters: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if (std.bytes.to_str(req.path()) ?? "") == "/api/audio/meters" {
+            if req.bearer() != .Some("mixer") { return http.Response.status(401) }
+            return http.Response.ok("{\"peak_dbfs\":-12.0,\"inputs\":[{\"input\":2,\"peak_dbfs\":-33.0}]}").with_content_type("application/json")
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+priv fn mix_show(inputs: u64, buses: u64) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    for id in 5..inputs + 1 {
+        show.inputs.push(freemix.engine.ShowInput.initial(freemix.types.InputId { value: id }, "Mic ${id}", freemix.engine.EngineInputSource.Bars))
+    }
+    show.inputs[1].name = "<b>Ana's</b> & \"mic\""
+    show.inputs[1].strip.gain_millidb = -6_500
+    show.inputs[1].strip.follow_video = false
+    show.inputs[2].strip.gain_millidb = 18_000
+    for id in 2..buses + 1 {
+        show.buses.push(freemix.engine.ShowBus { bus: freemix.types.BusId { value: id }, name: "Room ${id}", gain_millidb: 0, muted: false })
+    }
+    show.aux_buses[2].name = "Stage <left>"
+    show
+}
+
+priv fn mix_config(inputs: u64, buses: u64) -> freemix.control.ControlConfig {
+    freemix.control.ControlConfig.demo().with_initial_show(mix_show(inputs, buses))
+}
+
+priv fn mix_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { role, principal_id: 23, session_id: 24, web: true }
+}
+
+priv fn mix_ctx(path: str, es: bool = false, offset: u64 = 0, live: bool = false) -> Context {
+    let csrf: str = ""
+    for _ in 0..64 { csrf.push("c") }
+    Context { path: path.clone(), es, live, csrf, paired: false, deck: true, focus: 0, offset, done: false }
+}
+
+priv fn mix_text(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
+
+/// The part of a page about one control.
+priv fn mix_part(html: str, key: str) -> str {
+    let parts = std.text.split(html, "<section id='${key}'")
+    if parts.len() != 2 { return "" }
+    std.text.split(parts[1], "</section>")[0].clone()
+}
+
+priv fn mix_body(html: str, key: str, op: str, gain: str = "") -> str {
+    let out = "op=${op}&target=${key}&gain=${gain}&seen=${mix_value(mix_part(html, key), "seen")}"
+    for name in ["csrf", "page", "live", "server", "once"] { out.push("&${name}=${mix_value(html, name)}") }
+    out
+}
+
+priv fn mix_open(ctx: Context, role: freemix.protocol.Role) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    mixer_page(ctx, mix_caller(role), freemix.api.ControlApi.status(.Some("Bearer mixer"))?, "mixer")
+}
+
+priv fn mix_send(ctx: Context, body: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    mixer_action(ctx, mix_caller(.Audio), "mixer", body)?
+}
+
+priv fn mix_other(id: str, operation: freemix.protocol.MixerCommand) needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let other = freemix.ingress.CallerContext { role: .Admin, principal_id: 99, session_id: 99 }
+    let _ = freemix.ingress.Authority.submit(other, mix_rival(id, operation))?
+}
+
+test "browser mixer: levels, targets and forms are strict" {
+    for (text, value) in [("0", 0i32), ("-6.5", -6_500i32), (" +1,25 ", 1_250i32), ("-96", -96_000i32), ("12.000", 12_000i32), ("-0.001", -1i32), ("012", 12_000i32)] {
+        assert mixer_gain(text) == .Some(value)
+    }
+    for bad in ["", "-", ".", ".5", "5.", "1.2345", "12.001", "-96.1", "1e1", "--1", "1.2.3", "1 2", "0x1", "NaN", "0000", "999999999"] {
+        assert mixer_gain(bad) is .None
+    }
+    for (value, en, es) in [(0i32, "0", "0"), (-6_500i32, "-6.5", "-6,5"), (-50i32, "-0.05", "-0,05"), (12_000i32, "12", "12"), (-1_001i32, "-1.001", "-1,001")] {
+        assert mixer_db(false, value) == en && mixer_db(true, value) == es
+        assert mixer_gain(en) == .Some(value) && mixer_gain(es) == .Some(value)
+    }
+    assert mixer_step(0, true) == .Some(1_000) && mixer_step(11_500, true) == .Some(12_000) && mixer_step(12_000, true) is .None
+    assert mixer_step(-95_500, false) == .Some(-96_000) && mixer_step(-96_000, false) is .None && mixer_step(18_000, false) is .None
+
+    for target in [MixerTarget.Strip(7), .Bus(1), .Aux(7), .Master, .Desk] { assert mixer_target(mixer_key(target)) == .Some(target) }
+    for bad in ["", "strip-0", "strip-07", "strip-", "strip", "aux-8", "aux-0", "bus--1", "bus-1-2", "Master", "strip-99999999999999999999", "input-1"] {
+        assert mixer_target(bad) is .None
+    }
+    let once: str = ""
+    for _ in 0..64 { once.push("a") }
+    let good = "server=${title_seal("p", "x")}&once=${once}&target=strip-2&seen=-6500&op=mixer-up"
+    let .Some(sent) = mixer_form(good) else { assert false; return }
+    assert mixer_wish(sent) == .Some(.Gain(-5_500))
+    for (from, to) in [("seen=-6500", "seen=x"), ("seen=-6500", "seen=24001"), ("seen=-6500&", ""), ("target=strip-2", "target=strip-0"), ("once=a", "once="), ("server=p", "server=")] {
+        assert mixer_form(std.text.replace(good, from, to)) is .None
+    }
+    // Only inputs have a solo and can follow video.
+    for target in [MixerTarget.Bus(1), .Aux(1), .Master, .Desk] {
+        assert mixer_command(target, .Solo(true)) is .None && mixer_command(target, .Follow(true)) is .None
+    }
+    assert mixer_command(.Strip(1), .ClearSolo) is .None && mixer_command(.Desk, .Mute(true)) is .None
+}
+
+test "browser mixer: pages are bounded, bilingual, escaped and closed to other roles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { MixerMeters } {
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
+                let closed = mix_text(mix_open(mix_ctx("/mixer"), role)?)
+                assert std.text.contains(closed, "Your role cannot use the audio mixer") && !std.text.contains(closed, "name='seen'")
+            }
+            assert MixerProbe.asked() == 0
+
+            let html = mix_text(mix_open(mix_ctx("/mixer"), .Audio)?)
+            assert std.text.count(html, "<section id='strip-") == 16 && std.text.count(html, "<section id='aux-") == 7
+            assert std.text.count(html, "<section id='master'") == 1 && !std.text.contains(html, "<section id='bus-")
+            assert std.text.contains(html, "1–16 / 40") && std.text.contains(html, "offset=16'>Next") && !std.text.contains(html, ">Previous")
+            assert html.len() < 120_000
+            let ana = mix_part(html, "strip-2")
+            assert std.text.contains(ana, "&lt;b&gt;Ana&#39;s&lt;/b&gt; &amp; &quot;mic&quot;") && !std.text.contains(html, "<b>Ana")
+            assert std.text.contains(ana, "name='gain' value='-6.5'") && std.text.contains(ana, "-33 dBFS")
+            for op in ["set", "down", "up", "mute", "solo", "follow"] { assert std.text.contains(ana, "value='mixer-${op}'") }
+            // A saved level above the fader has no step that would jump.
+            let loud = mix_part(html, "strip-3")
+            assert std.text.contains(loud, "18 dB") && !std.text.contains(loud, "mixer-down") && !std.text.contains(loud, "mixer-up")
+            assert std.text.contains(mix_part(html, "aux-3"), "Aux C · Stage &lt;left&gt;") && !std.text.contains(mix_part(html, "aux-3"), "mixer-solo")
+            assert std.text.contains(mix_part(html, "master"), "-12 dBFS") && std.text.contains(mix_part(html, "strip-1"), "On air")
+            assert !std.text.contains(html, "freemix-engine") && !std.text.contains(html, "Bearer") && !std.text.contains(html, "Clear all solos")
+
+            let last = mix_text(mix_open(mix_ctx("/mixer", false, 32), .Operator)?)
+            assert std.text.contains(last, "33–40 / 40") && std.text.contains(last, "offset=16'>Previous") && !std.text.contains(last, ">Next")
+            // Rows that were removed meanwhile lead to the last ones.
+            let past = mix_text(mix_open(mix_ctx("/mixer", false, 4_000_000_000_000), .Admin)?)
+            assert std.text.contains(past, "33–40 / 40")
+            let buses = mix_text(mix_open(mix_ctx("/mixer/buses", true, 16), .Audio)?)
+            assert std.text.contains(buses, "17–20 / 20") && std.text.contains(buses, "Buses del proyecto") && std.text.contains(buses, "Silenciar")
+            assert std.text.contains(buses, "Bus 17 · Room 17") && !std.text.contains(buses, "<section id='strip-") && !std.text.contains(buses, "mixer-solo")
+            let spanish = mix_text(mix_open(mix_ctx("/mixer", true), .Audio)?)
+            assert std.text.contains(spanish, "name='gain' value='-6,5'") && std.text.contains(spanish, "Seguir al vídeo")
+
+            // A page that reloads itself has no field to lose.
+            let live = mix_text(mix_open(mix_ctx("/mixer", false, 0, true), .Audio)?)
+            assert !std.text.contains(live, "name='gain'") && std.text.contains(live, "value='mixer-mute'") && std.text.contains(live, "Pause updates")
+            assert MixerProbe.all_web() && MixerProbe.sent().is_empty()
+        }
+    }
+}
+
+test "browser mixer: every control changes once and another operator's level is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(20, 2), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_text(mix_open(ctx, .Audio)?)
+        let set = mix_body(html, "strip-2", "mixer-set", "-3%2C5")
+        let done = mix_send(ctx, set)?
+        assert done.status == 303 && done.header("Location") == .Some("/mixer?lang=en&live=0&done=1#strip-2")
+        assert MixerProbe.show().inputs[1].strip.gain_millidb == -3_500
+        // A second tap finds the level set and sends nothing.
+        assert mix_send(ctx, set)?.status == 303 && MixerProbe.sent().len() == 1 && MixerProbe.revision() == 1
+
+        // One page works for every control: other changes do not refuse it.
+        let buses = mix_ctx("/mixer/buses")
+        let desk = mix_text(mix_open(buses, .Audio)?)
+        for (bus_page, key, op) in [(false, "strip-1", "mixer-mute"), (false, "strip-1", "mixer-unfollow"), (false, "strip-2", "mixer-follow"), (false, "master", "mixer-down"),
+            (false, "aux-7", "mixer-up"), (false, "aux-3", "mixer-mute"), (true, "bus-2", "mixer-down"), (true, "bus-2", "mixer-mute"), (true, "master", "mixer-mute")] {
+            let body = if bus_page { mix_body(desk, key, op) } else { mix_body(html, key, op) }
+            assert mix_send(ctx, body)?.status == 303
+        }
+        let show = MixerProbe.show()
+        assert show.inputs[0].strip.muted && !show.inputs[0].strip.follow_video && show.inputs[1].strip.follow_video && show.inputs[0].strip.gain_millidb == 0
+        assert show.master_gain_millidb == -1_000 && show.master_muted
+        assert show.aux_buses[6].gain_millidb == 1_000 && show.aux_buses[2].muted && !show.aux_buses[6].muted
+        assert show.buses[1].gain_millidb == -1_000 && show.buses[1].muted && !show.buses[0].muted
+        assert mix_send(ctx, mix_body(html, "strip-1", "mixer-unmute"))?.status == 303 && !MixerProbe.show().inputs[0].strip.muted
+
+        // A strip on another page than the form says is still found.
+        let far = mix_text(mix_open(mix_ctx("/mixer", false, 16), .Audio)?)
+        assert mix_send(ctx, mix_body(far, "strip-20", "mixer-mute"))?.status == 303 && MixerProbe.show().inputs[19].strip.muted
+        assert mix_send(mix_ctx("/mixer", false, 16), mix_body(html, "strip-4", "mixer-mute"))?.status == 303 && MixerProbe.show().inputs[3].strip.muted
+
+        let stale = mix_text(mix_open(ctx, .Audio)?)
+        mix_other("rival", .Strip { input: wire(2), change: .Gain { gain_millidb: -20_000 } })?
+        let count = MixerProbe.sent().len()
+        for op in ["mixer-up", "mixer-set"] {
+            let refused = mix_send(mix_ctx("/mixer", false, 0, true), mix_body(stale, "strip-2", op, "-1.25"))?
+            let text = mix_text(refused)
+            assert refused.status == 409 && !std.text.contains(text, "http-equiv='refresh'")
+            assert std.text.contains(text, "to -20 dB; your page showed -3.5 dB") && std.text.contains(text, "href='#strip-2'")
+            assert !std.text.contains(text, "<b>Ana")
+            // Only a typed level is kept in its field.
+            assert std.text.contains(mix_part(text, "strip-2"), "name='gain' value='${if op == "mixer-set" { "-1.25" } else { "-20" }}'")
+            if op == "mixer-set" {
+                assert MixerProbe.sent().len() == count
+                // Sending that page again replaces the level on purpose.
+                assert mix_send(ctx, mix_body(text, "strip-2", op, "-1.25"))?.status == 303
+            }
+        }
+        assert MixerProbe.show().inputs[1].strip.gain_millidb == -1_250 && MixerProbe.all_web()
+        for cmd in MixerProbe.sent() { assert cmd.expected_revision is .Some(_) }
+    }
+}
+
+test "browser mixer: the first solo asks again and clearing covers every page" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(20, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_text(mix_open(ctx, .Audio)?)
+        let ask = mix_send(ctx, mix_body(html, "strip-1", "mixer-solo"))?
+        let text = mix_text(ask)
+        assert ask.status == 200 && std.text.contains(text, "Not soloed yet") && MixerProbe.sent().is_empty()
+        assert std.text.contains(mix_part(text, "strip-1"), "value='mixer-solo-now'") && std.text.count(text, "mixer-solo-now") == 1
+        assert mix_send(ctx, mix_body(text, "strip-1", "mixer-solo-now"))?.status == 303 && MixerProbe.show().inputs[0].strip.soloed
+        // The others are already silent, so the next one acts at once.
+        assert mix_send(ctx, mix_body(html, "strip-20", "mixer-solo"))?.status == 400
+        let far = mix_text(mix_open(mix_ctx("/mixer", false, 16), .Audio)?)
+        assert mix_send(ctx, mix_body(far, "strip-20", "mixer-solo"))?.status == 303 && MixerProbe.show().inputs[19].strip.soloed
+        let both = mix_text(mix_open(ctx, .Audio)?)
+        assert std.text.contains(both, "Solo: 2") && std.text.contains(mix_part(both, "strip-1"), "value='mixer-unsolo'")
+        let clear = std.text.replace(mix_body(both, "desk", "mixer-clear-solo"), "seen=", "seen=0")
+        assert mix_send(ctx, clear)?.status == 303
+        let show = MixerProbe.show()
+        assert !show.inputs[0].strip.soloed && !show.inputs[19].strip.soloed
+        let count = MixerProbe.sent().len()
+        assert mix_send(ctx, clear)?.status == 303 && MixerProbe.sent().len() == count
+    }
+}
+
+test "browser mixer: races, bad values, other projects and refusals change nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_text(mix_open(ctx, .Audio)?)
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
+            assert mixer_action(ctx, mix_caller(role), "mixer", mix_body(html, "strip-1", "mixer-mute"))?.status == 403
+        }
+        let wrong = mix_send(ctx, mix_body(html, "strip-1", "mixer-set", "loud%27"))?
+        let shown = mix_part(mix_text(wrong), "strip-1")
+        assert wrong.status == 422 && std.text.contains(shown, "value='loud&#39;'") && std.text.contains(shown, "aria-invalid='true'")
+        for bad in [mix_body(html, "strip-1", "cut"), mix_body(html, "master", "mixer-solo"), mix_body(html, "strip-3", "mixer-down"), "op=mixer-mute&target=strip-1"] {
+            assert mix_send(ctx, bad)?.status == 400
+        }
+        let gone = mix_send(ctx, std.text.replace(mix_body(html, "strip-1", "mixer-mute"), "strip-1", "strip-77"))?
+        assert gone.status == 409 && std.text.contains(mix_text(gone), "no longer on the mixer")
+        assert MixerProbe.sent().is_empty() && MixerProbe.revision() == 0
+
+        // Commands that land in between are read and tried again.
+        MixerProbe.rivals(3)
+        assert mix_send(ctx, mix_body(html, "strip-1", "mixer-mute"))?.status == 303
+        assert MixerProbe.sent().len() == 4 && MixerProbe.show().inputs[0].strip.muted && MixerProbe.revision() == 4
+        MixerProbe.rivals(100)
+        let busy = mix_send(ctx, mix_body(html, "strip-1", "mixer-set", "-9"))?
+        assert busy.status == 409 && std.text.contains(mix_text(busy), "changing too quickly") && std.text.contains(mix_text(busy), "value='-9'")
+        assert MixerProbe.sent().len() == 4 + MIXER_TRIES && MixerProbe.show().inputs[0].strip.gain_millidb == 0
+        MixerProbe.rivals(0)
+
+        for (code, status) in [("invalid_command", 422u16), ("internal", 500u16), ("forbidden", 403u16)] {
+            MixerProbe.refuse(code)
+            let refused = mix_send(ctx, mix_body(html, "strip-1", "mixer-set", "-9"))?
+            assert refused.status == status && !std.text.contains(mix_text(refused), "/private")
+        }
+        MixerProbe.refuse("")
+        MixerProbe.new_project()
+        let count = MixerProbe.sent().len()
+        let moved = mix_send(ctx, mix_body(html, "strip-1", "mixer-set", "-9"))?
+        assert moved.status == 409 && std.text.contains(mix_text(moved), "another project was opened") && MixerProbe.sent().len() == count
+        assert MixerProbe.show().inputs[0].strip.gain_millidb == 0
+    }
+}
+
+test "browser mixer: an absent or foreign authority shows no desk" {
+    for mode in ["down", "foreign"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            MixerFixture(mix_config(4, 1), mode), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+            let page = mix_open(mix_ctx("/mixer", true), .Audio)?
+            assert page.status == 503 && std.text.contains(mix_text(page), "El mezclador no está disponible") && !std.text.contains(mix_text(page), "Ana")
+            let once: str = ""
+            for _ in 0..64 { once.push("a") }
+            let body = "server=${title_seal("p", "x")}&once=${once}&target=strip-1&seen=0&op=mixer-mute"
+            assert mix_send(mix_ctx("/mixer"), body)?.status == 503 && MixerProbe.sent().is_empty()
+        }
+    }
+}

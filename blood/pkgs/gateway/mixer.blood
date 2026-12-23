@@ -1,0 +1,321 @@
+namespace freemix.gateway
+
+// What the mixer pages read and what their forms carry (AU-001, RC-007). A
+// form names one control and the level its page showed. The gateway compares
+// that with the desk and then names the desk's revision in the command, so a
+// level that somebody else moved meanwhile is never overwritten unseen.
+
+priv const MIXER_REQUEST: str = "web-mixer"
+/// Rows on one page, whatever the authority sends at once.
+priv const MIXER_ROWS: u64 = 16
+/// A full answer carries dozens of strips, so 256 of them take far fewer.
+priv const MIXER_READS: u64 = 32
+priv const MIXER_STEP_MILLIDB: i32 = 1_000
+
+@derive(Copy, Eq)
+priv enum MixerTarget {
+    Strip(u64)
+    Bus(u64)
+    Aux(u8)
+    Master
+    /// All strips together, for clearing solos.
+    Desk
+}
+
+priv struct MixerSeat {
+    target: MixerTarget
+    name: str
+    label: str
+    group: Option<u8>
+    gain: i32
+    muted: bool
+    soloed: bool
+    follow: bool
+}
+
+/// The fixed faders and part of one list, as of one project revision.
+priv struct MixerPage {
+    server: str
+    revision: u64
+    master: MixerSeat
+    auxiliary: Vec<MixerSeat>
+    /// Strips with their own solo, on all pages. Zero on the page of buses.
+    soloed: u32
+    first: u64
+    total: u64
+    rows: Vec<MixerSeat>
+}
+
+priv enum MixerFind {
+    Found { server: str, revision: u64, soloed: u32, seat: MixerSeat }
+    Missing { server: str }
+    Down
+}
+
+/// Changes that a button or a typed level stands for.
+@derive(Copy, Eq)
+priv enum MixerWish {
+    Gain(i32)
+    Mute(bool)
+    Solo(bool)
+    Follow(bool)
+    ClearSolo
+}
+
+priv struct MixerForm {
+    server: str
+    /// Random for each page. Sending one page twice acts once.
+    once: str
+    target: MixerTarget
+    op: str
+    /// The level the page showed.
+    seen: i32
+    /// The typed level.
+    gain: str
+}
+
+// ---------------------------------- names ----------------------------------
+
+priv fn mixer_path(path: str) -> bool { path == "/mixer" || path == "/mixer/buses" }
+
+/// Both a form value and the element that a page returns to.
+priv fn mixer_key(target: MixerTarget) -> str {
+    match target {
+        .Strip(id) => "strip-${id}",
+        .Bus(id) => "bus-${id}",
+        .Aux(aux) => "aux-${aux}",
+        .Master => "master",
+        .Desk => "desk",
+    }
+}
+
+/// Only the exact spelling of `mixer_key`.
+priv fn mixer_target(key: str) -> Option<MixerTarget> {
+    if key == "master" { return .Some(.Master) }
+    if key == "desk" { return .Some(.Desk) }
+    let parts = std.text.split(key, "-")
+    if parts.len() != 2 || parts[1].len() > 20 { return .None }
+    let id = std.num.parse_u64(parts[1]) ?? 0
+    if id == 0 { return .None }
+    let target: MixerTarget = match parts[0] {
+        "strip" => .Strip(id),
+        "bus" => .Bus(id),
+        "aux" if id <= freemix.protocol.MIXER_AUX_SENDS.to_u64() => .Aux(id.to_u8()),
+        _ => return .None,
+    }
+    if mixer_key(target) == key { .Some(target) } else { .None }
+}
+
+priv fn mixer_aux_letter(aux: u8) -> str {
+    let letters = "ABCDEFG"
+    if aux < 1 || aux.to_u64() > letters.len() { return "" }
+    let at = (aux - 1).to_u64()
+    letters[at..at + 1].clone()
+}
+
+// --------------------------------- levels ---------------------------------
+
+/// -6500 is "-6.5", or "-6,5" in Spanish.
+priv fn mixer_db(es: bool, millidb: i32) -> str {
+    let value = millidb.to_i64()
+    let size = if value < 0 { -value } else { value }
+    let sign = if value < 0 { "-" } else { "" }
+    let part = size % 1_000
+    if part == 0 { return "${sign}${size / 1_000}" }
+    let digits = "${1_000 + part}"
+    let end: u64 = 4
+    while std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    "${sign}${size / 1_000}${if es { "," } else { "." }}${digits[1..end]}"
+}
+
+/// A typed level in the range of a fader, or `None`. Takes a decimal point or
+/// comma and at most three decimals, so nothing is rounded silently.
+priv fn mixer_gain(text: str) -> Option<i32> {
+    let s = std.text.trim(text)
+    if s.is_empty() || s.len() > 8 { return .None }
+    let first = std.text.byte(s, 0)
+    let at: u64 = if first == '-' || first == '+' { 1 } else { 0 }
+    let total: i64 = 0
+    let whole: u64 = 0
+    // Decimals so far, once there is a point.
+    let decimals: Option<u64> = .None
+    while at < s.len() {
+        let c = std.text.byte(s, at)
+        at += 1
+        if c == '.' || c == ',' {
+            if whole == 0 || decimals is .Some(_) { return .None }
+            decimals = .Some(0)
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        total = total * 10 + (c - 48).to_i64()
+        if decimals is .Some(n) { decimals = .Some(n + 1) } else { whole += 1 }
+    }
+    let places = decimals ?? 0
+    if whole == 0 || whole > 3 || places > 3 || decimals == .Some(0) { return .None }
+    for _ in places..3 { total = total * 10 }
+    if first == '-' { total = -total }
+    if total < freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64() || total > freemix.protocol.MAX_MIXER_GAIN_MILLIDB.to_i64() { return .None }
+    .Some(total.to_i32())
+}
+
+/// One step from what the page showed, or `None` where a step would jump: a
+/// saved level can be above the fader's own range.
+priv fn mixer_step(seen: i32, up: bool) -> Option<i32> {
+    let low = freemix.protocol.MIN_MIXER_GAIN_MILLIDB
+    let high = freemix.protocol.MAX_MIXER_GAIN_MILLIDB
+    if up {
+        return if seen >= low && seen < high { .Some(std.num.min(seen + MIXER_STEP_MILLIDB, high)) } else { .None }
+    }
+    if seen > low && seen <= high + MIXER_STEP_MILLIDB { .Some(std.num.max(seen - MIXER_STEP_MILLIDB, low)) } else { .None }
+}
+
+// ---------------------------------- reads ----------------------------------
+
+priv fn mixer_fixed(target: MixerTarget, name: str, gain: i32, muted: bool) -> MixerSeat {
+    MixerSeat { target, name: name.clone(), label: "", group: .None, gain, muted, soloed: false, follow: false }
+}
+
+/// One checked answer to exactly this query.
+priv fn mixer_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol.MixerQuery) -> Option<MixerPage>
+    needs { freemix.ingress.Editors } {
+    let request = freemix.protocol.MixerDeskRequest { request_id: MIXER_REQUEST.clone(), query }
+    let .Some(message) = freemix.ingress.Editors.mixer_desk(caller, request) else { return .None }
+    if message.request_id != MIXER_REQUEST || (try message.validate()).is_err() { return .None }
+    let page = MixerPage {
+        server: title_seal("p", std.json.encode(message.server)), revision: message.revision,
+        master: mixer_fixed(.Master, "Master", message.master.gain_millidb, message.master.muted),
+        auxiliary: [], soloed: 0, first: 0, total: 0, rows: [],
+    }
+    for bus in message.auxiliary { page.auxiliary.push(mixer_fixed(.Aux(bus.aux), bus.name, bus.gain_millidb, bus.muted)) }
+    match message.reply {
+        .Strips { offset, total, soloed, strips } => {
+            let .Strips { offset: asked } = query else { return .None }
+            if offset != std.num.min(asked, total) { return .None }
+            page.first = offset.to_u64()
+            page.total = total.to_u64()
+            page.soloed = soloed
+            for s in strips {
+                page.rows.push(MixerSeat {
+                    target: .Strip(s.input.value), name: s.name.clone(), label: s.label.clone(), group: s.group,
+                    gain: s.gain_millidb, muted: s.muted, soloed: s.soloed, follow: s.follow_video,
+                })
+            }
+        }
+        .Buses { offset, total, buses } => {
+            let .Buses { offset: asked } = query else { return .None }
+            if offset != std.num.min(asked, total) { return .None }
+            page.first = offset.to_u64()
+            page.total = total.to_u64()
+            for b in buses { page.rows.push(mixer_fixed(.Bus(b.bus.value), b.name, b.gain_millidb, b.muted)) }
+        }
+        // These pages never ask for a channel map.
+        .Patch { .. } => return .None,
+    }
+    .Some(page)
+}
+
+priv fn mixer_query(buses: bool, offset: u64) -> freemix.protocol.MixerQuery {
+    let at = std.num.min(offset, 4_294_967_295).to_u32()
+    if buses { .Buses { offset: at } } else { .Strips { offset: at } }
+}
+
+/// What one page shows. An offset past the end shows the last rows instead,
+/// for a page that was open while inputs were removed.
+priv fn mixer_load(caller: freemix.ingress.CallerContext, path: str, offset: u64) -> Option<MixerPage>
+    needs { freemix.ingress.Editors } {
+    let buses = path == "/mixer/buses"
+    let page = mixer_ask(caller, mixer_query(buses, offset))?
+    if page.rows.is_empty() && page.total > 0 {
+        page = mixer_ask(caller, mixer_query(buses, (page.total - 1) / MIXER_ROWS * MIXER_ROWS))?
+    }
+    while page.rows.len() > MIXER_ROWS { let _ = try page.rows.pop() }
+    .Some(page)
+}
+
+priv fn mixer_pick(page: MixerPage, target: MixerTarget) -> Option<MixerSeat> {
+    if target is .Master | .Desk { return .Some(page.master.clone()) }
+    for seat in page.auxiliary { if seat.target == target { return .Some(seat.clone()) } }
+    for seat in page.rows { if seat.target == target { return .Some(seat.clone()) } }
+    .None
+}
+
+/// One control as it is now, wherever the list has moved it. `hint` is where
+/// its page started.
+priv fn mixer_find(caller: freemix.ingress.CallerContext, target: MixerTarget, hint: u64) -> MixerFind
+    needs { freemix.ingress.Editors } {
+    let buses = target is .Bus(_)
+    let offset = hint
+    let restart = hint != 0
+    for _ in 0..MIXER_READS {
+        let .Some(page) = mixer_ask(caller, mixer_query(buses, offset)) else { return .Down }
+        if mixer_pick(page, target) is .Some(seat) {
+            return .Found { server: page.server.clone(), revision: page.revision, soloed: page.soloed, seat }
+        }
+        let next = page.first + page.rows.len()
+        if restart {
+            restart = false
+            offset = 0
+        } else {
+            if next >= page.total || target is .Aux(_) { return .Missing { server: page.server.clone() } }
+            offset = next
+        }
+    }
+    .Down
+}
+
+// ---------------------------------- forms ----------------------------------
+
+/// `None` for a form these pages cannot have sent.
+priv fn mixer_form(form: str) -> Option<MixerForm> {
+    let server = field(form, "server")
+    let once = field(form, "once")
+    if server.len() != TITLE_SEAL_BYTES || once.len() != 64 { return .None }
+    let target = mixer_target(field(form, "target"))?
+    let known: Option<i32> = try std.num.parse_i32(field(form, "seen"))
+    let seen = known?
+    if seen < freemix.protocol.MIN_MIXER_GAIN_MILLIDB || seen > freemix.protocol.MAX_MIXER_SEND_MILLIDB { return .None }
+    .Some(MixerForm { server, once, target, op: field(form, "op"), seen, gain: field(form, "gain") })
+}
+
+priv fn mixer_command(target: MixerTarget, wish: MixerWish) -> Option<freemix.protocol.MixerCommand> {
+    match target {
+        .Strip(id) => {
+            let change: freemix.protocol.MixerStripChange = match wish {
+                .Gain(level) => .Gain { gain_millidb: level },
+                .Mute(on) => .Mute { muted: on },
+                .Solo(on) => .Solo { soloed: on },
+                .Follow(on) => .FollowVideo { follow_video: on },
+                .ClearSolo => return .None,
+            }
+            .Some(.Strip { input: freemix.protocol.WireInputId { value: id }, change })
+        }
+        .Bus(id) => .Some(.Bus { bus: freemix.protocol.WireBusId { value: id }, change: mixer_fader(wish)? }),
+        .Master => .Some(.Master { change: mixer_fader(wish)? }),
+        .Aux(aux) => match wish {
+            .Gain(level) => .Some(.Aux { aux, change: .Gain { gain_millidb: level } }),
+            .Mute(on) => .Some(.Aux { aux, change: .Mute { muted: on } }),
+            _ => .None,
+        },
+        .Desk => if wish == .ClearSolo { .Some(.ClearSolo) } else { .None },
+    }
+}
+
+priv fn mixer_fader(wish: MixerWish) -> Option<freemix.protocol.MixerFaderChange> {
+    match wish {
+        .Gain(level) => .Some(.Gain { gain_millidb: level }),
+        .Mute(on) => .Some(.Mute { muted: on }),
+        _ => .None,
+    }
+}
+
+/// Whether the desk already is as wished, by an earlier tap or someone else.
+priv fn mixer_holds(seat: MixerSeat, soloed: u32, wish: MixerWish) -> bool {
+    match wish {
+        .Gain(level) => seat.gain == level,
+        .Mute(on) => seat.muted == on,
+        .Solo(on) => seat.soloed == on,
+        .Follow(on) => seat.follow == on,
+        .ClearSolo => soloed == 0,
+    }
+}

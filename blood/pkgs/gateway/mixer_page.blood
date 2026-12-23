@@ -1,0 +1,189 @@
+namespace freemix.gateway
+
+// The mixer pages: `/mixer` has the inputs, `/mixer/buses` the project buses.
+// Both have Master and aux A to G. They work without scripts. Every refusal
+// shows the desk as it is now, with a typed level kept in its field.
+
+/// What the last form asked for, shown on its control again.
+priv struct MixerDraft {
+    target: MixerTarget
+    /// The typed level, or empty to show the current one.
+    gain: str
+    invalid: bool
+    /// This solo needs a second press.
+    confirm: bool
+}
+
+priv fn mixer_title(path: str, es: bool) -> str {
+    if path == "/mixer/buses" { tr(es, "Audio buses", "Buses de audio") } else { tr(es, "Audio mixer", "Mezclador de audio") }
+}
+
+priv fn mixer_link(path: str, es: bool, live: bool, offset: u64) -> str {
+    let target = url(path, es, live)
+    if offset == 0 { target } else { "${target}&offset=${offset}" }
+}
+
+/// Already escaped.
+priv fn mixer_name(es: bool, seat: MixerSeat) -> str {
+    match seat.target {
+        .Strip(id) => "#${id} · ${esc(seat.name)}",
+        .Bus(id) => "Bus ${id} · ${esc(seat.name)}",
+        .Aux(aux) => "Aux ${mixer_aux_letter(aux)} · ${esc(seat.name)}",
+        .Master => "Master",
+        .Desk => tr(es, "All inputs", "Todas las entradas"),
+    }
+}
+
+/// A button that ignores what is typed in the level field.
+priv fn mixer_button(op: str, label: str, name: str) -> str {
+    "<button name='op' value='${op}' formnovalidate aria-label='${label}: ${name}'>${label}</button>"
+}
+
+/// Fields that every form of one page shares.
+priv fn mixer_start(ctx: Context, page: MixerPage, once: str) -> str {
+    "<form method='post' autocomplete='off' action='${esc(mixer_link("/mixer/action", ctx.es, ctx.live, page.first))}'>${hidden("csrf", ctx.csrf)}${hidden("page", ctx.path)}${hidden("live", if ctx.live { "1" } else { "0" })}${hidden("server", page.server)}${hidden("once", once)}"
+}
+
+priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSeat, start: str, draft: Option<MixerDraft>,
+    peak: Option<f64>) -> str {
+    let es = ctx.es
+    let key = mixer_key(seat.target)
+    let name = mixer_name(es, seat)
+    let strip = seat.target is .Strip(_)
+    let typed: Option<MixerDraft> = .None
+    if draft is .Some(d) && d.target == seat.target { typed = .Some(d.clone()) }
+    let out = "<section id='${key}' aria-labelledby='name-${key}'><h3 id='name-${key}'>${name}</h3><p>"
+    if !seat.label.is_empty() && seat.label != seat.name { out.push("${esc(seat.label)} · ") }
+    out.push("<span class='value'>${mixer_db(es, seat.gain)} dB</span>")
+    if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
+    if seat.soloed { out.push(" <span class='hot'>Solo</span>") }
+    if strip && seat.follow { out.push(" <span class='badge'>${tr(es, "Follows video", "Sigue al vídeo")}</span>") }
+    if seat.group is .Some(group) { out.push(" <span class='badge'>${tr(es, "Group", "Grupo")} ${group}</span>") }
+    if seat.target is .Strip(id) && on_air(state, id) { out.push(" <span class='hot'>${tr(es, "On air", "Al aire")}</span>") }
+    out.push("</p>")
+    if peak is .Some(level) { out.push(level_row(es, tr(es, "Level", "Nivel"), level, false)) }
+    out.push("${start}${hidden("target", key)}${hidden("seen", "${seat.gain}")}")
+    // A page that reloads itself would drop a half-typed level.
+    if ctx.live {
+        out.push("<button disabled hidden></button>")
+    } else {
+        let text = mixer_db(es, seat.gain)
+        let invalid = false
+        if typed is .Some(d) && !d.gain.is_empty() {
+            text = d.gain.clone()
+            invalid = d.invalid
+        }
+        let state = if invalid { " aria-invalid='true'" } else { "" }
+        // Its button comes first, so that Enter in the field sets the level.
+        out.push("<label>${tr(es, "Fader (dB)", "Fader (dB)")} <input name='gain' value='${esc(text)}' maxlength='8' size='6' autocapitalize='off' spellcheck='false' pattern='\\s*[+\\-]?[0-9]{1,3}([.,][0-9]{1,3})?\\s*' title='${tr(es, "-96 to 12 dB", "De -96 a 12 dB")}' required${state}></label>")
+        out.push("<button name='op' value='mixer-set' aria-label='${tr(es, "Set level", "Fijar nivel")}: ${name}'>${tr(es, "Set", "Fijar")}</button>")
+    }
+    if mixer_step(seat.gain, false) is .Some(_) { out.push(mixer_button("mixer-down", "-1 dB", name)) }
+    if mixer_step(seat.gain, true) is .Some(_) { out.push(mixer_button("mixer-up", "+1 dB", name)) }
+    out.push(if seat.muted { mixer_button("mixer-unmute", tr(es, "Unmute", "Activar sonido"), name) }
+        else { mixer_button("mixer-mute", tr(es, "Mute", "Silenciar"), name) })
+    if strip {
+        let confirm = if typed is .Some(d) { d.confirm } else { false }
+        out.push(if seat.soloed { mixer_button("mixer-unsolo", tr(es, "Solo off", "Quitar solo"), name) }
+            else if confirm { mixer_button("mixer-solo-now", tr(es, "Confirm solo", "Confirmar solo"), name) }
+            else { mixer_button("mixer-solo", "Solo", name) })
+        out.push(if seat.follow { mixer_button("mixer-unfollow", tr(es, "Stop following video", "Dejar de seguir al vídeo"), name) }
+            else { mixer_button("mixer-follow", tr(es, "Follow video", "Seguir al vídeo"), name) })
+    }
+    out.push("</form></section>")
+    out
+}
+
+priv fn mixer_pages(ctx: Context, page: MixerPage) -> str {
+    let es = ctx.es
+    let end = page.first + page.rows.len()
+    if page.first == 0 && end >= page.total { return "" }
+    let out = "<nav aria-label='${tr(es, "Mixer pages", "Páginas del mezclador")}'>"
+    if page.first > 0 {
+        let previous = page.first.saturating_sub(MIXER_ROWS)
+        out.push("<a href='${esc(mixer_link(ctx.path, es, ctx.live, previous))}'>${tr(es, "Previous", "Anterior")}</a>")
+    }
+    if !page.rows.is_empty() { out.push("<span>${page.first + 1}–${end} / ${page.total}</span>") }
+    if end < page.total { out.push("<a href='${esc(mixer_link(ctx.path, es, ctx.live, end))}'>${tr(es, "Next", "Siguiente")}</a>") }
+    out.push("</nav>")
+    out
+}
+
+priv fn mixer_denied(ctx: Context) -> http.Response {
+    shell(ctx, "<section><h2>${tr(ctx.es, "Your role cannot use the audio mixer.", "Tu rol no puede usar el mezclador de audio.")}</h2></section>")
+}
+
+/// `message` must already be escaped.
+priv fn mixer_notice(ctx: Context, status: u16, message: str) -> http.Response {
+    shell(ctx, "<section role='alert'><h2>${message}</h2></section><p><a href='${esc(url(ctx.path, ctx.es, false))}'>${tr(ctx.es, "Open the mixer again", "Abrir de nuevo el mezclador")}</a></p>", status)
+}
+
+priv fn mixer_down(ctx: Context) -> http.Response {
+    mixer_notice(ctx, 503, tr(ctx.es, "The mixer is not available right now. Try again later.", "El mezclador no está disponible ahora. Inténtalo más tarde."))
+}
+
+/// `ctx.path` is one of the two mixer pages, and `ctx.offset` where its list
+/// starts. `token` is the session's, to read meters inside the server.
+priv fn mixer_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, token: str) -> http.Response
+    needs { http.App, freemix.ingress.Editors, std.sys.Random } {
+    if !caller.role.allows_audio() { return mixer_denied(ctx) }
+    let .Some(page) = mixer_load(caller, ctx.path, ctx.offset) else { return mixer_down(ctx) }
+    mixer_desk(ctx, state, page, audio_levels(token), .None, "", 200)
+}
+
+/// `note` is shown above the controls and must already be escaped.
+priv fn mixer_desk(base: Context, state: freemix.api.ApiStatusView, page: MixerPage, levels: Option<AudioLevels>,
+    draft: Option<MixerDraft>, note: str, status: u16) -> http.Response needs { std.sys.Random } {
+    // Links lead to the rows shown, also when the asked ones were gone.
+    let ctx = Context { offset: page.first, ..base.clone() }
+    let es = ctx.es
+    let buses = ctx.path == "/mixer/buses"
+    let .Some(once) = nonce() else { return problem(503, es, ctx.path) }
+    let start = mixer_start(ctx, page, once)
+    let out: str = ""
+    if !note.is_empty() {
+        out.push("<p class='note' role='alert'>${note}")
+        if draft is .Some(d) { out.push(" <a href='#${mixer_key(d.target)}'>${tr(es, "Go to the control", "Ir al control")}</a>") }
+        out.push("</p>")
+    }
+    out.push("<nav aria-label='${tr(es, "Mixer sections", "Secciones del mezclador")}'>")
+    for path in ["/mixer", "/mixer/buses"] {
+        let active = if path == ctx.path { "aria-current='page'" } else { "" }
+        out.push("<a ${active} href='${esc(url(path, es, ctx.live))}'>${mixer_title(path, es)}</a>")
+    }
+    out.push("</nav>")
+    if ctx.live {
+        out.push("<p>${tr(es, "Pause updates to type a level.", "Pausa las actualizaciones para escribir un nivel.")}</p>")
+    }
+    let program: Option<f64> = if levels is .Some(sound) { .Some(sound.peak_dbfs) } else { .None }
+    out.push("<div class='grid'>${mixer_seat(ctx, state, page.master, start, draft, program)}</div>")
+
+    let heading = if buses { tr(es, "Project buses", "Buses del proyecto") } else { title("/inputs", es) }
+    out.push("<h2>${heading} · ${page.total}</h2>")
+    if !buses {
+        out.push("<section class='row' id='desk'>")
+        if page.soloed > 0 {
+            out.push("<span class='hot'>Solo: ${page.soloed}</span>${start}${hidden("target", "desk")}${hidden("seen", "0")}")
+            out.push("<button name='op' value='mixer-clear-solo'>${tr(es, "Clear all solos", "Quitar todos los solos")}</button></form>")
+        }
+        out.push("<p>${tr(es, "Depending on the project, a solo can silence the other inputs on Program.", "Según el proyecto, un solo puede silenciar las demás entradas en Programa.")}</p></section>")
+    }
+    if page.total == 0 {
+        out.push("<p>${if buses { tr(es, "This show has no project buses.", "Esta producción no tiene buses de proyecto.") } else { tr(es, "This show has no inputs.", "Esta producción no tiene entradas.") }}</p>")
+    }
+    out.push("<div class='grid'>")
+    for seat in page.rows {
+        let peak: Option<f64> = .None
+        if seat.target is .Strip(id) && levels is .Some(sound) {
+            for row in sound.inputs { if row.input == id { peak = .Some(row.peak_dbfs) } }
+        }
+        out.push(mixer_seat(ctx, state, seat, start, draft, peak))
+    }
+    out.push("</div>${mixer_pages(ctx, page)}")
+    if !page.auxiliary.is_empty() {
+        out.push("<h2>${tr(es, "Auxiliary buses", "Buses auxiliares")}</h2><div class='grid'>")
+        for seat in page.auxiliary { out.push(mixer_seat(ctx, state, seat, start, draft, .None)) }
+        out.push("</div>")
+    }
+    shell(ctx, out, status)
+}

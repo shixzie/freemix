@@ -1,0 +1,433 @@
+namespace freemix.gateway
+
+// The title page (GX-006): a list of titles and an editor for one of them.
+// It never reloads itself, and every refusal shows the draft again next to the
+// current values. The authority decides what a browser may see and do; this
+// page only avoids offering what it would refuse.
+
+priv const TITLE_REQUEST: str = "web-titles"
+
+/// One whole title as of one project revision.
+priv struct TitleDesk {
+    server: str
+    revision: u64
+    state: freemix.protocol.TitleState
+}
+
+priv enum TitleLoad {
+    Ready(TitleDesk)
+    Missing
+    NotReady
+    Down
+}
+
+// --------------------------------- queries ---------------------------------
+
+priv fn title_ask(caller: freemix.ingress.CallerContext, query: freemix.protocol.TitleQuery)
+    -> Option<freemix.protocol.TitleDeskMessage> needs { freemix.ingress.Editors } {
+    let request = freemix.protocol.TitleDeskRequest { request_id: TITLE_REQUEST.clone(), query }
+    let .Some(reply) = freemix.ingress.Editors.title_desk(caller, request) else { return .None }
+    if reply.request_id != TITLE_REQUEST || (try reply.validate()).is_err() { return .None }
+    .Some(reply)
+}
+
+/// Reads all pages of a title. Fails closed if the authority sent a field
+/// that browsers must not see.
+priv fn title_load(caller: freemix.ingress.CallerContext, input: u64) -> TitleLoad needs { freemix.ingress.Editors } {
+    let id = freemix.protocol.WireInputId { value: input }
+    let .Some(message) = title_ask(caller, .Title { input: id, offset: 0 }) else { return .Down }
+    let view = freemix.protocol.TitleDeskView.new(message.server, id, message.revision)
+    // A title's text fits a few records. Edits meanwhile start the read over.
+    for _ in 0..8 {
+        if (try view.install(message)).is_err() { return .Down }
+        if view.fault is .Some(fault) {
+            return if fault is .NotReady { .NotReady } else { .Missing }
+        }
+        if view.state is .Some(state) {
+            for f in state.fields { if !f.exposed { return .Down } }
+            return .Ready(TitleDesk {
+                server: title_seal("p", std.json.encode(view.server)), revision: view.revision, state: state.clone(),
+            })
+        }
+        let .Some(query) = view.next_query() else { return .Down }
+        let .Some(next) = title_ask(caller, query) else { return .Down }
+        message = next
+    }
+    .Down
+}
+
+// ---------------------------------- pages ----------------------------------
+
+priv fn title_link(es: bool, input: u64) -> str { "${url("/titles", es, false)}&input=${input}" }
+
+priv fn title_channels(state: freemix.api.ApiStatusView, input: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for layer in state.overlays {
+        if layer.active && layer.source == .Some(input) { out.push(layer.channel) }
+    }
+    out
+}
+
+priv fn title_on_program(state: freemix.api.ApiStatusView, input: u64) -> bool {
+    state.realized_program == input || state.desired_program == input
+}
+
+priv fn title_badges(es: bool, state: freemix.api.ApiStatusView, input: u64) -> str {
+    let out: str = ""
+    if title_on_program(state, input) { out.push("<span class='hot'>${tr(es, "Program", "Programa")}</span>") }
+    for channel in title_channels(state, input) {
+        out.push("<span class='hot'>${tr(es, "On air, overlay", "Al aire, superposición")} ${channel}</span>")
+    }
+    if out.is_empty() { "<span class='badge'>${tr(es, "Off air", "Fuera del aire")}</span>" } else { out }
+}
+
+priv fn title_notice(ctx: Context, status: u16, message: str) -> http.Response {
+    let all = "<p><a href='${esc(url("/titles", ctx.es, false))}'>${tr(ctx.es, "All titles", "Todos los títulos")}</a></p>"
+    shell(ctx, "<section role='alert'><h2>${message}</h2></section>${all}", status)
+}
+
+priv fn title_unavailable(ctx: Context, load: TitleLoad) -> http.Response {
+    let es = ctx.es
+    match load {
+        .Missing => title_notice(ctx, 404, tr(es, "This input is no longer a title.", "Esta entrada ya no es un título.")),
+        .NotReady => title_notice(ctx, 409, tr(es, "This title’s template is not loaded.", "La plantilla de este título no está cargada.")),
+        _ => title_notice(ctx, 503, tr(es, "Titles are not available right now. Try again later.", "Los títulos no están disponibles ahora. Inténtalo más tarde.")),
+    }
+}
+
+priv fn title_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response
+    needs { freemix.ingress.Editors, std.sys.Random } {
+    let es = ctx.es
+    if !caller.role.allows_edit() && !caller.role.allows_transition() {
+        return shell(ctx, "<section><h2>${tr(es, "Your role cannot use titles.", "Tu rol no puede usar los títulos.")}</h2></section>")
+    }
+    if ctx.focus == 0 { return title_list(ctx, caller, state) }
+    match title_load(caller, ctx.focus) {
+        .Ready(desk) => title_editor(ctx, caller, state, desk, .None, "", 200),
+        other => title_unavailable(ctx, other),
+    }
+}
+
+priv fn title_list(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response
+    needs { freemix.ingress.Editors } {
+    let es = ctx.es
+    let offset = std.num.min(ctx.offset, 4_294_967_295).to_u32()
+    let .Some(message) = title_ask(caller, .Index { offset }) else { return title_unavailable(ctx, .Down) }
+    let .Index { offset: first, total, titles } = message.reply else { return title_unavailable(ctx, .Down) }
+    let out = "<p>${total} ${tr(es, "titles", "títulos")} · <a href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>"
+    if total == 0 {
+        out.push("<section><h2>${tr(es, "This show has no titles.", "Esta producción no tiene títulos.")}</h2></section>")
+    }
+    out.push("<div class='grid'>")
+    for row in titles {
+        let id = row.input.value
+        out.push("<section><h3>#${id} · ${esc(row.name)}</h3><p>${title_badges(es, state, id)}</p>")
+        if row.ready {
+            out.push("<p>${tr(es, "Fields", "Campos")}: ${row.fields}</p><a href='${esc(title_link(es, id))}'>${tr(es, "Open", "Abrir")} #${id}</a>")
+        } else { out.push("<p>${tr(es, "Template not loaded", "Plantilla no cargada")}</p>") }
+        out.push("</section>")
+    }
+    out.push("</div>")
+    let start = first.to_u64()
+    let end = start + titles.len()
+    if start > 0 || end < total.to_u64() {
+        let base = url("/titles", es, false)
+        out.push("<nav aria-label='${tr(es, "Title pages", "Páginas de títulos")}'>")
+        if start > 0 {
+            let previous = start.saturating_sub(freemix.protocol.MAX_TITLE_INDEX_ROWS)
+            out.push("<a href='${esc("${base}&offset=${previous}")}'>${tr(es, "Previous", "Anterior")}</a>")
+        }
+        if !titles.is_empty() {
+            out.push("<span>${start + 1}–${end} / ${total}</span>")
+            if end < total.to_u64() { out.push("<a href='${esc("${base}&offset=${end}")}'>${tr(es, "Next", "Siguiente")}</a>") }
+        }
+        out.push("</nav>")
+    }
+    shell(ctx, out)
+}
+
+/// A value as people read it. Already escaped.
+priv fn title_shown(es: bool, value: freemix.protocol.WireTitleValue) -> str {
+    if value is .Image { asset: .None } {
+        return tr(es, "An image that browsers are not shown", "Una imagen que no se muestra en el navegador")
+    }
+    let plain = title_plain(value)
+    if plain.is_empty() { tr(es, "(empty)", "(vacío)") } else { "<span class='value'>${esc(plain)}</span>" }
+}
+
+/// The person's change to this field, if there still is one.
+priv fn title_draft(f: freemix.protocol.TitleFieldState, draft: Option<TitleForm>) -> Option<TitleEdit> {
+    let .Some(form) = draft else { return .None }
+    let kind = title_kind(f.value)
+    let current = title_seal(kind, title_plain(f.value))
+    for edit in form.edits {
+        if edit.id == f.field.value && title_edit_kind(edit) == kind && title_edited(edit) && title_edit_seal(edit) != current {
+            return .Some(edit.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the title still has, for this session, the field that was edited.
+priv fn title_has(state: freemix.protocol.TitleState, edit: TitleEdit) -> bool {
+    for f in state.fields {
+        if f.field.value == edit.id { return title_kind(f.value) == title_edit_kind(edit) }
+    }
+    false
+}
+
+priv fn title_control(es: bool, f: freemix.protocol.TitleFieldState, draft: Option<TitleForm>) -> str {
+    let id = f.field.value
+    let kind = title_kind(f.value)
+    let plain = title_plain(f.value)
+    let text = plain.clone()
+    let alpha: str = ""
+    if f.value is .Color { alpha: opacity, .. } {
+        text = plain[0..7].clone()
+        alpha = "${opacity}"
+    }
+    let edit = title_draft(f, draft)
+    let invalid = false
+    let notes: str = ""
+    if edit is .Some(e) {
+        text = e.text.clone()
+        alpha = e.alpha.clone()
+        if title_value(kind, text, alpha) is .None {
+            invalid = true
+            notes.push("<p class='hot'>${title_rule(es, kind)}</p>")
+        }
+        let base = if draft is .Some(form) { form.base } else { 0 }
+        if f.revision > base {
+            notes.push("<p class='hot'>${tr(es, "Someone else changed this field. Saving replaces their value.", "Otra persona cambió este campo. Al guardar, reemplazas su valor.")}</p>")
+        }
+        notes.push("<p>${tr(es, "Not saved. Current value", "Sin guardar. Valor actual")}: ${title_shown(es, f.value)}</p>")
+    } else if f.value is .Image { asset: .None } {
+        notes.push("<p>${tr(es, "This title has an image that browsers are not shown. Leave this empty to keep it.", "Este título tiene una imagen que no se muestra en el navegador. Deja esto vacío para conservarla.")}</p>")
+    }
+    let name = esc(f.name)
+    let about = if notes.is_empty() { "" } else { " aria-describedby='note-${id}'" }
+    let state = if invalid { "${about} aria-invalid='true'" } else { about }
+    // The digest comes first; the form is read in this order.
+    let out = "<div class='field' id='field-${id}'>${hidden("s${id}", title_seal(kind, plain))}<label>${name} "
+    match kind {
+        // The first line break after a textarea's tag is not part of its text.
+        "t" => out.push("<textarea name='v${id}' rows='2'${state}>\n${esc(text)}</textarea></label>"),
+        "n" => out.push("<input name='v${id}' value='${esc(text)}' maxlength='20' pattern='\\s*-?[0-9]+\\s*' required${state}></label>"),
+        "c" => {
+            out.push("<input type='color' name='v${id}' value='${esc(text)}'${state}></label>")
+            out.push("<label>${name}: ${tr(es, "opacity (0 to 255)", "opacidad (0 a 255)")} <input type='number' name='a${id}' min='0' max='255' value='${esc(alpha)}' required${state}></label>")
+        }
+        _ => out.push("<input name='v${id}' value='${esc(text)}' placeholder='asset://' maxlength='1024' autocapitalize='off' spellcheck='false'${state}></label>"),
+    }
+    if !notes.is_empty() { out.push("<div id='note-${id}'>${notes}</div>") }
+    out.push("</div>")
+    out
+}
+
+priv fn title_rule(es: bool, kind: str) -> str {
+    match kind {
+        "t" => tr(es, "This text is too long.", "Este texto es demasiado largo."),
+        "n" => tr(es, "Enter a whole number.", "Escribe un número entero."),
+        "c" => tr(es, "Choose a color and an opacity from 0 to 255.", "Elige un color y una opacidad de 0 a 255."),
+        _ => tr(es, "Enter the asset:// key of a project image.", "Escribe la clave asset:// de una imagen del proyecto."),
+    }
+}
+
+/// `note` is shown above the fields and must already be escaped.
+priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, desk: TitleDesk,
+    draft: Option<TitleForm>, note: str, status: u16) -> http.Response needs { std.sys.Random } {
+    let es = ctx.es
+    let input = ctx.focus
+    let edit = caller.role.allows_edit()
+    let take = caller.role.allows_transition()
+    let channels = title_channels(state, input)
+    let program = title_on_program(state, input)
+    let out = "<p><a href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>"
+    out.push("<section id='title'><h2>#${input} · ${esc(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>")
+    if !note.is_empty() { out.push("<p class='note' role='alert'>${note}</p>") }
+    if desk.state.fields.is_empty() {
+        out.push("<p>${tr(es, "This title has no fields for browsers.", "Este título no tiene campos para el navegador.")}</p>")
+    }
+    if !edit {
+        out.push("<dl>")
+        for f in desk.state.fields { out.push("<dt>${esc(f.name)}</dt><dd>${title_shown(es, f.value)}</dd>") }
+        out.push("</dl><p><a href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>")
+    }
+    let .Some(once) = nonce() else { return problem(503, es, "/titles") }
+    // The two reads may straddle a change. The older one guards a take.
+    let revision = std.num.min(state.revision, desk.revision)
+    out.push("<form method='post' autocomplete='off' action='${esc("${url("/titles/action", es, false)}&input=${input}")}'>")
+    // Enter in a field presses a form's first button. This one does nothing.
+    out.push("<button disabled hidden></button>")
+    out.push("${hidden("csrf", ctx.csrf)}${hidden("page", "/titles")}${hidden("revision", "${revision}")}${hidden("base", "${desk.state.field_revision}")}${hidden("server", desk.server)}${hidden("once", once)}")
+    if edit { for f in desk.state.fields { out.push(title_control(es, f, draft)) } }
+    if program {
+        out.push("<p>${tr(es, "This title is on Program. It can be changed here once it is not.", "Este título está en Programa. Podrás cambiarlo aquí cuando deje de estarlo.")}</p>")
+    }
+    if channels.len() > 1 {
+        out.push("<p>${tr(es, "This title is on several overlays. Hide the extra ones on the Operator page.", "Este título está en varias superposiciones. Oculta las que sobran en la página Operador.")}</p>")
+    }
+    if edit && !program && !desk.state.fields.is_empty() {
+        if channels.is_empty() { out.push(button("title-save", tr(es, "Save", "Guardar"))) }
+        if channels.len() == 1 { out.push(button("title-update", tr(es, "Update on air", "Actualizar al aire"))) }
+    }
+    if take && !program && channels.is_empty() {
+        let chosen = if draft is .Some(form) { form.channel } else { 1 }
+        out.push("<label>${tr(es, "Channel", "Canal")} <select name='channel'>")
+        for channel in 1..=8 {
+            let selected = if channel == chosen { " selected" } else { "" }
+            out.push("<option value='${channel}'${selected}>${channel}</option>")
+        }
+        let label = if edit { tr(es, "Save and take", "Guardar y sacar al aire") } else { tr(es, "Take", "Sacar al aire") }
+        out.push("</select></label>${button("title-take", label)}")
+    }
+    // These two keep an unfinished draft, so they skip the browser's checks.
+    if take && channels.len() == 1 {
+        out.push("<button name='op' value='title-off-air' formnovalidate>${tr(es, "Take off air", "Quitar del aire")}</button>")
+    }
+    if edit {
+        out.push("<button name='op' value='title-review' formnovalidate>${tr(es, "Refresh and keep my changes", "Actualizar y conservar mis cambios")}</button>")
+    }
+    out.push("</form></section>")
+    shell(ctx, out, status)
+}
+
+// --------------------------------- actions ---------------------------------
+
+/// Shows the title as it is now, with the draft on top.
+priv fn title_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, status: u16, note: str)
+    -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    let state = freemix.api.ControlApi.status(auth)?
+    match title_load(caller, ctx.focus) {
+        .Ready(desk) => {
+            // Field numbers mean nothing in another project.
+            if desk.server != sent.server { return problem(409, ctx.es, "/titles") }
+            let text = note.clone()
+            for edit in sent.edits {
+                if title_edited(edit) && !title_has(desk.state, edit) {
+                    if !text.is_empty() { text.push(" ") }
+                    text.push(tr(ctx.es, "A field you changed is no longer available; that change was dropped.", "Un campo que cambiaste ya no está disponible; ese cambio se descartó."))
+                    break
+                }
+            }
+            title_editor(ctx, caller, state, desk, .Some(sent.clone()), text, status)
+        }
+        other => title_unavailable(ctx, other),
+    }
+}
+
+priv fn title_conflict(es: bool) -> str {
+    tr(es, "Nothing was changed: the title or the show is not as this page showed it. Check the current values and try again.",
+        "No se cambió nada: el título o la producción ya no está como mostraba esta página. Revisa los valores actuales e inténtalo de nuevo.")
+}
+
+/// `ctx.focus` is the title, from the form's address.
+priv fn title_action(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, form: str) -> http.Response
+    needs { freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    let es = ctx.es
+    let op = field(form, "op")
+    let allowed = match op {
+        "title-save" | "title-update" | "title-review" => caller.role.allows_edit(),
+        "title-take" | "title-off-air" => caller.role.allows_transition(),
+        _ => return problem(400, es, "/titles"),
+    }
+    if !allowed { return problem(403, es, "/titles") }
+    let .Some(sent) = title_form(form) else { return problem(400, es, "/titles") }
+    if ctx.focus == 0 { return problem(400, es, "/titles") }
+    if op == "title-review" { return title_again(ctx, caller, auth, sent, 200, "")? }
+    let desk = match title_load(caller, ctx.focus) {
+        .Ready(found) => found,
+        other => return title_unavailable(ctx, other),
+    }
+    if desk.server != sent.server { return problem(409, es, "/titles") }
+    let input = freemix.protocol.WireInputId { value: ctx.focus }
+    let edited = false
+    for edit in sent.edits { if title_edited(edit) { edited = true } }
+    if edited && !caller.role.allows_edit() { return problem(403, es, "/titles") }
+
+    if op == "title-off-air" {
+        // Must work while others keep switching, so it names no revision.
+        if title_submit(caller, sent, .OffAir { input }, .None) is .Err(error) {
+            return title_refused(ctx, caller, auth, sent, error)?
+        }
+        if !edited { return redirect("${title_link(es, ctx.focus)}&done=1") }
+        return title_again(ctx, caller, auth, sent, 200, tr(es, "The title is off air. Your changes are not saved yet.", "El título está fuera del aire. Tus cambios aún no se han guardado."))?
+    }
+
+    let taking = op == "title-take"
+    let fields: Vec<freemix.protocol.WireTitleField> = []
+    let gone = false
+    let bad = false
+    for edit in sent.edits {
+        if !title_edited(edit) { continue }
+        if !title_has(desk.state, edit) {
+            gone = true
+            continue
+        }
+        // Already saved, by an earlier tap or by someone else. A repeated
+        // take must stay the same command, so it names the field again.
+        let same = false
+        for f in desk.state.fields {
+            if f.field.value == edit.id { same = title_seal(title_kind(f.value), title_plain(f.value)) == title_edit_seal(edit) }
+        }
+        if same && !taking { continue }
+        match title_value(title_edit_kind(edit), edit.text, edit.alpha) {
+            .Some(value) => fields.push(freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: edit.id }, value }),
+            .None => bad = true,
+        }
+    }
+    if gone { return title_again(ctx, caller, auth, sent, 409, title_conflict(es))? }
+    if bad {
+        return title_again(ctx, caller, auth, sent, 422, tr(es, "Nothing was sent. Correct the marked fields.", "No se envió nada. Corrige los campos marcados."))?
+    }
+    if !taking && fields.is_empty() {
+        if edited { return redirect("${title_link(es, ctx.focus)}&done=1") }
+        return title_again(ctx, caller, auth, sent, 200, tr(es, "There are no changes to save.", "No hay cambios que guardar."))?
+    }
+    if taking && (sent.channel < 1 || sent.channel > 8) { return problem(400, es, "/titles") }
+    let operation: freemix.protocol.TitleCommand = if taking {
+        .Take { input, channel: sent.channel.to_u8(), base_revision: sent.base, fields }
+    } else {
+        .Fields { input, base_revision: sent.base, require: if op == "title-save" { .OffAir } else { .OnAir }, fields }
+    }
+    if (try operation.validate()).is_err() {
+        return title_again(ctx, caller, auth, sent, 422, tr(es, "Nothing was sent. These changes are too long together.", "No se envió nada. Estos cambios son demasiado largos en conjunto."))?
+    }
+    // An edit is guarded by its title's revision alone, so that switching
+    // elsewhere does not refuse it. A take changes what viewers see.
+    let expected: Option<u64> = if taking { .Some(sent.revision) } else { .None }
+    if title_submit(caller, sent, operation, expected) is .Err(error) {
+        return title_refused(ctx, caller, auth, sent, error)?
+    }
+    redirect("${title_link(es, ctx.focus)}&done=1")
+}
+
+/// One page's identical command always has the same ID, so a double tap acts
+/// once. Any change to the form makes another command.
+priv fn title_command_id(sent: TitleForm, operation: freemix.protocol.TitleCommand) -> str {
+    "web-${std.enc.hex_32(std.crypto.sha256("${sent.once}\n${sent.revision}\n${std.json.encode(operation)}"))}"
+}
+
+priv fn title_submit(caller: freemix.ingress.CallerContext, sent: TitleForm, operation: freemix.protocol.TitleCommand, expected: Option<u64>)
+    -> Result<(), freemix.api.ApiError> needs { freemix.ingress.Authority } {
+    let id = title_command_id(sent, operation)
+    match (try freemix.api.submit_api_command(caller, .Title { operation: operation.clone() }, id, expected)) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Never repeats the authority's text, which may name what browsers must not see.
+priv fn title_refused(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, error: freemix.api.ApiError)
+    -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    let es = ctx.es
+    let status = http.status_of(error.clone())
+    if status == 401 || status == 403 { return problem(status, es, "/titles") }
+    let note = match status {
+        404 | 409 => title_conflict(es),
+        400 | 422 => tr(es, "The title refused these changes. Check the values.", "El título rechazó estos cambios. Revisa los valores."),
+        _ => tr(es, "The server could not confirm this action. Check the current values before trying again.", "El servidor no pudo confirmar esta acción. Revisa los valores actuales antes de volver a intentarlo."),
+    }
+    title_again(ctx, caller, auth, sent, status, note)?
+}

@@ -6,10 +6,12 @@ priv struct Context {
     live: bool
     csrf: str
     paired: bool
-    /// The replay page is mounted.
+    /// The replay, title and mixer pages are mounted.
     deck: bool
-    /// The one input a tally light follows; 0 shows all.
+    /// The one input a tally light follows or a title page edits; 0 shows all.
     focus: u64
+    /// Where a list of titles or mixer rows starts.
+    offset: u64
     /// Reached by a redirect from an accepted action.
     done: bool
 }
@@ -17,7 +19,8 @@ priv struct Context {
 /// This page's address, without the notice of the last action.
 priv fn here(ctx: Context, es: bool, live: bool) -> str {
     let target = url(ctx.path, es, live)
-    if ctx.focus != 0 { "${target}&input=${ctx.focus}" } else { target }
+    if ctx.focus != 0 { return "${target}&input=${ctx.focus}" }
+    if (ctx.path == "/titles" || mixer_path(ctx.path)) && ctx.offset != 0 { "${target}&offset=${ctx.offset}" } else { target }
 }
 
 /// Takes a pairing code out of the address and submits it with the sign-in
@@ -57,6 +60,8 @@ priv fn title(path: str, es: bool) -> str {
         "/status" => tr(es, "Status", "Estado"),
         "/tally" => tr(es, "Tally", "Señalización"),
         "/replay" => tr(es, "Replay", "Repetición"),
+        "/titles" => tr(es, "Titles", "Títulos"),
+        "/mixer" | "/mixer/buses" => mixer_title(path, es),
         _ => tr(es, "Operator", "Operador"),
     }
 }
@@ -123,18 +128,20 @@ priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: 
     document(200, es, heading, "", body)
 }
 
-priv fn shell(ctx: Context, content: str) -> http.Response {
+priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     let es = ctx.es
     let heading = title(ctx.path, es)
     let out = "<a class='skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
-    for path in ["/operator", "/replay", "/inputs", "/tally", "/status", "/whoami"] {
-        if path == "/replay" && !ctx.deck { continue }
-        let active = if path == ctx.path { "aria-current='page'" } else { "" }
+    for path in ["/operator", "/replay", "/titles", "/mixer", "/inputs", "/tally", "/status", "/whoami"] {
+        if (path == "/replay" || path == "/titles" || path == "/mixer") && !ctx.deck { continue }
+        // The page of buses is part of the mixer, not the linked page itself.
+        let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }
         out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
     }
     out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a><form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
     out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
-    if ctx.path != "/whoami" {
+    // The title page has its own links, which do not discard a draft.
+    if ctx.path != "/whoami" && ctx.path != "/titles" {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
         out.push("<a href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }
@@ -146,7 +153,7 @@ priv fn shell(ctx: Context, content: str) -> http.Response {
         out.push("<p class='note' role='status'>${note}</p>")
     }
     out.push("${content}</main>${script(ctx.paired)}")
-    document(200, es, heading, if ctx.live && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
+    document(status, es, heading, if ctx.live && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
 }
 
 priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {

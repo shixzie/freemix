@@ -1,0 +1,197 @@
+namespace freemix.gateway
+
+// What a title form carries (GX-006). Each field is sent with a short digest
+// of the value its page showed, so the gateway can submit only what a person
+// changed without keeping any draft between requests.
+
+/// 12 KiB of line breaks, percent-encoded, plus 128 fields' names and digests.
+priv const TITLE_FORM_BYTES: u64 = 98_304
+/// Three pairs for each of 128 fields, and the fixed ones.
+priv const TITLE_FORM_PAIRS: u64 = 400
+priv const TITLE_SEAL_BYTES: u64 = 17
+
+priv struct TitleEdit {
+    id: u64
+    /// `title_seal` of the value the page showed.
+    seen: str
+    text: str
+    /// Only colors have one.
+    alpha: str
+}
+
+priv struct TitleForm {
+    /// The title revision the page showed.
+    base: u64
+    /// The project revision the page showed.
+    revision: u64
+    server: str
+    /// Random for each page, so that sending one page twice acts once.
+    once: str
+    channel: u64
+    /// In ascending field order, each field at most once.
+    edits: Vec<TitleEdit>
+}
+
+/// What a browser gives back for text: a form has no other line breaks, and
+/// an HTML page cannot hold a NUL.
+priv fn title_text(text: str) -> str {
+    let lines = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+    std.text.replace(lines, "\u{0}", "\u{fffd}")
+}
+
+priv fn title_kind(value: freemix.protocol.WireTitleValue) -> str {
+    match value {
+        .Text { .. } => "t",
+        .Number { .. } => "n",
+        .Color { .. } => "c",
+        .Image { .. } => "i",
+    }
+}
+
+/// One spelling for each value. A withheld image has none.
+priv fn title_plain(value: freemix.protocol.WireTitleValue) -> str {
+    match value {
+        .Text { text } => title_text(text),
+        .Number { value: number } => "${number}",
+        .Color { red, green, blue, alpha } => {
+            let bytes: Vec<u8> = [red, green, blue, alpha]
+            "#${std.enc.hex_str(bytes.view_of())}"
+        }
+        .Image { asset } => std.text.trim(asset.clone() ?? ""),
+    }
+}
+
+priv fn title_seal(kind: str, plain: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(plain))
+    "${kind}${digest[0..16]}"
+}
+
+priv fn title_color(text: str, alpha: str) -> Option<freemix.protocol.WireTitleValue> {
+    if text.len() != 7 || std.text.byte(text, 0) != '#' { return .None }
+    let rgb: Vec<u8> = []
+    for i in 0..3 {
+        let high = std.enc.hex_nibble(std.text.byte(text, 1 + 2 * i))?
+        let low = std.enc.hex_nibble(std.text.byte(text, 2 + 2 * i))?
+        rgb.push(high * 16 + low)
+    }
+    let opacity = std.num.parse_u64(alpha) ?? 256
+    if opacity > 255 { return .None }
+    .Some(.Color { red: rgb[0], green: rgb[1], blue: rgb[2], alpha: opacity.to_u8() })
+}
+
+/// The typed value of what was entered, or `None` when it is not one.
+priv fn title_value(kind: str, text: str, alpha: str) -> Option<freemix.protocol.WireTitleValue> {
+    match kind {
+        "t" => {
+            let clean = title_text(text)
+            if clean.len() > freemix.protocol.MAX_TITLE_FIELD_BYTES { return .None }
+            let chars: u64 = 0
+            for _ in clean.chars() { chars += 1 }
+            if chars > freemix.protocol.MAX_TITLE_FIELD_CHARS { return .None }
+            .Some(.Text { text: clean })
+        }
+        "n" => {
+            let number: Option<i64> = try std.num.parse_i64(std.text.trim(text))
+            .Some(.Number { value: number? })
+        },
+        "c" => title_color(std.text.trim(text), std.text.trim(alpha)),
+        "i" => {
+            let uri = std.text.trim(text)
+            if !freemix.protocol.valid_title_asset(uri) { return .None }
+            .Some(.Image { asset: .Some(uri) })
+        }
+        _ => .None,
+    }
+}
+
+priv fn title_edit_kind(edit: TitleEdit) -> str { edit.seen[0..1].clone() }
+
+/// The digest of what was entered, comparable with a value's own.
+priv fn title_edit_seal(edit: TitleEdit) -> str {
+    let kind = title_edit_kind(edit)
+    let plain = match title_value(kind, edit.text, edit.alpha) {
+        .Some(value) => title_plain(value),
+        .None => std.text.trim(edit.text),
+    }
+    title_seal(kind, plain)
+}
+
+/// Whether the person changed what the page showed.
+priv fn title_edited(edit: TitleEdit) -> bool { title_edit_seal(edit) != edit.seen }
+
+priv fn title_seal_shape(seal: str) -> bool {
+    if seal.len() != TITLE_SEAL_BYTES { return false }
+    let kind = std.text.byte(seal, 0)
+    if kind != 't' && kind != 'n' && kind != 'c' && kind != 'i' { return false }
+    for i in 1..TITLE_SEAL_BYTES {
+        let c = std.text.byte(seal, i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// The digits after a one-letter name such as `v12=`, or an empty string.
+priv fn title_key_digits(part: str) -> str {
+    if part.is_empty() { return "" }
+    let first = std.text.byte(part, 0)
+    if first != 's' && first != 'v' && first != 'a' { return "" }
+    let end: u64 = 1
+    while end < part.len() && end <= 20 && std.text.byte(part, end) >= '0' && std.text.byte(part, end) <= '9' { end += 1 }
+    if end == 1 || end >= part.len() || std.text.byte(part, end) != '=' { return "" }
+    part[1..end].clone()
+}
+
+/// Reads the fields in one pass. Every field is its digest, its value and, for
+/// a color, its opacity, in that order; anything else is refused.
+priv fn title_edits(form: str) -> Option<Vec<TitleEdit>> {
+    let parts = std.text.split(form, "&")
+    if parts.len() > TITLE_FORM_PAIRS { return .None }
+    let edits: Vec<TitleEdit> = []
+    let last: u64 = 0
+    // What the current field still needs: 0 nothing, 1 its value, 2 its opacity.
+    let due: u64 = 0
+    for part in parts {
+        let digits = title_key_digits(part)
+        if digits.is_empty() { continue }
+        let id = std.num.parse_u64(digits) ?? 0
+        let name = part[0..1].clone()
+        let value = freemix.api.form_field(part, "${name}${digits}")?
+        if name == "s" {
+            if due != 0 || id <= last || !title_seal_shape(value) || edits.len() >= freemix.protocol.MAX_TITLE_FIELDS { return .None }
+            last = id
+            due = 1
+            edits.push(TitleEdit { id, seen: value, text: "", alpha: "" })
+            continue
+        }
+        if id != last || edits.is_empty() { return .None }
+        let at = edits.len() - 1
+        if name == "v" {
+            if due != 1 { return .None }
+            edits[at].text = value
+            due = if title_edit_kind(edits[at]) == "c" { 2 } else { 0 }
+        } else {
+            if due != 2 { return .None }
+            edits[at].alpha = value
+            due = 0
+        }
+    }
+    if due != 0 { return .None }
+    .Some(edits)
+}
+
+/// `None` for a form this page cannot have sent.
+priv fn title_form(form: str) -> Option<TitleForm> {
+    let base = title_revision(form, "base")?
+    let revision = title_revision(form, "revision")?
+    let server = field(form, "server")
+    let once = field(form, "once")
+    if server.len() != TITLE_SEAL_BYTES || once.len() != 64 { return .None }
+    let edits = title_edits(form)?
+    .Some(TitleForm { base, revision, server, once, channel: std.num.parse_u64(field(form, "channel")) ?? 0, edits })
+}
+
+/// A missing revision is not revision zero.
+priv fn title_revision(form: str, key: str) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(field(form, key))
+    value
+}

@@ -69,7 +69,7 @@ priv fn crew() -> Vec<freemix.api.TokenBinding> {
 test "browser operator: replay page drives decks and events with escaped names and no private path" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
         provide { PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -113,7 +113,7 @@ test "browser operator: replay page drives decks and events with escaped names a
 test "browser operator: replay actions check forms, CSRF and role before the worker" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
         provide { PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -151,7 +151,7 @@ test "browser operator: replay actions check forms, CSRF and role before the wor
 test "browser operator: hosts without replay say so and the plain browser has no replay page" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable } {
         provide { PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?

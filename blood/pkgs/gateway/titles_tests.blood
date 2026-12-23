@@ -1,0 +1,536 @@
+namespace freemix.gateway
+
+// Everything here is in memory: a test clock, counted bytes for randomness and
+// an authority that keeps one title beside the control layer's demo show.
+
+/// Different bytes on every call, the same on every run.
+priv layer CountedBytes: std.sys.Random {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call = calls.with { mut c =>
+            c += 1
+            c
+        }
+        let out: Vec<u8> = []
+        for i in 0..n {
+            let word = if i == 0 { call } else if i == 1 { call / 256 } else { i }
+            out.push((word % 256).to_u8())
+        }
+        out
+    }
+}
+
+priv struct TitleStage {
+    revision: u64
+    fields: Vec<freemix.protocol.TitleFieldState>
+    sent: Vec<freemix.protocol.CommandMessage>
+    done: Vec<str>
+    asked: u64
+    /// Every query and command so far was marked as a browser's.
+    web: bool
+    log: str
+}
+
+priv service TitleProbe {
+    fn sent() -> Vec<freemix.protocol.CommandMessage>
+    fn asked() -> u64
+    fn all_web() -> bool
+    fn fields() -> Vec<freemix.protocol.TitleFieldState>
+    /// Another editor changes a text field.
+    fn rival(id: u64, text: str)
+    fn hide(id: u64)
+    fn new_project()
+}
+
+priv fn stage_field(id: u64, name: str, exposed: bool, value: freemix.protocol.WireTitleValue) -> freemix.protocol.TitleFieldState {
+    freemix.protocol.TitleFieldState {
+        field: freemix.protocol.WireTitleFieldId { value: id }, name: name.clone(), exposed, revision: 1, value: value.clone(),
+    }
+}
+
+priv fn stage_start() -> TitleStage {
+    TitleStage {
+        revision: 5,
+        fields: [
+            stage_field(1, "Guest's name", true, .Text { text: "Ana <b>\r\n\"Host\"" }),
+            stage_field(2, "Secret cue", false, .Text { text: "hidden-value" }),
+            stage_field(3, "Score", true, .Number { value: -7 }),
+            stage_field(4, "Bar", true, .Color { red: 255, green: 0, blue: 16, alpha: 128 }),
+            stage_field(5, "Logo", true, .Image { asset: .None }),
+            stage_field(6, "Role", true, .Text { text: "" }),
+        ],
+        sent: [], done: [], asked: 0, web: true, log: "log-1",
+    }
+}
+
+/// The authority's rule: a stale edit fails only for fields changed since.
+priv fn stage_apply(mut stage: TitleStage, base: u64, fields: [freemix.protocol.WireTitleField]) -> bool {
+    if base > stage.revision { return false }
+    for item in fields {
+        let known = false
+        for f in stage.fields { if f.field == item.field && f.exposed && f.revision <= base { known = true } }
+        if !known { return false }
+    }
+    if fields.is_empty() { return true }
+    stage.revision += 1
+    for item in fields {
+        for i in 0..stage.fields.len() {
+            if stage.fields[i].field == item.field {
+                stage.fields[i].value = item.value.clone()
+                stage.fields[i].revision = stage.revision
+            }
+        }
+    }
+    true
+}
+
+/// A field's current value as text.
+priv fn stage_text(id: u64) -> str needs { TitleProbe } {
+    for f in TitleProbe.fields() { if f.field.value == id { return title_plain(f.value) } }
+    ""
+}
+
+/// `mode` is empty, `leak` to send browsers hidden fields, or `down`.
+priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Authority, TitleProbe needs { freemix.ingress.Authority } {
+    let stage: std.sync.Mutex<TitleStage> = std.sync.Mutex.new(stage_start())
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        let .Title { operation } = cmd.payload else { return freemix.ingress.Authority.submit(caller, cmd)? }
+        let now = freemix.ingress.Authority.snapshot()?.revision
+        let refused = freemix.protocol.CommandResult.Rejected {
+            id: cmd.id.clone(), code: "conflict", message: "field 2 is hidden-value", fields: [],
+            current_revision: now, retryable: false, reason: .Some(.Conflict),
+        }
+        let accepted = freemix.protocol.CommandResult.Accepted { id: cmd.id.clone(), revision: now, scheduled_frame: .None }
+        let repeated = stage.with { mut s =>
+            s.sent.push(cmd.clone())
+            if !caller.web { s.web = false }
+            s.done.contains(cmd.id)
+        }
+        if repeated { return accepted }
+        if cmd.expected_revision is .Some(expected) && expected != now { return refused }
+        let applied = stage.with { mut s =>
+            match operation {
+                .Fields { base_revision, fields, .. } | .Take { base_revision, fields, .. } => stage_apply(mut s, base_revision, fields.view_of()),
+                .OffAir { .. } => true,
+            }
+        }
+        if !applied { return refused }
+        stage.with { mut s => s.done.push(cmd.id.clone()) }
+        // Overlays are the control layer's own.
+        let overlay: freemix.protocol.CommandPayload = match operation {
+            .Take { input, channel, .. } => .SetOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: channel }, source: .Some(input), active: true, duration_frames: 1,
+            },
+            .OffAir { .. } => .SetOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: 2 }, source: .None, active: false, duration_frames: 1,
+            },
+            .Fields { .. } => return accepted,
+        }
+        freemix.ingress.Authority.submit(caller, freemix.protocol.CommandMessage { payload: overlay, ..cmd.clone() })?
+    }
+
+    fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
+        -> Option<freemix.protocol.SceneLayoutMessage> { .None }
+
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
+        -> Option<freemix.protocol.MixerDeskMessage> { .None }
+    fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
+        -> Option<freemix.protocol.CueDeskMessage> { .None }
+
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
+        -> Option<freemix.protocol.TitleDeskMessage> {
+        let now = match (try freemix.ingress.Authority.snapshot()) {
+            .Ok(snapshot) => snapshot.revision,
+            .Err(_) => return .None,
+        }
+        let seen = stage.with { mut s =>
+            s.asked += 1
+            if !caller.web { s.web = false }
+            s.clone()
+        }
+        if mode == "down" { return .None }
+        let reply: freemix.protocol.TitleReply = match request.query {
+            .Index { offset } => {
+                let titles: Vec<freemix.protocol.TitleSummary> = []
+                for i in offset.to_u64()..std.num.min(70, offset.to_u64() + 64) {
+                    let ready = i != 1
+                    titles.push(freemix.protocol.TitleSummary {
+                        input: wire(i + 3), name: "Lower <${i}>", ready, field_revision: if ready { 5 } else { 0 }, fields: if ready { 5 } else { 0 },
+                    })
+                }
+                .Index { offset, total: 70, titles }
+            }
+            .Title { input, offset } => if input.value == 3 {
+                let fields: Vec<freemix.protocol.TitleFieldState> = []
+                for f in seen.fields { if f.exposed || mode == "leak" { fields.push(f.clone()) } }
+                let state = freemix.protocol.TitleState {
+                    input, name: "Lower <third>", field_revision: seen.revision, offset: 0, total: fields.len().to_u32(), fields,
+                }
+                .Title { state: state.page(offset) }
+            } else {
+                .Unavailable { input, fault: if input.value == 4 { .NotReady } else { .UnknownTitle } }
+            }
+        }
+        .Some(freemix.protocol.TitleDeskMessage {
+            request_id: request.request_id.clone(), revision: now, reply,
+            server: freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "private-project", state_epoch: 1, log_id: seen.log.clone() },
+        })
+    }
+
+    fn sent() -> Vec<freemix.protocol.CommandMessage> { stage.with { s => s.sent.clone() } }
+    fn asked() -> u64 { stage.with { s => s.asked } }
+    fn all_web() -> bool { stage.with { s => s.web } }
+    fn fields() -> Vec<freemix.protocol.TitleFieldState> { stage.with { s => s.fields.clone() } }
+    fn rival(id: u64, text: str) {
+        stage.with { mut s =>
+            let base = s.revision
+            let _ = stage_apply(mut s, base, [freemix.protocol.WireTitleField {
+                field: freemix.protocol.WireTitleFieldId { value: id }, value: .Text { text: text.clone() },
+            }])
+        }
+    }
+    fn hide(id: u64) {
+        stage.with { mut s =>
+            for i in 0..s.fields.len() { if s.fields[i].field.value == id { s.fields[i].exposed = false } }
+        }
+    }
+    fn new_project() { stage.with { mut s => s.log = "log-2" } }
+}
+
+priv fn staff() -> Vec<freemix.api.TokenBinding> {
+    let all = crew()
+    all.push(freemix.api.TokenBinding { token: "director", caller: freemix.ingress.CallerContext { role: .Admin, principal_id: 31, session_id: 32 } })
+    all
+}
+
+priv fn scrape(html: str, key: str) -> str {
+    let parts = std.text.split(html, "name='${key}' value='")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[1], "'")[0].clone()
+}
+
+/// The form that a page would send. Each change is a field and its encoded value.
+priv fn title_body(html: str, op: str, changes: Vec<(u64, str)>) -> str {
+    let out = "op=${op}"
+    for key in ["csrf", "revision", "base", "server", "once"] { out.push("&${key}=${scrape(html, key)}") }
+    for (id, value) in changes { out.push("&s${id}=${scrape(html, "s${id}")}&v${id}=${value}") }
+    out
+}
+
+priv fn title_send(server: http.TestServer, jar: str, body: str) -> http.TestRes needs { http.Exchange } {
+    server.call(post("/titles/action?lang=en&live=0&input=3", jar, body))
+}
+
+test "browser title: values, digests and forms are strict" {
+    // What a browser returns for an untouched field is not a change.
+    let stored = "a\rb\r\nc\u{0}"
+    let text = title_plain(.Text { text: stored })
+    assert text == "a\nb\nc\u{fffd}"
+    assert !title_edited(TitleEdit { id: 1, seen: title_seal("t", text), text: "a\r\nb\r\nc\u{fffd}", alpha: "" })
+    assert title_edited(TitleEdit { id: 1, seen: title_seal("t", text), text: "a", alpha: "" })
+    assert !title_edited(TitleEdit { id: 1, seen: title_seal("n", "-7"), text: " -07 ", alpha: "" })
+    assert !title_edited(TitleEdit { id: 1, seen: title_seal("i", ""), text: " ", alpha: "" })
+    let red: freemix.protocol.WireTitleValue = .Color { red: 255, green: 0, blue: 16, alpha: 128 }
+    assert title_plain(red) == "#ff001080"
+    assert title_value("c", "#FF0010", "128") == .Some(red.clone())
+    assert !title_edited(TitleEdit { id: 1, seen: title_seal("c", "#ff001080"), text: "#ff0010", alpha: "128" })
+    for (kind, value, alpha) in [("c", "#ff0010", "256"), ("c", "#ff0010", ""), ("c", "ff0010", "1"), ("c", "#ff001g", "1"),
+        ("n", "1.5", ""), ("n", "9223372036854775808", ""), ("n", "", ""), ("i", "/etc/passwd", ""), ("i", "asset://../x", ""),
+        ("i", "https://a/b", ""), ("x", "a", "")] {
+        assert title_value(kind, value, alpha) is .None
+    }
+    let long: str = ""
+    for _ in 0..4096 { long.push("字") }
+    assert title_value("t", long, "") is .Some(_)
+    long.push("x")
+    assert title_value("t", long, "") is .None
+
+    let a = title_seal("t", "a")
+    let c = title_seal("c", "#00000000")
+    let .Some(edits) = title_edits("server=${a}&s1=${a}&v1=x%26y&s9=${c}&v9=%23000000&a9=4&op=title-save") else { assert false; return }
+    assert edits.len() == 2 && edits[0].text == "x&y" && edits[1].alpha == "4" && edits[1].id == 9
+    for bad in ["s1=${a}", "v1=x", "s1=${a}&v2=x", "s2=${a}&v2=x&s1=${a}&v1=x", "s1=${a}&v1=x&s1=${a}&v1=y", "s0=${a}&v0=x",
+        "s1=${a}&v1=x&v1=y", "s1=${a}&v1=x&a1=4", "s1=${c}&v1=%23000000", "s1=x&v1=x", "s1=${a}&v1=%FF", "s1=${a}&v1=%2"] {
+        assert title_edits(bad) is .None
+    }
+    let flood: str = ""
+    for _ in 0..TITLE_FORM_PAIRS { flood.push("&") }
+    assert title_edits(flood) is .None
+}
+
+test "browser title: pages list titles and show only exposed fields in both languages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                // Signing in keeps the title that was asked for.
+                let first = server.get("/titles?input=3&live=1")
+                assert first.status == 200 && !std.text.contains(first.body_text()?, "Lower")
+                let login = server.call(post("/login", extract(first, CHALLENGE), "token=director&csrf=${csrf_value(first)}&page=%2Ftitles&follow=3"))
+                assert login.header("Location") == .Some("/titles?lang=en&live=0&input=3")
+                assert TitleProbe.asked() == 0
+                let jar = extract(login, COOKIE)
+                let list = page_text(server, "/titles", jar)
+                assert std.text.contains(list, "Lower &lt;0&gt;") && !std.text.contains(list, "Lower <0>")
+                assert std.text.contains(list, "href='/titles?lang=en&amp;live=0&amp;input=3'")
+                assert std.text.contains(list, "Template not loaded") && !std.text.contains(list, "live=0&amp;input=4'")
+                assert std.text.contains(list, "offset=64'>Next") && !std.text.contains(list, "Previous")
+                let last = page_text(server, "/titles?offset=64&lang=es", jar)
+                assert std.text.contains(last, "65–70 / 70") && std.text.contains(last, "offset=0'>Anterior") && !std.text.contains(last, "Siguiente")
+
+                // Even an explicit request does not make the editor reload.
+                let page = server.call(get("/titles?input=3&live=1", jar))
+                let html = page.body_text()?
+                assert !std.text.contains(html, "http-equiv='refresh'") && !std.text.contains(html, "<script")
+                assert !std.text.contains(html, "hidden-value") && !std.text.contains(html, "Secret cue") && !std.text.contains(html, "name='v2'")
+                assert !std.text.contains(html, "private-project") && !std.text.contains(html, "director")
+                assert std.text.contains(html, "Guest&#39;s name") && std.text.contains(html, "Lower &lt;third&gt;")
+                assert std.text.contains(html, "<textarea name='v1' rows='2'>\nAna &lt;b&gt;\n&quot;Host&quot;</textarea>")
+                assert std.text.contains(html, "name='v3' value='-7'")
+                assert std.text.contains(html, "type='color' name='v4' value='#ff0010'") && std.text.contains(html, "max='255' value='128'")
+                assert std.text.contains(html, "an image that browsers are not shown")
+                assert std.text.contains(html, "value='title-save'") && std.text.contains(html, "value='title-take'")
+                assert !std.text.contains(html, "value='title-update'") && !std.text.contains(html, "value='title-off-air'")
+                assert std.text.contains(page.headers_all("Cache-Control")[0], "no-store")
+                let spanish = page_text(server, "/titles?input=3&lang=es", jar)
+                assert std.text.contains(spanish, "Guardar y sacar al aire") && std.text.contains(spanish, "opacidad (0 a 255)")
+                assert server.call(get("/titles?input=4", jar)).status == 409
+                assert server.call(get("/titles?input=99", jar)).status == 404
+
+                // Roles that can neither edit nor take are not sent any title.
+                let asked = TitleProbe.asked()
+                for token in ["read-only", "replayer", "mixer"] {
+                    let other = page_text(server, "/titles?input=3", extract(authenticate(server, token), COOKIE))
+                    assert std.text.contains(other, "Your role cannot use titles") && !std.text.contains(other, "Lower")
+                }
+                assert TitleProbe.asked() == asked && TitleProbe.all_web()
+            }
+        }
+    }
+}
+
+test "browser title: an edit sends only changed fields and a conflict keeps the draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "editor"), COOKIE)
+                let html = page_text(server, "/titles?input=3", jar)
+                // Someone else changes another field and the show; neither matters.
+                TitleProbe.rival(6, "Chef")
+                let mixer = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let key = csrf_value(server.call(get("/operator", mixer)))
+                assert act(server, mixer, key, "revision=0&op=preview&input=3").status == 303
+                let untouched = "Ana+%3Cb%3E%0D%0A%22Host%22"
+                let body = title_body(html, "title-save", [(1, untouched), (3, "12"), (4, "%2300ff00&a4=255"), (5, "asset%3A%2F%2Flogo.png"), (6, "")])
+                let saved = title_send(server, jar, body)
+                assert saved.status == 303
+                assert saved.header("Location") == .Some("/titles?lang=en&live=0&input=3&done=1")
+                let sent = TitleProbe.sent()
+                assert sent.len() == 1 && sent[0].expected_revision is .None
+                let .Title { operation: .Fields { base_revision, require, fields, .. } } = sent[0].payload else { assert false; return }
+                assert base_revision == 5 && require == .OffAir && fields.len() == 3
+                assert fields[0].value == .Number { value: 12 }
+                assert fields[1].value == .Color { red: 0, green: 255, blue: 0, alpha: 255 }
+                assert fields[2].value == .Image { asset: .Some("asset://logo.png") }
+                assert stage_text(6) == "Chef"
+                // A second tap finds the values saved and sends no other edit.
+                assert title_send(server, jar, body).status == 303
+                assert TitleProbe.sent().len() == 1 && stage_text(3) == "12"
+                assert std.text.contains(page_text(server, "/titles?input=3&done=1", jar), "role='status'>Done.")
+
+                // A rival's change to the same field is refused, not overwritten.
+                let stale = page_text(server, "/titles?input=3", jar)
+                TitleProbe.rival(1, "Rival & co")
+                let refused = title_send(server, jar, title_body(stale, "title-save", [(1, "My+%3Ci%3Edraft"), (6, "Chef")]))
+                assert refused.status == 409
+                let shown = refused.body_text()?
+                assert std.text.contains(shown, ">\nMy &lt;i&gt;draft</textarea>") && std.text.contains(shown, "Rival &amp; co")
+                assert std.text.contains(shown, "Someone else changed this field") && !std.text.contains(shown, "hidden-value")
+                assert stage_text(1) == "Rival & co"
+                // Sending that page again is a deliberate replacement.
+                assert title_send(server, jar, title_body(shown, "title-save", [(1, "My+%3Ci%3Edraft"), (6, "Chef")])).status == 303
+                assert stage_text(1) == "My <i>draft"
+
+                // Nothing changed, or changed to what it already is: no command.
+                let count = TitleProbe.sent().len()
+                let fresh = page_text(server, "/titles?input=3", jar)
+                TitleProbe.rival(6, "Same")
+                assert title_send(server, jar, title_body(fresh, "title-save", [(6, "Same")])).status == 303
+                let none = title_send(server, jar, title_body(fresh, "title-save", [(3, "12")]))
+                assert none.status == 200 && std.text.contains(none.body_text()?, "There are no changes to save")
+                assert TitleProbe.sent().len() == count && TitleProbe.all_web()
+            }
+        }
+    }
+}
+
+test "browser title: invalid values, hidden fields and other projects send nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "editor"), COOKIE)
+                let html = page_text(server, "/titles?input=3", jar)
+                let wrong = title_send(server, jar, title_body(html, "title-save", [(1, "Kept"), (3, "many%27"), (4, "%23ff0010&a4=999")]))
+                assert wrong.status == 422
+                let shown = wrong.body_text()?
+                assert std.text.contains(shown, ">\nKept</textarea>") && std.text.contains(shown, "value='many&#39;'") && std.text.contains(shown, "value='999'")
+                assert std.text.contains(shown, "Enter a whole number") && std.text.contains(shown, "opacity from 0 to 255")
+                // A review shows new values below the draft and sends nothing.
+                TitleProbe.rival(6, "Chef")
+                let review = title_send(server, jar, title_body(html, "title-review", [(1, "Kept"), (6, "")])).body_text()?
+                assert std.text.contains(review, ">\nKept</textarea>") && std.text.contains(review, ">\nChef</textarea>")
+
+                // A guessed hidden field looks like one that does not exist.
+                let guess = title_body(html, "title-save", [(1, "Kept")])
+                let hidden_field = title_send(server, jar, "${guess}&s2=${title_seal("t", "")}&v2=x")
+                let unknown = title_send(server, jar, "${guess}&s77=${title_seal("t", "")}&v77=x")
+                for res in [hidden_field, unknown] {
+                    assert res.status == 409
+                    let text = res.body_text()?
+                    assert std.text.contains(text, "no longer available") && std.text.contains(text, ">\nKept</textarea>")
+                    assert !std.text.contains(text, "hidden-value") && !std.text.contains(text, "Secret cue")
+                }
+                // Hiding a field after the page was made drops it as well.
+                TitleProbe.hide(6)
+                let gone = title_send(server, jar, title_body(html, "title-save", [(6, "Late")]))
+                assert gone.status == 409 && !std.text.contains(gone.body_text()?, "name='v6'")
+
+                for bad in [title_body(html, "title-save", [(1, "%FF")]), title_body(html, "title-eject", []), title_body(html, "cut", []),
+                    "op=title-save&csrf=${scrape(html, "csrf")}"] {
+                    assert title_send(server, jar, bad).status == 400
+                }
+                TitleProbe.new_project()
+                let moved = title_send(server, jar, title_body(html, "title-save", [(1, "Kept")]))
+                assert moved.status == 409 && !std.text.contains(moved.body_text()?, "Kept")
+                assert TitleProbe.sent().is_empty()
+            }
+        }
+    }
+}
+
+test "browser title: take, live update and off air follow role and show state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let mixer = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let view_only = page_text(server, "/titles?input=3", mixer)
+                assert std.text.contains(view_only, "<dt>Score</dt>") && !std.text.contains(view_only, "name='v1'")
+                assert std.text.contains(view_only, "value='title-take'") && !std.text.contains(view_only, "value='title-save'")
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let editing = page_text(server, "/titles?input=3", editor)
+                assert !std.text.contains(editing, "value='title-take'")
+                assert title_send(server, editor, "${title_body(editing, "title-take", [])}&channel=2").status == 403
+                assert title_send(server, editor, title_body(editing, "title-off-air", [])).status == 403
+                assert title_send(server, mixer, title_body(view_only, "title-save", [])).status == 403
+                // An operator may take a title, but not change it on the way.
+                assert title_send(server, mixer, "${title_body(view_only, "title-take", [])}&channel=2&s1=${title_seal("t", "")}&v1=x").status == 403
+                assert title_send(server, mixer, "${title_body(view_only, "title-take", [])}&channel=9").status == 400
+                assert TitleProbe.sent().is_empty()
+
+                let jar = extract(authenticate(server, "director"), COOKIE)
+                let old = page_text(server, "/titles?input=3", jar)
+                let key = csrf_value(server.call(get("/operator", mixer)))
+                assert act(server, mixer, key, "revision=0&op=preview&input=3").status == 303
+                // The show moved on, so a take asks again. The draft stays.
+                let late = title_send(server, jar, "${title_body(old, "title-take", [(1, "Eva")])}&channel=2")
+                assert late.status == 409
+                let retry = late.body_text()?
+                assert std.text.contains(retry, ">\nEva</textarea>") && std.text.contains(retry, "value='2' selected")
+                assert stage_text(1) != "Eva"
+                let again = "${title_body(retry, "title-take", [(1, "Eva")])}&channel=2"
+                assert title_send(server, jar, again).status == 303
+                assert stage_text(1) == "Eva"
+                // A double tap is the same command, which the authority runs once.
+                assert title_send(server, jar, again).status == 303
+                let taken = TitleProbe.sent()
+                assert taken.len() == 3 && taken[1].id == taken[2].id && taken[0].id != taken[1].id
+                assert taken[1].payload == taken[2].payload && taken[1].expected_revision == .Some(1)
+                assert freemix.ingress.Authority.snapshot()?.revision == 2
+
+                let live = page_text(server, "/titles?input=3", jar)
+                assert std.text.contains(live, "On air, overlay 2") && std.text.contains(live, "value='title-update'")
+                assert !std.text.contains(live, "value='title-save'") && !std.text.contains(live, "value='title-take'")
+                assert title_send(server, jar, title_body(live, "title-update", [(1, "Eva+B")])).status == 303
+                let sent = TitleProbe.sent()
+                let .Title { operation: .Fields { require, .. } } = sent[sent.len() - 1].payload else { assert false; return }
+                assert require == .OnAir
+
+                // Off air works from a page of an older show and keeps a draft.
+                let next = page_text(server, "/titles?input=3", jar)
+                assert act(server, mixer, key, "revision=2&op=preview&input=2").status == 303
+                let off = title_send(server, jar, title_body(next, "title-off-air", [(1, "Next+guest"), (3, "oops")]))
+                assert off.status == 200
+                let after = off.body_text()?
+                assert std.text.contains(after, "The title is off air") && std.text.contains(after, ">\nNext guest</textarea>") && std.text.contains(after, "value='oops'")
+                assert std.text.contains(after, "value='title-take'") && !std.text.contains(after, "value='title-off-air'")
+                assert stage_text(1) == "Eva B" && TitleProbe.all_web()
+            }
+        }
+    }
+}
+
+test "browser title: sessions, origins and unsafe authorities are refused" {
+    for (mode, status) in [("", 200u16), ("leak", 503u16), ("down", 503u16)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
+            freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+            provide { PairedBrowser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let jar = extract(authenticate(server, "director"), COOKIE)
+                    let page = server.call(get("/titles?input=3", jar))
+                    let html = page.body_text()?
+                    assert page.status == status && !std.text.contains(html, "hidden-value") && !std.text.contains(html, "Secret cue")
+                    if status == 200 {
+                        let body = title_body(html, "title-save", [(1, "Eva")])
+                        assert server.call(post("/titles/action?input=3", jar, body, "https://evil.test")).status == 403
+                        assert title_send(server, jar, std.text.replace(body, scrape(html, "csrf"), scrape(html, "once"))).status == 403
+                        assert title_send(server, "", body).status == 401
+                        assert server.call(post("/titles/action", jar, body)).status == 400
+                        assert server.call(get("/titles/action?input=3", jar)).status == 405
+                        // A long title fits; other forms keep their small limit.
+                        let long: str = ""
+                        for _ in 0..4000 { long.push("%E5%AD%97") }
+                        assert title_send(server, jar, title_body(html, "title-review", [(1, long.clone())])).status == 200
+                        assert server.call(post("/action", jar, title_body(html, "cut", [(1, long)]))).status == 413
+                        let flood: str = ""
+                        for _ in 0..TITLE_FORM_BYTES { flood.push("x") }
+                        assert title_send(server, jar, "${body}&${flood}").status == 413
+                        std.sys.Clock.Test.advance(std.time.seconds(28_801))
+                        assert title_send(server, jar, body).status == 401
+                        assert !std.text.contains(server.call(get("/titles?input=3", jar)).body_text()?, "Lower")
+                        assert TitleProbe.sent().is_empty()
+                    }
+                }
+            }
+            provide { Browser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let jar = extract(authenticate(server, "director"), COOKIE)
+                    assert server.call(get("/titles", jar)).status == 404
+                    assert !std.text.contains(page_text(server, "/operator", jar), "/titles")
+                }
+            }
+        }
+    }
+}

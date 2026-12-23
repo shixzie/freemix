@@ -1,0 +1,124 @@
+namespace freemix.gateway
+
+/// Other people's commands may land between a read and its command. Each try
+/// reads the control again, so a changed level still stops it.
+priv const MIXER_TRIES: u64 = 8
+
+/// The change a form asks for. `None` for a button these pages do not have,
+/// or a typed level that is not one.
+priv fn mixer_wish(sent: MixerForm) -> Option<MixerWish> {
+    let wish: MixerWish = match sent.op {
+        "mixer-set" => .Gain(mixer_gain(sent.gain)?),
+        "mixer-up" => .Gain(mixer_step(sent.seen, true)?),
+        "mixer-down" => .Gain(mixer_step(sent.seen, false)?),
+        "mixer-mute" => .Mute(true),
+        "mixer-unmute" => .Mute(false),
+        "mixer-solo" | "mixer-solo-now" => .Solo(true),
+        "mixer-unsolo" => .Solo(false),
+        "mixer-follow" => .Follow(true),
+        "mixer-unfollow" => .Follow(false),
+        "mixer-clear-solo" => .ClearSolo,
+        _ => return .None,
+    }
+    .Some(wish)
+}
+
+/// Shows the desk as it is now, with `draft` on its control.
+priv fn mixer_again(ctx: Context, caller: freemix.ingress.CallerContext, token: str, draft: Option<MixerDraft>, status: u16, note: str)
+    -> http.Response needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let .Some(page) = mixer_load(caller, ctx.path, ctx.offset) else { return mixer_down(ctx) }
+    // Reloading by itself would drop both the message and the typed level.
+    mixer_desk(Context { live: false, ..ctx.clone() }, state, page, audio_levels(token), draft, note, status)
+}
+
+/// Handles `POST /mixer/action`. The caller has checked method, origin, size
+/// and the session's CSRF value. `ctx.offset` comes from the form's address.
+priv fn mixer_action(base: Context, caller: freemix.ingress.CallerContext, token: str, form: str) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
+    fails { freemix.api.ApiError } {
+    let es = base.es
+    let path = if field(form, "page") == "/mixer/buses" { "/mixer/buses" } else { "/mixer" }
+    let ctx = Context { path: path.clone(), live: field(form, "live") == "1", focus: 0, done: false, ..base.clone() }
+    if !caller.role.allows_audio() { return problem(403, es, path) }
+    let .Some(sent) = mixer_form(form) else { return problem(400, es, path) }
+    let draft = MixerDraft { target: sent.target, gain: if sent.op == "mixer-set" { sent.gain.clone() } else { "" }, invalid: false, confirm: false }
+    let .Some(wish) = mixer_wish(sent) else {
+        if sent.op != "mixer-set" { return problem(400, es, path) }
+        return mixer_again(ctx, caller, token, .Some(MixerDraft { invalid: true, ..draft.clone() }), 422,
+            tr(es, "Nothing was sent. Enter a level from -96 to 12 dB, with at most three decimals.", "No se envió nada. Escribe un nivel de -96 a 12 dB, con tres decimales como máximo."))?
+    }
+    let .Some(operation) = mixer_command(sent.target, wish) else { return problem(400, es, path) }
+    if (try operation.validate()).is_err() { return problem(400, es, path) }
+
+    for _ in 0..MIXER_TRIES {
+        let (server, revision, soloed, seat) = match mixer_find(caller, sent.target, ctx.offset) {
+            .Found { server, revision, soloed, seat } => (server, revision, soloed, seat),
+            .Missing { server } => {
+                if server != sent.server { return mixer_moved(ctx) }
+                return mixer_again(ctx, caller, token, .None, 409,
+                    tr(es, "Nothing was changed: this control is no longer on the mixer.", "No se cambió nada: este control ya no está en el mezclador."))?
+            }
+            .Down => return mixer_down(ctx),
+        }
+        // The same number is another input in another project.
+        if server != sent.server { return mixer_moved(ctx) }
+        if mixer_holds(seat, soloed, wish) { return mixer_done(ctx, sent.target) }
+        if wish is .Gain(_) && seat.gain != sent.seen {
+            let now = mixer_db(es, seat.gain)
+            let before = mixer_db(es, sent.seen)
+            let name = mixer_name(es, seat)
+            return mixer_again(ctx, caller, token, .Some(draft), 409, tr(es,
+                "Nothing was changed. Someone else moved ${name} to ${now} dB; your page showed ${before} dB. Send your level again to replace theirs.",
+                "No se cambió nada. Otra persona movió ${name} a ${now} dB; tu página mostraba ${before} dB. Vuelve a enviar tu nivel para reemplazar el suyo."))?
+        }
+        // The first solo is the one that can silence the others.
+        if sent.op == "mixer-solo" && soloed == 0 {
+            return mixer_again(ctx, caller, token, .Some(MixerDraft { confirm: true, ..draft.clone() }), 200, tr(es,
+                "Not soloed yet. Depending on the project, this can silence every other input on Program. Press Confirm solo to go on.",
+                "Aún no está en solo. Según el proyecto, esto puede silenciar todas las demás entradas en Programa. Pulsa Confirmar solo para continuar."))?
+        }
+        match mixer_submit(caller, sent, operation, revision) {
+            .Ok(_) => return mixer_done(ctx, sent.target),
+            .Err(error) => {
+                let status = http.status_of(error)
+                if status == 409 { continue }
+                return mixer_refused(ctx, caller, token, draft, status)?
+            }
+        }
+    }
+    mixer_again(ctx, caller, token, .Some(draft), 409,
+        tr(es, "Nothing was changed: the show is changing too quickly. Try again.", "No se cambió nada: la producción está cambiando demasiado rápido. Inténtalo de nuevo."))?
+}
+
+priv fn mixer_done(ctx: Context, target: MixerTarget) -> http.Response {
+    redirect("${mixer_link(ctx.path, ctx.es, ctx.live, ctx.offset)}&done=1#${mixer_key(target)}")
+}
+
+priv fn mixer_moved(ctx: Context) -> http.Response {
+    mixer_notice(Context { live: false, offset: 0, ..ctx.clone() }, 409,
+        tr(ctx.es, "Nothing was changed: another project was opened.", "No se cambió nada: se abrió otro proyecto."))
+}
+
+/// The command names the revision it was checked against. Taps of one page
+/// that meet at the same revision are the same command, which acts once.
+priv fn mixer_submit(caller: freemix.ingress.CallerContext, sent: MixerForm, operation: freemix.protocol.MixerCommand, revision: u64)
+    -> Result<(), freemix.api.ApiError> needs { freemix.ingress.Authority } {
+    let digest = std.crypto.sha256("${sent.once}\n${caller.principal_id}\n${revision}\n${std.json.encode(operation)}")
+    match (try freemix.api.submit_api_command(caller, .Mixer { operation: operation.clone() }, "web-${std.enc.hex_32(digest)}", .Some(revision))) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Never repeats the authority's text.
+priv fn mixer_refused(ctx: Context, caller: freemix.ingress.CallerContext, token: str, draft: MixerDraft, status: u16) -> http.Response
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
+    let es = ctx.es
+    if status == 401 || status == 403 { return problem(status, es, ctx.path) }
+    let note = match status {
+        400 | 404 | 422 => tr(es, "The mixer refused this change. Check the current values.", "El mezclador rechazó este cambio. Revisa los valores actuales."),
+        _ => tr(es, "The server could not confirm this change. Check the current values before trying again.", "El servidor no pudo confirmar este cambio. Revisa los valores actuales antes de volver a intentarlo."),
+    }
+    mixer_again(ctx, caller, token, .Some(draft.clone()), status, note)?
+}

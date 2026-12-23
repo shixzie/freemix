@@ -1,0 +1,138 @@
+namespace freemix.gateway
+
+// The mixer pages as the gateway mounts them: routes, sign-in, request guards
+// and links. What the pages and actions do has its own tests.
+
+priv fn desk_send(server: http.TestServer, jar: str, body: str, origin: str = "https://localhost") -> http.TestRes needs { http.Exchange } {
+    server.call(post("/mixer/action?lang=en&live=0&offset=16", jar, body, origin))
+}
+
+test "browser mixer: gateway pages need a session and keep their place and language" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { MixerMeters } {
+            provide { PairedBrowser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let first = server.get("/mixer/buses")
+                    assert first.status == 200 && std.text.contains(first.body_text()?, "name='page' value='/mixer/buses'")
+                    assert !std.text.contains(first.body_text()?, "Room") && !std.text.contains(first.body_text()?, "Master")
+                    let login = server.call(post("/login", extract(first, CHALLENGE), "token=mixer&csrf=${csrf_value(first)}&page=%2Fmixer%2Fbuses"))
+                    assert login.status == 303 && login.header("Location") == .Some("/mixer/buses?lang=en&live=0")
+                    assert MixerProbe.asked() == 0
+                    let jar = extract(login, COOKIE)
+
+                    let page = server.call(get("/mixer?offset=16", jar))
+                    let html = page.body_text()?
+                    assert page.status == 200 && std.text.contains(html, "17–32 / 40") && std.text.contains(html, "<h1>Audio mixer</h1>")
+                    assert std.text.contains(html, "<a aria-current='page' href='/mixer?lang=en&amp;live=0'>Audio mixer</a>")
+                    assert std.text.contains(html, "href='/mixer?lang=es&amp;live=0&amp;offset=16'>Español")
+                    assert std.text.contains(html, "href='/mixer?lang=en&amp;live=1&amp;offset=16'>Update every 3 s")
+                    assert !std.text.contains(html, "http-equiv='refresh'")
+                    assert std.text.contains(page.headers_all("Cache-Control")[0], "no-store") && page.has_header("Content-Security-Policy")
+                    // Neither the token, the cookie nor the server's identity is on the page.
+                    let key = jar[COOKIE.len() + 1..jar.len()].clone()
+                    assert !std.text.contains(html, key) && !std.text.contains(html, "Bearer") && !std.text.contains(html, "freemix-engine")
+                    let live = page_text(server, "/mixer?offset=16&live=1", jar)
+                    assert std.text.contains(live, "content='3;url=/mixer?lang=en&amp;live=1&amp;offset=16'") && !std.text.contains(live, "name='gain'")
+                    // Links lead to the rows shown when the asked ones are gone.
+                    assert std.text.contains(page_text(server, "/mixer?offset=4000", jar), "href='/mixer?lang=es&amp;live=0&amp;offset=32'>Español")
+
+                    let spanish = page_text(server, "/mixer/buses?lang=es&offset=16", jar)
+                    assert std.text.contains(spanish, "<h1>Buses de audio</h1>") && std.text.contains(spanish, "17–20 / 20")
+                    assert std.text.contains(spanish, "<a aria-current='true' href='/mixer?lang=es&amp;live=0'>Mezclador de audio</a>")
+                    assert std.text.contains(spanish, "href='/mixer/buses?lang=en&amp;live=0&amp;offset=16'>English")
+                    assert std.text.contains(page_text(server, "/operator", jar), "href='/mixer?lang=en&amp;live=0'>Audio mixer</a>")
+
+                    let asked = MixerProbe.asked()
+                    for token in ["read-only", "editor", "replayer"] {
+                        let other = page_text(server, "/mixer", extract(authenticate(server, token), COOKIE))
+                        assert std.text.contains(other, "Your role cannot use the audio mixer") && !std.text.contains(other, "Master")
+                    }
+                    assert MixerProbe.asked() == asked && MixerProbe.all_web() && MixerProbe.sent().is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "browser mixer: gateway actions check method, origin, size, session and CSRF first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "mixer"), COOKIE)
+                let html = page_text(server, "/mixer?offset=16", jar)
+                let body = mix_body(html, "strip-20", "mixer-mute")
+                let csrf = scrape(html, "csrf")
+                let asked = MixerProbe.asked()
+
+                assert desk_send(server, jar, body, "https://evil.test").status == 403
+                assert desk_send(server, jar, body, "null").status == 403
+                assert server.call(post("/mixer/action", jar, body).header("Sec-Fetch-Site", "cross-site")).status == 403
+                assert desk_send(server, "", body).status == 401
+                assert desk_send(server, "${COOKIE}=${csrf}", body).status == 401
+                assert server.call(get("/mixer/action", jar)).status == 405
+                assert server.call(post("/mixer", jar, body)).status == 405
+                let plain = http.TestReq.post("/mixer/action").header("Cookie", jar).header("Origin", "https://localhost")
+                    .header("Content-Type", "text/plain").body_text(body)
+                assert server.call(plain).status == 415
+                let flood: str = ""
+                for _ in 0..4096 { flood.push("x") }
+                assert desk_send(server, jar, "${body}&${flood}").status == 413
+                // Another session's value is as wrong as none.
+                let rival = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let foreign = csrf_value(server.call(get("/operator", rival)))
+                assert foreign.len() == 64 && foreign != csrf
+                for wrong in ["", "x", foreign, scrape(html, "once")] {
+                    assert desk_send(server, jar, std.text.replace(body, "csrf=${csrf}", "csrf=${wrong}")).status == 403
+                }
+                // The value in the address does not count.
+                assert server.call(post("/mixer/action?csrf=${csrf}", jar, std.text.replace(body, "csrf=${csrf}", "csrf="))).status == 403
+                assert MixerProbe.asked() == asked && MixerProbe.sent().is_empty()
+
+                let done = desk_send(server, jar, body)
+                assert done.status == 303 && done.header("Location") == .Some("/mixer?lang=en&live=0&offset=16&done=1#strip-20")
+                assert MixerProbe.show().inputs[19].strip.muted && MixerProbe.sent().len() == 1 && MixerProbe.all_web()
+                assert std.text.contains(page_text(server, "/mixer?offset=16&done=1", jar), "role='status'>Done.")
+                let buses = page_text(server, "/mixer/buses", jar)
+                let bus = server.call(post("/mixer/action?lang=es&live=0", jar, mix_body(buses, "bus-2", "mixer-down")))
+                assert bus.header("Location") == .Some("/mixer/buses?lang=es&live=0&done=1#bus-2")
+
+                // A role without audio is refused with its own valid session.
+                let viewer = extract(authenticate(server, "read-only"), COOKIE)
+                let own = csrf_value(server.call(get("/operator", viewer)))
+                let refused = desk_send(server, viewer, std.text.replace(body, "csrf=${csrf}", "csrf=${own}"))
+                assert refused.status == 403 && std.text.contains(refused.body_text()?, "href='/mixer?")
+                // The general form has no mixer buttons.
+                assert act(server, jar, csrf, "revision=2&op=mixer-unmute&target=strip-20").status == 400
+                std.sys.Clock.Test.advance(std.time.seconds(28_801))
+                assert desk_send(server, jar, mix_body(html, "strip-20", "mixer-unmute")).status == 401
+                assert MixerProbe.sent().len() == 2 && MixerProbe.show().inputs[19].strip.muted
+            }
+        }
+    }
+}
+
+test "browser mixer: gateway without pairing has no mixer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let first = server.get("/operator")
+                let login = server.call(post("/login", extract(first, CHALLENGE), "token=mixer&csrf=${csrf_value(first)}&page=%2Fmixer"))
+                assert login.header("Location") == .Some("/operator?lang=en&live=0")
+                let jar = extract(login, COOKIE)
+                for path in ["/mixer", "/mixer/buses"] { assert server.call(get(path, jar)).status == 404 }
+                let home = page_text(server, "/operator", jar)
+                assert !std.text.contains(home, "/mixer")
+                assert server.call(post("/mixer/action", jar, "csrf=${scrape(home, "csrf")}&op=mixer-mute&target=strip-1")).status == 404
+                assert MixerProbe.asked() == 0 && MixerProbe.sent().is_empty()
+            }
+        }
+    }
+}

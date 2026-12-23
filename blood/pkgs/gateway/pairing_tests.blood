@@ -29,7 +29,7 @@ test "gateway: pairing link, device cookie, sign-out and revocation" {
         let seed = freemix.web_access.open_web_access(.Some("state"))?
         provide { freemix.control.ControlMemoryRig,
             freemix.web_access.WebAccess.Live(seed),
-            freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+            freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
             freemix.api.TokenAuthenticator.Memory(bindings()), freemix.web_access.DeviceTokens,
             freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
             provide { MonitorFixture } {
@@ -74,7 +74,7 @@ test "gateway: pairing link, device cookie, sign-out and revocation" {
                         // A new link always reaches the sign-in form, for its page.
                         let link = server.call(get("/pair?page=%2Ftitles", "${fresh}; ${device}"))
                         assert std.text.contains(link.body_text()?, "id='pair'")
-                        assert std.text.contains(link.body_text()?, "name='page' value='/inputs'")
+                        assert std.text.contains(link.body_text()?, "name='page' value='/titles'")
                         assert server.call(get("/titles", fresh)).status == 200
 
                         let viewer = server.call(get("/operator", fresh))
