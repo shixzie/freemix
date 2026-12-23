@@ -1,0 +1,143 @@
+namespace freemix.control
+
+// Shortcuts that fire saved cues. The `cw_` helpers are in cue_desk_tests.
+
+priv fn sq_add(mut show: freemix.engine.ShowState, action: freemix.model.ShortcutAction) {
+    let id = show.shortcuts.len() + 1
+    show.shortcuts.push(freemix.model.Shortcut { id, name: "Key ${id}", action: action.clone() })
+}
+
+priv fn sq_go(list: u64, cue: Option<u64> = .None) -> freemix.model.ShortcutAction { .Cue { list, operation: .Go { cue } } }
+
+priv fn sq_steps(actions: Vec<freemix.model.CueAction>) -> freemix.model.ShortcutAction { .Actions { actions: actions.clone() } }
+
+priv fn sq_mute() -> freemix.model.CueAction { .AudioMute { input: cw_fix(1), muted: true } }
+priv fn sq_text() -> freemix.model.CueAction { .TitleText { input: cw_fix(2), field: 1, text: "SECRET" } }
+
+priv fn sq_needs(show: freemix.engine.ShowState, shortcut: u64) -> Vec<freemix.auth.Permission> {
+    match shortcut_access(show, shortcut) { .Ok(access) => access.permissions().permissions(), .Err(_) => [] }
+}
+
+/// "field:issue" of the refusal, or "" when the fire can be planned.
+priv fn sq_issue(show: freemix.engine.ShowState, shortcut: u64, selected: Option<freemix.protocol.WireInputId> = .None) -> str {
+    match shortcut_fire_plan(shortcut, selected, show, 10) { .Ok(_) => "", .Err(why) => "${why.field}:${why.issue}" }
+}
+
+/// List 1 reaches list 2 through a wait and a follow; list 2 needs audio.
+priv fn sq_nested() -> freemix.engine.ShowState {
+    cw_show([
+        [cw_cue(1, [.Cut, .Wait { frames: 2 }], true), cw_cue(2, [.Cue { list: 2, cue: 1 }]), cw_cue(3, [.Cut])],
+        [cw_cue(1, [sq_mute()]), cw_cue(2, [sq_text()])],
+    ])
+}
+
+test "shortcut control: a cue shortcut needs the rights of everything it leads to and no more" {
+    let show = sq_nested()
+    let rows: Vec<(freemix.model.ShortcutAction, Vec<freemix.auth.Permission>)> = [
+        (sq_go(1), [.Transition, .ControlAudio]), (sq_go(1, .Some(3)), [.Transition]), (sq_go(2, .Some(2)), [.Transition, .EditProject]),
+        (sq_steps([.Cue { list: 1, cue: 1 }, sq_text()]), [.Transition, .ControlAudio, .EditProject]),
+        (sq_steps([sq_mute()]), [.Transition, .ControlAudio]),
+        (.Cue { list: 2, operation: .Stop }, [.Transition]), (.Cue { list: 2, operation: .Back }, [.Transition]),
+        (.Cue { list: 2, operation: .Skip }, [.Transition]), (.Cue { list: 2, operation: .Reset }, [.Transition]),
+    ]
+    for row in rows { sq_add(mut show, row.0) }
+    for i in 0..rows.len() {
+        assert sq_needs(show, i + 1) == rows[i].1
+        let .Ok(access) = shortcut_access(show, i + 1) else { assert false; return }
+        for action in shortcut_required_actions(show, i + 1) { assert access.actions.contains(action) }
+        assert access.actions.len() == shortcut_required_actions(show, i + 1).len() + 1
+    }
+}
+
+test "shortcut control: a cue that cannot run refuses the shortcut without naming where" {
+    let show = cw_show([
+        [cw_cue(1, [.Script { script: 1 }])], [cw_cue(1, [.Cue { list: 1, cue: 1 }])], [cw_cue(1, [.Cue { list: 3, cue: 1 }])], [cw_cue(1, [.Cut])],
+    ])
+    let rows: Vec<(freemix.model.ShortcutAction, str)> = [
+        (sq_steps([sq_text(), .Cue { list: 2, cue: 1 }]), "shortcut:script_unsupported"), (sq_go(2), "shortcut:script_unsupported"),
+        (sq_go(3), "shortcut:cue_loop"), (sq_go(4, .Some(9)), "shortcut:unknown_cue"), (sq_go(9), "shortcut:unknown_cue_list"),
+        (.Cue { list: 9, operation: .Stop }, "shortcut:unknown_cue_list"), (.Cue { list: 1, operation: .Reset }, "shortcut:script_unsupported"),
+        (sq_steps([.Cut, .Page { input: cw_fix(1), page: 1 }]), "shortcut:page_unsupported"),
+    ]
+    for row in rows { sq_add(mut show, row.0) }
+    for i in 0..rows.len() {
+        let .Err(why) = shortcut_access(show, i + 1) else { assert false; return }
+        assert "${why.field}:${why.issue}" == rows[i].1 && sq_issue(show, i + 1, cw_wire(1)) == rows[i].1
+        assert why.message == "shortcut ${i + 1} cannot run: ${why.issue}"
+    }
+    // The known part is still asked for, so a refusal never lowers the bar.
+    assert shortcut_required_actions(show, 1) == [.SetTitleFields, .CueGo]
+    assert public_shortcut(show, show.shortcuts[0]).needs_edit
+    assert sq_issue(show, 99) == "shortcut:unknown_shortcut" && shortcut_required_actions(show, 99).is_empty()
+    show.shortcuts[1].enabled = false
+    assert sq_issue(show, 2) == "shortcut:disabled"
+}
+
+test "shortcut control: the console's selection reaches direct steps and cues" {
+    let show = cw_show([
+        [cw_cue(1, [.Wait { frames: 2 }, .Take { input: .Selected }]), cw_cue(2, [.Wait { frames: 2 }, .Cue { list: 2, cue: 1 }]), cw_cue(3, [.Cut])],
+        [cw_cue(1, [.Take { input: .Selected }])],
+    ])
+    let actions: Vec<freemix.model.ShortcutAction> = [
+        sq_steps([.Take { input: .Selected }, sq_mute()]), sq_steps([.Cue { list: 2, cue: 1 }]), sq_go(1, .Some(1)), sq_go(1, .Some(2)), sq_go(1, .Some(3)),
+    ]
+    for action in actions { sq_add(mut show, action) }
+    for id in 1..=3u64 {
+        assert sq_issue(show, id) == "selected:unbound" && sq_issue(show, id, cw_wire(88)) == "selected:unknown_input"
+        let .Ok(plan) = shortcut_fire_plan(id, cw_wire(4), show, 10) else { assert false; return }
+        assert plan.commands == [.FireShortcut { shortcut: id, frame: 10, selected: .Some(cw_in(4)) }]
+        let out = freemix.engine.step(show, plan.commands[0])
+        assert out.accepted() && out.events.contains(.ShortcutFired { shortcut: id })
+        let done = if id == 3 { freemix.engine.step(out.show, .CueControl { list: 1, operation: .Advance, frame: 12 }).show } else { out.show }
+        assert done.current_program() == .Some(cw_in(4)) && done.inputs[0].strip.muted == (id == 1)
+        assert public_shortcut(show, show.shortcuts[id - 1]).needs_selection
+    }
+    assert sq_issue(show, 4, cw_wire(4)) == "shortcut:nested_selection"
+    // A shortcut that uses no selection does not record one, even a stale one.
+    assert shortcut_fire_plan(5, cw_wire(88), show, 10) is .Ok(plan) && plan.commands == [.FireShortcut { shortcut: 5, frame: 10 }]
+}
+
+test "shortcut control: a row's flags stay true while standby moves" {
+    let show = sq_nested()
+    show.shortcuts.clear()
+    for action in [sq_go(2), sq_go(2, .Some(1)), sq_go(2, .Some(2)), .Cue { list: 2, operation: .Stop }] { sq_add(mut show, action) }
+    let before = public_shortcuts(show)
+    assert before[0].needs_audio && before[0].needs_edit && !before[0].needs_selection
+    assert before[1].needs_audio && !before[1].needs_edit && before[2].needs_edit && !before[2].needs_audio
+    assert !before[3].needs_audio && !before[3].needs_edit
+    assert sq_needs(show, 1) == [.Transition, .ControlAudio]
+    let out = freemix.engine.step(show, .FireShortcut { shortcut: 1, frame: 1 })
+    assert out.accepted() && public_shortcuts(out.show) == before && sq_needs(out.show, 1) == [.Transition, .EditProject]
+    assert !std.json.encode(before).contains("SECRET")
+}
+
+test "shortcut control: the authority checks nested rights, publishes the fire and changes nothing on failure" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = sq_nested()
+        show.inputs[3].lifecycle.closed = true
+        for action in [sq_go(1, .Some(3)), sq_go(1), sq_go(2, .Some(2)), sq_steps([sq_mute(), .Cut, .Take { input: cw_fix(4) }])] { sq_add(mut show, action) }
+        let core = ControlCore.new(show, pc_new_project()?, ControlConfig.demo())
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            for id in 1..=3u64 {
+                let probe = ControlCore.new(show, pc_new_project()?, ControlConfig.demo())
+                let caller = pc_caller(role)
+                let fits = authorize_action(caller, .FireShortcut).is_ok() &&
+                    (id != 2 || authorize_action(caller, .AudioMute).is_ok()) && (id != 3 || authorize_action(caller, .SetTitleFields).is_ok())
+                let result = control_submit_at(mut probe, caller, sc_fire("r${id}", id), 1)?
+                if !fits { assert refusal_of(result) == "forbidden" && probe.revision() == 0 && probe.show() == show }
+                // Input 2 of the demo show is no title, so cue 3 fails later.
+                if fits && id < 3 { assert pc_accepted_revision(result) == 1 }
+            }
+        }
+        let admin = pc_caller(.Admin)
+        assert control_submit_at(mut core, admin, sc_fire("fail", 4), 1)? is .Rejected { .. }
+        assert core.revision() == 0 && core.show() == show && core.events_page(0, 1).batches.is_empty()
+        let fire = sc_fire("go", 2)
+        let receipt = control_submit_at(mut core, admin, fire, 2)?
+        assert pc_accepted_revision(receipt) == 1 && core.show().history == show.history
+        let batch = core.events_page(0, 1).batches[0].clone()
+        batch.validate()?
+        assert (batch.events.filter { e => e.event_type == "shortcut_changed" && e.payload.contains("Fired") }).len() == 1
+        assert control_submit_at(mut core, admin, fire, 3)? == receipt && core.revision() == 1
+    }
+}

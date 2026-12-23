@@ -156,72 +156,124 @@ priv fn shortcut_script_events(show: freemix.engine.ShowState, script: u64, revi
     out
 }
 
-/// A GO can follow on into later cues, so it needs the rights of every step
-/// in its list. The other cue operations run nothing.
-priv fn shortcut_cue_actions(show: freemix.engine.ShowState, list: u64, mut out: Vec<freemix.auth.Action>) {
-    out.push(.CueGo)
-    for row in show.cues {
-        if row.list != list { continue }
-        for cue in row.stack.cues {
-            for step in cue.steps {
-                if step is .Action(action) {
-                    out.push(match action {
-                        .Program { .. } => .Cut, .Preview { .. } => .SelectPreview,
-                        .Overlay { active, .. } => if active { .TakeOverlay } else { .OverlayOff },
-                        .AudioGain { .. } => .AudioGain, .BusMute { .. } => .AudioMute,
-                        .Transition { .. } => .AutoTransition, .CueGo { .. } | .CueBack | .CueStop => .CueGo,
-                        .Record { .. } => .Record, .Stream { .. } => .Stream, .Custom { .. } => .EditProject,
-                    })
-                }
-            }
-        }
+/// What firing takes. `refusal` is set when some step can never run; the
+/// rest then only covers the other steps and must not be used to fire.
+priv struct ShortcutNeeds {
+    actions: Vec<freemix.auth.Action> = []
+    selection: bool = false
+    refusal: Option<ControlRefusal> = .None
+}
+
+priv fn ShortcutNeeds.add(mut needs: ShortcutNeeds, actions: Vec<freemix.auth.Action>) {
+    for action in actions { if !needs.actions.contains(action) { needs.actions.push(action) } }
+}
+
+/// Names only the shortcut and the public reason, never the cue inside
+/// another list that caused it.
+priv fn ShortcutNeeds.refuse(mut needs: ShortcutNeeds, shortcut: u64, why: ControlRefusal) {
+    if needs.refusal.is_some() { return }
+    let out = why.clone()
+    out.field = "shortcut"
+    out.message = "shortcut ${shortcut} cannot run: ${why.issue}"
+    needs.refusal = .Some(out)
+}
+
+priv fn ShortcutNeeds.include(mut needs: ShortcutNeeds, shortcut: u64, access: Result<CueDeskAccess, ControlRefusal>) {
+    needs.add([.CueGo])
+    match access {
+        .Ok(found) => {
+            needs.add(found.actions)
+            needs.selection = needs.selection || found.needs_selection
+        },
+        .Err(why) => needs.refuse(shortcut, why),
     }
 }
 
-priv fn shortcut_saved_required_actions(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> Vec<freemix.auth.Action> {
-    let out: Vec<freemix.auth.Action> = []
+priv fn shortcut_needs(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> ShortcutNeeds {
+    let out = ShortcutNeeds {}
     match saved.action {
         .Actions { actions } => for action in actions {
+            if action.target() == .Some(.Selected) { out.selection = true }
             match action {
-                .Take { .. } | .Cut => out.push(.Cut),
-                .Fade { .. } => out.push(.Fade),
-                .TitleOn { .. } => out.push(.TakeTitle),
-                .TitleOff { .. } => out.push(.TitleOffAir),
-                .TitleText { .. } | .TitleNumber { .. } => out.push(.SetTitleFields),
-                .Media { .. } | .Page { .. } => out.push(.MediaTransport),
-                .Stream { .. } => out.push(.Stream),
-                .Overlay { .. } => out.push(.TakeOverlay),
-                .AudioMute { .. } => out.push(.AudioMute),
-                .AudioGain { .. } => out.push(.AudioGain),
-                .Script { script } => shortcut_script_actions(show, script, mut out),
-                .Cue { list, .. } => shortcut_cue_actions(show, list, mut out),
-                .Wait { .. } | .Delay { .. } => {},
+                .Cue { list, cue } => out.include(saved.id, cue_go_access(show, list, .Some(cue))),
+                .Script { script } => {
+                    let verbs: Vec<freemix.auth.Action> = []
+                    shortcut_script_actions(show, script, mut verbs)
+                    out.add(verbs)
+                },
+                _ => match cue_step_action(action) {
+                    .Ok(.Some(needed)) => out.add([needed]),
+                    .Ok(.None) => out.refuse(saved.id, no_shortcut_action("a wait")),
+                    .Err(issue) => out.refuse(saved.id, cue_blocked(issue)),
+                },
             }
         },
-        .Cue { list, operation: .Go { .. } } => shortcut_cue_actions(show, list, mut out),
-        .Cue { .. } => out.push(.CueGo),
-        .Script { script } => shortcut_script_actions(show, script, mut out),
+        .Cue { list, operation } => out.include(saved.id, match operation {
+            .Go { cue } => cue_go_access(show, list, cue),
+            .Stop => cue_desk_access(show, .Stop { list }),
+            .Back => cue_desk_access(show, .Back { list }),
+            .Skip => cue_desk_access(show, .Skip { list }),
+            .Reset => cue_desk_access(show, .Reset { list }),
+        }),
+        .Script { script } => {
+            let verbs: Vec<freemix.auth.Action> = []
+            shortcut_script_actions(show, script, mut verbs)
+            out.add(verbs)
+        },
     }
     out
 }
 
-/// What firing this shortcut would do on the caller's behalf. An unknown
-/// shortcut needs nothing here; planning refuses it.
+/// The needs a row shows. Standby moves with every GO and rows are not sent
+/// again for that, so a GO of the standby cue shows the needs of every cue
+/// that can be on standby. Firing is checked against the actual one.
+priv fn shortcut_shown_needs(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> ShortcutNeeds {
+    if saved.action is .Cue { list, operation: .Go { cue: .None } } && show.cue_list_index(list) is .Some(at) {
+        let out = ShortcutNeeds {}
+        out.add([.CueGo])
+        if cue_row_issue(show.cues[at]).is_some() { return out }
+        let map = cue_reach_map(show)
+        for pos in 0..show.cues[at].stack.cues.len() {
+            if !show.cues[at].stack.cues[pos].enabled { continue }
+            let reach = cue_reach(show, at, pos, mut map)
+            out.add(reach.actions)
+            out.selection = out.selection || reach.selected || reach.fired_selected
+        }
+        return out
+    }
+    shortcut_needs(show, saved)
+}
+
+/// What firing this shortcut does on the caller's behalf, through every cue
+/// it leads to. Authorize every action on the same show the fire is then
+/// planned and committed on. An `Err` must refuse the fire.
+pub fn shortcut_access(show: freemix.engine.ShowState, shortcut: u64) -> Result<CueDeskAccess, ControlRefusal> {
+    let .Some(i) = show.shortcut_index(shortcut) else { return .Err(unknown_shortcut(shortcut)) }
+    if !show.shortcuts[i].enabled {
+        return .Err(shortcut_conflict("shortcut", "disabled", "shortcut ${shortcut} is disabled"))
+    }
+    let needs = shortcut_needs(show, show.shortcuts[i])
+    if needs.refusal is .Some(why) { return .Err(why.clone()) }
+    let actions: Vec<freemix.auth.Action> = [.FireShortcut]
+    for action in needs.actions { actions.push(action) }
+    .Ok(CueDeskAccess { actions, needs_selection: needs.selection })
+}
+
+/// The actions to authorize before planning a fire. When the shortcut cannot
+/// run, this lists only what is known and planning refuses it, so never fire
+/// on this list alone; `shortcut_access` gives both answers at once.
 pub fn shortcut_required_actions(show: freemix.engine.ShowState, shortcut: u64) -> Vec<freemix.auth.Action> {
     match show.shortcut_index(shortcut) {
-        .Some(i) => shortcut_saved_required_actions(show, show.shortcuts[i]),
+        .Some(i) => shortcut_needs(show, show.shortcuts[i]).actions.clone(),
         .None => [],
     }
 }
 
-priv fn shortcut_acts_on_selection(saved: freemix.model.Shortcut) -> bool {
-    saved.action is .Actions { actions } && (actions.any { action => action.target() == .Some(.Selected) })
-}
-
 /// The row any session may see. It has no title text, stream or script data.
 pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> freemix.protocol.ShortcutEntry {
+    let shown = shortcut_shown_needs(show, saved)
     let needs = freemix.auth.PermissionSet.empty()
-    for action in shortcut_saved_required_actions(show, saved) { needs = needs.union(action.required_permissions()) }
+    for action in shown.actions { needs = needs.union(action.required_permissions()) }
     freemix.protocol.ShortcutEntry {
         id: saved.id, name: saved.name.clone(), enabled: saved.enabled, osc: saved.osc.clone(),
         key: if saved.key is .Some(k) { .Some(freemix.protocol.WireShortcutKey {
@@ -235,7 +287,7 @@ pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shor
             } },
             .Script { script } => .Script { script },
         },
-        needs_selection: shortcut_acts_on_selection(saved),
+        needs_selection: shown.selection,
         needs_edit: needs.contains(.EditProject),
         needs_audio: needs.contains(.ControlAudio),
     }
@@ -308,57 +360,15 @@ priv fn shortcut_edit(saved: freemix.model.Shortcut, show: freemix.engine.ShowSt
     .Ok(ControlCommandPlan { commands: [.SetShortcut { shortcut: saved.clone() }] })
 }
 
-priv fn shortcut_bind_selection(action: freemix.model.CueAction, input: freemix.types.InputId) -> freemix.model.CueAction {
-    if action.target() != .Some(.Selected) { return action.clone() }
-    let fixed = freemix.model.InputTarget.Fixed { input }
-    match action {
-        .Take { .. } => .Take { input: fixed },
-        .Fade { duration_frames, .. } => .Fade { input: fixed, duration_frames },
-        .TitleOn { .. } => .TitleOn { input: fixed },
-        .TitleOff { .. } => .TitleOff { input: fixed },
-        .TitleText { field, text, .. } => .TitleText { input: fixed, field, text: text.clone() },
-        .TitleNumber { field, update, .. } => .TitleNumber { input: fixed, field, update },
-        .Media { operation, .. } => .Media { input: fixed, operation },
-        .Page { page, .. } => .Page { input: fixed, page },
-        .Overlay { channel, .. } => .Overlay { channel, input: fixed },
-        .AudioMute { muted, .. } => .AudioMute { input: fixed, muted },
-        .AudioGain { gain_millidb, .. } => .AudioGain { input: fixed, gain_millidb },
-        _ => action.clone(),
-    }
-}
-
+/// The engine binds the selection and runs every step, or none of them.
 priv fn shortcut_fire_plan(shortcut: u64, selected: Option<freemix.protocol.WireInputId>, show: freemix.engine.ShowState,
     now_frame: u64) -> Result<ControlCommandPlan, ControlRefusal> {
-    let .Some(i) = show.shortcut_index(shortcut) else { return .Err(unknown_shortcut(shortcut)) }
-    let saved = show.shortcuts[i].clone()
-    if !saved.enabled {
-        return .Err(shortcut_conflict("shortcut", "disabled", "shortcut ${shortcut} is disabled"))
-    }
-    if !shortcut_acts_on_selection(saved) {
-        return .Ok(ControlCommandPlan { commands: [.FireShortcut { shortcut, frame: now_frame }] })
-    }
-    // The engine has no console selection and would use Preview instead. Bind
-    // the caller's input here and run the same steps as one transaction.
-    let .Some(wire) = selected else {
+    let access = shortcut_access(show, shortcut)?
+    if access.needs_selection && selected.is_none() {
         return .Err(ControlRefusal.invalid("selected", "unbound", "this shortcut acts on the selected input; select one first"))
     }
-    let input = wire_input(wire)?
-    if !show.has_input(input) {
-        return .Err(ControlRefusal {
-            code: "not_found", field: "selected", issue: "unknown_input", message: "the selected input does not exist",
-            retryable: false, reason: .Some(.NotFound),
-        })
-    }
-    let commands: Vec<freemix.engine.EngineCommand> = []
-    if saved.action is .Actions { actions } {
-        for action in actions {
-            match freemix.engine.cue_action_to_command(show, shortcut_bind_selection(action, input), now_frame) {
-                .Ok(command) => commands.push(command),
-                .Err(_) => return .Err(ControlRefusal.unsupported("action", "action_refused", "an action of this shortcut cannot run")),
-            }
-        }
-    }
-    .Ok(ControlCommandPlan { commands })
+    let input = cue_selection(show, access, selected)?
+    .Ok(ControlCommandPlan { commands: [.FireShortcut { shortcut, frame: now_frame, selected: input }] })
 }
 
 priv fn shortcut_plan(operation: freemix.protocol.ShortcutCommand, show: freemix.engine.ShowState, now_frame: u64)

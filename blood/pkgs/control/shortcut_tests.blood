@@ -135,6 +135,7 @@ test "shortcut control: firing binds the caller's selection and never lends the 
         let picked = sc_cmd("picked", .Invoke { shortcut: 2, selected: .Some(pc_id(2)) })
         assert pc_accepted_revision(control_submit_at(mut core, operator, picked, 3)?) == 5
         assert core.snapshot().desired_program == pc_id(2)
+        assert core.events_page(4, 1).batches[0].events.any { e => e.event_type == "shortcut_changed" && e.payload.contains("Fired") }
         let off = sc_cmd("off", .Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { enabled: .Some(false) } })
         assert pc_accepted_revision(control_submit_at(mut core, editor, off, 4)?) == 6
         assert sc_issue(control_submit_at(mut core, operator, sc_cmd("again", .Invoke { shortcut: 1, selected: .None }), 5)?)
@@ -167,8 +168,9 @@ test "shortcut control: a full set stays within one record, and an oversized sho
     let _ = freemix.protocol.encode_server_line(.Snapshot(crowded))?
     show.shortcuts[0].action = .Actions { actions: [.Take { input: .Selected }, .AudioMute { input: .Selected }] }
     let fire = freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut: 1, selected: .Some(pc_id(1)) } }
-    assert command_payload_to_engine_plan(fire, show, 0) is .Ok(plan) && plan.commands.len() == 2
-    assert command_payload_to_engine(fire, show, 0) is .Err(_)
+    // One engine command carries the selection for every step.
+    let whole = freemix.engine.EngineCommand.FireShortcut { shortcut: 1, frame: 0, selected: .Some(freemix.types.InputId { value: 1 }) }
+    assert command_payload_to_engine(fire, show, 0) == .Ok(whole)
     let edit = freemix.protocol.ShortcutCommand.Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { enabled: .Some(false) } }
     assert shortcut_admission(edit, show, pc_server(), 2) is .Some(refusal) && refusal.code == "resource_exhausted"
     assert shortcut_admission(.Remove { shortcut: 1 }, show, pc_server(), 2).is_none()
