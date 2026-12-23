@@ -126,6 +126,7 @@ test "web token presentation prefers the authorization header and rejects ambigu
 test "web device roles map to protocol roles and management refusals follow source" {
     assert web_device_role_to_protocol_role(.Viewer) is .Viewer
     assert web_device_role_to_protocol_role(.Audio) is .Audio
+    assert web_device_role_to_protocol_role(.Replay) is .Replay
     assert web_device_role_to_protocol_role(.Operator) is .Operator
     assert web_device_role_to_protocol_role(.Graphics) is .Graphics
     let grant = web_device_role_grant(.Operator, 77)

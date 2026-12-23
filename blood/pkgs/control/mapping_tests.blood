@@ -543,7 +543,7 @@ test "mapping: protocol roles clamp to auth permission meet and table is documen
     assert protocol_role_to_auth_role(.Viewer) == Option.Some(freemix.auth.Role.Viewer)
     assert protocol_role_to_auth_role(.Graphics) == Option.Some(freemix.auth.Role.Graphics)
     assert protocol_role_to_auth_role(.Audio) == Option.Some(freemix.auth.Role.Audio)
-    assert protocol_role_to_auth_role(.Replay) == Option.None
+    assert protocol_role_to_auth_role(.Replay) == Option.Some(freemix.auth.Role.Replay)
     assert protocol_role_to_auth_role(.Operator) == Option.Some(freemix.auth.Role.Operator)
     assert protocol_role_to_auth_role(.Admin) == Option.Some(freemix.auth.Role.Admin)
 
@@ -556,21 +556,22 @@ test "mapping: protocol roles clamp to auth permission meet and table is documen
     assert clamped_handshake_role(.Admin, .Admin) == Option.Some(freemix.protocol.Role.Admin)
     assert clamped_handshake_role(.Admin, .Audio) == Option.Some(freemix.protocol.Role.Audio)
     assert clamped_handshake_role(.Admin, .Viewer) == Option.Some(freemix.protocol.Role.Viewer)
-    assert clamped_handshake_role(.Replay, .Viewer) == Option.None
-    assert clamped_handshake_role(.Admin, .Replay) == Option.None
+    assert clamped_handshake_role(.Replay, .Viewer) == Option.Some(freemix.protocol.Role.Viewer)
+    assert clamped_handshake_role(.Admin, .Replay) == Option.Some(freemix.protocol.Role.Replay)
+    assert clamped_handshake_role(.Replay, .Audio) == Option.Some(freemix.protocol.Role.Viewer)
 
     let viewer = role_permission_tokens(.Viewer)
     assert viewer.len() == 1 && viewer[0] == "view_status"
     let operator = role_permission_tokens(.Operator)
-    assert operator.len() == 4
+    assert operator.len() == 5
     assert operator.contains("select_preview".clone())
     assert operator.contains("transition".clone())
     assert operator.contains("control_audio".clone())
     assert !operator.contains("edit_project".clone())
     let admin = role_permission_tokens(.Admin)
-    assert admin.len() == 6
+    assert admin.len() == 7
     assert admin.contains("manage_users".clone())
-    assert role_permission_tokens(.Replay).len() == 0
+    assert role_permission_tokens(.Replay) == ["view_status".clone(), "control_replay".clone()].to_vec()
 
     // Source-faithful command permission matrix.
     let cut = freemix.protocol.CommandPayload.Cut

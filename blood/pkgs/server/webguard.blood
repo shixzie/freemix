@@ -490,6 +490,7 @@ pub fn web_device_role_to_protocol_role(
     match role {
         .Viewer => .Viewer,
         .Audio => .Audio,
+        .Replay => .Replay,
         .Operator => .Operator,
         .Graphics => .Graphics,
     }

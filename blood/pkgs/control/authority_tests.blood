@@ -123,13 +123,11 @@ test "authority: handshake submit replay cut events page and resume over real en
                 let viewer_reply = freemix.ingress.Authority.handshake(at_caller(.Viewer), at_request(.Operator))?
                 assert viewer_reply.response.granted_role == freemix.protocol.Role.Viewer
                 assert viewer_reply.response.permissions == ["view_status".clone()].to_vec()
-                // Protocol Replay has no fm-auth mapping -> explicit role_denied.
+                // Replay negotiates its own narrow live-transport permission.
                 let replay_reply = freemix.ingress.Authority.handshake(at_caller(.Replay), at_request(.Replay))?
-                match replay_reply.response.outcome.clone() {
-                    .Rejected { error } => assert error.code == "role_denied",
-                    _ => assert false,
-                }
-                assert replay_reply.initial is .None
+                assert replay_reply.response.granted_role is .Replay
+                assert replay_reply.response.permissions == ["view_status".clone(), "control_replay".clone()].to_vec()
+                assert replay_reply.initial is .Some(_)
 
                 // Submit preview select -> accepted revision 1, snapshot reflects it.
                 let r1 = freemix.ingress.Authority.submit(

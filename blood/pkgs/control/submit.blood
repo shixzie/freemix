@@ -128,8 +128,7 @@ fn simple_rejected(
 }
 
 /// Validates and authorizes one caller command through the `AuthGate` service.
-/// CallerContext roles map through `protocol_role_to_auth_role`; protocol
-/// `Replay` has no fm-auth role and is denied (matching fm-server).
+/// CallerContext roles map through `protocol_role_to_auth_role`.
 fn authorize_submit(
     caller: freemix.ingress.CallerContext,
     payload: freemix.protocol.CommandPayload,
@@ -138,7 +137,7 @@ fn authorize_submit(
         .Some(value) => value,
         .None => return .Err(ControlRefusal {
             code: "forbidden".clone()
-            message: "protocol role replay has no authorization mapping".clone()
+            message: "protocol role has no authorization mapping".clone()
             field: "role".clone()
             issue: "role_denied".clone()
             retryable: false
@@ -228,7 +227,7 @@ pub fn tick_control(
 }
 
 /// The single-writer submit transition. Callers hold the authority mutex.
-/// Persistence (`append_accepted` / checkpoint) always happens BEFORE
+/// Persistence (`append_project` / checkpoint) always happens BEFORE
 /// `engine.commit`; on replay or rejection nothing is appended or committed.
 pub fn control_submit_at(
     mut core: ControlCore,

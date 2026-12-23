@@ -9,6 +9,8 @@ pub enum DeviceRole {
     Viewer
     /// Mutes strips and watches.
     Audio
+    /// Views and operates replay only (no device management or unrelated editing).
+    Replay
     /// Switches, records, streams, and mutes.
     Operator
     /// Edits title text and other project content from the title editor
@@ -28,6 +30,10 @@ pub fn DeviceRole.granted_roles(role: DeviceRole) -> Vec<Role> {
             out.push(.Viewer)
             out.push(.Audio)
         }
+        .Replay => {
+            out.push(.Viewer)
+            out.push(.Replay)
+        }
         .Operator => {
             out.push(.Viewer)
             out.push(.Audio)
@@ -45,6 +51,7 @@ pub fn DeviceRole.token(role: DeviceRole) -> str {
     match role {
         .Viewer => "viewer"
         .Audio => "audio"
+        .Replay => "replay"
         .Operator => "operator"
         .Graphics => "graphics"
     }
@@ -54,6 +61,7 @@ pub fn DeviceRole.from_token(token: str) -> Option<DeviceRole> {
     match token {
         "viewer" => .Some(.Viewer)
         "audio" => .Some(.Audio)
+        "replay" => .Some(.Replay)
         "operator" => .Some(.Operator)
         "graphics" => .Some(.Graphics)
         _ => .None
@@ -65,6 +73,7 @@ pub fn DeviceRole.page_path(role: DeviceRole) -> str {
     match role {
         .Viewer => "/tally"
         .Audio | .Operator => "/operator"
+        .Replay => "/replay"
         .Graphics => "/titles"
     }
 }
@@ -84,6 +93,15 @@ pub fn DeviceState.token(state: DeviceState) -> str {
         .Active => "active"
         .Disabled => "disabled"
         .Revoked => "revoked"
+    }
+}
+
+pub fn DeviceState.from_token(token: str) -> Option<DeviceState> {
+    match token {
+        "active" => .Some(.Active)
+        "disabled" => .Some(.Disabled)
+        "revoked" => .Some(.Revoked)
+        _ => .None
     }
 }
 
@@ -146,10 +164,16 @@ pub enum RedeemError {
 
 /// The result of redeeming a code and issuing a fresh device token. The
 /// plaintext `token` is returned once; only its digest is stored on `device`.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct IssuedDevice {
     pub device: PairedDevice
     pub token: str
+}
+
+impl std.Show for IssuedDevice {
+    fn show(issued: Self, mut s: str) {
+        s.push("IssuedDevice(${issued.device.id}, [redacted])")
+    }
 }
 
 /// Paired devices and the one outstanding pairing.
@@ -375,7 +399,7 @@ pub fn DeviceRegistry.redeem(
                 role,
                 paired_at_ms: now_ms,
                 last_seen_ms: .None,
-                digest: TokenDigest.sim_from_token(token),
+                digest: TokenDigest.from_token(token),
                 state: .Active,
             }
             let stored: PairedDevice = device.clone()
@@ -468,7 +492,7 @@ pub fn DeviceRegistry.authenticate_token(
     token: str,
     now_ms: u64,
 ) -> Option<PairedDevice> {
-    let digest: TokenDigest = TokenDigest.sim_from_token(token)
+    let digest: TokenDigest = TokenDigest.from_token(token)
     registry.authenticate(digest, now_ms)
 }
 

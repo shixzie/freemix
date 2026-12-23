@@ -133,15 +133,30 @@ pub fn sanitize_device_name(name: str) -> Option<str> {
     if valid_device_name(cleaned) { .Some(cleaned) } else { .None }
 }
 
-/// The digest of one device token (32 deterministic bytes in this pure
-/// simulation). Equality through [`TokenDigest.matches`] compares every byte
-/// without an early exit, mirroring the source's constant-time comparison.
+@derive(Copy, Eq, Show)
+pub struct InvalidTokenDigest {}
+
+/// The SHA-256 digest of one bearer token. Equality through
+/// [`TokenDigest.matches`] and `==` uses Blood std's best-effort
+/// constant-time byte comparison (`std.crypto.ct_eq_fixed`) over all 32
+/// bytes: no early exit on content.
 ///
-/// Simulation boundary: this is a deterministic non-cryptographic digest for
-/// pure model/tests; it is NOT SHA-256 and must not be used as production
-/// credential storage. The daemon supplies real SHA-256 digests in production.
-@derive(Copy, Eq, Hash, Show)
+/// Crypto provenance: hashing uses `std.crypto.sha256` (FIPS 180-4 SHA-256
+/// in the Blood standard library; upstream currently marks its crypto
+/// module early pre-alpha/unaudited). This package does not add its own
+/// cryptographic primitive and makes no independent audit claim.
+@derive(Copy, Hash)
 pub struct TokenDigest { priv bytes: [u8; 32] }
+
+impl std.Eq for TokenDigest {
+    fn eq(a: Self, b: Self) -> bool { TokenDigest.matches(a, b) }
+}
+
+impl std.Show for TokenDigest {
+    fn show(_d: Self, mut s: str) {
+        s.push("TokenDigest([redacted])")
+    }
+}
 
 pub fn TokenDigest.new(bytes: [u8; 32]) -> TokenDigest {
     TokenDigest { bytes }
@@ -149,15 +164,49 @@ pub fn TokenDigest.new(bytes: [u8; 32]) -> TokenDigest {
 
 pub fn TokenDigest.as_bytes(d: TokenDigest) -> [u8; 32] { d.bytes }
 
-/// Constant-time comparison over all 32 bytes (no early exit).
+pub fn TokenDigest.to_hex(d: TokenDigest) -> str {
+    std.enc.hex_32(d.bytes)
+}
+
+pub fn TokenDigest.from_hex(text: str) -> TokenDigest fails { InvalidTokenDigest } {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) {
+        fail InvalidTokenDigest {}
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let decoded: u64 = try {
+        std.enc.hex_decode(text.clone(), mut out)?
+    } catch {
+        _ => fail InvalidTokenDigest {}
+    }
+    if decoded != 32 {
+        fail InvalidTokenDigest {}
+    }
+    TokenDigest { bytes: out }
+}
+
+/// Best-effort constant-time comparison over all 32 bytes (no early exit on
+/// content), delegated to `std.crypto.ct_eq_fixed`.
 pub fn TokenDigest.matches(a: TokenDigest, b: TokenDigest) -> bool {
     let left: [u8; 32] = a.bytes
     let right: [u8; 32] = b.bytes
-    let difference: u8 = 0
-    for i in 0..32 {
-        difference = difference | (left[i] ^ right[i])
-    }
-    difference == 0
+    std.crypto.ct_eq_fixed(left, right)
+}
+
+/// Production token digest: SHA-256 of the UTF-8 token bytes via
+/// `std.crypto.sha256`. Tokens are high-entropy random bearer secrets, so an
+/// unsalted fast digest is sufficient for lookup (mirrors `fm-auth`).
+pub fn TokenDigest.from_token(token: str) -> TokenDigest {
+    let raw: [u8] = token
+    TokenDigest { bytes: std.crypto.sha256(raw) }
+}
+
+/// Compatibility alias retained for existing callers/tests (including
+/// downstream `pkgs/host/auth_bridge_tests.blood`). It is no longer a
+/// deterministic non-cryptographic stand-in: it delegates to
+/// [`TokenDigest.from_token`] (SHA-256). New production code should call
+/// `TokenDigest.from_token` directly.
+pub fn TokenDigest.sim_from_token(token: str) -> TokenDigest {
+    TokenDigest.from_token(token)
 }
 
 priv fn mix64(value: u64) -> u64 {
@@ -167,10 +216,10 @@ priv fn mix64(value: u64) -> u64 {
     w ^ (w >> 31)
 }
 
-/// Generates a valid device id deterministically from injected entropy:
-/// `dev-` plus 16 lowercase hex digits (`valid_device_id` always true).
-/// Simulation boundary: production callers generate real random ids; this
-/// stand-in keeps pairing tests and models reproducible.
+/// Simulation-only: generates a valid device id deterministically from
+/// injected entropy (`dev-` plus 16 lowercase hex digits). Kept for existing
+/// pairing tests and models; production callers use
+/// [`generate_device_id_live`] (OS entropy via `std.sys.Random`).
 pub fn generate_device_id(entropy: u64) -> str {
     let value: u64 = mix64(entropy ^ 0x243f_6a88_85a3_08d3)
     let hex: str = "0123456789abcdef"
@@ -187,34 +236,11 @@ pub fn generate_device_id(entropy: u64) -> str {
     out.to_str() ?? "dev-0000000000000000"
 }
 
-/// Deterministic simulation digest: expands `token` into 32 bytes with a
-/// four-lane FNV-style mixing pass and an avalanche finalizer. Documented
-/// non-cryptographic stand-in for the daemon's SHA-256 token digest.
-pub fn TokenDigest.sim_from_token(token: str) -> TokenDigest {
-    let raw: [u8] = token
-    let prime: u64 = 0x0000_0100_0000_01b3
-    let h0: u64 = 0xcbf2_9ce4_8422_2325 ^ raw.len()
-    let h1: u64 = 0x9e37_79b9_7f4a_7c15 ^ raw.len()
-    let h2: u64 = 0x517c_c1b7_2722_0a95 ^ raw.len()
-    let h3: u64 = 0x2545_f491_4f6c_dd1d ^ raw.len()
-    for b in raw {
-        let x: u64 = b.to_u64()
-        h0 = (h0 ^ x).wrapping_mul(prime)
-        h1 = (h1 ^ (x.wrapping_add(0x9e37_79b9))).wrapping_mul(prime)
-        h2 = (h2 ^ (x.wrapping_mul(0x0100_0000_01b3))).wrapping_mul(prime)
-        h3 = (h3 ^ (x.wrapping_add(0x7f4a_7c15))).wrapping_mul(prime)
-    }
-    let h0f: u64 = mix64(h0)
-    let h1f: u64 = mix64(h1 ^ h0f)
-    let h2f: u64 = mix64(h2 ^ h1f)
-    let h3f: u64 = mix64(h3 ^ h2f)
-    let words: [u64; 4] = [h0f, h1f, h2f, h3f]
-    let out: [u8; 32] = [0u8; 32]
-    for w in 0..4 {
-        let v: u64 = words[w]
-        for i in 0..8 {
-            out[w * 8 + i] = (v >> (i * 8)).to_u8()
-        }
-    }
-    TokenDigest { bytes: out }
+/// Live device id from 12 bytes of OS entropy (`std.sys.Random`, which uses
+/// `getentropy`/`BCryptGenRandom` in its `.Live` layer): `dev-` plus 24
+/// lowercase hex digits (96 bits, valid under `valid_device_id`).
+pub fn generate_device_id_live() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(12)?
+    let hex: str = std.enc.hex_str(bytes.view_of())
+    "dev-${hex}"
 }

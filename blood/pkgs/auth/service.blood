@@ -59,7 +59,7 @@ pub fn AuthSeed.add_session_token(
     principal: Principal,
 ) -> () {
     seed.sessions.push(AuthSessionEntry {
-        digest: TokenDigest.sim_from_token(token),
+        digest: TokenDigest.from_token(token),
         principal: principal.clone(),
     })
 }
@@ -72,7 +72,7 @@ pub fn AuthSeed.add_role_token(
     roles: Vec<Role>,
 ) -> () {
     seed.sessions.push(AuthSessionEntry {
-        digest: TokenDigest.sim_from_token(token),
+        digest: TokenDigest.from_token(token),
         principal: Principal.authenticated(user_id, session_id, roles),
     })
 }
@@ -129,7 +129,7 @@ priv fn device_principal(device: PairedDevice) -> AuthLookup {
 /// digest scan; active only) and then the session token table. Revoked and
 /// disabled device tokens fail on the very next call.
 priv fn auth_lookup(state: AuthState, token: str) -> AuthLookup {
-    let digest: TokenDigest = TokenDigest.sim_from_token(token)
+    let digest: TokenDigest = TokenDigest.from_token(token)
     match state.registry.find_by_digest(digest) {
         .Some(device) => {
             match device.state {
@@ -285,6 +285,7 @@ pub fn authorize_command(principal: Principal, command: CommandClass) -> () need
         .SelectPreview => .SelectPreview,
         .Transition => .Transition,
         .ControlAudio => .ControlAudio,
+        .ControlReplay => .ReplayLive,
         .EditProject => .EditProject,
         .ManageUsers => .ManageUsers,
     }

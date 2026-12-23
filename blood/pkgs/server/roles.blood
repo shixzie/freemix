@@ -78,17 +78,18 @@ pub fn resolve_role_entries(entries: [RoleTokenEntry], token: str) -> Option<Rol
     .None
 }
 
-/// Clamps a client's desired role to the policy ceiling. Protocol roles are
-/// ordered from least to most privileged, so a client can never negotiate
-/// above its token's scope.
+/// Intersect capabilities, never enum ordinals. Graphics, Replay and Audio
+/// are incomparable; an operator can operate audio and replay, not edit.
 pub fn clamp_role(
     requested: freemix.protocol.Role,
     max_role: freemix.protocol.Role,
 ) -> freemix.protocol.Role {
-    if requested > max_role {
-        max_role
-    } else {
-        requested
+    if requested == max_role || max_role is .Admin { return requested }
+    if requested is .Admin { return max_role }
+    match (requested, max_role) {
+        (.Audio, .Operator) | (.Operator, .Audio) => .Audio,
+        (.Replay, .Operator) | (.Operator, .Replay) => .Replay,
+        _ => .Viewer,
     }
 }
 

@@ -161,7 +161,40 @@ test "device id and name validation and sanitizing match devices.rs" {
     assert std.text.len(cut_value) == MAX_DEVICE_NAME_BYTES
 }
 
-test "token digest is deterministic, no-early-exit equal, and redaction boundary documented" {
+test "bearer digests use SHA-256 with strict storage encoding and redacted diagnostics" {
+    let digest = TokenDigest.from_token("abc")
+    let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert digest.to_hex() == hex
+    assert TokenDigest.from_hex(hex)? == digest
+    assert (try TokenDigest.from_hex("12")) is .Err(_)
+    assert (try TokenDigest.from_hex(std.text.repeat("F", 64))) is .Err(_)
+    assert (try TokenDigest.from_hex(std.text.repeat("z", 64))) is .Err(_)
+    assert std.text.show(digest) == "TokenDigest([redacted])"
+}
+
+test "live pairing generates six digits, base64url links and valid device identifiers" {
+    provide { std.sys.Random.Live } {
+        let short = PairingCode.random_short()?
+        assert short.len() == 6
+        assert std.num.parse_u64(short.as_str())? < 1_000_000
+        let link = PairingCode.random_link(32)?
+        assert link.len() == 32
+        for size in [15u64, 65u64] {
+            let invalid = try {
+                let _ = PairingCode.random_link(size)?
+                false
+            } catch {
+                InvalidPairingCode {} => true,
+                _ => false,
+            }
+            assert invalid
+        }
+        let id = generate_device_id_live()?
+        assert valid_device_id(id) && id.len() == 28
+    }
+}
+
+test "token digest equality and deterministic fixtures" {
     let a: TokenDigest = TokenDigest.sim_from_token("token-a")
     let b: TokenDigest = TokenDigest.sim_from_token("token-a")
     let c: TokenDigest = TokenDigest.sim_from_token("token-b")
@@ -345,6 +378,7 @@ test "pairing limiter wraps ratelimit with explicit now_ns per source and global
 test "device role grants and wire tokens match devices.rs and web_access.rs" {
     assert DeviceRole.Viewer.granted_roles() == [Role.Viewer]
     assert DeviceRole.Audio.granted_roles() == [Role.Viewer, Role.Audio]
+    assert DeviceRole.Replay.granted_roles() == [Role.Viewer, Role.Replay]
     assert DeviceRole.Operator.granted_roles() == [Role.Viewer, Role.Audio, Role.Operator]
     assert DeviceRole.Graphics.granted_roles() == [Role.Viewer, Role.Graphics]
     assert DeviceRole.Viewer.token() == "viewer"
@@ -576,7 +610,7 @@ test "duplicate device id and invalid name consume pairing like source" {
     assert !registry.contains("phone-2")
 }
 
-test "production role matrix and command classes match policy.rs" {
+test "production permission matrix isolates replay, audio, graphics and switcher roles" {
     let policy: Policy = Policy.production()
     let viewer: PermissionSet = policy.permissions_for(.Viewer)
     let graphics: PermissionSet = policy.permissions_for(.Graphics)
@@ -586,7 +620,7 @@ test "production role matrix and command classes match policy.rs" {
     assert viewer.count() == 1 && viewer.contains(.ViewStatus)
     assert graphics.count() == 2 && graphics.contains(.ViewStatus) && graphics.contains(.EditProject)
     assert audio.count() == 2 && audio.contains(.ViewStatus) && audio.contains(.ControlAudio)
-    assert operator.count() == 4
+    assert operator.count() == 5 && operator.contains(.ControlReplay)
     assert operator.contains(.ViewStatus) && operator.contains(.SelectPreview)
     assert operator.contains(.Transition) && operator.contains(.ControlAudio)
     assert !operator.contains(.EditProject) && !operator.contains(.ManageUsers)
@@ -601,12 +635,21 @@ test "production role matrix and command classes match policy.rs" {
     let p_audio: Principal = Principal.for_role(user, session, .Audio)
     let p_operator: Principal = Principal.for_role(user, session, .Operator)
     let p_admin: Principal = Principal.for_role(user, session, .Admin)
+    let p_replay = Principal.for_role(user, session, .Replay)
+    assert policy.can_command(p_replay, .ControlReplay)
+    assert policy.can_command(p_replay, .ViewStatus)
+    assert !policy.can_command(p_replay, .Transition)
+    assert !policy.can_command(p_replay, .EditProject)
+    assert !policy.can_command(p_replay, .ControlAudio)
+    assert !policy.can(p_replay, .ReplayConfigure, AccessContext.local())
+    assert !policy.can(p_replay, .Record, AccessContext.local())
 
     assert policy.can_command(p_viewer, .ViewStatus)
     for command in [
         CommandClass.SelectPreview,
         CommandClass.Transition,
         CommandClass.ControlAudio,
+        CommandClass.ControlReplay,
         CommandClass.EditProject,
         CommandClass.ManageUsers,
     ] {
@@ -628,13 +671,14 @@ test "production role matrix and command classes match policy.rs" {
         CommandClass.SelectPreview,
         CommandClass.Transition,
         CommandClass.ControlAudio,
+        CommandClass.ControlReplay,
         CommandClass.EditProject,
         CommandClass.ManageUsers,
     ] {
         assert policy.can_command(p_admin, command)
     }
     // Undo/redo and padlock follow the EditProject authorization matrix.
-    for role_principal in [p_viewer, p_graphics, p_audio, p_operator, p_admin] {
+    for role_principal in [p_viewer, p_graphics, p_audio, p_replay, p_operator, p_admin] {
         let expected: bool = role_principal.has_role(.Graphics) || role_principal.has_role(.Admin)
         assert policy.can(role_principal, .Undo, AccessContext.local()) == expected
         assert policy.can(role_principal, .Redo, AccessContext.local()) == expected

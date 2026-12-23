@@ -99,7 +99,7 @@ test "protocol role mapping covers every auth role and precedence" {
     admin_roles.push(.Admin)
     assert protocol_role_for_roles(admin_roles) is .Admin
     assert auth_role_for_protocol_role(freemix.protocol.Role.Admin) is .Some(freemix.auth.Role.Admin)
-    assert auth_role_for_protocol_role(.Replay) is .None
+    assert auth_role_for_protocol_role(.Replay) is .Some(freemix.auth.Role.Replay)
     assert stable_id64("alice") != 0u64
     assert stable_id64("alice") == stable_id64("alice")
     assert stable_id64("alice") != stable_id64("bob")

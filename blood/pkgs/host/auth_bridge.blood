@@ -19,20 +19,20 @@ pub fn stable_id64(text: str) -> u64 {
     if hash == 0u64 { 1u64 } else { hash }
 }
 
-/// Maps one `freemix.auth.Role` onto the protocol's `Role`. `freemix.auth`
-/// has no separate Replay role; Replay exists only as a protocol token.
+/// Maps one `freemix.auth.Role` onto the protocol's `Role`.
 pub fn protocol_role_for_auth_role(role: freemix.auth.Role) -> freemix.protocol.Role {
     match role {
         .Viewer => .Viewer,
         .Graphics => .Graphics,
         .Audio => .Audio,
+        .Replay => .Replay,
         .Operator => .Operator,
         .Admin => .Admin,
     }
 }
 
 /// Collapses a principal's role set into the highest protocol role, using
-/// precedence Admin > Operator > Audio > Graphics > Viewer.
+/// precedence Admin > Operator > Replay > Audio > Graphics > Viewer.
 pub fn protocol_role_for_roles(roles: Vec<freemix.auth.Role>) -> freemix.protocol.Role {
     let best_rank: u64 = 0u64
     let chosen: freemix.protocol.Role = .Viewer
@@ -41,8 +41,9 @@ pub fn protocol_role_for_roles(roles: Vec<freemix.auth.Role>) -> freemix.protoco
             .Viewer => 0u64,
             .Graphics => 1u64,
             .Audio => 2u64,
-            .Operator => 3u64,
-            .Admin => 4u64,
+            .Replay => 3u64,
+            .Operator => 4u64,
+            .Admin => 5u64,
         }
         if rank > best_rank {
             best_rank = rank
@@ -52,7 +53,7 @@ pub fn protocol_role_for_roles(roles: Vec<freemix.auth.Role>) -> freemix.protoco
     chosen
 }
 
-/// Reverse mapping; protocol `Replay` has no `freemix.auth` counterpart.
+/// Reverse mapping for handshake role negotiation.
 pub fn auth_role_for_protocol_role(role: freemix.protocol.Role) -> Option<freemix.auth.Role> {
     match role {
         .Viewer => .Some(.Viewer),
@@ -60,7 +61,7 @@ pub fn auth_role_for_protocol_role(role: freemix.protocol.Role) -> Option<freemi
         .Audio => .Some(.Audio),
         .Operator => .Some(.Operator),
         .Admin => .Some(.Admin),
-        .Replay => .None,
+        .Replay => .Some(.Replay),
     }
 }
 
@@ -126,8 +127,11 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .StreamStop { .. } => .Stream,
         .PageNavigate { .. } => .MediaTransport,
         .Playlist { .. } => .PlaylistControl,
-        .Replay { .. } => .ReplayLive,
-        .Reel { .. } => .ReplayLive,
+        .Replay { operation } => if operation is .Configure { .. } { .ReplayConfigure } else { .ReplayLive },
+        .Reel { operation } => match operation {
+            .Set { .. } | .Delete { .. } => .EditProject,
+            _ => .ReplayLive,
+        },
         .SetScript { .. } => .EditProject,
         .RemoveScript { .. } => .EditProject,
         .RunScript { .. } => .RunScript,

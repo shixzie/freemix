@@ -914,6 +914,7 @@ pub fn WebCertProblem.token(problem: WebCertProblem) -> str {
 pub enum WebDeviceRole {
     Viewer,
     Audio,
+    Replay,
     Operator,
     Graphics,
 }
@@ -922,6 +923,7 @@ pub fn WebDeviceRole.token(role: WebDeviceRole) -> str {
     match role {
         .Viewer => "viewer",
         .Audio => "audio",
+        .Replay => "replay",
         .Operator => "operator",
         .Graphics => "graphics",
     }
@@ -931,6 +933,7 @@ pub fn WebDeviceRole.page_path(role: WebDeviceRole) -> str {
     match role {
         .Viewer => "/tally",
         .Audio | .Operator => "/operator",
+        .Replay => "/replay",
         .Graphics => "/titles",
     }
 }

@@ -5,7 +5,10 @@ test "role grants clamp client roles to the policy ceiling" {
     assert clamp_role(.Operator, .Operator) is .Operator
     assert clamp_role(.Admin, .Operator) is .Operator
     assert clamp_role(.Admin, .Viewer) is .Viewer
-    assert clamp_role(.Replay, .Audio) is .Audio
+    assert clamp_role(.Replay, .Audio) is .Viewer
+    assert clamp_role(.Graphics, .Operator) is .Viewer
+    assert clamp_role(.Operator, .Replay) is .Replay
+    assert clamp_role(.Audio, .Replay) is .Viewer
     assert clamp_role(.Graphics, .Admin) is .Graphics
 }
 

@@ -416,9 +416,7 @@ pub fn command_payload_to_engine(
 }
 
 // ---------------------------------------------------------------------------
-// Role and authorization mapping. `freemix.protocol.Role` has `Replay` while
-// `freemix.auth.Role` has no Replay role (the source fm-server also denies
-// that role at handshake), so Replay maps to None and is refused explicitly.
+// Role and authorization mapping, including the replay-only operator.
 // ---------------------------------------------------------------------------
 
 pub fn protocol_role_to_auth_role(
@@ -428,7 +426,7 @@ pub fn protocol_role_to_auth_role(
         .Viewer => .Some(freemix.auth.Role.Viewer),
         .Graphics => .Some(freemix.auth.Role.Graphics),
         .Audio => .Some(freemix.auth.Role.Audio),
-        .Replay => .None,
+        .Replay => .Some(freemix.auth.Role.Replay),
         .Operator => .Some(freemix.auth.Role.Operator),
         .Admin => .Some(freemix.auth.Role.Admin),
     }
@@ -439,6 +437,7 @@ pub fn auth_role_to_protocol_role(role: freemix.auth.Role) -> freemix.protocol.R
         .Viewer => .Viewer,
         .Graphics => .Graphics,
         .Audio => .Audio,
+        .Replay => .Replay,
         .Operator => .Operator,
         .Admin => .Admin,
     }
@@ -469,8 +468,7 @@ pub fn role_permission_tokens(role: freemix.protocol.Role) -> Vec<str> {
 
 /// Least-privilege meet of the requested role and authenticated caller
 /// ceiling: grants the largest protocol role whose permission set fits inside
-/// `permissions(desired) ∩ permissions(caller)`. Returns None when either
-/// role has no `freemix.auth` mapping (protocol `Replay`).
+/// `permissions(desired) ∩ permissions(caller)`.
 pub fn clamped_handshake_role(
     caller_role: freemix.protocol.Role,
     desired_role: freemix.protocol.Role,
@@ -493,6 +491,7 @@ pub fn clamped_handshake_role(
         freemix.protocol.Role.Operator,
         freemix.protocol.Role.Graphics,
         freemix.protocol.Role.Audio,
+        freemix.protocol.Role.Replay,
         freemix.protocol.Role.Viewer,
     ] {
         let candidate_auth = match protocol_role_to_auth_role(candidate.clone()) {
@@ -538,7 +537,7 @@ pub fn payload_required_action(
         },
         .Reel { operation } => match operation {
             .Set { .. } | .Delete { .. } => freemix.auth.Action.EditProject,
-            .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.Transition,
+            .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,
         .RunScript { .. } | .StopScript { .. } => freemix.auth.Action.RunScript,

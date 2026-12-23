@@ -1,13 +1,13 @@
 namespace freemix.auth
 
-/// Authorization roles from `crates/services/fm-auth/src/policy.rs`. The
-/// order matches the source exactly; grants are NOT a total chain (Graphics
-/// and Audio are incomparable, and Operator does not inherit EditProject).
+/// Permission sets determine authority. Graphics, Audio and Replay have
+/// distinct grants; Operator does not inherit EditProject.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum Role {
     Viewer
     Graphics
     Audio
+    Replay
     Operator
     Admin
 }
@@ -17,6 +17,7 @@ pub fn Role.token(role: Role) -> str {
         .Viewer => "viewer"
         .Graphics => "graphics"
         .Audio => "audio"
+        .Replay => "replay"
         .Operator => "operator"
         .Admin => "admin"
     }
@@ -27,6 +28,7 @@ pub fn Role.from_token(token: str) -> Option<Role> {
         "viewer" => .Some(.Viewer)
         "graphics" => .Some(.Graphics)
         "audio" => .Some(.Audio)
+        "replay" => .Some(.Replay)
         "operator" => .Some(.Operator)
         "admin" => .Some(.Admin)
         _ => .None
@@ -42,6 +44,7 @@ pub enum Permission {
     SelectPreview
     Transition
     ControlAudio
+    ControlReplay
     EditProject
     ManageUsers
 }
@@ -52,6 +55,7 @@ pub fn Permission.token(permission: Permission) -> str {
         .SelectPreview => "select_preview"
         .Transition => "transition"
         .ControlAudio => "control_audio"
+        .ControlReplay => "control_replay"
         .EditProject => "edit_project"
         .ManageUsers => "manage_users"
     }
@@ -63,6 +67,7 @@ pub fn Permission.from_token(token: str) -> Option<Permission> {
         "select_preview" => .Some(.SelectPreview)
         "transition" => .Some(.Transition)
         "control_audio" => .Some(.ControlAudio)
+        "control_replay" => .Some(.ControlReplay)
         "edit_project" => .Some(.EditProject)
         "manage_users" => .Some(.ManageUsers)
         _ => .None
@@ -77,6 +82,7 @@ pub enum CommandClass {
     SelectPreview
     Transition
     ControlAudio
+    ControlReplay
     EditProject
     ManageUsers
 }
@@ -87,6 +93,7 @@ pub fn CommandClass.required_permission(command: CommandClass) -> Permission {
         .SelectPreview => .SelectPreview
         .Transition => .Transition
         .ControlAudio => .ControlAudio
+        .ControlReplay => .ControlReplay
         .EditProject => .EditProject
         .ManageUsers => .ManageUsers
     }
@@ -98,7 +105,7 @@ pub struct PermissionSet { priv bits: u8 }
 
 pub fn PermissionSet.empty() -> PermissionSet { PermissionSet { bits: 0 } }
 
-pub fn PermissionSet.all() -> PermissionSet { PermissionSet { bits: 63 } }
+pub fn PermissionSet.all() -> PermissionSet { PermissionSet { bits: 127 } }
 
 priv fn permission_bit(permission: Permission) -> u8 {
     match permission {
@@ -108,6 +115,7 @@ priv fn permission_bit(permission: Permission) -> u8 {
         .ControlAudio => 8
         .EditProject => 16
         .ManageUsers => 32
+        .ControlReplay => 64
     }
 }
 
@@ -132,7 +140,7 @@ pub fn PermissionSet.intersect(left: PermissionSet, right: PermissionSet) -> Per
 }
 
 pub fn PermissionSet.difference(left: PermissionSet, right: PermissionSet) -> PermissionSet {
-    PermissionSet { bits: left.bits & (63 - right.bits) }
+    PermissionSet { bits: left.bits & (127 - right.bits) }
 }
 
 pub fn PermissionSet.is_empty(set: PermissionSet) -> bool { set.bits == 0 }
@@ -148,6 +156,7 @@ pub fn PermissionSet.count(set: PermissionSet) -> u64 {
         Permission.SelectPreview,
         Permission.Transition,
         Permission.ControlAudio,
+        Permission.ControlReplay,
         Permission.EditProject,
         Permission.ManageUsers,
     ] {
@@ -163,6 +172,7 @@ pub fn PermissionSet.permissions(set: PermissionSet) -> Vec<Permission> {
         Permission.SelectPreview,
         Permission.Transition,
         Permission.ControlAudio,
+        Permission.ControlReplay,
         Permission.EditProject,
         Permission.ManageUsers,
     ] {
@@ -249,10 +259,10 @@ pub fn Action.required_permissions(action: Action) -> PermissionSet {
         | .Record
         | .Stream
         | .MediaTransport
-        | .ReplayLive
         | .CueGo
         | .FireShortcut
         | .RunScript => PermissionSet.single(.Transition),
+        .ReplayLive => PermissionSet.single(.ControlReplay),
         .ControlAudio | .AudioGain | .AudioMute | .AudioMixer => {
             PermissionSet.single(.ControlAudio)
         }
@@ -308,10 +318,10 @@ pub fn Action.command_class(action: Action) -> CommandClass {
         | .Record
         | .Stream
         | .MediaTransport
-        | .ReplayLive
         | .CueGo
         | .FireShortcut
         | .RunScript => .Transition,
+        .ReplayLive => .ControlReplay,
         .ControlAudio | .AudioGain | .AudioMute | .AudioMixer => .ControlAudio,
         .EditProject
         | .ReplayConfigure
@@ -456,12 +466,17 @@ pub fn Policy.production() -> Policy {
         permissions: PermissionSet.single(.ViewStatus).with(.ControlAudio),
     })
     grants.push(RoleGrant {
+        role: .Replay,
+        permissions: PermissionSet.single(.ViewStatus).with(.ControlReplay),
+    })
+    grants.push(RoleGrant {
         role: .Operator,
         permissions: PermissionSet
             .empty()
             .with(.ViewStatus)
             .with(.SelectPreview)
             .with(.Transition)
+            .with(.ControlReplay)
             .with(.ControlAudio),
     })
     grants.push(RoleGrant {
