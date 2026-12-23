@@ -4,6 +4,8 @@ priv struct RoutingArgs {
     action: freemix.routing.Action
     json: bool
     expected: Option<u64>
+    key: Option<str>
+    following: Vec<freemix.protocol.BankCommand>
     timeout_ms: u64
 }
 
@@ -16,6 +18,13 @@ priv fn routing_words(command: str) -> Option<Vec<str>> {
         "logical-output-set" => .Some(["route", "set"]),
         "logical-output-clear" => .Some(["route", "clear"]),
         "logical-output-list" => .Some(["route", "list"]),
+        "secondary-mixes" | "stingers" => .Some(["mix", "list"]),
+        "mix-overlay" | "mix-overlay-set" => .Some(["mix", "overlay"]),
+        "mix-stinger" => .Some(["mix", "stinger"]),
+        "stinger" | "stinger-fire" => .Some(["stinger", "fire"]),
+        "stinger-configure" => .Some(["stinger", "configure"]),
+        "stinger-remove" => .Some(["stinger", "remove"]),
+        _ if command.starts_with("secondary-mix-") => .Some(["mix", command[14..].clone()]),
         _ => .None,
     }
 }
@@ -25,11 +34,24 @@ priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs
     let json = false
     let expected: Option<u64> = .None
     let timeout: Option<u64> = .None
+    let key: Option<str> = .None
+    let actions: Vec<freemix.routing.Action> = []
     let i = 0u64
     while i < rest.len() {
         let option = rest[i]
         match option {
             "--json" if !json => json = true,
+            "--key" if key.is_none() && i + 1 < rest.len() => {
+                i += 1
+                if (try freemix.protocol.validate_request_id(rest[i])).is_err() || rest[i].starts_with("--") {
+                    fail remote_usage("--key needs 1..128 visible ASCII characters without spaces")
+                }
+                key = .Some(rest[i].clone())
+            }
+            "--then" if !remote && actions.len() < 31 => {
+                actions.push(freemix.routing.parse(words) catch { e => fail remote_usage(e.message) })
+                words = ["mix"]
+            }
             "--expect" | "--expect-revision" if expected.is_none() && i + 1 < rest.len() => {
                 i += 1
                 expected = .Some(remote_number(rest[i], "revision", 0, 0xffffffffffffffff)?)
@@ -42,9 +64,18 @@ priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs
         }
         i += 1
     }
-    let action = freemix.routing.parse(words) catch { e => fail remote_usage(e.message) }
-    if expected.is_some() && action.payload().is_none() { fail remote_usage("only edits take --expect-revision") }
-    RoutingArgs { action, json, expected, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
+    actions.push(freemix.routing.parse(words) catch { e => fail remote_usage(e.message) })
+    let action = actions[0].clone()
+    if (expected.is_some() || key.is_some()) && action.payload().is_none() { fail remote_usage("only changes take --expect or --key") }
+    let following: Vec<freemix.protocol.BankCommand> = []
+    if actions.len() > 1 {
+        for j in 0..actions.len() {
+            if actions[j] is .Bank(op) && op.action() != .Edit {
+                if j > 0 { following.push(op.clone()) }
+            } else { fail remote_usage("--then chains up to 32 live mix actions in a local rehearsal") }
+        }
+    }
+    RoutingArgs { action, json, expected, key, following, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
 }
 
 @derive(std.Json)
@@ -112,9 +143,22 @@ priv fn remote_inventory(fd: std.os.Fd, mut w: RemoteWire, json: bool, until: u6
     fail CliFailure.domain("display inventory timed out")
 }
 
-priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>)
+priv fn routing_receipt(token: str, revision: u64, json: bool, replayed: bool) -> CliOutcome {
+    if json {
+        let receipt = RemoteReceipt { command: token.clone(), revision, confirmed: true, changed: [] }
+        return CliOutcome.success("${std.json.encode(receipt)}\n")
+    }
+    let result = if replayed { "already saved" } else { "saved" }
+    CliOutcome.success("${token} ${result} revision=${revision}\n")
+}
+
+priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>,
+    key: Option<str>, following: [freemix.protocol.BankCommand])
     -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    if action == .Displays || action == .Routes {
+    if action is .Bank(op) && op.action() != .Edit {
+        return rehearse(path, op, following, expected, json)?
+    }
+    if action == .Displays || action == .Routes || action == .Mixes {
         let session = load_session(path)?
         if action == .Displays {
             let bindings = freemix.control.editor_display_bindings(session.project.display_outputs)
@@ -126,22 +170,32 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
             return CliOutcome.success(out)
         }
         let view = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        if action == .Mixes { return CliOutcome.success(bank_list(view, json, false)) }
         return CliOutcome.success(route_list(view, json))
     }
     let .Some(payload) = action.payload() else { fail CliFailure.domain("display inventory requires a running daemon") }
     let writer = begin_local(path, false)?
     defer std.sys.Fs.close_quiet(move writer)
-    let session = load_session(path, true)?
+    let retry: Option<str> = if key is .Some(k) { .Some("local retry ${freemix.persistence.sha256_text(k)}") } else { .None }
+    let session = load_session(path, true, retry)?
+    let fingerprint: Option<str> = if key.is_some() { .Some(routing_id(payload)) } else { .None }
+    if session.prior is .Some(receipt) {
+        if fingerprint != .Some(receipt.command_id.clone()) { fail CliFailure.domain("this key was used for a different change") }
+        match receipt.outcome {
+            .Accepted { revision, .. } => return routing_receipt(payload.token(), revision, json, true),
+            .Rejected { code, message, .. } => fail CliFailure.domain("${code}: ${message}"),
+        }
+    }
     if expected is .Some(n) && session.revision != n {
         fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
     }
     let command = match freemix.control.command_payload_to_engine(payload, session.show, 0) {
         .Ok(c) => move c, .Err(error) => fail CliFailure.domain(error.message),
     }
-    let next = apply_engine_command(path, session, command, 0, payload.token())?
-    if json {
-        let receipt = RemoteReceipt { command: payload.token(), revision: next.revision, confirmed: true, changed: [] }
-        return CliOutcome.success("${std.json.encode(receipt)}\n")
-    }
-    CliOutcome.success("${payload.token()} saved revision=${next.revision}\n")
+    let next = apply_engine_command(path, session, command, 0, payload.token(), retry, fingerprint)?
+    routing_receipt(payload.token(), next.revision, json, false)
+}
+
+priv fn routing_id(payload: freemix.protocol.CommandPayload) -> str {
+    "cli-change-${freemix.persistence.sha256_text(std.json.encode(payload))}"
 }

@@ -38,7 +38,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     if words.is_empty() { return .None }
     let count = words.len()
     match words[0] {
-        "route" | "display" => .Some(parse_routing_line(line, words)),
+        "route" | "display" | "mix" | "stinger" => .Some(parse_routing_line(line, words)),
         "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
         "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
         "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
@@ -255,6 +255,11 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Inventory) => return inspect_displays(mut s, target),
         .Routing(.Displays) => return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${freemix.routing.displays_text(view.displays, view.signals)}", stderr: "" },
         .Routing(.Routes) => return StudioRunResult { exit_code: 0, stdout: route_choices(view), stderr: "" },
+        .Routing(.Mixes) => {
+            let text = freemix.routing.mixes_text(view.secondary_mixes, view.secondary_mix_states, view.stingers)
+            return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision} frame=${view.mix_frame}\n${text}", stderr: "" }
+        }
+        .Routing(.Bank(operation)) => .Bank { operation: operation.clone(), revision: view.revision },
         .Routing(.Display { slot, config }) => .Display { slot, config: config.clone(), revision: view.revision },
         .Routing(.Route { slot, config }) => .Route { slot, config: config.clone(), revision: view.revision },
         .Record { slot, on } => .Record { slot, on },

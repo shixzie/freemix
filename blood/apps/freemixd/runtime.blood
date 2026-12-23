@@ -58,7 +58,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        let result = freemix.control.control_submit(state, caller, cmd)?
+        // Distinct operators can choose the same retry key. Keep the key
+        // stable across reconnects without letting it alias another principal,
+        // a local CLI edit, or the daemon's own automatic list advances.
+        let scoped = cmd.clone()
+        if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() {
+            scoped.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
+        }
+        let result = freemix.control.control_submit(state, caller, scoped)?
         // A changed PIN or disabled publication takes effect before the next
         // HTTP socket poll, even between two widely spaced video frames.
         if result is .Accepted { .. } && cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } {

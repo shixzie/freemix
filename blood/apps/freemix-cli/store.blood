@@ -28,6 +28,7 @@ pub struct CliSession {
     pub show: freemix.engine.ShowState
     pub revision: u64
     pub head_sequence: u64
+    pub prior: Option<freemix.persistence.PersistedReceipt> = .None
 }
 
 pub fn input_id(value: u64) -> freemix.types.InputId {
@@ -135,7 +136,7 @@ pub fn save_session_manifest(path: str, project: freemix.model.Project) needs { 
 /// the engine ShowState via `freemix.engine.from_project`. Each CLI command
 /// calls this fresh from disk, so no in-memory state survives between
 /// invocations.
-pub fn load_session(path: str, heal: bool = false) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let recovered = try {
         freemix.persistence.recover_bundle(path, heal)?
     } catch {
@@ -151,6 +152,7 @@ pub fn load_session(path: str, heal: bool = false) -> CliSession needs { std.sys
         show
         revision: recovered.last_revision
         head_sequence: recovered.head_sequence
+        prior: if retry is .Some(key) { freemix.persistence.replay_receipt(recovered, key) } else { .None }
     }
 }
 
@@ -255,13 +257,15 @@ pub fn apply_engine_command(
     command: freemix.engine.EngineCommand,
     ticks: u32,
     payload: str,
+    retry: Option<str> = .None,
+    fingerprint: Option<str> = .None,
 ) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let base_revision = session.revision
     if session.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
         fail CliFailure.domain("journal sequence or revision exhausted")
     }
-    let key = "cli-r${base_revision}-s${session.head_sequence + 1u64}"
-    let command_id = "command-${key}"
+    let key = retry ?? "cli-r${base_revision}-s${session.head_sequence + 1u64}"
+    let command_id = fingerprint ?? "command-${key}"
     let receipt_log: Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>)> = []
     let authority = freemix.engine.restore_authority(
         session.show.clone(),
@@ -293,6 +297,16 @@ pub fn apply_engine_command(
                     // Project edits must preserve unrelated model fields, including
                     // an absent main_mix on a bundle created without a switcher.
                     let updated_project = match command {
+                        .SetSecondaryMix { .. } => {
+                            let next = session.project.clone()
+                            next.secondary_mixes = staged_show.secondary_mixes.clone()
+                            move next
+                        }
+                        .ConfigureStinger { .. } | .RemoveStinger { .. } => {
+                            let next = session.project.clone()
+                            next.stingers = freemix.engine.saved_stingers(staged_show)
+                            move next
+                        }
                         .SetDisplayOutput { .. } => {
                             let next = session.project.clone()
                             next.display_outputs = staged_show.display_outputs.clone()

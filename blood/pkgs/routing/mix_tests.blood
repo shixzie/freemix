@@ -1,0 +1,34 @@
+namespace freemix.routing
+
+test "mix grammar: saved homes, direct takes, keys, T-bars and Stingers use bounded typed payloads" {
+    let home = parse(["mix", "set", "16", "Upper deck", "preview_program", "mix:1", "input:4294967391"])?
+    assert home.role() == .Graphics
+    assert home.payload() is .Some(.Bank { operation: .SetSecondaryMix { config, .. } }) &&
+        config.preview is .Some(.Input(id)) && id.value == 4294967391 && config.name == "Upper deck"
+    assert parse(["mix", "list"])?.role() == .Viewer
+    for text in ["mix cut 16", "mix cut-to 8 mix:2", "mix transition 11 cube-zoom 23", "mix transition-to 6 input:1 cross_zoom 1",
+        "mix preview 8 input:3", "mix fade-to-black 2 live 3600", "mix tbar-start 2 wipe", "mix tbar-position 2 10000",
+        "mix tbar-commit 2", "mix tbar-cancel 16", "mix overlay 1,2,16 8 input:42 0", "mix overlay 16 2 mix:1",
+        "mix overlay 1,16 1 off 9", "stinger fire 8 1", "mix stinger 1,3 2 90"] {
+        let action = parse(std.text.split_whitespace(text))?
+        assert action.role() == .Operator
+        let .Some(.Bank { operation }) = action.payload() else { assert false; return }
+        operation.validate()?
+    }
+    let slot = parse(std.text.split_whitespace("stinger configure 8 4294967391 true 0 stinger-only keep-program"))?
+    assert slot.role() == .Graphics && slot is .Bank(.ConfigureStinger { media_input, preload, .. }) &&
+        preload && media_input.value == 4294967391
+    assert parse(["stinger", "remove", "8"])?.role() == .Graphics
+}
+
+test "mix grammar: reject overflow, cycles, duplicate targets, wrong arity and unknown policy" {
+    for text in ["mix set 2 Relay preview_program input:1", "mix set 3 Trio output_only mix:1 mix:2",
+        "mix set 2 Same preview_program input:2 input:2", "mix set 2 Self output_only mix:2", "mix cut 1",
+        "mix cut 258", "mix clear 17", "mix cut 2 extra", "mix cut-to 3 mix:3", "mix transition 4 fade 0",
+        "mix transition-to 2 input:18446744073709551616 wipe 40", "mix tbar-position 2 65536", "mix tbar-start 2 stinger",
+        "mix overlay 2,3 8 mix:3", "mix overlay 2,2 7 off", "mix overlay 1 1 mix:2", "mix overlay 2, 1 off",
+        "mix overlay 2 1 off 3601", "mix overlay 2 257 input:2", "mix stinger 16 9 60", "stinger fire 1 3601",
+        "stinger configure 1 7 yes 0 muted cut", "stinger configure 1 7 true 0 muted stop", "stinger remove 0"] {
+        assert (try parse(std.text.split_whitespace(text))).is_err()
+    }
+}

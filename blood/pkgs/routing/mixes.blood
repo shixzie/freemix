@@ -1,0 +1,163 @@
+namespace freemix.routing
+
+pub const MIX_USAGE: str = "mix list | set N NAME preview_program|output_only SOURCE [PREVIEW] | clear N | preview N SOURCE | cut N | cut-to N SOURCE | transition N KIND FRAMES | transition-to N SOURCE KIND FRAMES | fade-to-black N live|black FRAMES | tbar-start N KIND | tbar-position N 0..10000 | tbar-commit N | tbar-cancel N"
+pub const EFFECT_USAGE: str = "mix overlay TARGETS CHANNEL SOURCE|off [FRAMES] | mix stinger TARGETS SLOT FRAMES"
+pub const STINGER_USAGE: str = "stinger list | configure SLOT INPUT true|false CUT_FRAME muted|stinger-only|mix-with-program cut|fade|keep-program | remove SLOT | fire SLOT FRAMES"
+
+priv fn bounded(text: str, field: str, low: u64, high: u64) -> u64 fails { Usage } {
+    let value = std.num.parse_u64(text) ?? (high + 1)
+    if value < low || value > high { fail problem("${field} must be ${low}..${high}") }
+    value
+}
+
+pub fn mix_source(text: str) -> freemix.protocol.WireSecondaryMixSource fails { Usage } {
+    match route_cell(text)? {
+        .Input(id) => .Input(id),
+        .Mix(n) => .Mix(freemix.protocol.WireMixNumber { number: n }),
+        _ => fail problem("a mix source must be input:ID or mix:N"),
+    }
+}
+
+priv fn mix_kind(text: str) -> freemix.protocol.AutoTransitionKind fails { Usage } {
+    let kind = freemix.protocol.AutoTransitionKind.from_token(text.replace("-", "_"))
+    kind ?? fail problem("choose a transition such as fade, wipe, slide, zoom or merge")
+}
+
+priv fn duration(text: str) -> u32 fails { Usage } { bounded(text, "duration in frames", 1, 3600)?.to_u32() }
+
+priv fn slot_id(text: str) -> freemix.protocol.WireStingerSlotId fails { Usage } {
+    freemix.protocol.WireStingerSlotId { number: bounded(text, "Stinger slot", 1, 8)?.to_u8() }
+}
+
+pub fn mix_targets(text: str) -> Vec<freemix.protocol.WireMixNumber> fails { Usage } {
+    if text.is_empty() || text.len() > 64 || text.ends_with(",") { fail problem("enter mix numbers separated by commas") }
+    let targets: Vec<freemix.protocol.WireMixNumber> = []
+    for token in text.split(",") {
+        let number = bounded(token, "target mix", 1, 16)?.to_u8()
+        let n = freemix.protocol.WireMixNumber { number }
+        if targets.contains(n) { fail problem("choose each target mix once") }
+        targets.push(n)
+    }
+    move targets
+}
+
+priv fn parse_stinger(w: [str]) -> freemix.protocol.BankCommand fails { Usage } {
+    if w.len() < 3 { fail problem(STINGER_USAGE) }
+    let slot = slot_id(w[2])?
+    match w[1] {
+        "remove" if w.len() == 3 => .RemoveStinger { slot },
+        "fire" if w.len() == 4 => .Stinger { slot, duration_frames: duration(w[3])? },
+        "configure" if w.len() == 8 => .ConfigureStinger {
+            slot, media_input: freemix.protocol.WireInputId { value: positive(w[3], "media input")? },
+            preload: match w[4] { "true" => true, "false" => false, _ => fail problem(STINGER_USAGE) },
+            cut_point_frames: bounded(w[5], "cut point in frames", 0, 3600)?.to_u32(),
+            audio_policy: match w[6] {
+                "muted" => .Muted, "mix-with-program" => .MixWithProgram, "stinger-only" => .StingerOnly,
+                _ => fail problem(STINGER_USAGE),
+            },
+            missing_media_fallback: match w[7] {
+                "cut" => .Cut, "fade" => .Fade, "keep-program" => .KeepProgram, _ => fail problem(STINGER_USAGE),
+            },
+        },
+        _ => fail problem(STINGER_USAGE),
+    }
+}
+
+priv fn parse_mix(w: [str]) -> freemix.protocol.BankCommand fails { Usage } {
+    if w.len() < 3 { fail problem(MIX_USAGE) }
+    if w[1] == "overlay" || w[1] == "stinger" {
+        let targets = mix_targets(w[2])?
+        if w.len() == 5 && w[1] == "stinger" {
+            return .MixStinger { targets, slot: slot_id(w[3])?, duration_frames: duration(w[4])? }
+        }
+        if w[1] != "overlay" || w.len() < 5 || w.len() > 6 { fail problem(EFFECT_USAGE) }
+        return .SetMixOverlay {
+            targets, channel: freemix.protocol.WireOverlayChannelId { number: bounded(w[3], "channel", 1, 8)?.to_u8() },
+            source: if w[4] == "off" { .None } else { .Some(mix_source(w[4])?) },
+            duration_frames: if w.len() == 6 { bounded(w[5], "duration in frames", 0, 3600)?.to_u32() } else { 0 },
+        }
+    }
+    let number = freemix.protocol.WireMixNumber { number: bounded(w[2], "secondary mix", 2, 16)?.to_u8() }
+    match w[1] {
+        "set" if w.len() == 6 || w.len() == 7 => .SetSecondaryMix {
+            number, config: freemix.protocol.WireSecondaryMixConfig {
+                number, name: w[3].clone(),
+                mode: match w[4] {
+                    "preview_program" if w.len() == 7 => .PreviewProgram,
+                    "output_only" if w.len() == 6 => .OutputOnly,
+                    _ => fail problem("preview_program needs two distinct sources; output_only needs one"),
+                },
+                program: mix_source(w[5])?,
+                preview: if w.len() == 7 { .Some(mix_source(w[6])?) } else { .None },
+            },
+        },
+        "clear" if w.len() == 3 => .ClearSecondaryMix { number },
+        "preview" if w.len() == 4 => .SecondaryMixSelectPreview { number, source: mix_source(w[3])? },
+        "cut" if w.len() == 3 => .SecondaryMixCut { number },
+        "cut-to" if w.len() == 4 => .SecondaryMixCutTo { number, source: mix_source(w[3])? },
+        "transition" if w.len() == 5 => .SecondaryMixTransition {
+            number, kind: mix_kind(w[3])?, duration_frames: duration(w[4])?,
+        },
+        "transition-to" if w.len() == 6 => .SecondaryMixTransitionTo {
+            number, source: mix_source(w[3])?, kind: mix_kind(w[4])?, duration_frames: duration(w[5])?,
+        },
+        "fade-to-black" if w.len() == 5 => .SecondaryMixFadeToBlack {
+            number, active: match w[3] { "black" => true, "live" => false, _ => fail problem("choose live or black") },
+            duration_frames: duration(w[4])?,
+        },
+        "tbar-start" if w.len() == 4 => .SecondaryMixStartTBar { number, kind: mix_kind(w[3])? },
+        "tbar-position" if w.len() == 4 => .SecondaryMixSetTBarPosition {
+            number, position: freemix.protocol.ManualTransitionPosition {
+                basis_points: bounded(w[3], "T-bar position", 0, 10000)?.to_u16(),
+            },
+        },
+        "tbar-commit" if w.len() == 3 => .SecondaryMixCommitTBar { number },
+        "tbar-cancel" if w.len() == 3 => .SecondaryMixCancelTBar { number },
+        _ => fail problem(MIX_USAGE),
+    }
+}
+
+priv fn parse_bank(words: [str]) -> Action fails { Usage } {
+    if words.len() == 2 && words[1] == "list" { return .Mixes }
+    let op = if words[0] == "stinger" { parse_stinger(words)? } else { parse_mix(words)? }
+    if (try op.validate()).is_err() { fail problem("check the mix name, sources and targets for duplicates or self-references") }
+    .Bank(move op)
+}
+
+pub fn mix_source_text(source: Option<freemix.protocol.WireSecondaryMixSource>) -> str {
+    match source { .Some(.Input(id)) => "input:${id.value}", .Some(.Mix(n)) => "mix:${n.number}", .None => "-" }
+}
+
+pub fn mix_progress(s: freemix.protocol.WireSecondaryMixState) -> str {
+    let .Some(kind) = s.kind else { return "idle" }
+    let mode = if s.manual { "tbar " } else { "" }
+    let effect = if kind is .Stinger { slot, .. } { "stinger:${slot.number}" } else { kind.token() }
+    "${mode}${effect} ${s.numerator}/${s.denominator} to=${mix_source_text(s.destination)}"
+}
+
+pub fn stinger_text(row: freemix.protocol.StingerStatus) -> str {
+    let audio = match row.audio_policy { .Muted => "muted", .MixWithProgram => "mix-with-program", .StingerOnly => "stinger-only" }
+    let fallback = match row.missing_media_fallback { .Cut => "cut", .Fade => "fade", .KeepProgram => "keep-program" }
+    let status = match row.readiness { .Ready => "ready", .Missing => "missing", .NotRequested => "not-requested" }
+    "stinger ${row.slot.number} input:${row.media_input.value} ${status} preload=${row.preload} cut=${row.cut_point_frames} audio=${audio} fallback=${fallback}"
+}
+
+pub fn mixes_text(saved: [freemix.protocol.WireSecondaryMixConfig], states: [freemix.protocol.WireSecondaryMixState],
+    slots: [freemix.protocol.StingerStatus]) -> str {
+    let out = ""
+    if saved.is_empty() { out.push("No secondary mixes\n") }
+    for c in saved {
+        out.push("mix ${c.number.number} ${c.name} ${c.mode.token()} saved=${mix_source_text(.Some(c.program))},${mix_source_text(c.preview)}\n")
+        for s in states {
+            if s.number != c.number { continue }
+            let ftb = if s.fade_to_black.target_active { "black" } else { "live" }
+            out.push("  program=${mix_source_text(s.program)} preview=${mix_source_text(s.preview)} ${mix_progress(s)} ftb=${ftb}:${s.fade_to_black.position.numerator}/65535\n")
+            for key in s.overlays {
+                let direction = if key.target_active { "on" } else { "off" }
+                out.push("  overlay ${key.channel.number} ${mix_source_text(.Some(key.source))} ${direction} ${key.opacity}/255\n")
+            }
+        }
+    }
+    for row in slots { out.push("${stinger_text(row)}\n") }
+    out
+}

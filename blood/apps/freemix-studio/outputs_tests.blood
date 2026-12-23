@@ -1,5 +1,15 @@
 namespace freemix_studio_main
 
+test "Studio mix commands preserve names, group targets and checked Stinger settings" {
+    let .Some(.Routing(.Bank(.SetSecondaryMix { config, .. }))) =
+        parse_output_line("  mix set 16 Side  room 日本 preview_program mix:1 input:8  ") else { assert false; return }
+    assert config.name == "Side  room 日本" && config.number.number == 16
+    assert parse_output_line("mix list") == .Some(.Routing(.Mixes))
+    assert parse_output_line("mix tbar-position 3 10001") is .Some(.Usage(_))
+    assert parse_output_line("mix stinger 1,2,4 8 40") is .Some(.Routing(.Bank(.MixStinger { targets, .. }))) && targets.len() == 3
+    assert parse_output_line("stinger configure 8 4 false 2 muted fade") is .Some(.Routing(.Bank(.ConfigureStinger { preload: false, .. })))
+}
+
 test "Studio routing console keeps exact monitor names and rejects malformed route changes privately" {
     let line = "   display   set 2   display=id:private ID|name:Green  Room,source=output:4294967333,mode=1920x1080@59.94  "
     let .Some(.Routing(.Display { slot, config: .Some(config) })) = parse_output_line(line) else { assert false; return }

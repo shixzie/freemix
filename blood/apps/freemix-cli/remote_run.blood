@@ -156,7 +156,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
         rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets,
     }
     let snapshot = remote_hello(fd, mut w, token, remote_role(call.action), until)?
-    if call.expect_revision is .Some(expected) && snapshot.revision != expected {
+    if call.retry_key.is_none() && call.expect_revision is .Some(expected) && snapshot.revision != expected {
         fail CliFailure.domain("the show is at revision ${snapshot.revision}, not ${expected}; nothing was changed")
     }
     match call.action {
@@ -171,6 +171,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
         .Routing(.Inventory) => remote_inventory(fd, mut w, call.json, until)?,
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
+        .Routing(.Mixes) => bank_list(snapshot, call.json, false),
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
@@ -406,9 +407,9 @@ priv fn remote_change(
     // Edits build on the snapshot, so they must not overwrite a newer one.
     // Output switches stand alone and only check when asked to.
     let expected: Option<u64> = if call.action is .LiveLanSet { .. } | .History { .. } | .Routing(_) {
-        .Some(snapshot.revision)
+        .Some(call.expect_revision ?? snapshot.revision)
     } else { call.expect_revision }
-    let revision = remote_submit(fd, mut w, payload, expected, until)?
+    let revision = remote_submit(fd, mut w, payload, expected, until, call.retry_key)?
     let reports = RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false }
     let changed: Vec<str> = []
     let confirmed = false

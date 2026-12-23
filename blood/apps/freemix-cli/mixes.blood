@@ -1,0 +1,82 @@
+namespace freemix_cli_main
+
+@derive(std.Json)
+priv struct BankList {
+    revision: u64
+    frame: u64
+    simulated: bool
+    program: freemix.protocol.WireInputId
+    preview: freemix.protocol.WireInputId
+    overlays: Vec<freemix.protocol.OverlayStatus>
+    secondary_mixes: Vec<freemix.protocol.WireSecondaryMixConfig>
+    secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState>
+    stingers: Vec<freemix.protocol.StingerStatus>
+}
+
+priv fn bank_list(s: freemix.protocol.SnapshotMessage, json: bool, simulated: bool) -> str {
+    if json {
+        let rows = BankList {
+            revision: s.revision, frame: s.frame, simulated,
+            program: s.realized_program, preview: s.realized_preview, overlays: s.overlays.clone(),
+            secondary_mixes: s.secondary_mixes.clone(), secondary_mix_states: s.secondary_mix_states.clone(),
+            stingers: s.stingers.clone(),
+        }
+        return "${std.json.encode(rows)}\n"
+    }
+    let out = if simulated { "Simulation only; live changes were not saved.\n" } else { "" }
+    out.push("revision=${s.revision} frame=${s.frame}\n")
+    out.push("Main program=input:${s.realized_program.value} preview=input:${s.realized_preview.value}\n")
+    out.push(freemix.routing.mixes_text(s.secondary_mixes, s.secondary_mix_states, s.stingers))
+    out
+}
+
+priv fn operation_ticks(op: freemix.protocol.BankCommand) -> u32 {
+    match op {
+        .SecondaryMixTransition { duration_frames, .. } | .SecondaryMixTransitionTo { duration_frames, .. }
+        | .SecondaryMixFadeToBlack { duration_frames, .. } | .SetMixOverlay { duration_frames, .. }
+        | .MixStinger { duration_frames, .. } | .Stinger { duration_frames, .. } => duration_frames,
+        _ => 0,
+    }
+}
+
+// Each local invocation starts at the saved homes. Run --then actions on
+// that same draft, including intermediate T-bar positions. No journal entry
+// or manifest write is permitted for runtime-only changes.
+priv fn rehearse(path: str, first: freemix.protocol.BankCommand, following: [freemix.protocol.BankCommand],
+    expected: Option<u64>, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    if expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}")
+    }
+    let show = session.show.clone()
+    let runtime = freemix.engine.EngineRuntime.new()
+    let actions: Vec<freemix.protocol.BankCommand> = [first.clone()]
+    for item in following { actions.push(item.clone()) }
+    // Simulated generators are available immediately. Never claim the file
+    // decoder, a camera or any other external provider is present here.
+    for c in session.project.stingers {
+        if !c.preload { continue }
+        let available = show.input_by_id(c.media_input) is .Some(input) && !input.lifecycle.closed &&
+            (input.source is .Color { .. } | .Bars)
+        let result = freemix.engine.step(show, .PreloadStinger { slot: c.slot.to_u8(), media_available: available })
+        if result.rejection is .Some(reason) { fail CliFailure.domain(reason.message) }
+        show = move result.show
+    }
+    for op in actions {
+        let payload = freemix.protocol.CommandPayload.Bank { operation: op.clone() }
+        let cmd = match freemix.control.command_payload_to_engine(payload, show, show.current_frame) {
+            .Ok(value) => move value, .Err(error) => fail CliFailure.domain(error.message),
+        }
+        let result = freemix.engine.step(show, cmd)
+        if result.rejection is .Some(reason) { fail CliFailure.domain("${op.token()}: ${reason.message}") }
+        show = move result.show
+        for _ in 0..operation_ticks(op).to_u64() {
+            let frame = show.current_frame + 1
+            let tick = freemix.engine.tick_frame(show, runtime, frame, frame * 33)
+            show = move tick.show
+            runtime = move tick.runtime
+        }
+    }
+    let view = freemix.control.snapshot_from_show(show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+    CliOutcome.success(bank_list(view, json, true))
+}

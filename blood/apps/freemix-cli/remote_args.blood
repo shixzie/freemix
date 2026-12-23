@@ -45,6 +45,7 @@ pub struct RemoteInvocation {
     pub wait: bool = false
     pub timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
     pub expect_revision: Option<u64> = .None
+    pub retry_key: Option<str> = .None
     /// How long `--wait` follows an export.
     pub wait_seconds: u64 = DEFAULT_EXPORT_WAIT_SECONDS
 }
@@ -102,12 +103,14 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     let _ = remote_address(endpoint)?
     let command = remote_word(args, 1)
     if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
-    if command == "route" || command == "display" || routing_words(command).is_some() {
-        let words = routing_words(command) ?? [command.clone()]
+    if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
+        let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
+            [command.clone()].to_vec()
+        } else { routing_words(command) ?? [command.clone()] }
         let call = routing_args(words, args[2..], true)?
         return RemoteInvocation {
             endpoint, action: .Routing(call.action.clone()), json: call.json,
-            timeout_ms: call.timeout_ms, expect_revision: call.expected,
+            timeout_ms: call.timeout_ms, expect_revision: call.expected, retry_key: call.key.clone(),
         }
     }
     let verb = remote_word(args, 2)
@@ -219,6 +222,12 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.DISPLAY_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.ROUTE_USAGE}\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.MIX_USAGE}\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.EFFECT_USAGE}\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.STINGER_USAGE}\n")
+    out.push("  Mix sources are input:ID or mix:N. Targets are comma-separated mix numbers; Main is 1.\n")
+    out.push("  Use remote-secondary-mix-VERB <address> for the same controls. Reuse --key only for an exact retry.\n")
+    out.push("  Live takes need operator or admin. Unready Stingers use the saved fallback for each target.\n")
     out.push("  Grid cells: program, preview, input:ID, mix:N or output:SLOT. Defaults: master audio, all overlays.\n")
     out.push("  Inventory and route/display edits require graphics or admin. List shows public signals only.\n")
     out.push("  All accept --json and --timeout-ms N (default 5000). Changes also accept --expect-revision N.\n\n")

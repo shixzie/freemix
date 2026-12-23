@@ -5,12 +5,32 @@ priv fn routing_help() -> str {
     out.push("  ${freemix.routing.ROUTE_USAGE}\n")
     out.push("    Grid cells: program, preview, input:ID, mix:N, output:SLOT. Use --control or --project.\n")
     out.push("    Graphics and admin can edit and inspect hardware. Display list shows public signals only.\n")
+    out.push("  ${freemix.routing.MIX_USAGE}\n")
+    out.push("  ${freemix.routing.EFFECT_USAGE}\n")
+    out.push("  ${freemix.routing.STINGER_USAGE}\n")
+    out.push("    Sources: input:ID or mix:N. Targets: 1,2,...,16 (1 is Main). Live takes need operator access.\n")
     out
 }
 
 // A display specification is the rest of the line. Do not fold repeated
 // spaces inside a name or ID: these are exact device matches.
 priv fn parse_routing_line(line: str, words: Vec<str>) -> OutputCommand {
+    // The mode and sources terminate a name containing spaces. Keep repeated
+    // spaces inside the name, even when one of its words looks like a mode.
+    if words.len() >= 6 && words[0] == "mix" && words[1] == "set" {
+        let count = words.len()
+        let at = if words[count-2] == "output_only" { count-2 } else { count-3 }
+        if at > 3 && (words[at] == "preview_program" || words[at] == "output_only") {
+            let name = line.trim().clone()
+            for i in 0..3 { name = name[words[i].len()..].trim().clone() }
+            for i in 0..count-at { name = name[0..name.len()-words[count-1-i].len()].trim().clone() }
+            let args = words[0..3].to_vec()
+            args.push(move name)
+            for i in at..count { args.push(words[i].clone()) }
+            let a = freemix.routing.parse(args) catch { error => return .Usage(error.message) }
+            return .Routing(a)
+        }
+    }
     if words.len() >= 4 && words[0] == "display" && words[1] == "set" {
         let text = line.trim().clone()
         for i in 0..3 { text = text[words[i].len()..].trim().clone() }

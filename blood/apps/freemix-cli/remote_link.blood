@@ -162,11 +162,14 @@ priv fn remote_outcome_unknown(payload: freemix.protocol.CommandPayload, code: s
 /// Submits one command and returns the revision that applied it.
 priv fn remote_submit(
     fd: std.os.Fd, mut w: RemoteWire, payload: freemix.protocol.CommandPayload,
-    expected: Option<u64>, until: u64,
+    expected: Option<u64>, until: u64, retry: Option<str> = .None,
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
-    let id = remote_id()?
+    // A replay carries the original command id. Bind it to the payload
+    // so a recycled key cannot appear to have applied a different edit.
+    let key = if retry is .Some(k) { "cli-retry-${freemix.persistence.sha256_text(k)}" } else { remote_id()? }
+    let id = if retry.is_some() { "cli-${freemix.persistence.sha256_text("${key}:${routing_id(payload)}")}" } else { key.clone() }
     let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key,
         expected_revision: expected, deadline_ms: .None, payload: payload.clone(),
     })) catch { _ => fail CliFailure.domain("invalid command") }
     w.sent = true
@@ -189,6 +192,10 @@ priv fn remote_submit(
             }
             .Server(.Error(error)) if error.request_id == .Some(id.clone()) || error.request_id is .None =>
                 fail remote_fault(w, "the daemon reported an error"),
+            .CommandResult(_) if retry.is_some() => {
+                w.sent = false
+                fail CliFailure.domain("this key was used for a different change")
+            }
             _ => (),
         }
     }

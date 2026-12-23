@@ -154,7 +154,8 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
         let path = require_arg(args, 1, "project path")?
         let call = routing_args(words, args[2..], false)?
         if call.action == .Inventory { fail remote_usage("display inventory requires a running daemon") }
-        return .Routing { path, action: call.action.clone(), json: call.json, expected: call.expected }
+        return .Routing { path, action: call.action.clone(), json: call.json, expected: call.expected,
+            key: call.key.clone(), following: call.following.clone() }
     }
     if command == "help" || command == "--help" || command == "-h" {
         reject_extra(args, 1u64)?
@@ -199,7 +200,14 @@ pub fn help_text() -> str {
     out.push("  freemix-cli display-output-set <show.freemix> <slot> <spec>\n")
     out.push("  freemix-cli logical-output-set <show.freemix> <slot> <output-id> <source> [--audio MAP] [--overlays POLICY]\n")
     out.push("  freemix-cli display-output-clear|logical-output-clear <show.freemix> <slot>\n")
-    out.push("  Local output edits accept --expect-revision N and --json. See remote control below for values.\n")
+    out.push("  freemix-cli secondary-mixes <show.freemix> [--json]\n")
+    out.push("  freemix-cli secondary-mix-set <show.freemix> N NAME preview_program|output_only SOURCE [PREVIEW]\n")
+    out.push("  freemix-cli secondary-mix-clear <show.freemix> N\n")
+    out.push("  freemix-cli secondary-mix-VERB <show.freemix> N [ARGS] [--then VERB N [ARGS] ...]\n")
+    out.push("  freemix-cli mix-overlay|mix-stinger|stinger-configure|stinger-remove|stinger-fire <show.freemix> ARGS\n")
+    out.push("  Mix settings and Stinger slots are saved. Local live actions simulate a single rehearsal without saving.\n")
+    out.push("  Example: secondary-mix-tbar-start show.freemix 2 wipe --then tbar-position 2 4000 --then tbar-commit 2\n")
+    out.push("  Output and mix changes accept --expect N, --key KEY and --json. See remote control below for values.\n")
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")

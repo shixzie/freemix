@@ -123,6 +123,28 @@ test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
     }
 }
 
+test "bundle: durable control retries are private to each principal across sessions and restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let ready = ensure_daemon_bundle("scope.freemix")?
+        let config = control_config_for(bun_options("scope.freemix")?, ready.project)
+        let who = bun_operator()
+        let other = freemix.ingress.CallerContext { principal_id: 617, session_id: 20, role: .Operator }
+        let first = bun_command("a", "same", .Cut)
+        let second = bun_command("b", "same", .Cut)
+        for n in 0..2 {
+            let core = freemix.control.recover_control_core(config, "scope.freemix")?
+            provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                who.session_id += 1
+                assert freemix.ingress.Authority.submit(who, first)? is .Accepted { id, revision: 1, .. } && id == "a"
+                assert freemix.ingress.Authority.submit(other, second)? is .Accepted { id, revision: 2, .. } && id == "b"
+                assert freemix.ingress.Authority.submit(who, bun_command("invalid", "bad key", .Cut))? is .Rejected { .. }
+                assert freemix.ingress.Authority.snapshot()?.revision == 2
+                let _ = DaemonMaintenance.checkpoint()?
+            }
+        }
+    }
+}
+
 test "bundle: recovered authority checkpoint persists program preview and revision across restart" {
     provide { std.sys.MemFs } {
         let ready = ensure_daemon_bundle("show.freemix")?
