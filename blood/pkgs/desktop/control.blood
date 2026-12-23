@@ -3,7 +3,8 @@ namespace freemix.desktop
 @derive(Copy, Eq, Show)
 priv enum Action {
     Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
-    Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8)
+    Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8),
+    Devices, Pair(u64), CancelPair, Reveal, CopyLink, Trust, Revoke(u64), DevicesBack, DevicesMore
 }
 
 @derive(Copy, Eq, Show)
@@ -212,7 +213,7 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 @derive(Copy, Eq, Show)
 priv enum Job { Status(bool), Send(Command), Monitor(bool), Audio }
 
-priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8> }, Audio(Option<Levels>) }
+priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8> }, Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)

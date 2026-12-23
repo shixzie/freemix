@@ -1,0 +1,91 @@
+namespace freemix.desktop
+
+// The menu bar names every operation with its shortcut and gives keyboard and
+// VoiceOver users a standard way to reach it. Items carry a tag into ENTRIES.
+
+priv struct Entry {
+    priv menu: str
+    priv title: str
+    priv key: str
+    // NSEventModifierFlags: 0x20000 Shift, 0x40000 Control, 0x100000 Command.
+    priv flags: u64
+    priv action: Action
+}
+
+priv fn entries() -> Vec<Entry> {
+    let list: Vec<Entry> = []
+    let cmd = 0x100000u64
+    let shift = 0x20000u64
+    add_entry(mut list, "FreeMix Studio", "Hide FreeMix Studio", "h", cmd, .Hide)
+    add_entry(mut list, "FreeMix Studio", "Quit FreeMix Studio", "q", cmd, .Quit)
+    add_entry(mut list, "Switcher", "Cut", " ", 0, .Cut)
+    add_entry(mut list, "Switcher", "Transition", "f", 0, .Mix)
+    add_entry(mut list, "Switcher", "Next Transition Style", "t", 0, .Style)
+    add_entry(mut list, "Switcher", "Next Transition Speed", "d", 0, .Speed)
+    add_entry(mut list, "Switcher", "Fade to Black", "b", 0, .Black)
+    for i in 0..8 { add_entry(mut list, "Preview", "Preview Input ${i + 1}", "${i + 1}", 0, .Select(i)) }
+    add_entry(mut list, "Preview", "Previous Page", "", 0, .Previous)
+    add_entry(mut list, "Preview", "Next Page", "", 0, .Next)
+    for i in 1..=8 { add_entry(mut list, "Overlays", "Toggle Overlay ${i}", "${i}", shift, .Overlay(i.to_u8())) }
+    add_entry(mut list, "Output", "Record (press twice)", "r", shift, .Record)
+    add_entry(mut list, "Output", "Stream (press twice)", "s", shift, .Stream)
+    add_entry(mut list, "Devices", "Show or Hide Paired Devices", "d", cmd, .Devices)
+    for i in 0..5 { add_entry(mut list, "Devices", "New ${ROLE_NAMES[i]} Code", "", 0, .Pair(i)) }
+    add_entry(mut list, "Devices", "Show or Hide Code", "", 0, .Reveal)
+    add_entry(mut list, "Devices", "Copy Pairing Link", "", 0, .CopyLink)
+    add_entry(mut list, "Devices", "Cancel Code", "", 0, .CancelPair)
+    add_entry(mut list, "Window", "Minimize", "m", cmd, .Minimize)
+    add_entry(mut list, "Window", "Enter or Leave Full Screen", "f", cmd | 0x40000, .FullScreen)
+    add_entry(mut list, "Window", "Refresh", "r", 0, .Refresh)
+    list
+}
+
+priv fn add_entry(mut list: Vec<Entry>, menu: str, title: str, key: str, flags: u64, action: Action) {
+    list.push(Entry { menu: menu.clone(), title: title.clone(), key: key.clone(), flags, action })
+}
+
+priv struct Menu { priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry> }
+
+priv fn selector(name: str) -> Obj needs { AppKit } {
+    let bytes = std.bytes.of_str(name)
+    bytes.push_byte(0)
+    AppKit.selector(bytes.view_of())
+}
+
+// Items send addObject: to a mutable array, so a choice becomes data that the
+// event loop reads. No Objective-C class or callback is needed.
+priv fn build_menu() -> Menu needs { AppKit } {
+    let list = entries()
+    let chosen = AppKit.array(AppKit.array_class())
+    let add = selector("addObject:")
+    let bar = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns("")))
+    let current = bar
+    for i in 0..list.len() {
+        let entry = list[i]
+        if i == 0 || list[i - 1].menu != entry.menu {
+            let holder = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), ns(entry.menu), add, ns(""))
+            current = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns(entry.menu)))
+            AppKit.submenu(holder, current)
+            AppKit.add_item(bar, holder)
+            AppKit.release(holder)
+        }
+        let item = AppKit.menu_item(AppKit.alloc(AppKit.item_class()), ns(entry.title), add, ns(entry.key))
+        AppKit.key_mask(item, entry.flags)
+        AppKit.set_tag(item, i.to_i64())
+        AppKit.target(item, chosen)
+        AppKit.add_item(current, item)
+        AppKit.release(item)
+    }
+    Menu { bar, chosen, entries: move list }
+}
+
+priv fn take_choices(menu: Menu) -> Vec<Action> needs { AppKit } {
+    let out: Vec<Action> = []
+    let count = AppKit.count(menu.chosen)
+    for i in 0..count {
+        let tag = AppKit.tag(AppKit.object(menu.chosen, i))
+        if tag >= 0 && tag.to_u64() < menu.entries.len() { out.push(menu.entries[tag.to_u64()].action) }
+    }
+    if count > 0 { AppKit.remove_all(menu.chosen) }
+    out
+}

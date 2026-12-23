@@ -29,6 +29,7 @@ priv struct Desk {
     priv preview_image: bool = false
     priv program_image: bool = false
     priv levels: Option<Levels> = .None
+    priv admin: Admin
 }
 
 priv fn say(mut desk: Desk, tone: Tone, text: str) {
@@ -232,7 +233,7 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
     if repeated { return .Idle }
     if flags & 0x100000 != 0 {
         if flags & 0x40000 != 0 { return if code == 3 { Action.FullScreen } else { Action.Idle } }
-        return match code { 12 | 13 => .Quit, 46 => .Minimize, 4 => .Hide, _ => .Idle }
+        return match code { 12 | 13 => .Quit, 2 => .Devices, 46 => .Minimize, 4 => .Hide, _ => .Idle }
     }
     if flags & 0xc0000 != 0 { return .Idle }
     let slot: u64 = match code {

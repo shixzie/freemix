@@ -58,13 +58,28 @@ priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppK
     AppKit.background(backdrop, rgb(CANVAS))
     // Views added later draw on top: put each tally border below its monitor panel.
     let borders = [filled(root), filled(root)]
-    for i in 0..tiles.len() {
-        let back = if i == 1 { borders[0] } else if i == 4 { borders[1] } else { filled(root) }
-        cells.push(Cell { back, title: label(root), sub: label(root) })
-    }
     let bars: Vec<Obj> = []
-    for _ in 0..count { bars.push(filled(root)) }
-    Surface { cells, bars, backdrop, preview: image_view(root), program: image_view(root) }
+    let preview = backdrop
+    let program = backdrop
+    for i in 0..tiles.len() {
+        // Panel tiles cover the Preview monitor.
+        if i + PANEL_TILES == tiles.len() {
+            for _ in 0..count { bars.push(filled(root)) }
+            preview = image_view(root)
+            program = image_view(root)
+        }
+        let back = if i == 1 { borders[0] } else if i == 4 { borders[1] } else { filled(root) }
+        let cell = Cell { back, title: label(root), sub: label(root) }
+        // One element per control: its background carries the spoken label.
+        AppKit.ax_element(cell.title, false)
+        AppKit.ax_element(cell.sub, false)
+        cells.push(cell)
+    }
+    for bar in bars { AppKit.ax_element(bar, false) }
+    AppKit.ax_element(backdrop, false)
+    AppKit.ax_label(preview, ns("Preview monitor"))
+    AppKit.ax_label(program, ns("Program monitor"))
+    Surface { cells, bars, backdrop, preview, program }
 }
 
 priv fn filled(root: Obj) -> Obj needs { AppKit } {
@@ -80,6 +95,10 @@ priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs {
     AppKit.text(view, ns(text))
 }
 
+priv fn speak(item: Tile) -> str {
+    if item.rect.w == 0.0 { "" } else if item.subtitle.len > 0 { "${item.title}, ${item.subtitle}" } else { item.title.clone() }
+}
+
 // Only touch views whose contents changed. `before` is empty on the first paint.
 priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>) needs { AppKit } {
     for i in 0..tiles.len() {
@@ -89,6 +108,10 @@ priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>) n
         let r = item.rect
         AppKit.frame(cell.back, r)
         AppKit.background(cell.back, rgb(item.bg))
+        let spoken = speak(item)
+        AppKit.ax_element(cell.back, spoken.len > 0)
+        AppKit.ax_label(cell.back, ns(spoken))
+        AppKit.ax_role(cell.back, ns(if item.action == .Idle { "AXStaticText" } else { "AXButton" }))
         let mid = r.y + r.h / 2.0
         let shift = if item.subtitle.len > 0 { 9.0 } else { 0.0 }
         let line = item.size + 5.0
@@ -143,7 +166,7 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     defer AppKit.release(win)
     defer AppKit.close(win)
     let root = AppKit.content(win)
-    let desk = Desk {}
+    let desk = Desk { admin: Admin {} }
     let initial = layout(desk, AppKit.bounds(root))
     let canvas = surface(root, initial, 18)
     paint(root, canvas, [], initial)
@@ -170,6 +193,17 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
         fail DesktopError.DiagnosticFailed
     }
     if event_action(win, mouse, tiles) != .Cut || event_action(win, press, tiles) != .Mix {
+        fail DesktopError.DiagnosticFailed
+    }
+    if AppKit.ax_label_of(canvas.cells[8].back) is .Some(spoken) {
+        if !AppKit.equal(spoken, ns(speak(tiles[8]))) { fail DesktopError.DiagnosticFailed }
+    } else { fail DesktopError.DiagnosticFailed }
+    // Choose Switcher > Cut as the menu bar would.
+    let menu = build_menu()
+    let .Some(holder) = AppKit.item_at(menu.bar, 1) else { fail DesktopError.DiagnosticFailed }
+    let .Some(switcher) = AppKit.submenu_of(holder) else { fail DesktopError.DiagnosticFailed }
+    AppKit.choose(switcher, 0)
+    if take_choices(menu) != [Action.Cut].to_vec() || take_choices(menu).len() != 0 {
         fail DesktopError.DiagnosticFailed
     }
 }

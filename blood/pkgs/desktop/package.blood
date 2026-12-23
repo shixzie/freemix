@@ -2,6 +2,8 @@ Package {
     name: "freemix.desktop"
     deps: [
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.studio_admin", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     ffi: Ffi {
@@ -25,6 +27,12 @@ Package {
             "miniaturize:", "toggleFullScreen:", "hide:", "isHidden", "occlusionState",
             "NSDictionary", "dictionary", "bitmapImageRepForCachingDisplayInRect:",
             "cacheDisplayInRect:toBitmapImageRep:", "representationUsingType:properties:", "writeToFile:atomically:",
+            "sel_registerName", "NSMenu", "NSMenuItem", "NSMutableArray", "NSPasteboard", "array", "count",
+            "objectAtIndex:", "removeAllObjects", "tag", "setTag:", "setTarget:", "initWithTitle:",
+            "initWithTitle:action:keyEquivalent:", "setKeyEquivalentModifierMask:", "addItem:", "setSubmenu:",
+            "setMainMenu:", "itemAtIndex:", "submenu", "performActionForItemAtIndex:", "generalPasteboard",
+            "clearContents", "setString:forType:", "setAccessibilityElement:", "setAccessibilityRole:",
+            "setAccessibilityLabel:", "accessibilityLabel", "isEqualToString:",
         ]
         macos: Link { frameworks: ["AppKit", "Foundation"] }
     }

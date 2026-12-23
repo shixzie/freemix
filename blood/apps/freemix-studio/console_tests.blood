@@ -524,7 +524,7 @@ test "console: stdin line reader handles CRLF, partial last line and EOF without
 }
 
 test "console: run_console_session streams a piped REPL transcript and exits on EOF" {
-    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+    provide { StudioHttp.Memory, freemix.studio_admin.AdminLink.Off, std.sys.Stdio.Capture } {
         StudioHttpMemoryCtrl.route_once(
             "GET",
             "/api/status",
@@ -560,7 +560,7 @@ test "console: run_console_session streams a piped REPL transcript and exits on 
             .None => assert false,
         }
     }
-    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+    provide { StudioHttp.Memory, freemix.studio_admin.AdminLink.Off, std.sys.Stdio.Capture } {
         StudioHttpMemoryCtrl.route(
             "GET",
             "/api/status",
@@ -580,7 +580,7 @@ test "console: run_console_session streams a piped REPL transcript and exits on 
         let stdout = std.sys.Stdio.Capture.stdout_text()?
         assert stdout.contains("Operator commands:")
     }
-    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+    provide { StudioHttp.Memory, freemix.studio_admin.AdminLink.Off, std.sys.Stdio.Capture } {
         StudioHttpMemoryCtrl.route_once(
             "GET",
             "/api/status",
@@ -608,7 +608,7 @@ test "console: run_console_session streams a piped REPL transcript and exits on 
         assert stdout.contains("accepted cut id=cmd-1 revision=4")
         assert stdout.contains("PROGRAM 2 \"Cam 2\"")
     }
-    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+    provide { StudioHttp.Memory, freemix.studio_admin.AdminLink.Off, std.sys.Stdio.Capture } {
         StudioHttpMemoryCtrl.route(
             "GET",
             "/api/status",

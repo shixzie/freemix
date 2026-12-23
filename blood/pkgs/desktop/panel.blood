@@ -1,0 +1,363 @@
+namespace freemix.desktop
+
+// The Devices panel covers only the Preview monitor. Program, the switcher
+// and the tally stay visible and usable while an operator pairs a phone.
+
+priv const PANEL_ROWS: u64 = 8
+priv const PANEL_TILES: u64 = 35
+
+priv const ROLES: [freemix.protocol.WebDeviceRole; 5] = [.Viewer, .Audio, .Replay, .Graphics, .Operator]
+priv const ROLE_NAMES: [str; 5] = ["Viewer", "Audio", "Replay", "Graphics", "Operator"]
+
+priv struct Admin {
+    priv enabled: bool = false
+    priv open: bool = false
+    priv gateway: Option<freemix.protocol.WebGatewayStatus> = .None
+    priv at: u64 = 0
+    priv wall_ms: u64 = 0
+    priv busy: bool = false
+    priv due: u64 = 0
+    priv next: Option<freemix.protocol.WebAccessAction> = .None
+    // A code shows only after this window issued it or the operator asked.
+    priv reveal: bool = false
+    priv copy: bool = false
+    priv root: bool = false
+    priv page: u64 = 0
+    priv confirm: Option<str> = .None
+    priv confirm_until: u64 = 0
+    priv note: str = ""
+    priv tone: Tone = .Quiet
+    // The note reports a failed refresh, so the next good one may clear it.
+    priv lost: bool = false
+}
+
+priv struct AdminReply {
+    priv action: freemix.protocol.WebAccessAction
+    priv result: Result<freemix.protocol.WebGatewayStatus, freemix.studio_admin.AdminError>
+    priv wall_ms: u64
+}
+
+priv fn tell(mut admin: Admin, tone: Tone, text: str) {
+    admin.tone = tone
+    admin.lost = false
+    admin.note = text.clone()
+}
+
+priv fn role_name(role: freemix.protocol.WebDeviceRole) -> str {
+    for i in 0..5 { if ROLES[i] == role { return ROLE_NAMES[i].clone() } }
+    ""
+}
+
+// The offer still open according to the last answer and the local clock.
+priv fn offer(admin: Admin, now: u64) -> Option<(freemix.protocol.WebPairing, u64)> {
+    let .Some(gateway) = admin.gateway else { return .None }
+    let .Some(pairing) = gateway.pairing else { return .None }
+    let until = admin.at + pairing.expires_in_ms.to_u64() * MS
+    if now >= until { return .None }
+    .Some((pairing.clone(), seconds_left(until, now)))
+}
+
+priv fn hide_panel(mut admin: Admin) {
+    admin.open = false
+    admin.reveal = false
+    admin.copy = false
+    admin.confirm = .None
+}
+
+/// Returns true when `action` belonged to the Devices panel.
+priv fn panel_action(mut admin: Admin, action: Action, now: u64, rows: u64) -> bool {
+    match action {
+        .Devices => {
+            if admin.open {
+                hide_panel(mut admin)
+            } else {
+                admin.open = true
+                admin.due = 0
+                tell(mut admin, .Quiet, "")
+            }
+            return true
+        }
+        .Clear if admin.open => {
+            // Esc withdraws a pending confirmation before it closes the panel.
+            if admin.confirm is .Some(_) {
+                admin.confirm = .None
+                tell(mut admin, .Quiet, "")
+            } else { hide_panel(mut admin) }
+            return true
+        }
+        .Pair(_) | .CancelPair | .Reveal | .CopyLink | .Trust | .Revoke(_) | .DevicesBack | .DevicesMore => (),
+        _ => return false,
+    }
+    admin.open = true
+    if !admin.enabled { return true }
+    if !(action is .Revoke(_)) { admin.confirm = .None }
+    let open = offer(admin, now)
+    match action {
+        .Pair(index) if index < 5 => {
+            if admin.next is .Some(_) { return true }
+            if admin.gateway is .None {
+                tell(mut admin, .Warn, "Devices are not loaded yet; try again")
+            } else if open is .Some(_) {
+                tell(mut admin, .Warn, "Cancel the open code before issuing another")
+            } else {
+                admin.next = .Some(.Pair { role: ROLES[index] })
+                tell(mut admin, .Quiet, "Requesting a ${ROLE_NAMES[index]} code…")
+            }
+        }
+        .CancelPair => if open is .Some(_) {
+            admin.reveal = false
+            admin.next = .Some(.CancelPairing)
+            tell(mut admin, .Quiet, "Cancelling the code…")
+        },
+        .Reveal => admin.reveal = open is .Some(_) && !admin.reveal,
+        .CopyLink => admin.copy = open is .Some(_),
+        .Trust => admin.root = !admin.root,
+        .DevicesBack => if admin.page > 0 { admin.page -= 1 },
+        .DevicesMore => admin.page += 1,
+        .Revoke(slot) => {
+            let .Some(gateway) = admin.gateway else { return true }
+            let index = admin.page * rows + slot
+            if index >= gateway.devices.len() || admin.next is .Some(_) { return true }
+            let device = gateway.devices[index]
+            // The confirmation names a device, not a row: rows can move.
+            if admin.confirm == .Some(device.id.clone()) && now < admin.confirm_until {
+                let text = "Revoking ${device.name}…"
+                admin.next = .Some(.Revoke { device: device.id.clone() })
+                admin.confirm = .None
+                tell(mut admin, .Quiet, text)
+            } else {
+                let text = "Press again to revoke ${device.name} and end its session"
+                admin.confirm = .Some(device.id.clone())
+                admin.confirm_until = now + 4_000 * MS
+                tell(mut admin, .Warn, text)
+            }
+        }
+        _ => (),
+    }
+    true
+}
+
+priv fn device_name(gateway: freemix.protocol.WebGatewayStatus, id: str) -> Option<str> {
+    for device in gateway.devices { if device.id == id { return .Some(device.name.clone()) } }
+    .None
+}
+
+priv fn settle(mut admin: Admin, move reply: AdminReply, now: u64) {
+    admin.busy = false
+    let AdminReply { action, result, wall_ms } = move reply
+    match move result {
+        .Ok(gateway) => {
+            let text = match action {
+                .Pair { role } => {
+                    admin.reveal = admin.open
+                    "${role_name(role)} code is ready. It works once."
+                }
+                .CancelPairing => "Pairing code cancelled",
+                .Revoke { device } => {
+                    let name: Option<str> = match admin.gateway { .Some(old) => device_name(old, device), .None => Option<str>.None }
+                    "${name ?? "Device"} revoked"
+                }
+                .Status => {
+                    // A phone that just redeemed the code appears as a new entry.
+                    let text = ""
+                    if admin.gateway is .Some(old) {
+                        for device in gateway.devices {
+                            if device_name(old, device.id) is .None {
+                                text = "${device.name} paired as ${role_name(device.role)}"
+                            }
+                        }
+                    }
+                    text
+                }
+            }
+            if text.len > 0 { tell(mut admin, .Good, text) }
+            else if admin.lost { tell(mut admin, .Quiet, "") }
+            if gateway.pairing is .None { admin.reveal = false }
+            admin.gateway = .Some(move gateway)
+            admin.at = now
+            admin.wall_ms = wall_ms
+        }
+        .Err(error) => {
+            // A failed poll must not leave an old list looking current.
+            if error.refusal is .None || error.refusal == .Some(.PermissionDenied) || error.refusal == .Some(.Unavailable) {
+                admin.gateway = .None
+                admin.reveal = false
+                admin.confirm = .None
+            }
+            let text = if action is .Status || error.refusal is .Some(_) || !error.sent {
+                error.message.clone()
+            } else { "UNCONFIRMED   ·   ${error.message}" }
+            // A failed refresh must not cover the outcome of a change.
+            if !(action is .Status) || admin.lost || admin.tone != .Bad {
+                tell(mut admin, .Bad, text)
+                admin.lost = action is .Status
+            }
+        }
+    }
+    let wait = if admin.gateway is .None { 3_000u64 } else if offer(admin, now) is .Some(_) { 1_000 } else { 2_500 }
+    // Show the list again right after a refused change.
+    admin.due = if action is .Status { now + wait * MS } else { now }
+}
+
+// The next request for the worker lane, if one is due.
+priv fn wanted(mut admin: Admin, now: u64) -> Option<freemix.protocol.WebAccessAction> {
+    if admin.busy || !admin.enabled { return .None }
+    if admin.next is .Some(action) {
+        let taken = action.clone()
+        admin.next = .None
+        return .Some(move taken)
+    }
+    if admin.open && now >= admin.due { return .Some(.Status) }
+    .None
+}
+
+priv fn pairing_link(admin: Admin) -> Option<str> {
+    match admin.gateway { .Some(gateway) => gateway.pairing_link(), .None => .None }
+}
+
+// Panel rectangle and visible device rows for this window size.
+priv fn panel_area(area: Rect) -> Rect {
+    let base = 104.0 + bank_height(area.h) + 40.0 + 62.0
+    box_at(18.0, base, (area.w - 48.0) / 2.0, area.h - base - 52.0)
+}
+
+priv fn panel_rows(area: Rect) -> u64 {
+    let room = panel_area(area).h - 186.0
+    let rows = if room > 0.0 { (room / 26.0).floor().to_u64() } else { 1u64 }
+    if rows < 1 { 1 } else if rows > PANEL_ROWS { PANEL_ROWS } else { rows }
+}
+
+priv fn ago(then: Option<u64>, now: u64) -> str {
+    let .Some(at) = then else { return "never used" }
+    let minutes = now.saturating_sub(at) / 60_000
+    if minutes < 2 { "active now" } else if minutes < 120 { "${minutes} min ago" }
+        else if minutes < 2880 { "${minutes / 60} h ago" } else { "${minutes / 1440} days ago" }
+}
+
+priv fn trust_text(gateway: freemix.protocol.WebGatewayStatus) -> str {
+    let problem = match gateway.cert_problem {
+        .Some(.ReloadFailed) => "   ·   certificate reload failed",
+        .Some(.HostMismatch) => "   ·   certificate does not match this address",
+        .Some(.Expiring) => "   ·   certificate expires soon",
+        .None => "",
+    }
+    let trust = match gateway.trust {
+        .Plain => "NOT ENCRYPTED",
+        .LocalCa => "TLS, local CA",
+        .Operator => "TLS",
+    }
+    "${trust}${problem}"
+}
+
+priv fn clock_text(seconds: u64) -> str {
+    let rest = seconds % 60
+    let zero = if rest < 10 { "0" } else { "" }
+    "${seconds / 60}:${zero}${rest}"
+}
+
+// Always the same number of tiles; a closed panel has empty rectangles.
+priv fn panel_layout(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
+    let admin = desk.admin
+    let end = tiles.len() + PANEL_TILES
+    if admin.open {
+        let p = panel_area(area)
+        let rows = panel_rows(area)
+        let x = p.x + 8.0
+        let w = p.w - 16.0
+        let top = p.y + p.h
+        let offered = offer(admin, desk.now)
+        tiles.push(tile(p, .Idle, "", "", PANEL, WHITE, 12.0))
+        let count = match admin.gateway { .Some(g) => "   ·   ${g.devices.len()} / ${freemix.protocol.MAX_WEB_DEVICES}", .None => "" }
+        tiles.push(tile(box_at(x, top - 28.0, w - 98.0, 22.0), .Idle, "PAIRED DEVICES${count}", "", PANEL, WHITE, 13.0))
+        tiles.push(tile(box_at(x + w - 92.0, top - 28.0, 92.0, 22.0), .Devices, "Close   ⌘D", "", BUTTON, BLUE, 11.0))
+
+        let address = "No device gateway"
+        let others = ""
+        let digest = ""
+        let label = ""
+        if admin.gateway is .Some(g) {
+            address = "${g.url}   ·   ${trust_text(g)}"
+            for url in g.urls { others = if others.len == 0 { url.clone() } else { "${others}   ${url}" } }
+            let root = admin.root && g.ca_fingerprint is .Some(_)
+            digest = (if root { g.ca_fingerprint.clone() } else { g.fingerprint.clone() }) ?? ""
+            label = if digest.len == 0 { "" } else if root { "CA SHA-256" } else { "Certificate SHA-256" }
+            if g.ca_fingerprint is .Some(_) { label = "${label}   (click to switch)" }
+        } else if !admin.enabled { address = "Device administration is not set up" }
+        else if admin.note.len == 0 { address = "Reading devices…" }
+        tiles.push(tile(box_at(x, top - 48.0, w, 17.0), .Idle, address, "", PANEL, WHITE, 11.0))
+        tiles.push(tile(box_at(x, top - 63.0, w, 14.0), .Idle, others, "", PANEL, DIM, 9.0))
+        let half = if digest.len == 95 { digest[0..47].clone() } else { digest.clone() }
+        let rest = if digest.len == 95 { digest[48..].clone() } else { "" }
+        let trust: Action = if digest.len > 0 { .Trust } else { .Idle }
+        tiles.push(tile(box_at(x, top - 77.0, w, 14.0), trust, label, "", PANEL, DIM, 9.0))
+        tiles.push(tile(box_at(x, top - 91.0, w, 14.0), trust, half, "", PANEL, DIM, 9.0))
+        tiles.push(tile(box_at(x, top - 105.0, w, 14.0), trust, rest, "", PANEL, DIM, 9.0))
+
+        // Either the five role buttons or the open code, in the same band.
+        let band = top - 137.0
+        let ready = admin.enabled && admin.gateway is .Some(_)
+        let step = (w - 16.0) / 5.0
+        for i in 0..5 {
+            let rect = if offered is .None { box_at(x + i.to_f64() * (step + 4.0), band, step, 28.0) } else { box_at(0.0, 0.0, 0.0, 0.0) }
+            tiles.push(tile(rect, if ready { .Pair(i) } else { .Idle }, "+ ${ROLE_NAMES[i]}", "", BUTTON, if ready { WHITE } else { DIM }, 11.0))
+        }
+        if offered is .Some(found) {
+            let (pairing, left) = found
+            let code = if admin.reveal { "${pairing.code[0..3]} ${pairing.code[3..]}" } else { "Show code" }
+            tiles.push(tile(box_at(x, band, w - 180.0, 28.0), .Reveal,
+                "${code}   ·   ${role_name(pairing.role)}   ·   ${clock_text(left)}", "", GOLD, CANVAS, 13.0))
+            tiles.push(tile(box_at(x + w - 176.0, band, 86.0, 28.0), .CopyLink, "Copy link", "", BUTTON, WHITE, 11.0))
+            tiles.push(tile(box_at(x + w - 86.0, band, 86.0, 28.0), .CancelPair, "Cancel", "", BUTTON, WHITE, 11.0))
+        } else {
+            for _ in 0..3 { tiles.push(blank()) }
+        }
+
+        let total = match admin.gateway { .Some(g) => g.devices.len(), .None => 0 }
+        for slot in 0..rows {
+            let y = band - 30.0 - slot.to_f64() * 26.0
+            let index = admin.page * rows + slot
+            if index < total && admin.gateway is .Some(g) {
+                let device = g.devices[index]
+                let armed = admin.confirm == .Some(device.id.clone())
+                tiles.push(tile(box_at(x, y, w - 90.0, 24.0), .Idle,
+                    "${device.name}   ·   ${role_name(device.role)}   ·   ${ago(device.last_seen_ms, admin.wall_ms)}",
+                    "", 0x151a22, WHITE, 11.0))
+                tiles.push(tile(box_at(x + w - 86.0, y, 86.0, 24.0), .Revoke(slot), if armed { "CONFIRM" } else { "Revoke" },
+                    "", if armed { GOLD } else { BUTTON }, if armed { CANVAS } else { RED }, 11.0))
+            } else {
+                let text = if slot == 0 && ready { "No paired devices. Choose a role above to issue a code." } else { "" }
+                tiles.push(if text.len > 0 { tile(box_at(x, y, w, 24.0), .Idle, text, "", PANEL, DIM, 11.0) } else { blank() })
+                tiles.push(blank())
+            }
+        }
+        for _ in rows..PANEL_ROWS {
+            tiles.push(blank())
+            tiles.push(blank())
+        }
+        let ink = match admin.tone { .Quiet => DIM, .Good => GREEN, .Warn => GOLD, .Bad => RED }
+        let paged = total > rows
+        tiles.push(tile(box_at(x, p.y + 3.0, if paged { w - 72.0 } else { w }, 18.0), .Idle, admin.note, "", PANEL, ink, 11.0))
+        tiles.push(if paged { tile(box_at(x + w - 68.0, p.y + 3.0, 32.0, 18.0), .DevicesBack, "←", "", BUTTON, if admin.page > 0 { WHITE } else { DIM }, 11.0) } else { blank() })
+        tiles.push(if paged { tile(box_at(x + w - 32.0, p.y + 3.0, 32.0, 18.0), .DevicesMore, "→", "", BUTTON, if (admin.page + 1) * rows < total { WHITE } else { DIM }, 11.0) } else { blank() })
+    }
+    while tiles.len() < end { tiles.push(blank()) }
+}
+
+priv fn blank() -> Tile { tile(box_at(0.0, 0.0, 0.0, 0.0), .Idle, "", "", PANEL, DIM, 11.0) }
+
+// Keep the page valid after a revoke, a resize or the end of the list.
+priv fn clamp_page(mut admin: Admin, rows: u64) {
+    let total = match admin.gateway { .Some(g) => g.devices.len(), .None => 0 }
+    let last = if total == 0 { 0u64 } else { (total - 1) / rows }
+    if admin.page > last { admin.page = last }
+}
+
+priv fn admin_worker(jobs: std.sync.Channel<freemix.protocol.WebAccessAction>, replies: std.sync.Channel<Reply>)
+    needs { freemix.studio_admin.AdminLink, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(action) {
+        let result = try freemix.studio_admin.AdminLink.manage(action)
+        let ns = std.sys.Clock.wall().ns
+        let wall_ms = if ns <= 0 { 0u64 } else { ns.to_u64() / 1_000_000 }
+        if replies.try_send(.Devices(AdminReply { action: move action, result: move result, wall_ms })) is .Err(_) { return }
+    }
+}

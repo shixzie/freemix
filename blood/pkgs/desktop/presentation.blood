@@ -30,7 +30,9 @@ priv fn tile(rect: Rect, action: Action, title: str, subtitle: str, bg: u64, ink
 }
 
 priv fn hit(tiles: Vec<Tile>, point: Point) -> Action {
-    for item in tiles {
+    // Later tiles draw on top, so they also take the click first.
+    for i in 0..tiles.len() {
+        let item = tiles[tiles.len() - 1 - i]
         let r = item.rect
         if point.x >= r.x && point.x < r.x + r.w && point.y >= r.y && point.y < r.y + r.h {
             return item.action
@@ -122,10 +124,13 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
             "${caption}     ${bus_name(desk, program)}", "", accent, CANVAS, 14.0))
     }
     tiles.push(tile(box_at(18.0, h - 44.0, 100.0, 34.0), .Idle, "FreeMix", "", CANVAS, WHITE, 21.0))
-    tiles.push(tile(box_at(124.0, h - 44.0, w - 234.0, 34.0), .Idle, operating(desk), "",
+    tiles.push(tile(box_at(124.0, h - 44.0, w - 332.0, 34.0), .Idle, operating(desk), "",
         if live || desk.link.len == 0 { CANVAS } else { 0x4a1f26 }, if live { WHITE } else { GOLD }, 13.0))
     tiles.push(tile(box_at(w - 104.0, h - 42.0, 122.0, 30.0), .Refresh,
         if live { "Refresh    R" } else { "Reconnect    R" }, "", BUTTON, BLUE, 12.0))
+
+    tiles.push(tile(box_at(w - 202.0, h - 42.0, 92.0, 30.0), .Devices, "Devices   ⌘D", "", BUTTON,
+        if desk.admin.enabled { BLUE } else { DIM }, 12.0))
 
     let ready = can_control(desk)
     let recording = live && (match desk.status { .Some(s) => s.recording_active, .None => false })
@@ -176,6 +181,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     tiles.push(tile(box_at(18.0, 6.0, w - 254.0, 30.0), .Idle, footer, "", CANVAS, ink, 12.0))
     tiles.push(tile(box_at(w - 228.0, 6.0, 138.0, 30.0), .Idle, loudness(desk), "", CANVAS, DIM, 11.0))
     tiles.push(tile(box_at(w - 82.0, 6.0, 100.0, 30.0), .Clear, "Clear    Esc", "", PANEL, DIM, 12.0))
+    panel_layout(mut tiles, desk, area)
     tiles
 }
 

@@ -1,0 +1,151 @@
+namespace freemix.desktop
+
+// Codes are synthetic. Real ones never reach a test or a snapshot.
+
+priv const PRINT: str = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+
+priv fn gateway(devices: u64, pairing: bool) -> freemix.protocol.WebGatewayStatus {
+    let list: Vec<freemix.protocol.WebDeviceEntry> = []
+    for i in 0..devices {
+        list.push(freemix.protocol.WebDeviceEntry {
+            id: "dev-${i + 10}", name: "Phone ${i + 1}", role: ROLES[i % 5], paired_at_ms: 1_000, last_seen_ms: .Some(60_000),
+        })
+    }
+    freemix.protocol.WebGatewayStatus {
+        url: "https://192.168.1.20:8443", tls: true, fingerprint: .Some(PRINT.clone()), trust: .LocalCa,
+        ca_fingerprint: .Some(PRINT.clone()), cert_not_after_ms: .Some(9_000_000), cert_problem: .None,
+        urls: ["https://studio.local:8443"], mdns: .Some("studio.local"),
+        pairing: if pairing { .Some(freemix.protocol.WebPairing {
+            code: "482913", link_code: "synthetic-link-code-0001", role: .Operator, expires_in_ms: 100_000,
+        }) } else { .None },
+        devices: list,
+    }
+}
+
+priv fn reply(action: freemix.protocol.WebAccessAction, status: freemix.protocol.WebGatewayStatus) -> AdminReply {
+    AdminReply { action: action.clone(), result: .Ok(status.clone()), wall_ms: 700_000 }
+}
+
+priv fn panel(status: freemix.protocol.WebGatewayStatus) -> Admin {
+    let admin = Admin { enabled: true, open: true }
+    settle(mut admin, reply(.Status, status), 1)
+    admin
+}
+
+priv fn shown(admin: Admin, w: f64, h: f64) -> str {
+    let desk = online(4)
+    desk.admin = admin.clone()
+    let text = ""
+    for item in layout(desk, box_at(0.0, 0.0, w, h)) { text.push("${item.title}\n") }
+    text
+}
+
+test "a code shows only after it was issued here or asked for" {
+    let admin = panel(gateway(1, true))
+    assert !shown(admin, 1180.0, 760.0).contains("482 913")
+    assert panel_action(mut admin, .Reveal, 2, 8)
+    assert shown(admin, 1180.0, 760.0).contains("482 913")
+    // Closing the panel hides it again.
+    assert panel_action(mut admin, .Devices, 2, 8) && panel_action(mut admin, .Devices, 2, 8)
+    assert admin.open && !shown(admin, 1180.0, 760.0).contains("482 913")
+    // One open code at a time.
+    assert panel_action(mut admin, .Pair(0), 2, 8) && admin.next is .None && admin.tone == .Warn
+    assert panel_action(mut admin, .CancelPair, 2, 8) && wanted(mut admin, 2) == .Some(.CancelPairing)
+    settle(mut admin, reply(.CancelPairing, gateway(1, false)), 3)
+    assert panel_action(mut admin, .Pair(3), 4, 8)
+    assert wanted(mut admin, 4) == .Some(.Pair { role: .Graphics })
+    settle(mut admin, reply(.Pair { role: .Graphics }, gateway(1, true)), 5)
+    assert admin.reveal && !admin.note.contains("482")
+    // An expired offer frees the role buttons without waiting for the daemon.
+    assert offer(admin, 5 + 100_000 * MS) is .None
+}
+
+test "revoke needs two presses on the same device" {
+    let admin = panel(gateway(3, false))
+    assert panel_action(mut admin, .Revoke(1), 10, 8) && admin.next is .None
+    // The list moved: the row now holds another device.
+    let moved = gateway(3, false)
+    let _ = moved.devices.try_remove(0)
+    settle(mut admin, reply(.Status, moved), 11)
+    assert panel_action(mut admin, .Revoke(1), 12, 8) && admin.next is .None
+    assert panel_action(mut admin, .Clear, 13, 8) && admin.open && admin.confirm is .None
+    let _ = panel_action(mut admin, .Revoke(0), 14, 8)
+    let _ = panel_action(mut admin, .Revoke(0), 14 + 5_000 * MS, 8)
+    assert admin.next is .None
+    let _ = panel_action(mut admin, .Revoke(0), 15 + 5_000 * MS, 8)
+    assert wanted(mut admin, 0) == .Some(.Revoke { device: "dev-11" })
+    assert panel_action(mut admin, .Clear, 13, 8) && !admin.open
+    // Switching keys are never swallowed.
+    assert !panel_action(mut admin, .Cut, 1, 8) && !panel_action(mut admin, .Clear, 1, 8)
+}
+
+test "a new device is announced and lost contact clears the list" {
+    let admin = panel(gateway(1, true))
+    settle(mut admin, reply(.Status, gateway(2, false)), 5)
+    assert admin.note == "Phone 2 paired as Audio"
+    settle(mut admin, AdminReply { action: .Revoke { device: "dev-10" }, wall_ms: 0, result: .Err(freemix.studio_admin.AdminError {
+        message: "The daemon did not answer in time", sent: true,
+    }) }, 6)
+    assert admin.gateway is .None && admin.note.starts_with("UNCONFIRMED")
+    assert wanted(mut admin, 6) == .Some(.Status)
+    // The refresh that follows must not wipe an unresolved outcome.
+    settle(mut admin, reply(.Status, gateway(2, false)), 7)
+    assert admin.note.starts_with("UNCONFIRMED")
+    let _ = panel_action(mut admin, .Clear, 8, 8)
+    let fresh = Admin { enabled: true }
+    assert panel_action(mut fresh, .Pair(0), 1, 8) && fresh.next is .None && fresh.open
+    let off = Admin {}
+    assert panel_action(mut off, .Pair(0), 1, 8) && wanted(mut off, 1) is .None
+}
+
+test "the panel stays over Preview with stable tiles and reachable buttons" {
+    let desk = online(8)
+    let count = layout(desk, box_at(0.0, 0.0, 800.0, 560.0)).len()
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1400.0 }] {
+        for pairing in [false, true] {
+            desk.admin = panel(gateway(20, pairing))
+            let area = box_at(0.0, 0.0, size.w, size.h)
+            let inside = panel_area(area)
+            let tiles = layout(desk, area)
+            assert tiles.len() == count
+            let revokes = 0u64
+            for i in count - PANEL_TILES..count {
+                let r = tiles[i].rect
+                if r.w == 0.0 { continue }
+                assert r.x >= inside.x && r.y >= inside.y
+                assert r.x + r.w <= inside.x + inside.w + 0.01 && r.y + r.h <= inside.y + inside.h + 0.01
+                if tiles[i].action != .Idle {
+                    assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == tiles[i].action
+                }
+                if tiles[i].action is .Revoke(_) { revokes += 1 }
+            }
+            assert revokes == panel_rows(area)
+        }
+    }
+    let view = shown(panel(gateway(1, false)), 1180.0, 760.0)
+    assert view.contains("https://192.168.1.20:8443") && view.contains("https://studio.local:8443")
+    assert view.contains(PRINT[0..47].clone()) && view.contains(PRINT[48..].clone())
+}
+
+priv layer TwoPhones: freemix.studio_admin.AdminLink {
+    fn enabled() -> bool { true }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { freemix.studio_admin.AdminError } {
+        gateway(2, action is .Pair { .. })
+    }
+}
+
+test "the native window lists devices through its own worker" {
+    if std.os.target_os() == 1u8 {
+        provide { AppKit, std.sys.Host, std.tasks.PoolTasks, TwoPhones, http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(4))
+            http.ClientStubCtrl.on_json(.Get, "/api/audio/meters", 200, silence())
+            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/preview"), 200, pixel())
+            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/program"), 200, pixel())
+            let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/freemix-devices-test.png"
+            let desk = session(test_endpoint(), Size { w: 1180.0, h: 760.0 }, true, Trial {}, path, true)?
+            let .Some(status) = desk.admin.gateway else { return assert false }
+            assert status.devices.len() == 2 && !desk.admin.reveal
+            assert std.sys.Fs.exists(path)?
+        }
+    }
+}

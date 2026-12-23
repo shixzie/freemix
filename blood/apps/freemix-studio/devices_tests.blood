@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+priv fn sample(open: bool) -> freemix.protocol.WebGatewayStatus {
+    freemix.protocol.WebGatewayStatus {
+        url: "http://localhost:9000", tls: false, fingerprint: .None, trust: .Plain, ca_fingerprint: .None,
+        cert_not_after_ms: .None, cert_problem: .None, urls: [], mdns: .None,
+        pairing: if open { .Some(freemix.protocol.WebPairing {
+            code: "482913", link_code: "synthetic-link-code-0001", role: .Audio, expires_in_ms: 120_000,
+        }) } else { .None },
+        devices: [freemix.protocol.WebDeviceEntry { id: "dev-1", name: "Floor phone", role: .Audio, paired_at_ms: 1, last_seen_ms: .None }],
+    }
+}
+
+priv layer FakeAdmin(open: bool): freemix.studio_admin.AdminLink {
+    fn enabled() -> bool { true }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { freemix.studio_admin.AdminError } {
+        if action is .Revoke { device } && device != "dev-1" {
+            fail freemix.studio_admin.AdminError { message: "gone", sent: true, refusal: .Some(.UnknownDevice) }
+        }
+        sample(open || action is .Pair { .. })
+    }
+}
+
+priv fn device_run(line: str) -> StudioRunResult needs { freemix.studio_admin.AdminLink } {
+    run_device_command(parse_device_line(line) ?? DeviceCommand.List)
+}
+
+test "device commands print a code only when issuing it and confirm a revoke" {
+    assert parse_device_line("preview 2") is .None && parse_device_line("") is .None
+    assert parse_device_line("pair admin") is .Some(.Usage { .. })
+    provide { FakeAdmin(false) } {
+        let issued = device_run("pair audio")
+        assert issued.exit_code == 0 && issued.stdout.contains("482913") && issued.stdout.contains("#pair=")
+        assert device_run("devices").stdout.contains("dev-1  audio  \"Floor phone\"")
+        let first = device_run("revoke dev-1")
+        assert first.exit_code == 1 && first.stdout.starts_with("Not revoked")
+        assert device_run("revoke dev-1 confirm").exit_code == 0
+        assert device_run("revoke dev-9 confirm").exit_code == 1
+        assert device_run("revoke dev-1 now").exit_code == 2
+    }
+    provide { FakeAdmin(true) } {
+        let listed = device_run("devices").stdout
+        assert listed.contains("Pairing open") && !listed.contains("482913") && !listed.contains("synthetic")
+        let second = device_run("pair viewer")
+        assert second.exit_code == 1 && !second.stdout.contains("482913")
+    }
+    provide { freemix.studio_admin.AdminLink.Off } {
+        assert device_run("devices").stdout.contains("FREEMIX_ADMIN_TOKEN")
+    }
+}
+
+test "administration options need an endpoint and never take the credential as an argument" {
+    let .Ok(.Run(plain)) = (try parse_args(["--admin-control", "127.0.0.1:9100", "--once", "devices"])) else { return assert false }
+    assert plain.admin_control == .Some("127.0.0.1:9100")
+    assert (try parse_args(["--admin-control"])).is_err()
+    assert (try parse_args(["--admin-token", "x"])).is_err()
+    assert (try parse_args(["--devices", "--admin-control", "127.0.0.1:9100"])).is_err()
+    assert (try parse_args(["--demo", "--admin-control", "127.0.0.1:9100"])).is_err()
+    assert (try parse_args(["--window", "--token", "t", "--devices"])).is_err()
+    assert (try parse_args(["--window", "--token", "t", "--devices", "--admin-control", "127.0.0.1:9100"])).is_ok()
+}

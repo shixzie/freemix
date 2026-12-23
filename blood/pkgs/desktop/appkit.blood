@@ -169,4 +169,63 @@ pub extern service AppKit {
     priv fn encode(rep: Obj, kind: u64, properties: Obj) -> Option<Obj>;
     @objc("writeToFile:atomically:")
     priv fn save(data: Obj, path: Obj, atomic: bool) -> bool;
+    // Menu bar. A selector is an opaque pointer.
+    priv fn selector(@ptr name: [u8]) -> Obj = "sel_registerName";
+    @objc_class("NSMenu")
+    priv fn menu_class() -> Obj;
+    @objc_class("NSMenuItem")
+    priv fn item_class() -> Obj;
+    @objc_class("NSMutableArray")
+    priv fn array_class() -> Obj;
+    @objc("array")
+    priv fn array(cls: Obj) -> Obj;
+    @objc("count")
+    priv fn count(list: Obj) -> u64;
+    @objc("objectAtIndex:")
+    priv fn object(list: Obj, index: u64) -> Obj;
+    @objc("removeAllObjects")
+    priv fn remove_all(list: Obj);
+    @objc("tag")
+    priv fn tag(item: Obj) -> i64;
+    @objc("setTag:")
+    priv fn set_tag(item: Obj, value: i64);
+    @objc("setTarget:")
+    priv fn target(item: Obj, target: Obj);
+    @objc("initWithTitle:")
+    priv fn menu(obj: Obj, title: Obj) -> Obj;
+    @objc("initWithTitle:action:keyEquivalent:")
+    priv fn menu_item(obj: Obj, title: Obj, action: Obj, key: Obj) -> Obj;
+    @objc("setKeyEquivalentModifierMask:")
+    priv fn key_mask(item: Obj, flags: u64);
+    @objc("addItem:")
+    priv fn add_item(menu: Obj, item: Obj);
+    @objc("setSubmenu:")
+    priv fn submenu(item: Obj, menu: Obj);
+    @objc("setMainMenu:")
+    priv fn main_menu(app: Obj, menu: Obj);
+    @objc("itemAtIndex:")
+    priv fn item_at(menu: Obj, index: i64) -> Option<Obj>;
+    @objc("submenu")
+    priv fn submenu_of(item: Obj) -> Option<Obj>;
+    @objc("performActionForItemAtIndex:")
+    priv fn choose(menu: Obj, index: i64);
+    // The pairing link goes to the pasteboard only when the operator asks.
+    @objc_class("NSPasteboard")
+    priv fn pasteboard_class() -> Obj;
+    @objc("generalPasteboard")
+    priv fn pasteboard(cls: Obj) -> Obj;
+    @objc("clearContents")
+    priv fn clear_pasteboard(board: Obj) -> i64;
+    @objc("setString:forType:")
+    priv fn put(board: Obj, text: Obj, kind: Obj) -> bool;
+    @objc("setAccessibilityElement:")
+    priv fn ax_element(view: Obj, flag: bool);
+    @objc("setAccessibilityRole:")
+    priv fn ax_role(view: Obj, role: Obj);
+    @objc("setAccessibilityLabel:")
+    priv fn ax_label(view: Obj, label: Obj);
+    @objc("accessibilityLabel")
+    priv fn ax_label_of(view: Obj) -> Option<Obj>;
+    @objc("isEqualToString:")
+    priv fn equal(text: Obj, other: Obj) -> bool;
 }

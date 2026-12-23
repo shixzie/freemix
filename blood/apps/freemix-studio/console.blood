@@ -791,7 +791,14 @@ pub fn studio_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
 
 /// Runs the real console: initial connect, then `--once` or the interactive
 /// REPL over stdio until quit or EOF. Returns the process exit status.
-pub fn run_console_session(opts: StudioCliOptions) -> u8 needs { StudioHttp, std.sys.Stdio } {
+pub fn run_console_session(opts: StudioCliOptions) -> u8 needs { StudioHttp, freemix.studio_admin.AdminLink, std.sys.Stdio } {
+    // Device commands do not need the HTTP session or its token.
+    if opts.once is .Some(line) {
+        if parse_device_line(line) is .Some(command) {
+            let outcome = run_device_command(command)
+            return if studio_write_stdout(outcome.stdout) { outcome.exit_code } else { 1u8 }
+        }
+    }
     let initial = StudioConsoleState.new(opts.token.clone(), opts.role)
     let connected = studio_connect(initial)
     if !studio_write_stdout(connected.output.clone()) {
@@ -826,6 +833,10 @@ pub fn run_console_session(opts: StudioCliOptions) -> u8 needs { StudioHttp, std
                         break
                     },
                     .Some(line) => {
+                        if parse_device_line(line) is .Some(command) {
+                            if !studio_write_stdout(run_device_command(command).stdout) { return 1u8 }
+                            continue
+                        }
                         let result = handle_operator_line(current.clone(), line)
                         current = result.state
                         if !studio_write_stdout(result.output.clone()) {

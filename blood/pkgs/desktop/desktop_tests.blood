@@ -44,7 +44,7 @@ priv fn ack(revision: u64) -> freemix.api.ApiCommandAck {
 }
 
 priv fn online(count: u64) -> Desk {
-    Desk { status: .Some(fixture(count)), online: true, role: "operator", now: 1 }
+    Desk { status: .Some(fixture(count)), online: true, role: "operator", now: 1, admin: Admin {} }
 }
 
 priv fn silence() -> Levels {
@@ -53,7 +53,7 @@ priv fn silence() -> Levels {
 
 test "offscreen AppKit loop shows authenticated monitors and meters, sends one take and joins workers" {
     if std.os.target_os() == 1u8 {
-        provide { AppKit, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { AppKit, std.sys.Host, std.tasks.PoolTasks, freemix.studio_admin.AdminLink.Off, http.Client.Stub(http.ClientStubConfig {}) } {
             http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(10))
             http.ClientStubCtrl.on_json(.Get, "/api/audio/meters", 200, silence())
             http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack(74))

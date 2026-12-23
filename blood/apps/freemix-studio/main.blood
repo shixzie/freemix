@@ -32,36 +32,49 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         std.sys.Stdio.eprintln(outcome.stderr.clone())
                     }
                     outcome.exit_code
-                } else {
-                    let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
-                        allow_http: true,
-                        allow_private_ips: true,
+                } else if opts.admin_control is .Some(endpoint) {
+                    let .Some(key) = std.sys.Env.var("FREEMIX_ADMIN_TOKEN") else {
+                        std.sys.Stdio.eprintln("error: --admin-control requires FREEMIX_ADMIN_TOKEN")
+                        return 2u8
                     }
-                    provide {
-                        http.DnsLookup,
-                        http.ClientFetch(cfg),
-                        StudioHttp.Live(opts.url.clone()),
-                    } {
-                        if opts.window || opts.snapshot is .Some(_) {
-                            provide { freemix.desktop.AppKit, std.tasks.PoolTasks } {
-                                let shown = match opts.snapshot {
-                                    .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height),
-                                    .None => try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height),
-                                }
-                                match shown {
-                                    .Ok(()) => 0u8,
-                                    .Err(error) => {
-                                        std.sys.Stdio.eprintln("freemix-studio: window failed: ${std.text.show(error)}")
-                                        1u8
-                                    },
-                                }
-                            }
-                        } else {
-                            run_console_session(opts.clone())
+                    let target = freemix.studio_admin.AdminTarget.open(endpoint, key) catch {
+                        error => {
+                            std.sys.Stdio.eprintln("error: ${error.message}")
+                            return 2u8
                         }
                     }
+                    provide { std.tasks.PoolTasks } {
+                        provide { freemix.studio_admin.AdminLink.Live(move target), freemix.desktop.AppKit } { run_live(opts) }
+                    }
+                } else {
+                    provide { freemix.studio_admin.AdminLink.Off, freemix.desktop.AppKit, std.tasks.PoolTasks } { run_live(opts) }
                 }
             },
         },
+    }
+}
+
+priv fn run_live(opts: StudioCliOptions) -> u8 needs { std.sys.Host, freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(cfg),
+        StudioHttp.Live(opts.url.clone()),
+    } {
+        if opts.window || opts.snapshot is .Some(_) {
+            let shown = match opts.snapshot {
+                .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height, opts.devices),
+                .None => try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices),
+            }
+            match shown {
+                .Ok(()) => 0u8,
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("freemix-studio: window failed: ${std.text.show(error)}")
+                    1u8
+                },
+            }
+        } else {
+            run_console_session(opts.clone())
+        }
     }
 }

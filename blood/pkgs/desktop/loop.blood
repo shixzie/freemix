@@ -6,6 +6,7 @@ priv struct Lanes {
     priv preview: std.sync.Channel<Job>
     priv program: std.sync.Channel<Job>
     priv audio: std.sync.Channel<Job>
+    priv devices: std.sync.Channel<freemix.protocol.WebAccessAction>
     priv replies: std.sync.Channel<Reply>
 }
 
@@ -180,6 +181,10 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 desk.levels = if desk.online { move levels } else { .None }
                 dirty = true
             },
+            .Devices(answer) => {
+                settle(mut desk.admin, move answer, now)
+                dirty = true
+            },
         }
     }
     dirty
@@ -206,9 +211,12 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         AppKit.show(win, .None)
         AppKit.activate(app, true)
     }
+    let menu = build_menu()
+    if !offscreen { AppKit.main_menu(app, menu.bar) }
     let traffic = Traffic { preview: Feed {}, program: Feed {} }
     let started = std.sys.Clock.now()
     let step = 0u64
+    let shown_left = 0u64
     let done = false
     while offscreen || AppKit.visible(win) || AppKit.minimized(win) || AppKit.hidden(app) {
         let pool = AppKit.pool()
@@ -217,9 +225,20 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         let changed = false
         let wait = 0.012
         let quit = false
+        let actions: Vec<Action> = []
         for _ in 0..32 {
             let .Some(action) = pump(app, win, mode, tiles, wait) else { break }
             wait = 0.0
+            // A click is resolved against the tiles that were on screen.
+            actions.push(action)
+        }
+        for action in take_choices(menu) { actions.push(action) }
+        let rows = panel_rows(area)
+        for action in actions {
+            if panel_action(mut desk.admin, action, desk.now, rows) {
+                changed = true
+                continue
+            }
             match action {
                 .Idle => (),
                 .Quit => { quit = true },
@@ -249,6 +268,34 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
             say(mut desk, .Quiet, "")
             changed = true
         }
+        if desk.admin.open {
+            // The code countdown changes without a network reply.
+            if offer(desk.admin, now) is .Some(open) {
+                if open.1 != shown_left { changed = true }
+                shown_left = open.1
+            } else if shown_left > 0 {
+                shown_left = 0
+                desk.admin.reveal = false
+                changed = true
+            }
+            if desk.admin.confirm is .Some(_) && now >= desk.admin.confirm_until {
+                desk.admin.confirm = .None
+                tell(mut desk.admin, .Quiet, "")
+                changed = true
+            }
+            clamp_page(mut desk.admin, rows)
+        }
+        if desk.admin.copy {
+            desk.admin.copy = false
+            if pairing_link(desk.admin) is .Some(link) {
+                let board = AppKit.pasteboard(AppKit.pasteboard_class())
+                let _ = AppKit.clear_pasteboard(board)
+                let ok = AppKit.put(board, ns(link), ns("public.utf8-plain-text"))
+                tell(mut desk.admin, if ok { .Good } else { .Bad },
+                    if ok { "Pairing link copied. Anyone with it can pair until it expires." } else { "Could not copy the link" })
+                changed = true
+            }
+        }
         if receive(mut desk, mut traffic, canvas, lanes, now) { changed = true }
         if desk.follow is .Some(_) && desk.pending is .None {
             dispatch(mut desk, mut traffic, lanes, follow_up(mut desk))
@@ -275,6 +322,9 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if !traffic.polling && now >= traffic.poll_at {
             if lanes.status.try_send(.Status(desk.role.len == 0)) is .Ok(_) { traffic.polling = true }
         }
+        if wanted(mut desk.admin, now) is .Some(action) {
+            desk.admin.busy = lanes.devices.try_send(move action) is .Ok(_)
+        }
         if watching {
             ask(mut traffic.preview, lanes.preview, false, desk, now)
             ask(mut traffic.program, lanes.program, true, desk, now)
@@ -284,7 +334,8 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         }
         if offscreen {
             let settled = desk.online && desk.pending is .None && desk.follow is .None && !traffic.sending
-            if settled && !mixing(desk) {
+            let listed = !desk.admin.open || !desk.admin.enabled || (desk.admin.gateway is .Some(_) && !desk.admin.busy)
+            if settled && listed && !mixing(desk) {
                 if step < trial.script.len() {
                     dispatch(mut desk, mut traffic, lanes, next_command(mut desk, trial.script[step]))
                     step += 1
@@ -298,8 +349,8 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     done
 }
 
-priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str) -> Desk
-    needs { AppKit, http.Client, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, picture: str,
+    devices: bool = false) -> Desk needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
     if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
@@ -313,9 +364,10 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
     let lanes = Lanes {
         status: std.sync.Channel.new<Job>(1), command: std.sync.Channel.new<Job>(1),
         preview: std.sync.Channel.new<Job>(1), program: std.sync.Channel.new<Job>(1),
-        audio: std.sync.Channel.new<Job>(1), replies: std.sync.Channel.new<Reply>(8),
+        audio: std.sync.Channel.new<Job>(1), devices: std.sync.Channel.new<freemix.protocol.WebAccessAction>(1),
+        replies: std.sync.Channel.new<Reply>(8),
     }
-    let desk = Desk {}
+    let desk = Desk { admin: Admin { enabled: freemix.studio_admin.AdminLink.enabled(), open: devices } }
     let saved = true
     let ok = scope {
         let a = fork { worker(endpoint, lanes.status, lanes.replies) }
@@ -323,6 +375,7 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         let c = fork { worker(endpoint, lanes.preview, lanes.replies) }
         let d = fork { worker(endpoint, lanes.program, lanes.replies) }
         let e = fork { worker(endpoint, lanes.audio, lanes.replies) }
+        let f = fork { admin_worker(lanes.devices, lanes.replies) }
         let done = drive(app, win, lanes, offscreen, trial, mut desk)
         if picture.len > 0 { saved = capture(win, picture) }
         if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
@@ -331,19 +384,22 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
         lanes.preview.close()
         lanes.program.close()
         lanes.audio.close()
+        lanes.devices.close()
         a.join_ok()
         b.join_ok()
         c.join_ok()
         d.join_ok()
         e.join_ok()
+        f.join_ok()
         done
     }
-    let Lanes { status, command, preview, program, audio, replies } = move lanes
+    let Lanes { status, command, preview, program, audio, devices: device_jobs, replies } = move lanes
     std.sync.Channel.release(move status)
     std.sync.Channel.release(move command)
     std.sync.Channel.release(move preview)
     std.sync.Channel.release(move program)
     std.sync.Channel.release(move audio)
+    std.sync.Channel.release(move device_jobs)
     std.sync.Channel.release(move replies)
     if !saved { fail DesktopError.SnapshotFailed }
     if offscreen && !ok { fail DesktopError.NotLive }
@@ -352,10 +408,10 @@ priv fn session(endpoint: Endpoint, size: Size, offscreen: bool, trial: Trial, p
 
 /// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
 /// The caller owns transport policy, daemon lifetime and credentials.
-pub fn run(base: str, token: Option<str>, width: u64, height: u64)
-    needs { AppKit, http.Client, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+pub fn run(base: str, token: Option<str>, width: u64, height: u64, devices: bool = false)
+    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
     if std.os.target() is .MacOs {
-        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "")?
+        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, Size { w: width.to_f64(), h: height.to_f64() }, false, Trial {}, "", devices)?
     } else {
         fail DesktopError.Unsupported
     }
@@ -363,11 +419,11 @@ pub fn run(base: str, token: Option<str>, width: u64, height: u64)
 
 /// Connect offscreen, write the operator window as a PNG and return. Sends no command.
 /// If the daemon does not go live in time, the offline window is still written.
-pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64)
-    needs { AppKit, http.Client, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+pub fn snapshot(base: str, token: Option<str>, path: str, width: u64, height: u64, devices: bool = false)
+    needs { AppKit, http.Client, freemix.studio_admin.AdminLink, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
     if std.os.target() is .MacOs {
         let size = Size { w: width.to_f64(), h: height.to_f64() }
-        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path)?
+        let _ = session(Endpoint { base: base.clone(), token: token.clone() }, size, true, Trial {}, path, devices)?
     } else {
         fail DesktopError.Unsupported
     }

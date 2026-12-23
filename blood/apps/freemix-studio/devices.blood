@@ -1,0 +1,119 @@
+namespace freemix_studio_main
+
+/// Paired-device commands. They use the administrator control link, never the
+/// HTTP session, and are separate from the switcher's operator commands.
+@derive(Eq, Show)
+pub enum DeviceCommand {
+    List
+    Pair { role: freemix.protocol.WebDeviceRole }
+    Cancel
+    Revoke { device: str, confirmed: bool }
+    Usage { message: str }
+}
+
+priv fn web_role(token: str) -> Option<freemix.protocol.WebDeviceRole> {
+    match token {
+        "viewer" => .Some(.Viewer),
+        "audio" => .Some(.Audio),
+        "replay" => .Some(.Replay),
+        "operator" => .Some(.Operator),
+        "graphics" => .Some(.Graphics),
+        _ => .None,
+    }
+}
+
+/// `None` means the line is not a device command.
+pub fn parse_device_line(line: str) -> Option<DeviceCommand> {
+    let words = std.text.split_whitespace(line.trim())
+    if words.len() == 0 { return .None }
+    match words[0] {
+        "devices" => .Some(if words.len() == 1 { DeviceCommand.List } else { DeviceCommand.Usage { message: "usage: devices" } }),
+        "pair" => {
+            if words.len() == 2 {
+                if words[1] == "cancel" { return .Some(.Cancel) }
+                if web_role(words[1]) is .Some(role) { return .Some(.Pair { role }) }
+            }
+            .Some(.Usage { message: "usage: pair <viewer|audio|replay|graphics|operator|cancel>" })
+        }
+        "revoke" => {
+            let confirmed = words.len() == 3 && words[2] == "confirm"
+            if (words.len() == 2 || confirmed) && freemix.protocol.valid_web_device_id(words[1]) {
+                return .Some(.Revoke { device: words[1].clone(), confirmed })
+            }
+            .Some(.Usage { message: "usage: revoke <device-id> [confirm]" })
+        }
+        _ => .None,
+    }
+}
+
+/// Lists the gateway and its devices. An open code is mentioned, not printed.
+pub fn devices_text(gateway: freemix.protocol.WebGatewayStatus) -> str {
+    let out = "Web gateway ${gateway.url} (${gateway.trust.token()})\n"
+    for url in gateway.urls { out.push("  also ${url}\n") }
+    if !gateway.tls { out.push("  warning: this connection is not encrypted\n") }
+    if gateway.fingerprint is .Some(value) { out.push("  certificate SHA-256 ${value}\n") }
+    if gateway.ca_fingerprint is .Some(value) { out.push("  CA SHA-256 ${value}\n") }
+    if gateway.ca_link() is .Some(value) { out.push("  CA download ${value}\n") }
+    if gateway.cert_problem is .Some(problem) { out.push("  warning: certificate ${problem.token()}\n") }
+    if gateway.pairing is .Some(open) {
+        out.push("Pairing open for one ${open.role.token()} device, ${open.expires_in_ms / 1000} s left\n")
+    }
+    out.push("Paired devices: ${gateway.devices.len()} of ${freemix.protocol.MAX_WEB_DEVICES}\n")
+    for device in gateway.devices { out.push("  ${device.id}  ${device.role.token()}  \"${device.name}\"\n") }
+    out
+}
+
+priv fn code_text(gateway: freemix.protocol.WebGatewayStatus) -> str {
+    let .Some(open) = gateway.pairing else { return "error: the daemon opened no pairing\n" }
+    let out = "Pairing code ${open.code} for one ${open.role.token()} device, valid ${open.expires_in_ms / 1000} s\n"
+    out.push("Open ${gateway.url}${open.role.page_path()} on the device and enter the code")
+    if gateway.pairing_link() is .Some(link) { out.push(", or open this link:\n  ${link}") }
+    out.push("\n")
+    if gateway.fingerprint is .Some(value) { out.push("Check the certificate SHA-256 ${value}\n") }
+    out.push("Use `pair cancel` to withdraw it.\n")
+    out
+}
+
+/// Runs a device command. Exit codes match `--once`: 0 ok, 1 refused, 2 usage.
+pub fn run_device_command(command: DeviceCommand) -> StudioRunResult needs { freemix.studio_admin.AdminLink } {
+    let action: freemix.protocol.WebAccessAction = match command {
+        .Usage { message } => return StudioRunResult { exit_code: 2, stdout: "error: ${message}\n", stderr: "" },
+        .List => .Status,
+        .Pair { role } => .Pair { role },
+        .Cancel => .CancelPairing,
+        .Revoke { device, confirmed } => if confirmed { .Revoke { device: device.clone() } } else { .Status },
+    }
+    let status = try manage_devices(command, action)
+    match status {
+        .Ok(text) => StudioRunResult { exit_code: if command is .Revoke { confirmed: false, .. } { 1 } else { 0 }, stdout: text.clone(), stderr: "" },
+        .Err(error) => {
+            let doubt = if error.sent && error.refusal is .None && action != .Status { " (unconfirmed: run `devices` before repeating)" } else { "" }
+            StudioRunResult { exit_code: 1, stdout: "error: ${error.message}${doubt}\n", stderr: "" }
+        }
+    }
+}
+
+priv fn manage_devices(command: DeviceCommand, action: freemix.protocol.WebAccessAction) -> str
+    needs { freemix.studio_admin.AdminLink } fails { freemix.studio_admin.AdminError } {
+    // Do not silently replace a code that another operator is handing out.
+    if command is .Pair { .. } {
+        if freemix.studio_admin.AdminLink.manage(.Status)?.pairing is .Some(_) {
+            fail freemix.studio_admin.AdminError { message: "a pairing code is already open; use `pair cancel` first" }
+        }
+    }
+    let gateway = freemix.studio_admin.AdminLink.manage(action)?
+    match command {
+        .Pair { .. } => code_text(gateway),
+        .Cancel => "Pairing code cancelled\n",
+        .Revoke { device, confirmed } => {
+            if confirmed { return "Revoked ${device}; its sessions have ended\n" }
+            for entry in gateway.devices {
+                if entry.id == device {
+                    return "Not revoked. To revoke \"${entry.name}\" and end its sessions, run: revoke ${device} confirm\n"
+                }
+            }
+            fail freemix.studio_admin.AdminError { message: freemix.studio_admin.refusal_text(.UnknownDevice) }
+        }
+        _ => devices_text(gateway),
+    }
+}

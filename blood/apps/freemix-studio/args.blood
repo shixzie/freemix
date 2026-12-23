@@ -30,6 +30,10 @@ pub struct StudioCliOptions {
     pub snapshot: Option<str> = .None,
     pub width: u64 = 1180,
     pub height: u64 = 760,
+    /// Loopback control TCP endpoint for device administration. Its credential
+    /// comes only from FREEMIX_ADMIN_TOKEN.
+    pub admin_control: Option<str> = .None,
+    pub devices: bool = false,
 }
 
 pub fn StudioCliOptions.default() -> StudioCliOptions {
@@ -167,6 +171,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let snapshot: Option<str> = .None
     let size: Option<(u64, u64)> = .None
     let once: Option<str> = .None
+    let admin_control: Option<str> = .None
+    let devices = false
     let role: freemix.protocol.Role = .Operator
     let at: u64 = 0u64
     while at < args.len() {
@@ -212,6 +218,15 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         } else if arg == "--demo" || arg == "--sim" {
             demo = true
             at += 1u64
+        } else if arg == "--admin-control" {
+            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+                fail StudioUsageError { message: "missing 127.0.0.1:PORT for --admin-control" }
+            }
+            admin_control = .Some(args[at + 1].clone())
+            at += 2
+        } else if arg == "--devices" {
+            devices = true
+            at += 1
         } else if arg == "--window" {
             window = true
             at += 1u64
@@ -265,8 +280,14 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if native && token is .None {
         fail StudioUsageError { message: "--window requires --token for the live daemon" }
     }
+    if devices && (!native || admin_control is .None) {
+        fail StudioUsageError { message: "--devices requires --admin-control with --window or --window-snapshot" }
+    }
+    if demo && admin_control is .Some(_) {
+        fail StudioUsageError { message: "--demo/--sim cannot be combined with --admin-control" }
+    }
     let (width, height) = size ?? (1180, 760)
-    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height })
+    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices })
 }
 
 pub fn version_text() -> str {
@@ -288,12 +309,19 @@ pub fn help_text() -> str {
     out.push("  --token <token>    Bearer token sent as `Authorization: Bearer <token>`\n")
     out.push("  --role <role>      viewer, graphics, audio, replay, operator, or admin\n")
     out.push("                     [default: operator]\n\n")
+    out.push("Device administration:\n")
+    out.push("  --admin-control <127.0.0.1:port>\n")
+    out.push("                     freemixd --control-listen address, for pairing phones and\n")
+    out.push("                     tablets. The administrator key is read only from the\n")
+    out.push("                     FREEMIX_ADMIN_TOKEN environment variable\n")
+    out.push("  --devices          Open the window or snapshot with the Devices panel\n\n")
     out.push("Session options:\n")
     out.push("  --window           Open the macOS switcher with Program and Preview monitors.\n")
     out.push("                     The daemon grants permissions based on the bearer token.\n")
     out.push("                     Keys: 1-8 preview, Space cut, F or Return transition, T style,\n")
     out.push("                     D speed, B fade to black, Shift+1-8 overlays, Shift+R record,\n")
-    out.push("                     Shift+S stream (press twice), arrows page, R refresh, Esc clear\n")
+    out.push("                     Shift+S stream (press twice), arrows page, R refresh, Esc clear,\n")
+    out.push("                     Command+D paired devices\n")
     out.push("  --window-size WxH  Initial window size [default: 1180x760, minimum: 800x560]\n")
     out.push("  --window-snapshot <png>\n")
     out.push("                     Connect without opening a window, write the live operator\n")
@@ -315,6 +343,11 @@ pub fn help_text() -> str {
     out.push("                     Take an input on overlay channel 1..=8, or turn it off\n")
     out.push("  status             Refresh /api/status and print the operator status bar\n")
     out.push("  role <role>        Switch the session role locally (viewer/operator/...)\n")
+    out.push("  devices            Show the web gateway and its paired devices\n")
+    out.push("  pair <role>        Issue a one-time code: viewer, audio, replay, graphics\n")
+    out.push("                     or operator (pair cancel withdraws it)\n")
+    out.push("  revoke <id> confirm\n")
+    out.push("                     Unpair a device and end its sessions\n")
     out.push("  help               Show operator command help\n")
     out.push("  quit, exit         Exit cleanly (EOF on stdin also exits 0)\n")
     out.push("\nHTTP routes used against freemixd:\n")
@@ -334,6 +367,9 @@ pub fn operator_help_text() -> str {
     out.push("  overlay <1..8> <input|off>         take a source on an overlay channel or turn it off\n")
     out.push("  status                             refresh daemon status\n")
     out.push("  role <viewer|graphics|audio|replay|operator|admin>\n")
+    out.push("  devices                            web gateway and paired devices (needs --admin-control)\n")
+    out.push("  pair <role> | pair cancel          issue or withdraw a one-time pairing code\n")
+    out.push("  revoke <id> [confirm]              unpair a device and end its sessions\n")
     out.push("  help                               this help\n")
     out.push("  quit | exit                        leave the console\n")
     out
