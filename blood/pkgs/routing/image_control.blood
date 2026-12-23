@@ -1,0 +1,143 @@
+namespace freemix.routing
+
+// A show asset never contains a colon, so one can end it and separate the options.
+pub const IMAGE_SOURCE_USAGE: str = "sequence:asset://DIR/F_0001.png[:rate=N[/D]][:gaps=hold|skip|reject][:end=loop|once|hold][:fit=FIT] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...] with OPTION = hold=FRAMES | transition=fade|cut|wipe|slide | over=FRAMES | shuffle[=SEED] | loop=on|off | fit=FIT | motion=X/Y/SIZE-X/Y/SIZE,... (1/10000 of the canvas), FIT = fit|fill|stretch|1:1"
+
+priv fn image_problem() -> Usage { problem(IMAGE_SOURCE_USAGE) }
+
+priv fn small(text: str) -> u32 fails { Usage } {
+    let n = std.num.parse_u64(text) ?? 0xffff_ffff_ffff
+    if n > 0xffff_ffff { fail image_problem() }
+    n.to_u32()
+}
+
+priv fn slide_focus(text: str) -> freemix.protocol.WireSlideFocus fails { Usage } {
+    let n = text.split("/")
+    if n.len() != 3 { fail image_problem() }
+    freemix.protocol.WireSlideFocus { x: small(n[0])?, y: small(n[1])?, size: small(n[2])? }
+}
+
+/// The assets at the front of the text, and the words after them.
+priv fn split_assets(text: str) -> (Vec<str>, Vec<str>) fails { Usage } {
+    let parts = text.split(":")
+    if parts.len() < 2 || parts[0] != "asset" { fail image_problem() }
+    let uris: Vec<str> = []
+    let i: u64 = 1
+    while i + 1 < parts.len() && parts[i + 1].starts_with("//") {
+        if !parts[i].ends_with(",asset") { fail image_problem() }
+        uris.push("asset:${parts[i][0..parts[i].len() - 6]}")
+        i += 1
+    }
+    uris.push("asset:${parts[i]}")
+    let options: Vec<str> = []
+    for k in i + 1..parts.len() {
+        // The colon of `fit=1:1` is not a separator.
+        if parts[k] == "1" && parts[k - 1] == "fit=1" && k > i + 1 {
+            let last = options.len() - 1
+            options[last] = "fit=1:1"
+        } else { options.push(parts[k].clone()) }
+    }
+    (uris, options)
+}
+
+priv fn image_option(word: str, mut seen: Vec<str>) -> (str, str) fails { Usage } {
+    let bare = word == "shuffle"
+    let pair = std.text.split_once(if bare { "shuffle=" } else { word }, "=") catch { _ => fail image_problem() }
+    if (!bare && pair.after.is_empty()) || seen.contains(pair.before) { fail image_problem() }
+    seen.push(pair.before.clone())
+    (pair.before.clone(), pair.after.clone())
+}
+
+priv fn image_fit(text: str) -> freemix.types.OutputScaling fails { Usage } {
+    freemix.io.parse_output_scaling(text) catch { _ => fail image_problem() }
+}
+
+priv fn sequence_source(text: str) -> freemix.protocol.WireInputSource fails { Usage } {
+    let (uris, options) = split_assets(text)?
+    if uris.len() != 1 { fail image_problem() }
+    let config = freemix.protocol.WireImageSequence { uri: uris[0].clone() }
+    let seen: Vec<str> = []
+    for word in options {
+        let (key, value) = image_option(word, mut seen)?
+        match key {
+            "rate" => {
+                let n = value.split("/")
+                if n.len() > 2 { fail image_problem() }
+                config.rate = freemix.types.FrameRate { num: small(n[0])?.to_u64(), den: if n.len() == 2 { small(n[1])?.to_u64() } else { 1 } }
+            },
+            "gaps" => { config.gaps = match value {
+                "reject" => .Reject, "hold" => .HoldPrevious, "skip" => .Skip, _ => fail image_problem(),
+            } },
+            "end" => { config.end = match value {
+                "once" => .Once, "loop" => .Loop, "hold" => .Hold, _ => fail image_problem(),
+            } },
+            "fit" => { config.fit = image_fit(value)? },
+            _ => fail image_problem(),
+        }
+    }
+    .Sequence { config: move config }
+}
+
+priv fn slideshow_source(text: str, list: bool) -> freemix.protocol.WireInputSource fails { Usage } {
+    let (uris, options) = split_assets(text)?
+    if !list && uris.len() != 1 { fail image_problem() }
+    let config = freemix.protocol.WireSlideshow {
+        images: if list { .List { uris: uris.clone() } } else { .Folder { uri: uris[0].clone() } }
+    }
+    let seen: Vec<str> = []
+    for word in options {
+        let (key, value) = image_option(word, mut seen)?
+        match key {
+            "hold" => { config.slide_frames = small(value)? },
+            "over" => { config.transition_frames = small(value)? },
+            "transition" => { config.transition = match value {
+                "cut" => .Cut, "fade" => .Fade, "wipe" => .Wipe, "slide" => .Slide, _ => fail image_problem(),
+            } },
+            "shuffle" => {
+                let seed: Option<u64> = .None
+                if !value.is_empty() { seed = .Some(std.num.parse_u64(value) catch { _ => fail image_problem() }) }
+                config.order = .Shuffle { seed }
+            },
+            "loop" => { config.repeat = match value { "on" => true, "off" => false, _ => fail image_problem() } },
+            "fit" => { config.fit = image_fit(value)? },
+            "motion" => for item in value.split(",") {
+                let ends = item.split("-")
+                if ends.len() != 2 { fail image_problem() }
+                config.moves.push(freemix.protocol.WireSlideMove { from: slide_focus(ends[0])?, to: slide_focus(ends[1])? })
+            },
+            _ => fail image_problem(),
+        }
+    }
+    .Slideshow { config: move config }
+}
+
+priv fn focus_text(f: freemix.protocol.WireSlideFocus) -> str { "${f.x}/${f.y}/${f.size}" }
+
+/// The text `input_source` reads back as the same settings, or None for other sources. It names
+/// the show's assets: only for whoever is editing the input, never for public status.
+pub fn image_source_text(source: freemix.protocol.WireInputSource) -> Option<str> {
+    match source {
+        .Sequence { config: c } => {
+            let gaps = match c.gaps { .Reject => "reject", .HoldPrevious => "hold", .Skip => "skip" }
+            let end = match c.end { .Once => "once", .Loop => "loop", .Hold => "hold" }
+            .Some("sequence:${c.uri}:rate=${c.rate.num}/${c.rate.den}:gaps=${gaps}:end=${end}:fit=${freemix.io.format_output_scaling(c.fit)}")
+        },
+        .Slideshow { config: c } => {
+            let out = match c.images { .Folder { uri } => "slideshow:${uri}", .List { uris } => "slides:${std.text.join(uris, ",")}" }
+            let transition = match c.transition { .Cut => "cut", .Fade => "fade", .Wipe => "wipe", .Slide => "slide" }
+            out.push(":hold=${c.slide_frames}:transition=${transition}:over=${c.transition_frames}")
+            match c.order {
+                .Listed => {},
+                .Shuffle { seed: .Some(seed) } => out.push(":shuffle=${seed}"),
+                .Shuffle { .. } => out.push(":shuffle"),
+            }
+            out.push(":loop=${if c.repeat { "on" } else { "off" }}:fit=${freemix.io.format_output_scaling(c.fit)}")
+            if !c.moves.is_empty() {
+                let moves = c.moves.map { m => "${focus_text(m.from)}-${focus_text(m.to)}" }
+                out.push(":motion=${std.text.join(moves, ",")}")
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}

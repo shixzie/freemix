@@ -78,6 +78,8 @@ priv fn source_valid(source: WireInputSource) -> bool {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
         .Generator { .. } | .Replay => true,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
+        .Sequence { config } => config.is_valid(),
+        .Slideshow { config } => config.is_valid(),
         .Device { stable_key } => valid_label(stable_key, MAX_INPUT_SOURCE_BYTES),
         .SystemAudio { device } => valid_label(device, MAX_INPUT_SOURCE_BYTES),
         .Network { endpoint } => valid_label(endpoint, MAX_INPUT_SOURCE_BYTES) && !endpoint.contains("@") &&

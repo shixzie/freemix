@@ -219,12 +219,7 @@ priv fn validate_input_kind(
             try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.system_audio")) }
         },
         .Image { config } => {
-            if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) {
-                errors.push(ValidationError { entity, field: "kind.image.asset_uri", kind: ValidationErrorKind.OutOfRange })
-            } else if !is_image_file_name(config.asset_uri) {
-                errors.push(ValidationError { entity, field: "kind.image.asset_uri", kind: ValidationErrorKind.FormatMismatch })
-            }
-            let _ = config.fit
+            try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.image")) }
         },
         .Slideshow { config } => {
             try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.slideshow")) }

@@ -1,0 +1,51 @@
+namespace freemix.protocol
+
+priv fn image_edit(source: WireInputSource) -> InputCommand {
+    .Replace { input: WireInputId { value: 5 }, source: source.clone() }
+}
+
+test "image control: sequence and slideshow settings round-trip and are bounded on the wire" {
+    let seq = WireImageSequence { uri: "asset://sting/f_0001.png", rate: freemix.types.FPS_2997, gaps: .Skip, end: .Hold, fit: .Fill }
+    let show = WireSlideshow { images: .List { uris: ["asset://a.png", "asset://夏/b.SVG"] }, slide_frames: 90, transition: .Wipe
+        transition_frames: 12, order: .Shuffle { seed: .Some(0x1_0000_0001) }, repeat: false, fit: .Stretch
+        moves: [WireSlideMove { from: WireSlideFocus {}, to: WireSlideFocus { x: 2500, y: 100, size: 5000 } }] }
+    for source in [WireInputSource.Sequence { config: seq.clone() }, .Slideshow { config: show.clone() }] {
+        let edit = image_edit(source)
+        edit.validate()?
+        assert std.json.decode<InputCommand>(std.json.encode(edit))? == edit && !edit.requests_import()
+    }
+    let longest: Vec<str> = []
+    for i in 0..64u64 { longest.push("asset://p/${1_000_000 + i}.png") }
+    let full = WireSlideshow { images: .List { uris: longest.clone() } }
+    assert full.is_valid()
+    longest.push("asset://p/x.png")
+    full.images = .List { uris: longest.clone() }
+    assert !full.is_valid()
+}
+
+test "image control: host paths, unsafe assets and out-of-range settings are refused" {
+    for uri in ["/private/f_1.png", "file:///private/f_1.png", "asset:///private/f_1.png", "asset://a/../f_1.png",
+        "asset://a//f_1.png", "asset://a/f_1.png?x", "asset://a/f%31.png", "asset://a\\f_1.png", "asset://", "asset://a:b/f_1.png"] {
+        let seq = WireImageSequence { uri: uri.clone() }
+        assert (try image_edit(.Sequence { config: seq }).validate()).is_err()
+        for images in [WireSlideshowImages.Folder { uri: uri.clone() }, .List { uris: [uri.clone()] }] {
+            assert (try image_edit(.Slideshow { config: WireSlideshow { images: images.clone() } }).validate()).is_err()
+        }
+    }
+    for uri in ["asset://f_1.png", "asset://a/logo.png", "asset://a/f_1.svg", "asset://a/f_1.tif", "asset://a/1234567890123456789.png"] {
+        assert !(WireImageSequence { uri: uri.clone() }).is_valid()
+    }
+    for rate in [(0u64, 1u64), (1u64, 0u64), (1u64, 2u64), (1001u64, 1u64), (200_000u64, 100_001u64)] {
+        assert !(WireImageSequence { uri: "asset://a/1.png", rate: freemix.types.FrameRate { num: rate.0, den: rate.1 } }).is_valid()
+    }
+    let good = WireSlideshow { images: .Folder { uri: "asset://pics" } }
+    assert good.is_valid()
+    let bad: Vec<WireSlideshow> = Vec.filled(6, good.clone())
+    bad[0].slide_frames = 0
+    bad[1].slide_frames = 1_000_001
+    bad[2].transition_frames = 3601
+    bad[3].moves = Vec.filled(65, WireSlideMove { from: WireSlideFocus {}, to: WireSlideFocus {} })
+    bad[4].moves = [WireSlideMove { from: WireSlideFocus { x: 1 }, to: WireSlideFocus {} }]
+    bad[5].images = .List { uris: ["asset://movie.mp4"] }
+    for show in bad { assert !show.is_valid() }
+}

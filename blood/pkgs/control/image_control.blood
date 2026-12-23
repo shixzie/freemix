@@ -1,0 +1,27 @@
+namespace freemix.control
+
+priv fn sequence_settings(c: freemix.protocol.WireImageSequence) -> freemix.model.ImageInputConfig {
+    freemix.model.ImageInputConfig { asset_uri: c.uri.clone(), fit: c.fit, sequence: .Some(freemix.model.ImageSequenceConfig {
+        rate: c.rate
+        gaps: match c.gaps { .Reject => .Reject, .HoldPrevious => .HoldPrevious, .Skip => .Skip }
+        end: match c.end { .Once => .Once, .Loop => .Loop, .Hold => .Hold }
+    }) }
+}
+
+priv fn slide_window(f: freemix.protocol.WireSlideFocus) -> freemix.model.SlideshowFocus {
+    freemix.model.SlideshowFocus { x: f.x, y: f.y, size: f.size }
+}
+
+priv fn slideshow_settings(c: freemix.protocol.WireSlideshow) -> freemix.model.SlideshowConfig {
+    let seed: Option<u64> = if c.order is .Shuffle { seed } { seed } else { .None }
+    freemix.model.SlideshowConfig {
+        source: match c.images {
+            .Folder { uri } => .Folder { folder: uri.clone() },
+            .List { uris } => .List { items: uris.map { uri => freemix.model.SlideshowItem { asset_uri: uri.clone() } } },
+        }
+        slide_frames: c.slide_frames, transition_frames: c.transition_frames
+        transition: match c.transition { .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .Slide => .Slide }
+        fit: c.fit, random_order: c.order is .Shuffle { .. }, loop_list: c.repeat, seed
+        motions: c.moves.map { m => freemix.model.SlideshowMotion { from: slide_window(m.from), to: slide_window(m.to) } }
+    }
+}

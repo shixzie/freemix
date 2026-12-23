@@ -1,0 +1,22 @@
+namespace freemix.model
+
+test "image control: loading a project checks sequence and slideshow settings" {
+    let p = Project.new(freemix.types.ProjectId { value: 9 }, "Images")?
+    let id = freemix.types.InputId { value: 1 }
+    let image = ImageInputConfig { asset_uri: "asset://sting/f_0001.png", sequence: .Some(ImageSequenceConfig {}) }
+    let issues: Vec<ValidationError> = []
+    validate_input_kind(p, id, .Image { config: image.clone() }, mut issues)
+    assert issues.is_empty()
+    let slow = image.clone()
+    slow.sequence = .Some(ImageSequenceConfig { rate: freemix.types.FrameRate { num: 1, den: 0 } })
+    let logo = image.clone()
+    logo.asset_uri = "asset://sting/logo.png"
+    let movie = ImageInputConfig { asset_uri: "asset://sting/logo.mov" }
+    let host = ImageInputConfig { asset_uri: "/sting/logo.png" }
+    for config in [slow, logo, movie, host] { validate_input_kind(p, id, .Image { config: config.clone() }, mut issues) }
+    assert issues.len() == 4
+    assert issues[0].field == "kind.image.sequence.rate" && issues[0].kind == .OutOfRange
+    assert issues[1].field == "kind.image.sequence" && issues[1].kind == .FormatMismatch
+    assert issues[2].field == "kind.image.asset_uri" && issues[2].kind == .FormatMismatch
+    assert issues[3].field == "kind.image.asset_uri" && issues[3].kind == .OutOfRange
+}

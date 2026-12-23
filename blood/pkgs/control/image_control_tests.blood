@@ -1,0 +1,67 @@
+namespace freemix.control
+
+test "image control: settings the wire admits are exactly settings the model admits" {
+    let show = freemix.protocol.WireSlideshow { images: .Folder { uri: "asset://pics" } }
+    (input_source(.Slideshow { config: show.clone() })).validate()?
+    show.images = .List { uris: ["asset://a.TIFF", "asset://b.svg"] }
+    show.slide_frames = 1_000_000
+    show.transition_frames = 3600
+    show.moves = Vec.filled(64, freemix.protocol.WireSlideMove {
+        from: freemix.protocol.WireSlideFocus { x: 9000, y: 9000, size: 1000 }, to: freemix.protocol.WireSlideFocus {}
+    })
+    assert show.is_valid()
+    (input_source(.Slideshow { config: show.clone() })).validate()?
+    for uri in ["asset://s/f_1.png", "asset://s/001.JPEG", "asset://s/a1b.webp", "asset://f_1.png", "asset://s/f_1.svg", "asset://s/f.png",
+        "asset://s/1234567890123456789.png", "asset://s/../1.png", "asset://s/1.png/", "asset://s/.1.png", "/s/1.png"] {
+        for rate in [freemix.types.FPS_25, freemix.types.FrameRate { num: 1, den: 2 }, freemix.types.FrameRate { num: 1000, den: 1 }] {
+            let seq = freemix.protocol.WireImageSequence { uri: uri.clone(), rate }
+            assert seq.is_valid() == (try sequence_settings(seq).validate()).is_ok()
+        }
+    }
+}
+
+test "image control: create, replace, undo and recovery keep the saved settings and publish none of them" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "images.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let editor = pc_caller(.Graphics)
+        let id = pc_id(5)
+        let seq = freemix.protocol.WireImageSequence { uri: "asset://private/f_0001.png", rate: freemix.types.FPS_2997, gaps: .Skip, end: .Once, fit: .Fill }
+        let show = freemix.protocol.WireSlideshow { images: .List { uris: ["asset://private/a.png", "asset://private/b.png"] }
+            slide_frames: 90, transition: .Wipe, transition_frames: 12, order: .Shuffle { seed: .Some(7) }, repeat: false, fit: .Stretch
+            moves: [freemix.protocol.WireSlideMove { from: freemix.protocol.WireSlideFocus {}, to: freemix.protocol.WireSlideFocus { x: 1, y: 2, size: 5000 } }] }
+        let saved_seq = freemix.model.InputKind.Image { config: sequence_settings(seq) }
+        let saved_show = freemix.model.InputKind.Slideshow { config: slideshow_settings(show) }
+        let create = input_cmd("create", .Create { input: id, name: "Pictures", source: .Slideshow { config: show.clone() } })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), create, 1)?) == "forbidden"
+        let steps = [
+            (create.clone(), saved_show.clone()),
+            (input_cmd("sequence", .Replace { input: id, source: .Sequence { config: seq.clone() } }), saved_seq.clone()),
+            (pc_cmd("undo", "undo", .Undo { expected_edit: 2 }), saved_show.clone()),
+            (pc_cmd("redo", "redo", .Redo { expected_edit: 2 }), saved_seq.clone()),
+            (input_cmd("back", .Replace { input: id, source: .Slideshow { config: show.clone() } }), saved_show.clone()),
+            (input_cmd("still", .Replace { input: id, source: .Image { uri: "asset://private/f_0001.png" } }),
+                freemix.model.InputKind.Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://private/f_0001.png" } }),
+            (input_cmd("again", .Replace { input: id, source: .Slideshow { config: show.clone() } }), saved_show.clone()),
+        ]
+        for i in 0..steps.len() {
+            assert pc_accepted_revision(control_submit_at(mut core, editor, steps[i].0, 10 + i)?) == i + 1
+            assert core.project_template.inputs[4].kind == steps[i].1 && core.project_template.validate().is_valid()
+            let wire = freemix.protocol.encode_server_line(.DurableEventBatch(core.events_page(i, 1).batches[0].clone()))?
+            assert !wire.contains("private") && !wire.contains("asset://")
+        }
+        assert !core.snapshot().inputs[4].movie
+        let before = core.project_template.clone()
+        let bad = seq.clone()
+        bad.uri = "/private/f_0001.png"
+        assert control_submit_at(mut core, editor, input_cmd("bad", .Replace { input: id, source: .Sequence { config: bad } }), 50)? is .Rejected { .. }
+        assert core.revision() == steps.len() && core.project_template == before
+        for mutation in freemix.persistence.scan_journal(root)?.records {
+            assert !mutation.payload.contains("private") && !mutation.payload.contains("asset://")
+        }
+        let restored = recover_control_core(cfg, root)?
+        assert restored.project_template.inputs[4].kind == saved_show
+    }
+}

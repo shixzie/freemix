@@ -2373,13 +2373,16 @@ pub enum WireGeneratorVideo {
     Bars
 }
 
-@derive(Eq, Hash, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub enum WireInputSource {
     Generator { video: WireGeneratorVideo, tone_hz: Option<u32> }
     Media { uri: str }
     Device { stable_key: str }
     Network { endpoint: str }
     SystemAudio { device: str }
+    /// One still, even when its name is numbered.
     Image { uri: str }
+    Sequence { config: WireImageSequence }
+    Slideshow { config: WireSlideshow }
     Replay
 }

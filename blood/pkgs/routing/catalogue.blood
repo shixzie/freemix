@@ -2,7 +2,7 @@ namespace freemix.routing
 
 pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID"
 pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
-pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay"
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {
     if byte >= '0' && byte <= '9' { return byte - '0' }
@@ -41,13 +41,16 @@ pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage
         "device" => .Device { stable_key: value },
         "system-audio" => .SystemAudio { device: value },
         "network" => .Network { endpoint: value },
+        "sequence" => sequence_source(value)?,
+        "slideshow" => slideshow_source(value, false)?,
+        "slides" => slideshow_source(value, true)?,
         _ => fail problem(SOURCE_USAGE),
     }
     // Share validation with graphical editing, including private URL fields.
     let check = freemix.protocol.InputCommand.Replace {
         input: freemix.protocol.WireInputId { value: 1 }, source: src.clone(),
     }
-    check.validate() catch { _ => fail problem(SOURCE_USAGE) }
+    check.validate() catch { _ => fail if src is .Sequence { .. } | .Slideshow { .. } { image_problem() } else { problem(SOURCE_USAGE) } }
     move src
 }
 

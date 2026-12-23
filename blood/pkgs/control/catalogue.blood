@@ -15,6 +15,8 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
         .Network { endpoint } => .Network { config: freemix.model.NetworkStreamConfig { url: endpoint.clone() } },
         .SystemAudio { device } => .SystemAudio { config: freemix.model.SystemAudioConfig { device: device.clone() } },
         .Image { uri } => .Image { config: freemix.model.ImageInputConfig { asset_uri: uri.clone() } },
+        .Sequence { config } => .Image { config: sequence_settings(config) },
+        .Slideshow { config } => .Slideshow { config: slideshow_settings(config) },
         .Replay => .Replay,
     }
 }

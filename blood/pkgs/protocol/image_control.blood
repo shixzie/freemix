@@ -1,0 +1,142 @@
+namespace freemix.protocol
+
+// Settings of slideshows and numbered image sequences (IN-009, IN-010). The bounds here are those
+// of `freemix.model`, which checks every edit again before it is accepted.
+
+pub const MAX_SLIDESHOW_IMAGES: u64 = 64
+pub const MAX_SLIDESHOW_URI_BYTES: u64 = 4096
+pub const MAX_SLIDESHOW_FOLDER_BYTES: u64 = 256
+pub const MAX_SLIDESHOW_FRAMES: u32 = 1_000_000
+pub const MAX_SLIDESHOW_TRANSITION_FRAMES: u32 = 3600
+pub const MAX_SLIDESHOW_MOVES: u64 = 64
+
+/// What a missing frame number does.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSequenceGaps { Reject, HoldPrevious, Skip }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSequenceEnd { Once, Loop, Hold }
+
+/// Plays the numbered files beside `uri`, itself one of them, as a clip.
+@derive(Eq, Show, std.Json)
+pub struct WireImageSequence {
+    pub uri: str
+    pub rate: freemix.types.FrameRate = freemix.types.FPS_25
+    pub gaps: WireSequenceGaps = WireSequenceGaps.HoldPrevious
+    pub end: WireSequenceEnd = WireSequenceEnd.Loop
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSlideTransition { Cut, Fade, Wipe, Slide }
+
+@derive(Eq, Show, std.Json)
+pub enum WireSlideshowImages {
+    Folder { uri: str }
+    List { uris: Vec<str> }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireSlideOrder {
+    Listed
+    /// Without a seed the order still stays the same for one input.
+    Shuffle { seed: Option<u64> }
+}
+
+/// A canvas-shaped window, in ten-thousandths of the canvas.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireSlideFocus {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    /// 1000..=10_000; the whole canvas is 10_000.
+    pub size: u32 = 10_000
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireSlideMove {
+    pub from: WireSlideFocus
+    pub to: WireSlideFocus
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireSlideshow {
+    pub images: WireSlideshowImages
+    pub slide_frames: u32 = 150
+    pub transition: WireSlideTransition = WireSlideTransition.Fade
+    pub transition_frames: u32 = 30
+    pub order: WireSlideOrder = WireSlideOrder.Listed
+    pub repeat: bool = true
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    /// Taken in turn by the slides. Empty keeps them still.
+    pub moves: Vec<WireSlideMove> = []
+}
+
+/// Strict `asset://` syntax: a relative path in the show, never a host path.
+priv fn valid_asset(uri: str, limit: u64) -> bool {
+    if uri.len() > limit || !uri.starts_with("asset://") { return false }
+    let key: str = uri["asset://".len()..].clone()
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 || b == '\\' || b == '?' || b == '#' || b == '%' || b == ':' { return false }
+    }
+    for part in key.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// The file name of an image without its extension, or None for another kind of file.
+priv fn image_stem(uri: str, sequence: bool) -> Option<str> {
+    let parts = uri.split("/")
+    let base = parts[parts.len() - 1].clone()
+    let dot = base.len()
+    while dot > 0 && base.byte(dot - 1) != '.' { dot -= 1 }
+    if dot < 2 { return .None }
+    let ext: str = base[dot..].clone()
+    match category_key(ext) {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => {},
+        "tif" | "tiff" | "svg" if !sequence => {},
+        _ => return .None,
+    }
+    .Some(base[0..dot - 1].clone())
+}
+
+priv fn is_digit_at(text: str, i: u64) -> bool { text.byte(i) >= '0' && text.byte(i) <= '9' }
+
+/// The number is the last run of digits. The folder must be below the show's assets.
+priv fn numbered_image(uri: str) -> bool {
+    if !valid_asset(uri, MAX_INPUT_SOURCE_BYTES) || uri.split("/").len() < 4 { return false }
+    let .Some(stem) = image_stem(uri, true) else { return false }
+    let end = stem.len()
+    while end > 0 && !is_digit_at(stem, end - 1) { end -= 1 }
+    let start = end
+    while start > 0 && is_digit_at(stem, start - 1) { start -= 1 }
+    end > start && end - start <= 18
+}
+
+pub fn WireImageSequence.is_valid(s: WireImageSequence) -> bool {
+    let r = s.rate
+    r.den >= 1 && r.den <= 100_000 && r.num >= r.den && r.num <= r.den * 1000 && numbered_image(s.uri)
+}
+
+priv fn valid_focus(f: WireSlideFocus) -> bool {
+    f.size >= 1000 && f.size <= 10_000 && f.x <= 10_000 - f.size && f.y <= 10_000 - f.size
+}
+
+pub fn WireSlideshow.is_valid(s: WireSlideshow) -> bool {
+    if s.slide_frames < 1 || s.slide_frames > MAX_SLIDESHOW_FRAMES ||
+        s.transition_frames > MAX_SLIDESHOW_TRANSITION_FRAMES || s.moves.len() > MAX_SLIDESHOW_MOVES { return false }
+    for m in s.moves { if !valid_focus(m.from) || !valid_focus(m.to) { return false } }
+    match s.images {
+        .Folder { uri } => valid_asset(uri, MAX_SLIDESHOW_FOLDER_BYTES),
+        .List { uris } => {
+            if uris.is_empty() || uris.len() > MAX_SLIDESHOW_IMAGES { return false }
+            let total: u64 = 0
+            for uri in uris {
+                if !valid_asset(uri, MAX_INPUT_SOURCE_BYTES) || image_stem(uri, false).is_none() { return false }
+                total += uri.len()
+            }
+            total <= MAX_SLIDESHOW_URI_BYTES
+        },
+    }
+}

@@ -1,0 +1,50 @@
+namespace freemix.routing
+
+test "image control: sequences and slideshows share one short grammar that round-trips" {
+    assert input_source("sequence:asset://sting/f_0001.png")? ==
+        .Sequence { config: freemix.protocol.WireImageSequence { uri: "asset://sting/f_0001.png" } }
+    assert input_source("sequence:asset://sting/f_0001.png:fit=1:1:rate=30000/1001:gaps=skip:end=once")? ==
+        .Sequence { config: freemix.protocol.WireImageSequence { uri: "asset://sting/f_0001.png", rate: freemix.types.FPS_2997
+            gaps: .Skip, end: .Once, fit: .OneToOne } }
+    assert input_source("slideshow:asset://Summer pics")? ==
+        .Slideshow { config: freemix.protocol.WireSlideshow { images: .Folder { uri: "asset://Summer pics" } } }
+    let listed = parse(["input", "add", "5", "Sponsors",
+        "slides:asset://a,b.png,asset://c=d.jpg:hold=90:transition=wipe:over=12:shuffle=7:loop=off:motion=0/0/10000-2500/1000/5000"])?
+    assert listed.role() == .Graphics && listed == .Inputs(.Create {
+        input: freemix.protocol.WireInputId { value: 5 }, name: "Sponsors", source: .Slideshow { config: freemix.protocol.WireSlideshow {
+            images: .List { uris: ["asset://a,b.png", "asset://c=d.jpg"] }, slide_frames: 90, transition: .Wipe, transition_frames: 12
+            order: .Shuffle { seed: .Some(7) }, repeat: false
+            moves: [freemix.protocol.WireSlideMove { from: freemix.protocol.WireSlideFocus {}
+                to: freemix.protocol.WireSlideFocus { x: 2500, y: 1000, size: 5000 } }]
+        } }
+    })
+    for text in ["sequence:asset://s/1.png:gaps=reject:end=hold:rate=50:fit=fill", "slideshow:asset://p:shuffle:fit=1:1",
+        "slides:asset://a.svg:transition=cut:over=0:motion=0/0/9000-0/0/10000,0/0/10000-9000/9000/1000",
+        "slides:asset://a.png,asset://b.png:transition=slide:shuffle=18446744073709551615:fit=stretch"] {
+        let source = input_source(text)?
+        let .Some(full) = image_source_text(source) else { assert false; return }
+        assert input_source(full)? == source && image_source_text(input_source(full)?) == .Some(full)
+    }
+    // Only `,asset://` starts another picture. This names one file below the show's assets.
+    assert input_source("slides:asset://a.png,/b.png")? == .Slideshow { config: freemix.protocol.WireSlideshow {
+        images: .List { uris: ["asset://a.png,/b.png"] } } }
+    // A plain image is still a still.
+    assert input_source("image:asset://sting/f_0001.png")? == .Image { uri: "asset://sting/f_0001.png" }
+    assert image_source_text(.Replay).is_none()
+}
+
+test "image control: malformed settings are refused without repeating private text" {
+    for bad in ["sequence:", "sequence:/private/f_1.png", "sequence:asset://private/logo.png", "sequence:asset://private_1.png",
+        "sequence:asset://private/1.png:rate=0", "sequence:asset://private/1.png:rate=1/0", "sequence:asset://private/1.png:rate=25/1/1",
+        "sequence:asset://private/1.png:rate=99999999999999999999", "sequence:asset://private/1.png:rate=25:rate=30",
+        "sequence:asset://private/1.png,asset://private/2.png", "sequence:asset://private/1.png:gaps", "sequence:asset://private/1.png:hold=5",
+        "sequence:asset://private/1.png:", "slideshow:/private/pics", "slideshow:asset://private/../x", "slideshow:asset://private:hold=0",
+        "slideshow:asset://private:transition=dip", "slideshow:asset://private:shuffle=", "slideshow:asset://private:shuffle=x",
+        "slideshow:asset://private:loop=yes", "slideshow:asset://private:fit=1", "slideshow:asset://private:motion=0/0/10000",
+        "slideshow:asset://private:motion=1/0/10000-0/0/10000", "slideshow:asset://private:motion=0/0/999-0/0/999",
+        "slideshow:asset://a,asset://private", "slides:asset://private.mov", "slides:asset://a.png;asset://private.png",
+        "slides:asset://a.png,"] {
+        let .Err(e) = (try input_source(bad)) else { assert bad == ""; return }
+        assert !e.message.contains("private")
+    }
+}
