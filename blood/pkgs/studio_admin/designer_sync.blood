@@ -1,0 +1,471 @@
+namespace freemix.studio_admin
+
+// What the layer designer knows of the daemon's scenes: the scene list and
+// one open layout. It does no I/O and reads no clock. The host feeds it every
+// durable revision and every answer, and sends the request `next` returns.
+//
+// The list stays published until a complete newer one replaces it. A layout
+// is current or absent, never outdated.
+
+priv const DS_ANSWER_MS: u64 = 5_000
+priv const DS_RETRY_MS: u64 = 500
+priv const DS_RETRY_MAX_MS: u64 = 8_000
+priv const DS_REFUSED_MS: u64 = 30_000
+// Between restarts of a list that kept changing while it was read.
+priv const DS_PAUSE_MS: u64 = 100
+
+/// Scenes past this many are counted in `omitted`, not listed.
+pub const MAX_DESIGNER_SCENES: u64 = 1_024
+
+/// What one durable event may have done to scenes. Events that cannot touch a
+/// scene or a Scene input, such as takes and mixer moves, have none.
+@derive(Eq, Show)
+pub enum DesignerImpact {
+    Layout { change: freemix.protocol.SceneLayoutChange }
+    /// An input was added, removed or replaced, so a scene may be shown by
+    /// other inputs. Layouts do not change with it.
+    Inputs
+    /// An undo or redo. Layouts it carries in the same commit are trusted.
+    History
+    /// Scenes were added, removed or renamed, the show was replaced, or the
+    /// event is not understood.
+    Scenes
+}
+
+@derive(Copy, Eq, Show)
+pub enum DesignerCommit {
+    Applied
+    /// At or below the current revision. Nothing was done.
+    Repeated
+    /// Revisions were missed. Everything is read again, and the host should
+    /// also ask for a new snapshot.
+    Gap
+    /// Offline, or of another server. Nothing was done.
+    Foreign
+}
+
+@derive(Copy, Eq, Show)
+pub enum DesignerReceipt {
+    Applied
+    /// Not the answer to the request in flight. Nothing was done.
+    Ignored
+    /// A genuine answer that a newer change or another choice made useless.
+    Overtaken
+    /// An answer that cannot be right. It is asked again after a delay.
+    Rejected
+}
+
+@derive(Eq)
+priv struct DsFlight { id: str, query: freemix.protocol.SceneQuery, at: u64, base: u64 }
+
+@derive(Eq)
+priv struct DsRetry { failures: u64 = 0, at: u64 = 0, problem: str = "" }
+
+// A list being read. All pages must describe the same scenes.
+@derive(Eq)
+priv struct DsPages {
+    first: u64
+    last: u64
+    total: u32
+    rows: Vec<freemix.protocol.SceneSummary> = []
+    // When the last page came.
+    done: Option<u64> = .None
+}
+
+pub struct DesignerSync {
+    nonce: str
+    serial: u64 = 0
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    version: u64 = 0
+    flight: Option<DsFlight> = .None
+    asked_layout: bool = false
+
+    scenes: Vec<freemix.protocol.SceneSummary> = []
+    listed: bool = false
+    omitted: u32 = 0
+    // The revision the published list was read at, and the oldest one that
+    // would still do.
+    list_from: Option<u64> = .None
+    list_need: u64 = 0
+    pages: Option<DsPages> = .None
+    list_retry: DsRetry = DsRetry {}
+
+    scene: u64 = 0
+    view: Option<freemix.protocol.SceneLayoutView> = .None
+    // The layout must be asked for.
+    due: bool = false
+    layout_retry: DsRetry = DsRetry {}
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn DesignerSync.new(nonce: str) -> DesignerSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-scene${std.u64.MAX}")?
+    DesignerSync { nonce: nonce.clone() }
+}
+
+// ---- What the designer shows ---------------------------------------------
+
+/// Changes whenever any value below may have changed. An unrelated durable
+/// revision does not change it, so a host can keep its copies until it does.
+pub fn DesignerSync.version(s: DesignerSync) -> u64 { s.version }
+
+/// The last durable revision seen. The layout includes every change up to it.
+pub fn DesignerSync.revision(s: DesignerSync) -> u64 { s.revision }
+
+pub fn DesignerSync.scenes(s: DesignerSync) -> Vec<freemix.protocol.SceneSummary> { s.scenes.clone() }
+
+/// The number of listed scenes. None until the first complete list.
+pub fn DesignerSync.total(s: DesignerSync) -> Option<u32> { if s.listed { .Some(s.scenes.len().to_u32()) } else { .None } }
+
+/// Scenes the show has beyond MAX_DESIGNER_SCENES. They open by id.
+pub fn DesignerSync.omitted(s: DesignerSync) -> u32 { s.omitted }
+
+/// The open scene. While it is read again it has no layout; a fault stays
+/// until the answer.
+pub fn DesignerSync.layout(s: DesignerSync) -> Option<freemix.protocol.SceneLayoutView> { s.view.clone() }
+
+/// The list is missing or a newer one is being read.
+pub fn DesignerSync.refreshing(s: DesignerSync) -> bool { s.online && ds_list_wanted(s) }
+
+/// Why scenes cannot be read right now, or empty. Requests continue.
+pub fn DesignerSync.problem(s: DesignerSync) -> str {
+    if !s.layout_retry.problem.is_empty() { s.layout_retry.problem.clone() } else { s.list_retry.problem.clone() }
+}
+
+// ---- Connection ----------------------------------------------------------
+
+/// Call with every installed snapshot. The list of the same server stays on
+/// screen until it is read again; everything else starts over.
+pub fn DesignerSync.connect(mut s: DesignerSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    let same = s.server == .Some(server.clone()) && revision >= s.revision
+    let project = match s.server { .Some(old) => old.project_id == server.project_id, .None => true }
+    ds_drop_requests(mut s)
+    if !same {
+        s.scenes = []
+        s.listed = false
+        s.omitted = 0
+    }
+    // A scene id means nothing in another show.
+    if !project { s.scene = 0 }
+    s.list_from = .None
+    s.list_need = revision
+    s.server = .Some(server.clone())
+    s.revision = revision
+    s.online = true
+    ds_open_view(mut s)
+    s.version += 1
+}
+
+/// Call when the connection is lost. No later answer can be mistaken for one
+/// of the next connection.
+pub fn DesignerSync.disconnect(mut s: DesignerSync) {
+    if !s.online { return }
+    ds_drop_requests(mut s)
+    s.online = false
+    s.list_from = .None
+    s.view = .None
+    s.due = false
+    s.version += 1
+}
+
+/// Follows one scene, or none with 0. Safe to call on every pass.
+pub fn DesignerSync.open(mut s: DesignerSync, scene: u64) {
+    if s.scene == scene { return }
+    s.scene = scene
+    s.layout_retry = DsRetry {}
+    if s.online { ds_open_view(mut s) }
+    s.version += 1
+}
+
+/// Ends any delay after a failure, for a Retry button.
+pub fn DesignerSync.retry(mut s: DesignerSync) {
+    s.list_retry.at = 0
+    s.layout_retry.at = 0
+}
+
+priv fn ds_drop_requests(mut s: DesignerSync) {
+    s.flight = .None
+    s.pages = .None
+    s.list_retry = DsRetry {}
+    s.layout_retry = DsRetry {}
+}
+
+priv fn ds_open_view(mut s: DesignerSync) {
+    s.view = .None
+    s.due = false
+    // The operator waits for the layout more than for the list.
+    s.asked_layout = false
+    let .Some(server) = s.server.clone() else { return }
+    if s.scene == 0 { return }
+    s.view = .Some(freemix.protocol.SceneLayoutView.new(server, freemix.protocol.WireSceneId { value: s.scene }, s.revision))
+    s.due = true
+}
+
+// ---- Durable revisions ---------------------------------------------------
+
+/// Call once for every durable batch, with the impacts of all its events in
+/// order, or none. Do it together with advancing the session's own revision.
+pub fn DesignerSync.commit(mut s: DesignerSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    impacts: Vec<DesignerImpact>) -> DesignerCommit {
+    if !s.online || s.server != .Some(server.clone()) { return .Foreign }
+    if revision <= s.revision { return .Repeated }
+    let gap = revision - s.revision > 1
+    s.revision = revision
+    let list = gap
+    let layout = gap
+    for impact in impacts {
+        match impact {
+            .Layout { .. } => {}
+            .Inputs => { list = true }
+            .History | .Scenes => {
+                list = true
+                layout = true
+            }
+        }
+    }
+    // Only the last change of a scene has the layout after this revision.
+    let landed: Vec<u64> = []
+    for k in 0..impacts.len() {
+        let .Layout { change } = impacts[impacts.len() - 1 - k] else { continue }
+        if landed.contains(change.scene.value) { continue }
+        landed.push(change.scene.value)
+        let recount = false
+        for other in impacts {
+            if other is .Layout { change: c } && c.scene == change.scene && !ds_keeps_count(c) { recount = true }
+        }
+        // An unreadable record may be about any scene.
+        if (try change.validate()).is_err() {
+            list = true
+            layout = true
+            continue
+        }
+        if ds_land(mut s, server, change, recount) { list = true }
+    }
+    if list { ds_lose_list(mut s, revision) }
+    if layout { ds_lose_layout(mut s, revision) }
+    ds_publish(mut s)
+    if gap { .Gap } else { .Applied }
+}
+
+// Edits of one property leave the number of layers alone.
+priv fn ds_keeps_count(change: freemix.protocol.SceneLayoutChange) -> bool {
+    let .Some(edit) = change.edit else { return false }
+    match edit.operation {
+        .Layer { change: .Add { .. }, .. } | .Layer { change: .Remove, .. } => false,
+        _ => true,
+    }
+}
+
+// Applies a checked change. Returns whether the list must be read again.
+priv fn ds_land(mut s: DesignerSync, server: freemix.protocol.ServerIdentity, change: freemix.protocol.SceneLayoutChange,
+    recount: bool) -> bool {
+    if s.view is .Some(old) && old.scene == change.scene {
+        if change.layout.is_none() { ds_lose_layout(mut s, s.revision) }
+        else {
+            let next = old.clone()
+            if (try next.observe(server, s.revision, change)) == .Ok(true) {
+                s.view = .Some(move next)
+                s.due = false
+                s.layout_retry = DsRetry {}
+                s.version += 1
+            }
+        }
+    }
+    let .Some(from) = s.list_from else { return recount }
+    if s.revision <= from { return false }
+    let at: Option<u64> = .None
+    for i in 0..s.scenes.len() { if s.scenes[i].scene == change.scene { at = .Some(i) } }
+    let .Some(i) = at else { return s.omitted == 0 }
+    if !recount { return false }
+    let .Some(layout) = change.layout else { return true }
+    let layers = layout.layers() catch { _ => return true }
+    let count = layers.len().to_u32()
+    if s.scenes[i].layers != count {
+        s.scenes[i].layers = count
+        s.version += 1
+    }
+    // A list being read may have the old count.
+    ds_list_wanted(s)
+}
+
+// ---- Reading again -------------------------------------------------------
+
+priv fn ds_lose_list(mut s: DesignerSync, revision: u64) {
+    s.list_need = std.num.max(s.list_need, revision)
+    // Pages read at or after that revision already include it.
+    if s.pages is .Some(p) && p.first < revision { s.pages = .None }
+}
+
+priv fn ds_lose_layout(mut s: DesignerSync, revision: u64) {
+    let .Some(old) = s.view else { return }
+    // An answer can be ahead of the durable stream.
+    if old.revision >= revision { return }
+    let next = old.clone()
+    if next.layout.is_some() { s.version += 1 }
+    next.layout = .None
+    next.revision = revision
+    s.view = .Some(move next)
+    s.due = true
+}
+
+priv fn ds_list_wanted(s: DesignerSync) -> bool {
+    match s.list_from { .Some(from) => from < s.list_need, .None => true }
+}
+
+priv fn ds_fail(mut s: DesignerSync, layout: bool, reason: str, now_ms: u64, slow: bool = false) {
+    // A durable change can bring the layout while a request is out.
+    let wanted = if layout { s.due } else { ds_list_wanted(s) }
+    if !wanted { return }
+    let r = if layout { s.layout_retry.clone() } else { s.list_retry.clone() }
+    let wait = std.num.min(DS_RETRY_MS << std.num.min(r.failures, 4).to_u32(), DS_RETRY_MAX_MS)
+    r.failures = r.failures.saturating_add(1)
+    r.at = now_ms.saturating_add(if slow { DS_REFUSED_MS } else { wait })
+    if r.problem != reason { s.version += 1 }
+    r.problem = reason.clone()
+    if layout { s.layout_retry = move r } else { s.list_retry = move r }
+}
+
+// ---- Requests and answers ------------------------------------------------
+
+/// The next request, at most one at a time. It counts as sent from here on.
+/// Call on every pass while connected, whether or not anything changed.
+pub fn DesignerSync.next(mut s: DesignerSync, now_ms: u64) -> Option<freemix.protocol.SceneLayoutRequest> {
+    if !s.online { return .None }
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < DS_ANSWER_MS { return .None }
+        let layout = ds_layout_of(f.query)
+        let wanted = match layout { .Some(scene) => scene == s.scene, .None => true }
+        s.flight = .None
+        // Pages already read stay valid.
+        if wanted { ds_fail(mut s, layout.is_some(), "The daemon did not answer the scene request in time.", now_ms) }
+    }
+    if s.pages is .Some(p) && p.done is .Some(at) && now_ms.saturating_sub(at) >= DS_ANSWER_MS {
+        // The revisions it was read at never came.
+        s.pages = .None
+        ds_fail(mut s, false, "The scene list is ahead of the show.", now_ms)
+    }
+    let layout = s.view.is_some() && s.due && now_ms >= s.layout_retry.at
+    let reading = match s.pages { .Some(p) => p.done.is_none(), .None => true }
+    let list = ds_list_wanted(s) && reading && now_ms >= s.list_retry.at
+    if !layout && !list { return .None }
+    // Take turns, so that neither can hold up the other.
+    let query: freemix.protocol.SceneQuery = if layout && !(list && s.asked_layout) {
+        .Layout { scene: freemix.protocol.WireSceneId { value: s.scene } }
+    } else { .Index { offset: match s.pages { .Some(p) => p.rows.len().to_u32(), .None => 0 } } }
+    s.asked_layout = query is .Layout { .. }
+    s.serial += 1
+    let id = "${s.nonce}-scene${s.serial}"
+    s.flight = .Some(DsFlight { id: id.clone(), query, at: now_ms, base: s.revision })
+    .Some(freemix.protocol.SceneLayoutRequest { request_id: id, query })
+}
+
+priv fn ds_layout_of(query: freemix.protocol.SceneQuery) -> Option<u64> {
+    match query { .Layout { scene } => .Some(scene.value), .Index { .. } => .None }
+}
+
+/// The daemon answered a request with an error. `reason` is shown to the
+/// operator. False when it is not about the request in flight.
+pub fn DesignerSync.refuse(mut s: DesignerSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if !s.online || f.id != request_id { return false }
+    s.flight = .None
+    let layout = ds_layout_of(f.query)
+    if layout is .Some(scene) && scene != s.scene { return true }
+    ds_fail(mut s, layout.is_some(), reason, now_ms, !retryable)
+    true
+}
+
+/// Takes an answer. Everything but the one to the request in flight, from the
+/// connected server, is ignored.
+pub fn DesignerSync.receive(mut s: DesignerSync, message: freemix.protocol.SceneLayoutMessage, now_ms: u64) -> DesignerReceipt {
+    let .Some(f) = s.flight.clone() else { return .Ignored }
+    if !s.online || f.id != message.request_id || s.server != .Some(message.server.clone()) { return .Ignored }
+    s.flight = .None
+    let layout = ds_layout_of(f.query)
+    if layout is .Some(scene) && scene != s.scene { return .Overtaken }
+    // The daemon cannot answer from before a revision it had already sent.
+    if message.revision < f.base || (try message.validate()).is_err() { return ds_reject(mut s, layout.is_some(), now_ms) }
+    match f.query {
+        .Layout { scene } => ds_take_layout(mut s, scene, message, now_ms),
+        .Index { offset } => match message.reply {
+            .Index { offset: at, total, scenes } => ds_take_page(mut s, offset, at, total, scenes, message.revision, now_ms),
+            _ => ds_reject(mut s, false, now_ms),
+        },
+    }
+}
+
+priv fn ds_reject(mut s: DesignerSync, layout: bool, now_ms: u64) -> DesignerReceipt {
+    if !layout { s.pages = .None }
+    ds_fail(mut s, layout, "The daemon sent scenes Studio cannot use.", now_ms)
+    .Rejected
+}
+
+priv fn ds_take_layout(mut s: DesignerSync, scene: freemix.protocol.WireSceneId, message: freemix.protocol.SceneLayoutMessage,
+    now_ms: u64) -> DesignerReceipt {
+    let about = match message.reply { .Layout { layout } => layout.scene == scene, .Unavailable { scene: id, .. } => id == scene, _ => false }
+    if !about { return ds_reject(mut s, true, now_ms) }
+    let .Some(next) = s.view.clone() else { return .Overtaken }
+    if message.revision < next.revision { return .Overtaken }
+    if (try next.install(message)) != .Ok(true) { return ds_reject(mut s, true, now_ms) }
+    let unknown = next.fault == .Some(.UnknownScene)
+    s.view = .Some(move next)
+    s.due = false
+    s.layout_retry = DsRetry {}
+    s.version += 1
+    // A list that still has the removed scene is older than this answer.
+    if unknown && s.scenes.any({ row => row.scene == scene }) && s.list_from is .Some(from) && from < message.revision {
+        ds_lose_list(mut s, message.revision)
+    }
+    .Applied
+}
+
+priv fn ds_take_page(mut s: DesignerSync, asked: u32, at: u32, total: u32, scenes: Vec<freemix.protocol.SceneSummary>,
+    revision: u64, now_ms: u64) -> DesignerReceipt {
+    let p = match s.pages.clone() {
+        .Some(open) => open,
+        .None => {
+            // The pages before this one, or its own revision, are out of date.
+            if asked != 0 || revision < s.list_need { return .Overtaken }
+            DsPages { first: revision, last: revision, total }
+        }
+    }
+    let fits = at == asked && total == p.total && revision >= p.last && at.to_u64() == p.rows.len()
+    let shown: Vec<freemix.protocol.WireInputId> = []
+    for row in p.rows { for input in row.inputs { shown.push(input) } }
+    for row in scenes {
+        if p.rows.any({ old => old.scene == row.scene }) { fits = false }
+        for input in row.inputs { if shown.contains(input) { fits = false } }
+    }
+    if !fits {
+        // Only a change between two pages explains pages that disagree.
+        if at > asked || revision <= p.first { return ds_reject(mut s, false, now_ms) }
+        s.pages = .None
+        s.list_retry.at = now_ms.saturating_add(DS_PAUSE_MS)
+        return .Overtaken
+    }
+    let goal = std.num.min(total.to_u64(), MAX_DESIGNER_SCENES)
+    if scenes.is_empty() && p.rows.len() < goal { return ds_reject(mut s, false, now_ms) }
+    for row in scenes { if p.rows.len() < goal { p.rows.push(row.clone()) } }
+    p.last = revision
+    if p.rows.len() == goal { p.done = .Some(now_ms) }
+    s.pages = .Some(move p)
+    ds_publish(mut s)
+    .Applied
+}
+
+// Replaces the list once it is complete. Pages of several revisions wait for
+// the durable stream, which tells whether the list changed between them.
+priv fn ds_publish(mut s: DesignerSync) {
+    let .Some(p) = s.pages.clone() else { return }
+    if p.done.is_none() || (p.first != p.last && s.revision < p.last) { return }
+    let omitted = p.total - p.rows.len().to_u32()
+    if !s.listed || s.scenes != p.rows || s.omitted != omitted || !s.list_retry.problem.is_empty() { s.version += 1 }
+    s.scenes = p.rows.clone()
+    s.omitted = omitted
+    s.listed = true
+    s.list_from = .Some(p.first)
+    s.list_retry = DsRetry {}
+    s.pages = .None
+}

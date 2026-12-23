@@ -1,0 +1,247 @@
+namespace freemix_studio_main
+
+// The title controls page of the Outputs window. The host owns the session: it
+// calls `title_desk_frame` once per pass and performs what that returns.
+
+priv struct TitleDeskLine { button: Ref, name: TextLine, state: TextLine, spoken: str = "" }
+
+priv struct TitleDeskSlot {
+    label: TextLine
+    view: Ref
+    reload: Ref
+    keep: Ref
+    less: Ref
+    more: Ref
+    // Which field the control holds. 0 is none.
+    input: u64 = 0
+    field: u64 = 0
+    // The value last put or read, and how the control read right after.
+    text: str = ""
+    painted: str = ""
+    spoken: str = ""
+}
+
+priv struct TitleDeskPane {
+    root: Ref
+    summary: TextLine
+    filter: Picker<TitleDeskFilter>
+    pages: TextLine
+    lines: Vec<TitleDeskLine>
+    detail: TextLine
+    channel: Picker<u8>
+    fields: TextLine
+    slots: Vec<TitleDeskSlot>
+    hint: TextLine
+    buttons: Vec<(i64, Ref)>
+    take_title: str = "Take"
+    seen: TitleDeskPainted = TitleDeskPainted {}
+}
+
+priv fn title_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+    let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
+    OutputKit.speak(view, words(spoken))
+    OutputKit.tip(view, words(spoken))
+    view
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_title_desk_pane(root: Ref, picks: Ref) -> TitleDeskPane needs { OutputKit } {
+    let buttons: Vec<(i64, Ref)> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let filter = picker<TitleDeskFilter>(root, "Show titles / Mostrar títulos", "Show only some titles. / Mostrar solo algunos títulos.", 16.0, 88.0, 190.0)
+    fill_picker(mut filter, [(TitleDeskFilter.All, "All titles"), (TitleDeskFilter.OnAir, "On air"), (TitleDeskFilter.OffAir, "Off air"),
+        (TitleDeskFilter.Unsaved, "Unsaved")].to_vec())
+    let pages = text_line(root, 216.0, 93.0, 250.0)
+    buttons.push((TK_TITLES_BACK, title_desk_button(root, picks, "Previous", "Previous titles. / Títulos anteriores.", TK_TITLES_BACK, 474.0, 87.0, 98.0)))
+    buttons.push((TK_TITLES_NEXT, title_desk_button(root, picks, "Next", "Next titles. / Títulos siguientes.", TK_TITLES_NEXT, 570.0, 87.0, 94.0)))
+    let lines: Vec<TitleDeskLine> = []
+    for i in 0..TK_ROWS {
+        let y = 119.0 + i.to_f64() * 21.0
+        lines.push(TitleDeskLine { button: push_button(root, picks, "", TK_ROW + i.to_i64(), spot(15.0, y - 2.0, 60.0, 22.0)),
+            name: text_line(root, 80.0, y, 330.0), state: text_line(root, 418.0, y, 242.0) })
+    }
+    let detail = text_line(root, 20.0, 271.0, 640.0, true)
+    let channel = picker<u8>(root, "Overlay channel / Canal", "Channel that Take uses. / Canal que usa Al aire.", 16.0, 293.0, 226.0)
+    buttons.push((TK_TAKE, title_desk_button(root, picks, "Take", "Put this title on air with its unsaved fields. / Sacar al aire con los campos sin guardar.",
+        TK_TAKE, 242.0, 292.0, 130.0)))
+    buttons.push((TK_OFF, title_desk_button(root, picks, "Off air", "Take this title off its overlay. / Quitar del aire.", TK_OFF, 370.0, 292.0, 88.0)))
+    buttons.push((TK_SAVE, title_desk_button(root, picks, "Save", "Save the changed fields. / Guardar los campos cambiados.", TK_SAVE, 456.0, 292.0, 100.0)))
+    buttons.push((TK_DISCARD, title_desk_button(root, picks, "Discard", "Drop all unsaved text of this title. / Descartar el texto sin guardar.",
+        TK_DISCARD, 554.0, 292.0, 110.0)))
+    let fields = text_line(root, 20.0, 327.0, 440.0)
+    buttons.push((TK_FIELDS_BACK, title_desk_button(root, picks, "Previous", "Previous fields. / Campos anteriores.", TK_FIELDS_BACK, 474.0, 321.0, 98.0)))
+    buttons.push((TK_FIELDS_NEXT, title_desk_button(root, picks, "Next", "Next fields. / Campos siguientes.", TK_FIELDS_NEXT, 570.0, 321.0, 94.0)))
+    let slots: Vec<TitleDeskSlot> = []
+    for i in 0..TK_FIELDS {
+        let top = 352.0 + i.to_f64() * 40.0
+        let n = i.to_i64()
+        let label = text_line(root, 20.0, top, 640.0)
+        // The control itself carries this name.
+        OutputKit.spoken(label.view, false)
+        slots.push(TitleDeskSlot { label, view: input_field(root, "", "", 20.0, top + 17.0, 408.0),
+            less: title_desk_button(root, picks, "−", "One less, not yet saved. / Uno menos, sin guardar.", TK_LESS + n, 430.0, top + 14.0, 40.0),
+            more: title_desk_button(root, picks, "+", "One more, not yet saved. / Uno más, sin guardar.", TK_MORE + n, 466.0, top + 14.0, 40.0),
+            reload: title_desk_button(root, picks, "Reload", "Drop your text and show the saved value. / Mostrar el valor guardado.", TK_RELOAD + n, 502.0, top + 14.0, 84.0),
+            keep: title_desk_button(root, picks, "Keep", "Keep your text over the other operator's. / Conservar tu texto.", TK_KEEP + n, 582.0, top + 14.0, 82.0) })
+    }
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    TitleDeskPane { root, summary, filter, pages, lines: move lines, detail, channel, fields, slots: move slots, hint, buttons: move buttons }
+}
+
+// `None` for text far beyond any title.
+priv fn title_desk_read(view: Ref) -> Option<str> needs { OutputKit } {
+    let buffer: [u8; 32768] = [0; 32768]
+    if !OutputKit.copy_text(OutputKit.text(view), mut buffer, 32768, 4) { return .None }
+    .Some(copied_text(view, mut buffer))
+}
+
+// Takes what was typed since the last pass, for the fields it was typed into.
+priv fn title_desk_collect(mut p: TitleDeskPane, mut s: TitleDeskState) needs { OutputKit } {
+    for slot in mut p.slots {
+        if slot.field == 0 { continue }
+        match title_desk_read(slot.view) {
+            .Some(read) => if read != slot.painted {
+                title_desk_typed(mut s, slot.input, slot.field, read)
+                slot.text = read.clone()
+                slot.painted = move read
+            },
+            .None => {
+                title_desk_say(mut s, title_desk_reason("content_too_large"))
+                // Forgets the field, so that painting restores its text.
+                slot.field = 0
+            }
+        }
+    }
+    if selected(p.filter) is .Some(filter) && filter != s.filter {
+        s.filter = filter
+        s.titles_page = 0
+    }
+    if selected(p.channel) is .Some(channel) { s.channel = channel }
+}
+
+priv fn title_desk_range(page: u64, size: u64, count: u64) -> str {
+    if count == 0 { "None" } else { "${page * size + 1} to ${std.num.min(count, (page + 1) * size)} of ${count}" }
+}
+
+priv fn paint_title_desk_list(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit } {
+    let rows = title_desk_shown_titles(s, data)
+    for i in 0..p.lines.len() {
+        OutputKit.hide(p.lines[i].button, i >= rows.len())
+        if i >= rows.len() {
+            tool_line(mut p.lines[i].name, "")
+            put(mut p.lines[i].state, "")
+            continue
+        }
+        let row = rows[i]
+        let id = row.input.value
+        let unsaved = title_desk_unsaved(s, id)
+        let chosen = id == s.title
+        let state = "${title_desk_air_text(data, id)}${if row.ready { "" } else { ", not loaded" }}${if unsaved { ", unsaved" } else { "" }}"
+        let title = "${if chosen { "▸ " } else { "" }}${s.titles_page * TK_ROWS + i + 1}"
+        let spoken = "Open / Abrir ${row.name}, ${state}${if chosen { ", selected / elegido" } else { "" }}"
+        if p.lines[i].spoken != "${title} ${spoken}" {
+            p.lines[i].spoken = "${title} ${spoken}"
+            OutputKit.title(p.lines[i].button, words(title))
+            OutputKit.speak(p.lines[i].button, words(spoken))
+        }
+        tool_line(mut p.lines[i].name, "${if unsaved { "• " } else { "" }}${row.name}")
+        put(mut p.lines[i].state, state)
+    }
+}
+
+priv fn paint_title_desk_fields(mut p: TitleDeskPane, s: TitleDeskState, editable: bool) needs { OutputKit } {
+    let fields = title_desk_shown_fields(s)
+    for i in 0..p.slots.len() {
+        let some = i < fields.len()
+        for view in [p.slots[i].view, p.slots[i].reload] { OutputKit.hide(view, !some) }
+        if !some {
+            for view in [p.slots[i].keep, p.slots[i].less, p.slots[i].more] { OutputKit.hide(view, true) }
+            p.slots[i].field = 0
+            tool_line(mut p.slots[i].label, "")
+            continue
+        }
+        let f = fields[i]
+        let id = f.field.value
+        let text = title_desk_value(s, f)
+        // Setting unchanged text would move the insertion point.
+        if p.slots[i].input != s.title || p.slots[i].field != id || p.slots[i].text != text {
+            OutputKit.set_text(p.slots[i].view, words(text))
+            p.slots[i].input = s.title
+            p.slots[i].field = id
+            p.slots[i].text = text.clone()
+            p.slots[i].painted = title_desk_read(p.slots[i].view) ?? ""
+        }
+        tool_line(mut p.slots[i].label, title_desk_field_text(s, f, false))
+        let spoken = title_desk_field_text(s, f, true)
+        let help = title_desk_help(f.value)
+        if p.slots[i].spoken != "${spoken} ${help}" {
+            p.slots[i].spoken = "${spoken} ${help}"
+            OutputKit.speak(p.slots[i].view, words(spoken))
+            OutputKit.tip(p.slots[i].view, words(help))
+            for row in [(p.slots[i].reload, "Reload / Recargar"), (p.slots[i].keep, "Keep mine / Conservar"), (p.slots[i].less, "One less / Uno menos"),
+                (p.slots[i].more, "One more / Uno más")] { OutputKit.speak(row.0, words("${row.1}: ${f.name}")) }
+        }
+        let draft = title_desk_draft(s, s.title, id)
+        let clash = draft is .Some(at) && s.drafts[at].conflict
+        let number = f.value is .Number { .. }
+        OutputKit.enable(p.slots[i].view, editable)
+        OutputKit.enable(p.slots[i].reload, draft.is_some())
+        OutputKit.hide(p.slots[i].keep, !clash)
+        OutputKit.enable(p.slots[i].keep, editable && clash)
+        for view in [p.slots[i].less, p.slots[i].more] {
+            OutputKit.hide(view, !number)
+            OutputKit.enable(view, editable && number)
+        }
+    }
+}
+
+priv fn paint_title_desk(mut p: TitleDeskPane, s: TitleDeskState, data: TitleDeskData) needs { OutputKit } {
+    tool_line(mut p.summary, title_desk_header(s, data))
+    let listed = title_desk_listed(s, data).len()
+    put(mut p.pages, title_desk_range(s.titles_page, TK_ROWS, listed))
+    paint_title_desk_list(mut p, s, data)
+    tool_line(mut p.detail, title_desk_detail(s, data))
+    fill_picker(mut p.channel, title_desk_targets(data))
+    pick_value(p.channel, s.channel)
+    let count = if s.state is .Some(state) { state.fields.len() } else { 0 }
+    put(mut p.fields, if s.state.is_none() { if s.title == 0 { "" } else if s.fault.is_some() { "Fields are not available" } else { "Loading fields" } }
+        else { "Fields ${title_desk_range(s.fields_page, TK_FIELDS, count)}" })
+    paint_title_desk_fields(mut p, s, data.view.online && s.loaded && data.view.edit_refusal.is_none())
+    let unsaved = title_desk_unsaved(s, s.title)
+    for row in p.buttons {
+        OutputKit.enable(row.1, match row.0 {
+            TK_TITLES_BACK => s.titles_page > 0,
+            TK_TITLES_NEXT => s.titles_page < title_desk_last_page(listed, TK_ROWS),
+            TK_FIELDS_BACK => s.fields_page > 0,
+            TK_FIELDS_NEXT => s.fields_page < title_desk_last_page(count, TK_FIELDS),
+            TK_DISCARD => unsaved,
+            tag => title_desk_plan(s, data, tag).is_ok(),
+        })
+        let title = if unsaved { "Save and take" } else { "Take" }
+        if row.0 == TK_TAKE && p.take_title != title {
+            p.take_title = title.clone()
+            OutputKit.title(row.1, words(title))
+        }
+    }
+    tool_line(mut p.hint, title_desk_hint(s, data))
+    p.seen = TitleDeskPainted { title: s.title, rows: title_desk_shown_titles(s, data).map { row => row.input.value },
+        fields: title_desk_shown_fields(s).map { f => f.field.value } }
+}
+
+/// One pass of the page: takes what was typed, follows the server, repaints
+/// and returns the next query. `now` is in nanoseconds.
+priv fn title_desk_frame(mut p: TitleDeskPane, mut s: TitleDeskState, data: TitleDeskData, now: u64) -> Option<TitleDeskOperation> needs { OutputKit } {
+    title_desk_collect(mut p, mut s)
+    title_desk_sync(mut s, data)
+    let next = title_desk_next(mut s, data, now / 1_000_000)
+    paint_title_desk(mut p, s, data)
+    next
+}
+
+/// Handles the tag of a pressed control or menu item from TK_FIRST to TK_LAST.
+/// Send a returned command now: it was planned for this very picture.
+priv fn title_desk_pressed(mut p: TitleDeskPane, mut s: TitleDeskState, data: TitleDeskData, tag: i64) -> Option<TitleDeskOperation> needs { OutputKit } {
+    title_desk_collect(mut p, mut s)
+    title_desk_sync(mut s, data)
+    title_desk_press_seen(mut s, data, tag, p.seen)
+}

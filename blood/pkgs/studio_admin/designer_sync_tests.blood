@@ -1,0 +1,389 @@
+namespace freemix.studio_admin
+
+priv fn dy_server(epoch: u64 = 1, project: str = "42") -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: epoch, log_id: "log" }
+}
+
+priv fn dy_id(scene: u64) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value: scene } }
+
+priv fn dy_geometry(x: i32) -> freemix.protocol.WireLayerGeometry {
+    freemix.protocol.WireLayerGeometry { x, y: 0, width: 640, height: 360, quarter_turns: 0, tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 }
+}
+
+// `count` layers, the first one at `x`.
+priv fn dy_layout(scene: u64, count: u32, x: i32 = 0) -> freemix.protocol.SceneLayout fails { freemix.protocol.WireError } {
+    let layers: Vec<freemix.protocol.WireSceneLayer> = []
+    for i in 1..=count {
+        layers.push(freemix.protocol.WireSceneLayer {
+            id: freemix.protocol.WireSceneLayerId { value: i }, name: "Layer", source: .Input { input: freemix.protocol.WireInputId { value: 1 } },
+            enabled: true, opacity: 255, z_order: 0, geometry: dy_geometry(if i == 1 { x } else { 0 }), crop: .None, mask: .None, key: .None, effects: [],
+        })
+    }
+    freemix.protocol.SceneLayout.pack(dy_id(scene), 1920, 1080, .Auto, layers)?
+}
+
+// A drag step of layer 1.
+priv fn dy_drag(scene: u64, count: u32, x: i32) -> DesignerImpact fails { freemix.protocol.WireError } {
+    let layer = freemix.protocol.WireSceneLayerId { value: 1 }
+    .Layout { change: freemix.protocol.SceneLayoutChange {
+        scene: dy_id(scene), layer: .Some(layer), layout: .Some(dy_layout(scene, count, x)?),
+        edit: .Some(freemix.protocol.SceneEdit { scene: dy_id(scene),
+            operation: .Layer { layer, change: .Geometry { geometry: dy_geometry(x) }, continues: true, gesture: 9 } }),
+    } }
+}
+
+// A replaced or restored layer: no edit is named.
+priv fn dy_change(scene: u64, layout: Option<freemix.protocol.SceneLayout>) -> DesignerImpact {
+    .Layout { change: freemix.protocol.SceneLayoutChange { scene: dy_id(scene), layer: .None, edit: .None, layout: layout.clone() } }
+}
+
+priv fn dy_row(scene: u64) -> freemix.protocol.SceneSummary {
+    freemix.protocol.SceneSummary { scene: dy_id(scene), name: "Scene ${scene}", layers: 2, inputs: [freemix.protocol.WireInputId { value: scene + 10_000 }] }
+}
+
+priv fn dy_rows(first: u64, count: u64) -> Vec<freemix.protocol.SceneSummary> {
+    let out: Vec<freemix.protocol.SceneSummary> = []
+    for i in 0..count { out.push(dy_row(first + i)) }
+    out
+}
+
+priv fn dy_page(offset: u32, total: u32, scenes: Vec<freemix.protocol.SceneSummary>) -> freemix.protocol.SceneReply {
+    .Index { offset, total, scenes: scenes.clone() }
+}
+
+priv fn dy_answer(request: freemix.protocol.SceneLayoutRequest, revision: u64, reply: freemix.protocol.SceneReply) -> freemix.protocol.SceneLayoutMessage {
+    freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server: dy_server(), revision, reply: reply.clone() }
+}
+
+// Asks, checks what was asked, and answers it.
+priv fn dy_serve(mut s: DesignerSync, now: u64, query: freemix.protocol.SceneQuery, revision: u64, reply: freemix.protocol.SceneReply) -> Option<DesignerReceipt> {
+    let .Some(request) = s.next(now) else { return .None }
+    if request.query != query || (try request.validate()).is_err() { return .None }
+    .Some(s.receive(dy_answer(request, revision, reply), now))
+}
+
+// Scenes 1 to 3 with 2 layers each and scene 2 open, all at revision 5.
+priv fn dy_ready() -> DesignerSync fails { freemix.protocol.WireError } {
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    s.open(2)
+    if dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 5, .Layout { layout: dy_layout(2, 2)? }) != .Some(.Applied) ||
+        dy_serve(mut s, 0, .Index { offset: 0 }, 5, dy_page(0, 3, dy_rows(1, 3))) != .Some(.Applied) || s.next(0).is_some() {
+        fail freemix.protocol.WireError.InvalidField { field: "test", value: "not ready" }
+    }
+    s
+}
+
+priv fn dy_shown(s: DesignerSync) -> Option<freemix.protocol.SceneLayout> {
+    match s.layout() { .Some(view) => view.layout.clone(), .None => .None }
+}
+
+test "designer sync: one correlated request at a time loads the layout, then the list" {
+    assert (try DesignerSync.new("bad nonce")).is_err()
+    let s = DesignerSync.new("run1")?
+    assert s.next(0).is_none() && s.commit(dy_server(), 1, []) == .Foreign
+    s.connect(dy_server(), 5)
+    s.open(2)
+    let .Some(first) = s.next(0) else { return assert false }
+    assert first.query == .Layout { scene: dy_id(2) } && s.next(1).is_none()
+    let good = dy_answer(first, 5, .Layout { layout: dy_layout(2, 2)? })
+    for other in [freemix.protocol.SceneLayoutMessage { request_id: "run1-scene9", ..good.clone() },
+        freemix.protocol.SceneLayoutMessage { server: dy_server(2), ..good.clone() }] {
+        assert s.receive(other, 1) == .Ignored && s.next(1).is_none()
+    }
+    assert s.receive(good, 1) == .Applied && s.receive(good, 1) == .Ignored && dy_shown(s) == .Some(dy_layout(2, 2)?)
+    assert s.total().is_none() && s.refreshing()
+    assert dy_serve(mut s, 1, .Index { offset: 0 }, 5, dy_page(0, 3, dy_rows(1, 3))) == .Some(.Applied)
+    assert s.total() == .Some(3) && s.scenes() == dy_rows(1, 3) && !s.refreshing() && s.next(1_000_000).is_none()
+}
+
+test "designer sync: unrelated changes and long drags neither ask nor flicker" {
+    let s = dy_ready()?
+    let version = s.version()
+    for revision in 6..=40u64 { assert s.commit(dy_server(), revision, []) == .Applied }
+    assert s.version() == version && s.revision() == 40 && s.next(1).is_none()
+    for step in 1..=50u64 {
+        assert s.commit(dy_server(), 40 + step, [dy_drag(2, 2, step.to_i32())?]) == .Applied
+        let .Some(view) = s.layout() else { return assert false }
+        assert view.revision == 40 + step && view.layout == .Some(dy_layout(2, 2, step.to_i32())?) && s.next(step).is_none() && !s.refreshing()
+    }
+    // Dragging in another scene does not touch the open one.
+    let mine = s.version()
+    assert s.commit(dy_server(), 91, [dy_drag(3, 2, 7)?]) == .Applied && s.version() == mine && s.next(100).is_none()
+}
+
+test "designer sync: a changed layer count is corrected in place" {
+    let s = dy_ready()?
+    assert s.commit(dy_server(), 6, [dy_change(3, .Some(dy_layout(3, 4)?))]) == .Applied
+    assert s.scenes()[2].layers == 4 && s.total() == .Some(3) && s.next(0).is_none()
+    // The same count again after an undo without a layout: only the list knows.
+    assert s.commit(dy_server(), 7, [dy_change(3, .None)]) == .Applied && s.refreshing() && s.scenes().len() == 3
+    // An add that lands while the list is read makes that page too old.
+    let .Some(request) = s.next(0) else { return assert false }
+    assert s.commit(dy_server(), 8, [dy_change(1, .Some(dy_layout(1, 3)?))]) == .Applied && s.scenes()[0].layers == 3
+    assert s.receive(dy_answer(request, 7, dy_page(0, 3, dy_rows(1, 3))), 0) == .Overtaken && s.scenes()[0].layers == 3
+    let rows = dy_rows(1, 3)
+    rows[0].layers = 3
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 8, dy_page(0, 3, rows)) == .Some(.Applied) && s.scenes() == rows && !s.refreshing()
+}
+
+test "designer sync: only the last change of a scene in a batch counts" {
+    let s = dy_ready()?
+    assert s.commit(dy_server(), 6, [.History, dy_change(2, .None), dy_change(2, .Some(dy_layout(2, 3)?))]) == .Applied
+    assert dy_shown(s) == .Some(dy_layout(2, 3)?) && s.scenes()[1].layers == 3
+    // Undo can reach further than its records, so the list is read again.
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 6, dy_page(0, 3, dy_rows(1, 3))) == .Some(.Applied)
+    assert s.commit(dy_server(), 7, [.History]) == .Applied && dy_shown(s).is_none() && s.scenes().len() == 3
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 7, .Layout { layout: dy_layout(2, 1)? }) == .Some(.Applied)
+    assert dy_shown(s) == .Some(dy_layout(2, 1)?)
+}
+
+test "designer sync: each kind of edit reads again only what it can change" {
+    let s = dy_ready()?
+    assert s.commit(dy_server(), 6, [.Inputs]) == .Applied && dy_shown(s).is_some() && s.total() == .Some(3)
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 6, dy_page(0, 3, dy_rows(1, 3))) == .Some(.Applied)
+    assert s.commit(dy_server(), 7, [.Scenes]) == .Applied && dy_shown(s).is_none()
+    // The open scene is gone. A fault stays while it is checked again.
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 7, .Unavailable { scene: dy_id(2), fault: .UnknownScene }) == .Some(.Applied)
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 7, dy_page(0, 1, dy_rows(1, 1))) == .Some(.Applied) && s.total() == .Some(1) && s.next(0).is_none()
+    assert s.commit(dy_server(), 8, [.Scenes]) == .Applied
+    assert s.layout() is .Some(view) && view.fault == .Some(.UnknownScene)
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 8, .Layout { layout: dy_layout(2, 1)? }) == .Some(.Applied) && dy_shown(s).is_some()
+    // A record that contradicts itself is not used, and neither is what it replaced.
+    let broken: DesignerImpact = .Layout { change: freemix.protocol.SceneLayoutChange {
+        scene: dy_id(3), layer: .None, edit: .None, layout: .Some(dy_layout(2, 1)?) } }
+    assert s.commit(dy_server(), 9, [broken]) == .Applied && dy_shown(s).is_none() && s.refreshing()
+}
+
+test "designer sync: answers and changes may overtake each other" {
+    let s = dy_ready()?
+    let _ = s.commit(dy_server(), 6, [dy_change(2, .None)])
+    let .Some(slow) = s.next(0) else { return assert false }
+    let _ = s.commit(dy_server(), 7, [dy_drag(2, 2, 70)?])
+    assert s.receive(dy_answer(slow, 6, .Layout { layout: dy_layout(2, 2, 60)? }), 0) == .Overtaken && dy_shown(s) == .Some(dy_layout(2, 2, 70)?)
+    // Older than a change it had already sent: impossible.
+    let _ = s.commit(dy_server(), 8, [dy_change(2, .None)])
+    let _ = dy_serve(mut s, 0, .Index { offset: 0 }, 8, dy_page(0, 3, dy_rows(1, 3)))
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 7, .Layout { layout: dy_layout(2, 2)? }) == .Some(.Rejected) && !s.problem().is_empty()
+    // An answer ahead of the durable stream already has the changes to come.
+    assert s.next(499).is_none()
+    assert dy_serve(mut s, 500, .Layout { scene: dy_id(2) }, 10, .Layout { layout: dy_layout(2, 2, 100)? }) == .Some(.Applied) && s.problem().is_empty()
+    let _ = s.commit(dy_server(), 9, [dy_drag(2, 2, 90)?, .Scenes])
+    assert dy_shown(s) == .Some(dy_layout(2, 2, 100)?)
+    let _ = s.commit(dy_server(), 10, [dy_drag(2, 2, 100)?])
+    assert dy_shown(s) == .Some(dy_layout(2, 2, 100)?)
+    let _ = s.commit(dy_server(), 11, [dy_drag(2, 2, 110)?])
+    assert dy_shown(s) == .Some(dy_layout(2, 2, 110)?)
+}
+
+test "designer sync: a long list is published whole and from one state" {
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 5, dy_page(0, 130, dy_rows(1, 64))) == .Some(.Applied) && s.total().is_none()
+    // An unrelated change between the pages: hold the list until it is seen.
+    assert dy_serve(mut s, 0, .Index { offset: 64 }, 6, dy_page(64, 130, dy_rows(65, 64))) == .Some(.Applied)
+    assert dy_serve(mut s, 0, .Index { offset: 128 }, 6, dy_page(128, 130, dy_rows(129, 2))) == .Some(.Applied) && s.total().is_none() && s.next(1).is_none()
+    let _ = s.commit(dy_server(), 6, [])
+    assert s.total() == .Some(130) && s.scenes() == dy_rows(1, 130) && s.next(1).is_none()
+    // This time the change did touch the list. The old one stays meanwhile.
+    let _ = s.commit(dy_server(), 7, [.Scenes])
+    assert dy_serve(mut s, 1, .Index { offset: 0 }, 7, dy_page(0, 130, dy_rows(2, 64))) == .Some(.Applied)
+    let .Some(late) = s.next(1) else { return assert false }
+    let _ = s.commit(dy_server(), 8, [.Scenes])
+    assert s.receive(dy_answer(late, 7, dy_page(64, 130, dy_rows(66, 64))), 1) == .Overtaken && s.scenes() == dy_rows(1, 130)
+    assert dy_serve(mut s, 1, .Index { offset: 0 }, 8, dy_page(0, 66, dy_rows(1, 64))) == .Some(.Applied)
+    // The list shrank before its change was seen here.
+    assert dy_serve(mut s, 1, .Index { offset: 64 }, 9, dy_page(10, 10, [])) == .Some(.Overtaken) && s.next(100).is_none()
+    assert dy_serve(mut s, 101, .Index { offset: 0 }, 9, dy_page(0, 10, dy_rows(1, 10))) == .Some(.Applied) && s.total() == .Some(10)
+    let _ = s.commit(dy_server(), 9, [.Scenes])
+    assert !s.refreshing() && s.next(101).is_none()
+}
+
+test "designer sync: bad pages are rejected and never published" {
+    let twice = dy_rows(65, 2)
+    twice[1] = dy_row(3)
+    let shared = dy_rows(65, 2)
+    shared[0].inputs = [freemix.protocol.WireInputId { value: 10_001 }]
+    let bad = [dy_page(64, 66, twice), dy_page(64, 66, shared), dy_page(64, 66, []), dy_page(64, 67, dy_rows(65, 2)), dy_page(65, 66, dy_rows(65, 1)),
+        dy_page(64, 66, [dy_row(65), dy_row(65)]), dy_page(64, 65, dy_rows(65, 2)), .Unavailable { scene: dy_id(1), fault: .UnknownScene }]
+    for reply in bad {
+        let s = DesignerSync.new("run1")?
+        s.connect(dy_server(), 5)
+        assert dy_serve(mut s, 0, .Index { offset: 0 }, 5, dy_page(0, 66, dy_rows(1, 64))) == .Some(.Applied)
+        assert dy_serve(mut s, 0, .Index { offset: 64 }, 5, reply) == .Some(.Rejected) && s.total().is_none() && !s.problem().is_empty()
+        // It starts over after the delay and recovers.
+        assert s.next(499).is_none() && dy_serve(mut s, 500, .Index { offset: 0 }, 5, dy_page(0, 1, dy_rows(1, 1))) == .Some(.Applied)
+        assert s.total() == .Some(1) && s.problem().is_empty()
+    }
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    s.open(2)
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(2) }, 5, .Layout { layout: dy_layout(3, 1)? }) == .Some(.Rejected) && dy_shown(s).is_none()
+    assert dy_serve(mut s, 0, .Index { offset: 0 }, 5, dy_page(0, 0, [])) == .Some(.Applied) && s.total() == .Some(0)
+}
+
+test "designer sync: an oversized list is capped and does not ask forever" {
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    let total = std.u32.MAX
+    for page in 0..16u64 {
+        let at = (page * 64).to_u32()
+        assert dy_serve(mut s, 0, .Index { offset: at }, 5, dy_page(at, total, dy_rows(page * 64 + 1, 64))) == .Some(.Applied)
+    }
+    assert s.scenes().len() == MAX_DESIGNER_SCENES && s.total() == .Some(1_024) && s.omitted() == total - 1_024 && s.next(1_000_000).is_none()
+    // A scene past the cap still opens, and its edits do not reload the list.
+    s.open(5_000)
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(5_000) }, 5, .Layout { layout: dy_layout(5_000, 1)? }) == .Some(.Applied)
+    let _ = s.commit(dy_server(), 6, [dy_drag(5_000, 1, 4)?])
+    assert dy_shown(s) == .Some(dy_layout(5_000, 1, 4)?) && s.next(0).is_none()
+}
+
+test "designer sync: timeouts and refusals back off without blocking the other query" {
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    s.open(2)
+    let .Some(lost) = s.next(0) else { return assert false }
+    assert s.next(4_999).is_none()
+    // The layout timed out; the list goes ahead at once.
+    assert dy_serve(mut s, 5_000, .Index { offset: 0 }, 5, dy_page(0, 3, dy_rows(1, 3))) == .Some(.Applied)
+    assert s.problem().contains("in time") && s.receive(dy_answer(lost, 5, .Layout { layout: dy_layout(2, 2)? }), 5_001) == .Ignored
+    let now = 5_500u64
+    for wait in [1_000u64, 2_000, 4_000, 8_000, 8_000, 8_000] {
+        let .Some(request) = s.next(now) else { return assert false }
+        assert !s.refuse("run1-scene1", "Old", true, now) && s.refuse(request.request_id, "Busy", true, now) && s.problem() == "Busy"
+        assert s.next(now + wait - 1).is_none()
+        now += wait
+    }
+    let .Some(request) = s.next(now) else { return assert false }
+    assert s.refuse(request.request_id, "Not allowed", false, now) && s.next(now + 29_999).is_none()
+    s.retry()
+    assert dy_serve(mut s, now, .Layout { scene: dy_id(2) }, 5, .Layout { layout: dy_layout(2, 2)? }) == .Some(.Applied) && s.problem().is_empty()
+    // A page that times out is asked again without losing those before it.
+    let _ = s.commit(dy_server(), 6, [.Inputs])
+    assert dy_serve(mut s, now, .Index { offset: 0 }, 6, dy_page(0, 66, dy_rows(1, 64))) == .Some(.Applied) && s.next(now).is_some()
+    assert s.next(now + 5_000).is_none() && dy_serve(mut s, now + 5_500, .Index { offset: 64 }, 6, dy_page(64, 66, dy_rows(65, 2))) == .Some(.Applied)
+    assert s.total() == .Some(66)
+}
+
+test "designer sync: a lost request is no problem once a change brought its layout" {
+    let s = dy_ready()?
+    for refused in [true, false] {
+        // One property, without its layout: the list is not affected.
+        let .Layout { change } = dy_drag(2, 2, 2)? else { return assert false }
+        let bare: DesignerImpact = .Layout { change: freemix.protocol.SceneLayoutChange { layout: .None, ..change.clone() } }
+        let _ = s.commit(dy_server(), s.revision() + 1, [bare])
+        let .Some(request) = s.next(0) else { return assert false }
+        assert request.query is .Layout { .. } && !s.refreshing()
+        let _ = s.commit(dy_server(), s.revision() + 1, [dy_drag(2, 2, 3)?])
+        if refused { assert s.refuse(request.request_id, "Busy", true, 0) }
+        assert s.next(5_000).is_none() && s.problem().is_empty() && dy_shown(s) == .Some(dy_layout(2, 2, 3)?)
+    }
+}
+
+test "designer sync: a list ahead of a silent stream is dropped, not held forever" {
+    let s = DesignerSync.new("run1")?
+    s.connect(dy_server(), 5)
+    let _ = dy_serve(mut s, 0, .Index { offset: 0 }, 5, dy_page(0, 65, dy_rows(1, 64)))
+    let _ = dy_serve(mut s, 0, .Index { offset: 64 }, 8, dy_page(64, 65, dy_rows(65, 1)))
+    assert s.total().is_none() && s.next(4_999).is_none() && s.next(5_000).is_none() && !s.problem().is_empty()
+    assert dy_serve(mut s, 5_500, .Index { offset: 0 }, 8, dy_page(0, 1, dy_rows(1, 1))) == .Some(.Applied) && s.total() == .Some(1)
+}
+
+test "designer sync: gaps, repeats, restarts and other shows" {
+    let s = dy_ready()?
+    assert s.commit(dy_server(), 5, [.Scenes]) == .Repeated && s.commit(dy_server(2), 6, [.Scenes]) == .Foreign && s.next(0).is_none()
+    // The record that reveals a gap is still current for its own scene.
+    assert s.commit(dy_server(), 9, [dy_drag(2, 2, 9)?]) == .Gap && s.refreshing()
+    assert dy_shown(s) == .Some(dy_layout(2, 2, 9)?)
+    assert s.commit(dy_server(), 11, []) == .Gap && dy_shown(s).is_none()
+    let .Some(old) = s.next(0) else { return assert false }
+    s.disconnect()
+    assert s.next(0).is_none() && s.layout().is_none() && s.receive(dy_answer(old, 11, .Layout { layout: dy_layout(2, 2)? }), 0) == .Ignored
+    // The same server: the list stays up while everything is read again.
+    s.connect(dy_server(), 12)
+    let .Some(again) = s.next(0) else { return assert false }
+    assert again.request_id != old.request_id && again.query is .Layout { .. } && s.total() == .Some(3) && s.refreshing() && dy_shown(s).is_none()
+    assert s.receive(dy_answer(old, 12, .Layout { layout: dy_layout(2, 2)? }), 0) == .Ignored
+    // A restarted server counts from the start: nothing of the old one stays.
+    s.connect(dy_server(2), 1)
+    assert s.total().is_none() && s.layout() is .Some(view) && view.scene == dy_id(2) && view.server == dy_server(2) && view.revision == 1
+    s.connect(dy_server(3, "77"), 1)
+    assert s.layout().is_none() && s.next(0) is .Some(request) && request.query == .Index { offset: 0 }
+}
+
+test "designer sync: choosing another scene drops the answer for the last one" {
+    let s = dy_ready()?
+    s.open(3)
+    let .Some(third) = s.next(0) else { return assert false }
+    s.open(1)
+    assert s.next(0).is_none() && s.receive(dy_answer(third, 5, .Layout { layout: dy_layout(3, 2)? }), 0) == .Overtaken && s.problem().is_empty()
+    let version = s.version()
+    s.open(1)
+    assert s.version() == version
+    assert dy_serve(mut s, 0, .Layout { scene: dy_id(1) }, 5, .Layout { layout: dy_layout(1, 2)? }) == .Some(.Applied) && dy_shown(s) == .Some(dy_layout(1, 2)?)
+    s.open(0)
+    assert s.layout().is_none() && s.next(0).is_none()
+}
+
+// A daemon model: the client sees a delayed stream and delayed answers.
+test "designer sync: any order of edits, delays and losses ends at the daemon's state" (seed: u64, mut t: std.Tape) {
+    for _ in 0..6 {
+        let counts: Vec<u32> = [2, 2, 2]
+        let x: i32 = 0
+        let revision = 5u64
+        let stream: Vec<(u64, Vec<DesignerImpact>)> = []
+        let waiting: Vec<freemix.protocol.SceneLayoutMessage> = []
+        let s = dy_ready()?
+        let now = 0u64
+        for step in 0..140u64 {
+            let calm = step >= 100
+            now += if calm { 9_000 } else { t.uint_span(0, 400) }
+            if !calm && t.pick(3) == 0 {
+                revision += 1
+                let impacts: Vec<DesignerImpact> = []
+                match t.pick(5) {
+                    0 => {}
+                    1 => {
+                        x += 1
+                        impacts.push(if t.bool() { dy_drag(2, counts[1], x)? } else { dy_change(2, .None) })
+                    }
+                    2 => {
+                        let i = t.pick(counts.len())
+                        counts[i] = t.uint_span(1, 4).to_u32()
+                        let id = i + 1
+                        impacts.push(dy_change(id, .Some(dy_layout(id, counts[i], if id == 2 { x } else { 0 })?)))
+                    }
+                    3 => {
+                        if counts.len() < 90 { for _ in 0..40 { counts.push(2) } } else { while counts.len() > 3 { let _ = counts.try_remove(counts.len() - 1) } }
+                        impacts.push(.Scenes)
+                    }
+                    _ => impacts.push(.History),
+                }
+                stream.push((revision, impacts))
+            }
+            while !stream.is_empty() && (calm || t.bool()) {
+                let .Some(batch) = stream.try_remove(0) else { return assert false }
+                assert s.commit(dy_server(), batch.0, batch.1) == .Applied
+            }
+            while !waiting.is_empty() && (calm || t.bool()) {
+                let .Some(message) = waiting.try_remove(0) else { return assert false }
+                assert s.receive(message, now) != .Rejected
+            }
+            // The layout on screen is always one the show had at that revision or later.
+            if s.next(now) is .Some(request) && (calm || t.pick(8) != 0) {
+                let reply: freemix.protocol.SceneReply = match request.query {
+                    .Layout { scene } => .Layout { layout: dy_layout(scene.value, counts[1], x)? },
+                    .Index { offset } => {
+                        let from = std.num.min(offset.to_u64(), counts.len())
+                        let rows = dy_rows(from + 1, std.num.min(counts.len() - from, 64))
+                        for i in 0..rows.len() { rows[i].layers = counts[from + i] }
+                        dy_page(from.to_u32(), counts.len().to_u32(), rows)
+                    }
+                }
+                waiting.push(dy_answer(request, revision, reply))
+            }
+        }
+        assert s.revision() == revision && !s.refreshing() && s.scenes().map { row => row.layers } == counts
+        assert dy_shown(s) == .Some(dy_layout(2, counts[1], x)?) && s.problem().is_empty()
+    }
+}

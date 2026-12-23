@@ -1,0 +1,698 @@
+namespace freemix_studio_main
+
+// Title controls without AppKit: which title is open, what the operator typed
+// over which saved value, and the next request for the daemon. One command is
+// out at a time. No message repeats a typed or saved value.
+
+priv const TK_FIRST: i64 = 701
+priv const TK_TITLES_BACK: i64 = 701
+priv const TK_TITLES_NEXT: i64 = 702
+priv const TK_FIELDS_BACK: i64 = 703
+priv const TK_FIELDS_NEXT: i64 = 704
+priv const TK_SAVE: i64 = 705
+priv const TK_TAKE: i64 = 706
+priv const TK_OFF: i64 = 707
+priv const TK_DISCARD: i64 = 708
+priv const TK_ROW: i64 = 711
+priv const TK_ROWS: u64 = 7
+// Four buttons for each field shown, in blocks of ten.
+priv const TK_RELOAD: i64 = 721
+priv const TK_KEEP: i64 = 731
+priv const TK_LESS: i64 = 741
+priv const TK_MORE: i64 = 751
+priv const TK_FIELDS: u64 = 6
+priv const TK_LAST: i64 = 759
+
+priv const TITLE_DESK_ASK_MS: u64 = 1_000
+
+/// One consistent picture of the session. When `view.revision` reaches a
+/// revision, `overlays` and `desk` have seen every change up to it. `total` is
+/// None until the first page of titles.
+priv struct TitleDeskData {
+    view: freemix.studio_admin.OutputView = freemix.studio_admin.OutputView {}
+    overlays: Vec<freemix.protocol.OverlayStatus> = []
+    titles: Vec<freemix.protocol.TitleSummary> = []
+    total: Option<u32> = .None
+    desk: Option<freemix.protocol.TitleDeskView> = .None
+}
+
+/// What the page asks its host to do. Every command is answered once through
+/// `title_desk_answer`, unless the session goes offline.
+@derive(Eq)
+priv enum TitleDeskOperation {
+    /// A `Title` query for another input than the desk's starts a new desk.
+    Query { query: freemix.protocol.TitleQuery }
+    Submit { token: u64, command: freemix.protocol.TitleCommand }
+}
+
+@derive(Eq, Show)
+priv enum TitleDeskAnswer {
+    Accepted { token: u64, revision: u64 }
+    /// `issue` is the daemon's issue code. Its message is never shown.
+    Refused { token: u64, issue: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TitleDeskFilter { All, OnAir, OffAir, Unsaved }
+
+// What the operator typed over `base`. `field_revision` is the revision that
+// last changed the saved value, and `seen` the newest title revision at which
+// it was still `base`. Not Show: the text may be private.
+priv struct TitleDeskDraft {
+    input: u64
+    field: u64
+    base: freemix.protocol.WireTitleValue
+    field_revision: u64
+    seen: u64
+    mine: str
+    conflict: bool = false
+}
+
+// The last values sent for a title, to know them when they come back.
+priv struct TitleDeskSent { input: u64, fields: Vec<freemix.protocol.WireTitleField> }
+
+/// What was on screen when a control was pressed: the open title, and the IDs
+/// behind the title rows and the field rows.
+@derive(Eq)
+priv struct TitleDeskPainted { title: u64 = 0, rows: Vec<u64> = [], fields: Vec<u64> = [] }
+
+priv struct TitleDeskFlight { token: u64, input: u64, tag: i64 }
+
+priv struct TitleDeskState {
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    title: u64 = 0
+    // `state` stays on screen, but is not edited from, while not `loaded`.
+    loaded: bool = false
+    revision: u64 = 0
+    state: Option<freemix.protocol.TitleState> = .None
+    fault: Option<freemix.protocol.TitleFault> = .None
+    drafts: Vec<TitleDeskDraft> = []
+    sent: Vec<TitleDeskSent> = []
+    flight: Option<TitleDeskFlight> = .None
+    landed: u64 = 0
+    tokens: u64 = 0
+    asked: Option<(freemix.protocol.TitleQuery, u64)> = .None
+    filter: TitleDeskFilter = .All
+    titles_page: u64 = 0
+    fields_page: u64 = 0
+    channel: u8 = 1
+    note: str = ""
+    warn: bool = false
+}
+
+priv fn title_desk_say(mut s: TitleDeskState, text: str, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+// ---- Values --------------------------------------------------------------
+
+priv fn title_desk_text(value: freemix.protocol.WireTitleValue) -> str {
+    match value {
+        .Text { text } => text.clone(),
+        .Number { value: n } => "${n}",
+        .Color { red, green, blue, alpha } =>
+            "#${designer_hex(red)}${designer_hex(green)}${designer_hex(blue)}${if alpha == 255 { "" } else { designer_hex(alpha) }}",
+        .Image { asset } => asset.clone() ?? "",
+    }
+}
+
+priv fn title_desk_kind(value: freemix.protocol.WireTitleValue) -> str {
+    match value { .Text { .. } => "text / texto", .Number { .. } => "number / número", .Color { .. } => "color", .Image { .. } => "picture / imagen" }
+}
+
+priv fn title_desk_help(value: freemix.protocol.WireTitleValue) -> str {
+    match value {
+        .Text { .. } => "Up to 4096 characters. Option-Return starts a line. / Hasta 4096 caracteres.",
+        .Number { .. } => "A whole number. / Un número entero.",
+        .Color { .. } => "RRGGBB, or RRGGBBAA with opacity. / RRGGBB o RRGGBBAA.",
+        .Image { asset: .None } => "The saved picture is private. Enter a picture in the show to replace it. / La imagen guardada es privada.",
+        .Image { .. } => "A picture in the show, such as logos/home.png. / Una imagen del proyecto.",
+    }
+}
+
+/// What typed text means for a field that now holds `saved`.
+priv fn title_desk_parse(saved: freemix.protocol.WireTitleValue, text: str) -> Result<freemix.protocol.WireTitleValue, str> {
+    match saved {
+        .Text { .. } => {
+            let chars: u64 = 0
+            for _ in text.chars() { chars += 1 }
+            if chars > freemix.protocol.MAX_TITLE_FIELD_CHARS { return .Err("Use at most 4096 characters. / Máximo 4096 caracteres.") }
+            .Ok(.Text { text: text.clone() })
+        }
+        .Number { .. } => {
+            let number: Option<i64> = try std.num.parse_i64(text.trim())
+            match number { .Some(n) => .Ok(.Number { value: n }), .None => .Err("Enter a whole number. / Escribe un número entero.") }
+        }
+        .Color { .. } => {
+            let why = "Enter a color as RRGGBB or RRGGBBAA. / Escribe RRGGBB o RRGGBBAA."
+            let body = text.trim().replace("#", "")
+            // Hex digits only, so that the split below cannot cut a character.
+            for i in 0..body.len() { if body.byte(i) >= 128 { return .Err(why) } }
+            let alpha: u8 = 255
+            if body.len() == 8 {
+                let .Some(last) = designer_color("0000${body[6..8]}") else { return .Err(why) }
+                alpha = last.2
+                body = body[0..6].clone()
+            }
+            let .Some(color) = designer_color(body) else { return .Err(why) }
+            .Ok(.Color { red: color.0, green: color.1, blue: color.2, alpha })
+        }
+        .Image { .. } => {
+            let uri = asset_text(text.trim())
+            if !freemix.protocol.valid_title_asset(uri) { return .Err("Enter the name of a picture in the show. / Escribe una imagen del proyecto.") }
+            .Ok(.Image { asset: .Some(uri) })
+        }
+    }
+}
+
+priv fn title_desk_means(saved: freemix.protocol.WireTitleValue, text: str) -> bool {
+    match title_desk_parse(saved, text) { .Ok(value) => value == saved, .Err(_) => text == title_desk_text(saved) }
+}
+
+// ---- Lookups -------------------------------------------------------------
+
+priv fn title_desk_field(s: TitleDeskState, field: u64) -> Option<freemix.protocol.TitleFieldState> {
+    if s.state is .Some(state) { for f in state.fields { if f.field.value == field { return .Some(f.clone()) } } }
+    .None
+}
+
+priv fn title_desk_draft(s: TitleDeskState, input: u64, field: u64) -> Option<u64> {
+    for i in 0..s.drafts.len() { if s.drafts[i].input == input && s.drafts[i].field == field { return .Some(i) } }
+    .None
+}
+
+priv fn title_desk_unsaved(s: TitleDeskState, input: u64) -> bool { s.drafts.any { d => d.input == input } }
+
+priv fn title_desk_summary(data: TitleDeskData, input: u64) -> Option<freemix.protocol.TitleSummary> {
+    for row in data.titles { if row.input.value == input { return .Some(row.clone()) } }
+    .None
+}
+
+/// Overlay channels that show the title.
+priv fn title_desk_channels(data: TitleDeskData, input: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in data.overlays { if row.active && row.source is .Some(id) && id.value == input { out.push(row.channel.number) } }
+    out
+}
+
+priv fn title_desk_on_air(data: TitleDeskData, input: u64) -> bool {
+    data.view.program == input || !title_desk_channels(data, input).is_empty()
+}
+
+priv fn title_desk_air_text(data: TitleDeskData, input: u64) -> str {
+    let parts: Vec<str> = []
+    if data.view.program == input { parts.push("PROGRAM") }
+    for n in title_desk_channels(data, input) { parts.push("ON AIR ${n}") }
+    if parts.is_empty() { "Off air" } else { std.text.join(parts, ", ") }
+}
+
+/// Every title the filter lets through.
+priv fn title_desk_listed(s: TitleDeskState, data: TitleDeskData) -> Vec<freemix.protocol.TitleSummary> {
+    let out: Vec<freemix.protocol.TitleSummary> = []
+    for row in data.titles {
+        let id = row.input.value
+        let shown = match s.filter {
+            .All => true, .OnAir => title_desk_on_air(data, id), .OffAir => !title_desk_on_air(data, id), .Unsaved => title_desk_unsaved(s, id),
+        }
+        if shown { out.push(row.clone()) }
+    }
+    out
+}
+
+/// The last page that `count` rows reach.
+priv fn title_desk_last_page(count: u64, size: u64) -> u64 { if count == 0 { 0 } else { (count - 1) / size } }
+
+priv fn title_desk_shown_titles(s: TitleDeskState, data: TitleDeskData) -> Vec<freemix.protocol.TitleSummary> {
+    let rows = title_desk_listed(s, data)
+    let first = std.num.min(s.titles_page, title_desk_last_page(rows.len(), TK_ROWS)) * TK_ROWS
+    let out: Vec<freemix.protocol.TitleSummary> = []
+    for i in first..std.num.min(rows.len(), first + TK_ROWS) { out.push(rows[i].clone()) }
+    out
+}
+
+priv fn title_desk_shown_fields(s: TitleDeskState) -> Vec<freemix.protocol.TitleFieldState> {
+    let out: Vec<freemix.protocol.TitleFieldState> = []
+    let .Some(state) = s.state else { return out }
+    let first = std.num.min(s.fields_page, title_desk_last_page(state.fields.len(), TK_FIELDS)) * TK_FIELDS
+    for i in first..std.num.min(state.fields.len(), first + TK_FIELDS) { out.push(state.fields[i].clone()) }
+    out
+}
+
+/// The text a field shows: typed over saved.
+priv fn title_desk_value(s: TitleDeskState, f: freemix.protocol.TitleFieldState) -> str {
+    if title_desk_draft(s, s.title, f.field.value) is .Some(i) { s.drafts[i].mine.clone() } else { title_desk_text(f.value) }
+}
+
+// ---- Server to screen ----------------------------------------------------
+
+// Drafts follow the server. A field another operator left alone, or put back,
+// is based on the newest revision. A field both sides changed is a conflict.
+priv fn title_desk_rebase(mut s: TitleDeskState) {
+    let kept: Vec<TitleDeskDraft> = []
+    let clash = ""
+    let lost = false
+    let .Some(state) = s.state else { return }
+    for d in s.drafts {
+        if d.input != s.title {
+            kept.push(d.clone())
+            continue
+        }
+        let .Some(f) = title_desk_field(s, d.field) else {
+            lost = true
+            continue
+        }
+        let next = d.clone()
+        let withheld = f.value is .Image { asset: .None }
+        // Two private values look the same, so only their revision tells.
+        let same = f.value == d.base && (!withheld || f.revision == d.field_revision)
+        let ours = s.sent.any { row => row.input == d.input && (row.fields.any { v => v.field.value == d.field && v.value == f.value }) }
+        if !same && title_desk_means(f.value, d.mine) && !withheld { continue }
+        next.conflict = !same && !ours
+        if !next.conflict {
+            next.base = f.value.clone()
+            next.field_revision = f.revision
+            next.seen = state.field_revision
+        } else if !d.conflict { clash = f.name.clone() }
+        kept.push(move next)
+    }
+    s.drafts = move kept
+    if lost { title_desk_say(mut s, "A field with unsaved text was removed. / Se quitó un campo sin guardar.") }
+    if !clash.is_empty() { title_desk_say(mut s, "") }
+}
+
+priv fn title_desk_close(mut s: TitleDeskState) {
+    s.loaded = false
+    s.state = .None
+    s.fault = .None
+    s.fields_page = 0
+}
+
+priv fn title_desk_disconnect(mut s: TitleDeskState) {
+    if s.flight.is_some() {
+        title_desk_say(mut s, "Connection lost. Check whether the last change was made. / Conexión perdida. Comprueba el último cambio.")
+    }
+    s.online = false
+    s.flight = .None
+    s.landed = 0
+    s.asked = .None
+    s.loaded = false
+}
+
+/// Opens another title. Typed drafts are kept for when it is opened again.
+priv fn title_desk_choose(mut s: TitleDeskState, input: u64) {
+    if input == s.title { return }
+    s.title = input
+    title_desk_close(mut s)
+    title_desk_say(mut s, "")
+}
+
+/// Takes the newest data. Call once per frame, before anything else.
+priv fn title_desk_sync(mut s: TitleDeskState, data: TitleDeskData) {
+    if !data.view.online {
+        if s.online { title_desk_disconnect(mut s) }
+        return
+    }
+    s.online = true
+    if data.desk is .Some(held) && s.server != .Some(held.server.clone()) {
+        if s.server is .Some(old) {
+            title_desk_disconnect(mut s)
+            s.online = true
+            // Another show may use the same IDs for other titles.
+            if old.project_id != held.server.project_id {
+                if !s.drafts.is_empty() { title_desk_say(mut s, "Another show was opened. Unsaved title text was dropped. / Se abrió otro proyecto.") }
+                s.drafts = []
+                s.sent = []
+                s.title = 0
+                title_desk_close(mut s)
+            }
+        }
+        s.server = .Some(held.server.clone())
+    }
+    if data.total is .Some(total) && data.titles.len() == total.to_u64() {
+        let before = s.drafts.len()
+        s.drafts = s.drafts.filter { d => title_desk_summary(data, d.input).is_some() }
+        if s.drafts.len() < before { title_desk_say(mut s, "A title with unsaved text was removed. / Se quitó un título sin guardar.") }
+        if s.title != 0 && title_desk_summary(data, s.title).is_none() {
+            s.title = 0
+            title_desk_close(mut s)
+        }
+    }
+    if s.title == 0 && !data.titles.is_empty() { s.title = data.titles[0].input.value }
+    let open = false
+    if data.desk is .Some(held) && held.input.value == s.title && s.title != 0 {
+        s.fault = held.fault
+        if held.state is .Some(state) {
+            open = true
+            if !s.loaded || held.revision > s.revision {
+                s.state = .Some(state.clone())
+                s.revision = held.revision
+                s.loaded = true
+                title_desk_rebase(mut s)
+            }
+        }
+    }
+    if !open { s.loaded = false }
+    // Once their result is on screen, sent values say nothing about later ones.
+    if s.loaded && s.flight.is_none() && data.view.revision >= s.landed {
+        let title = s.title
+        s.sent = s.sent.filter { row => row.input != title }
+    }
+    s.titles_page = std.num.min(s.titles_page, title_desk_last_page(title_desk_listed(s, data).len(), TK_ROWS))
+    let count = if s.state is .Some(state) { state.fields.len() } else { 0 }
+    s.fields_page = std.num.min(s.fields_page, title_desk_last_page(count, TK_FIELDS))
+}
+
+// ---- Drafts --------------------------------------------------------------
+
+/// Records what a field shown for `input` now reads.
+priv fn title_desk_typed(mut s: TitleDeskState, input: u64, field: u64, text: str) {
+    if input != s.title { return }
+    let .Some(f) = title_desk_field(s, field) else { return }
+    let .Some(state) = s.state else { return }
+    if title_desk_draft(s, input, field) is .Some(i) {
+        s.drafts[i].mine = text.clone()
+        if text == title_desk_text(f.value) { let _ = s.drafts.try_remove(i) }
+        return
+    }
+    if text == title_desk_text(f.value) { return }
+    s.drafts.push(TitleDeskDraft { input, field, base: f.value.clone(), field_revision: f.revision, seen: state.field_revision, mine: text.clone() })
+}
+
+// Reload drops the typed text. Keep only settles the conflict: Save sends it.
+priv fn title_desk_settle(mut s: TitleDeskState, field: u64, keep: bool) {
+    let .Some(i) = title_desk_draft(s, s.title, field) else { return }
+    if !keep {
+        let _ = s.drafts.try_remove(i)
+        return
+    }
+    let .Some(f) = title_desk_field(s, field) else { return }
+    let .Some(state) = s.state else { return }
+    s.drafts[i].base = f.value.clone()
+    s.drafts[i].field_revision = f.revision
+    s.drafts[i].seen = state.field_revision
+    s.drafts[i].conflict = false
+}
+
+// Changes the typed number only. Nothing is sent.
+priv fn title_desk_step(mut s: TitleDeskState, f: freemix.protocol.TitleFieldState, up: bool) {
+    match title_desk_parse(f.value, title_desk_value(s, f)) {
+        .Ok(.Number { value }) => {
+            if value == (if up { std.i64.MAX } else { std.i64.MIN }) { return }
+            title_desk_typed(mut s, s.title, f.field.value, "${if up { value + 1 } else { value - 1 }}")
+        }
+        .Err(why) => title_desk_say(mut s, why),
+        _ => (),
+    }
+}
+
+// ---- Planning ------------------------------------------------------------
+
+/// The typed changes of the open title and the revision they are based on.
+priv fn title_desk_changes(s: TitleDeskState) -> Result<(u64, Vec<freemix.protocol.WireTitleField>), str> {
+    let out: Vec<freemix.protocol.WireTitleField> = []
+    let .Some(state) = s.state else { return .Err("Loading the title. / Cargando el título.") }
+    let base = state.field_revision
+    let bytes: u64 = 0
+    // Ascending field order, as the wire requires.
+    for f in state.fields {
+        let value = f.value.clone()
+        if title_desk_draft(s, s.title, f.field.value) is .Some(i) {
+            let d = s.drafts[i]
+            if d.conflict { return .Err("${f.name}: another operator changed it. Reload theirs or keep yours. / Otro operador lo cambió. Recarga o conserva.") }
+            value = match title_desk_parse(f.value, d.mine) { .Ok(v) => v, .Err(why) => return .Err("${f.name}: ${why}") }
+            if value != f.value {
+                base = std.num.min(base, d.seen)
+                out.push(freemix.protocol.WireTitleField { field: f.field, value: value.clone() })
+            }
+        }
+        bytes += match value { .Text { text } => text.len(), .Image { asset: .Some(uri) } => uri.len(), _ => 0 }
+    }
+    if !out.is_empty() && bytes > freemix.protocol.MAX_TITLE_FIELD_BYTES { return .Err(title_desk_reason("content_too_large")) }
+    .Ok((base, out))
+}
+
+priv fn title_desk_taking(view: freemix.studio_admin.OutputView) -> str {
+    if view.can_take_mix { "" } else { "Taking needs the operator or admin role. / Requiere el rol operador o administrador." }
+}
+
+priv fn title_desk_editing(view: freemix.studio_admin.OutputView) -> str {
+    if view.edit_refusal is .Some(why) { "Read-only: ${why}. / Solo lectura." } else { "" }
+}
+
+/// Why no title command can be sent now, or "".
+priv fn title_desk_blocked(s: TitleDeskState, data: TitleDeskData) -> str {
+    if !data.view.online { return "Waiting for the daemon. / Esperando al servidor." }
+    if s.title == 0 { return "Choose a title. / Elige un título." }
+    if s.flight.is_some() || data.view.busy || data.view.revision < s.landed { return "Waiting for the last change. / Esperando el último cambio." }
+    ""
+}
+
+/// The command behind Save, Take or Off air, or why it is off.
+priv fn title_desk_plan(s: TitleDeskState, data: TitleDeskData, tag: i64) -> Result<freemix.protocol.TitleCommand, str> {
+    let why = title_desk_blocked(s, data)
+    if !why.is_empty() { return .Err(why) }
+    let input = input_wire(s.title)
+    let channels = title_desk_channels(data, s.title)
+    if tag == TK_SAVE { why = title_desk_editing(data.view) } else { why = title_desk_taking(data.view) }
+    if !why.is_empty() { return .Err(why) }
+    if channels.len() > 1 { return .Err(title_desk_reason("title_on_several_channels")) }
+    if tag == TK_OFF {
+        return if channels.is_empty() { .Err(title_desk_reason("title_not_on_air")) } else { .Ok(.OffAir { input }) }
+    }
+    if data.view.program == s.title { return .Err(title_desk_reason("title_on_program")) }
+    if tag == TK_TAKE && !channels.is_empty() { return .Err(title_desk_reason("title_on_air")) }
+    if s.fault is .Some(fault) {
+        return .Err(title_desk_reason(if fault == .NotReady { "title_not_ready" } else { "unknown_title" }))
+    }
+    if !s.loaded { return .Err("Loading the title. / Cargando el título.") }
+    let (base_revision, fields) = title_desk_changes(s)?
+    let command: freemix.protocol.TitleCommand = if tag == TK_TAKE {
+        why = if fields.is_empty() { "" } else { title_desk_editing(data.view) }
+        if !why.is_empty() { return .Err("Discard the unsaved text to take without editing. ${why}") }
+        .Take { input, channel: s.channel, base_revision, fields }
+    } else {
+        if fields.is_empty() { return .Err("These fields are already saved. / Los campos ya están guardados.") }
+        .Fields { input, base_revision, require: if channels.is_empty() { .OffAir } else { .OnAir }, fields }
+    }
+    if (try command.validate()).is_err() { return .Err(title_desk_reason("content_too_large")) }
+    .Ok(command)
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn title_desk_wanted(s: TitleDeskState, data: TitleDeskData) -> Option<freemix.protocol.TitleQuery> {
+    let .Some(total) = data.total else { return .Some(.Index { offset: 0 }) }
+    if s.title != 0 {
+        let query: Option<freemix.protocol.TitleQuery> = .Some(.Title { input: input_wire(s.title), offset: 0 })
+        if data.desk is .Some(held) && held.input.value == s.title { query = held.next_query() }
+        if query.is_some() { return query }
+    }
+    let have = data.titles.len()
+    if have < total.to_u64() { .Some(.Index { offset: have.to_u32() }) } else { .None }
+}
+
+/// The next query, if one is due. Repeats an unanswered one each second.
+priv fn title_desk_next(mut s: TitleDeskState, data: TitleDeskData, now_ms: u64) -> Option<TitleDeskOperation> {
+    if !data.view.online { return .None }
+    let .Some(query) = title_desk_wanted(s, data) else {
+        s.asked = .None
+        return .None
+    }
+    if s.asked is .Some(last) && last.0 == query && now_ms >= last.1 && now_ms - last.1 < TITLE_DESK_ASK_MS { return .None }
+    s.asked = .Some((query, now_ms))
+    .Some(.Query { query })
+}
+
+/// Presses a control. A returned command is out until it is answered.
+priv fn title_desk_press(mut s: TitleDeskState, data: TitleDeskData, tag: i64) -> Option<TitleDeskOperation> {
+    if tag == TK_SAVE || tag == TK_TAKE || tag == TK_OFF {
+        let command = match title_desk_plan(s, data, tag) {
+            .Ok(command) => command,
+            .Err(why) => {
+                title_desk_say(mut s, why)
+                return .None
+            }
+        }
+        title_desk_say(mut s, "")
+        s.tokens += 1
+        s.flight = .Some(TitleDeskFlight { token: s.tokens, input: s.title, tag })
+        let fields = match command { .Fields { fields, .. } => fields.clone(), .Take { fields, .. } => fields.clone(), .OffAir { .. } => [] }
+        if !fields.is_empty() {
+            let input = s.title
+            s.sent = s.sent.filter { row => row.input != input }
+            s.sent.push(TitleDeskSent { input, fields: move fields })
+        }
+        return .Some(.Submit { token: s.tokens, command })
+    }
+    title_desk_say(mut s, "")
+    match tag {
+        TK_TITLES_BACK => { s.titles_page = s.titles_page.saturating_sub(1) }
+        TK_TITLES_NEXT => { s.titles_page = std.num.min(s.titles_page + 1, title_desk_last_page(title_desk_listed(s, data).len(), TK_ROWS)) }
+        TK_FIELDS_BACK => { s.fields_page = s.fields_page.saturating_sub(1) }
+        TK_FIELDS_NEXT => {
+            let count = if s.state is .Some(state) { state.fields.len() } else { 0 }
+            s.fields_page = std.num.min(s.fields_page + 1, title_desk_last_page(count, TK_FIELDS))
+        }
+        TK_DISCARD => { s.drafts = s.drafts.filter { d => d.input != s.title } }
+        _ => {
+            if tag >= TK_ROW && tag < TK_ROW + TK_ROWS.to_i64() {
+                if title_desk_shown_titles(s, data).get_cloned((tag - TK_ROW).to_u64()) is .Some(row) { title_desk_choose(mut s, row.input.value) }
+                return .None
+            }
+            if tag < TK_RELOAD || tag > TK_LAST { return .None }
+            let .Some(f) = title_desk_shown_fields(s).get_cloned(((tag - TK_RELOAD) % 10).to_u64()) else { return .None }
+            match tag - (tag - TK_RELOAD) % 10 {
+                TK_RELOAD => title_desk_settle(mut s, f.field.value, false),
+                TK_KEEP => title_desk_settle(mut s, f.field.value, true),
+                block => if title_desk_editing(data.view).is_empty() { title_desk_step(mut s, f, block == TK_MORE) },
+            }
+        }
+    }
+    .None
+}
+
+/// Presses a control of the picture the operator saw. If its title or row is
+/// now another one, nothing happens: a take must never reach a neighbour.
+priv fn title_desk_press_seen(mut s: TitleDeskState, data: TitleDeskData, tag: i64, seen: TitleDeskPainted) -> Option<TitleDeskOperation> {
+    let same = seen.title == s.title
+    if tag >= TK_ROW && tag < TK_ROW + TK_ROWS.to_i64() {
+        if seen.rows.get_cloned((tag - TK_ROW).to_u64()) is .Some(id) && title_desk_summary(data, id).is_some() {
+            title_desk_choose(mut s, id)
+            return .None
+        }
+        same = false
+    } else if tag >= TK_RELOAD {
+        let at = ((tag - TK_RELOAD) % 10).to_u64()
+        let now = if title_desk_shown_fields(s).get_cloned(at) is .Some(f) { f.field.value } else { 0 }
+        if now == 0 || seen.fields.get_cloned(at) != .Some(now) { same = false }
+    } else if tag < TK_SAVE { same = true }
+    if !same {
+        title_desk_say(mut s, "The list changed. Look again before pressing. / La lista cambió. Revisa antes de pulsar.")
+        return .None
+    }
+    title_desk_press(mut s, data, tag)
+}
+
+/// Reports what became of a command. Unknown tokens are ignored.
+priv fn title_desk_answer(mut s: TitleDeskState, answer: TitleDeskAnswer) -> bool {
+    let token = match answer { .Accepted { token, .. } => token, .Refused { token, .. } => token }
+    let .Some(flight) = s.flight else { return false }
+    if flight.token != token { return false }
+    let (input, tag) = (flight.input, flight.tag)
+    s.flight = .None
+    match answer {
+        .Accepted { revision, .. } => {
+            s.landed = std.num.max(s.landed, revision)
+            title_desk_say(mut s, match tag { TK_SAVE => "Saved. / Guardado.", TK_TAKE => "On air. / Al aire.", _ => "Off air. / Fuera del aire." }, false)
+        }
+        .Refused { issue, .. } => {
+            // Nothing was saved, so an equal value later is someone else's.
+            if tag != TK_OFF {
+                s.sent = s.sent.filter { row => row.input != input }
+                title_desk_rebase(mut s)
+            }
+            title_desk_say(mut s, title_desk_reason(issue))
+        }
+    }
+    true
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// Fixed words for a refusal. An unknown code is not repeated.
+priv fn title_desk_reason(issue: str) -> str {
+    match issue {
+        "title_revision_conflict" => "Another operator changed a field first. Nothing was saved. / Otro operador cambió un campo antes. No se guardó nada.",
+        "title_on_air" => "The title is on air. Take it off first. / El título está al aire.",
+        "title_not_on_air" => "The title is not on an overlay. / El título no está al aire.",
+        "title_on_program" => "The title is on the Program bus. Take another input first. / El título está en Programa.",
+        "title_on_several_channels" => "The title is on several overlays. Turn the extra ones off. / El título está en varios canales.",
+        "unknown_title" => "This title was removed. / Este título ya no existe.",
+        "title_not_ready" => "The title's template is not loaded. / La plantilla no está cargada.",
+        "unknown_field" => "A field was removed from the template. / Un campo ya no existe.",
+        "type_mismatch" => "A field now has another type. Reload it. / Un campo cambió de tipo.",
+        "content_too_large" => "The title would hold too much text. Shorten it. / El título tiene demasiado texto.",
+        "title_not_saveable" => "The show cannot save these fields. / El proyecto no puede guardar estos campos.",
+        "revision_exhausted" => "This title cannot be edited any more. / Este título ya no se puede editar.",
+        "permission_denied" => "Your role does not allow this. / Tu rol no lo permite.",
+        "project_locked" => "The show is locked. / El proyecto está bloqueado.",
+        _ => "The daemon refused this change. / El servidor rechazó el cambio.",
+    }
+}
+
+// No shortcuts yet: a live take needs a deliberate choice of key.
+priv fn title_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Save Title Fields", TK_SAVE), menu_row("Take Title", TK_TAKE), menu_row("Take Title Off Air", TK_OFF),
+        menu_row("Discard Unsaved Title Text", TK_DISCARD), menu_row("Previous Titles", TK_TITLES_BACK), menu_row("Next Titles", TK_TITLES_NEXT),
+        menu_row("Previous Title Fields", TK_FIELDS_BACK), menu_row("Next Title Fields", TK_FIELDS_NEXT)].to_vec()
+}
+
+priv fn title_desk_header(s: TitleDeskState, data: TitleDeskData) -> str {
+    if !data.view.online { return "Titles   ·   Waiting for the daemon" }
+    let .Some(total) = data.total else { return "Titles   ·   Loading" }
+    if total == 0 { return "This show has no titles" }
+    let air = 0u64
+    let unsaved = 0u64
+    for row in data.titles {
+        if title_desk_on_air(data, row.input.value) { air += 1 }
+        if title_desk_unsaved(s, row.input.value) { unsaved += 1 }
+    }
+    "Titles   ·   ${total}   ·   ${air} on air${if unsaved > 0 { "   ·   ${unsaved} unsaved" } else { "" }}"
+}
+
+priv fn title_desk_detail(s: TitleDeskState, data: TitleDeskData) -> str {
+    let .Some(row) = title_desk_summary(data, s.title) else { return "No title chosen" }
+    let live = if title_desk_channels(data, s.title).is_empty() { "" } else { ": saving changes the picture at once" }
+    "${row.name}   ·   ${title_desk_air_text(data, s.title)}${live}"
+}
+
+/// What a field's line says. `spoken` leaves out the saved value.
+priv fn title_desk_field_text(s: TitleDeskState, f: freemix.protocol.TitleFieldState, spoken: bool) -> str {
+    let out = if spoken { "${f.name}, ${title_desk_kind(f.value)}" } else { f.name.clone() }
+    if !f.exposed { out.push("   ·   hidden from browsers / oculto en la web") }
+    let .Some(i) = title_desk_draft(s, s.title, f.field.value) else { return out }
+    if !s.drafts[i].conflict {
+        out.push("   ·   unsaved / sin guardar")
+        return out
+    }
+    out.push("   ·   CONFLICT / CONFLICTO")
+    if !spoken {
+        let text = title_desk_text(f.value).replace("\n", " ")
+        let end = std.num.min(text.len(), 60)
+        while !text.is_char_boundary(end) { end -= 1 }
+        out.push(if f.value is .Image { asset: .None } { ". The saved picture is private." } else { ". Now saved: ${text[0..end]}" })
+    }
+    out
+}
+
+/// Overlay channels for Take, with what a take would replace.
+priv fn title_desk_targets(data: TitleDeskData) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = []
+    for n in 1..=8u8 {
+        let text = "Overlay ${n}"
+        for row in data.overlays {
+            if row.channel.number != n || !row.active { continue }
+            if row.source is .Some(id) {
+                text.push("  (replaces ${match catalogue_row(data.view, id.value) { .Some(input) => input.name, .None => "input ${id.value}" }})")
+            }
+        }
+        out.push((n, text))
+    }
+    out
+}
+
+priv fn title_desk_hint(s: TitleDeskState, data: TitleDeskData) -> str {
+    if !data.view.online { return title_desk_blocked(s, data) }
+    if !s.note.is_empty() && s.warn { return s.note.clone() }
+    if title_desk_unsaved(s, s.title) {
+        if title_desk_plan(s, data, TK_SAVE) is .Err(why) { return why }
+        return "Save sends the fields. Take sends them and puts the title on air together. / Guardar envía; Al aire hace ambas cosas."
+    }
+    if s.fault is .Some(fault) { return title_desk_reason(if fault == .NotReady { "title_not_ready" } else { "unknown_title" }) }
+    if !s.note.is_empty() { return s.note.clone() }
+    let why = title_desk_editing(data.view)
+    if !why.is_empty() { return why }
+    "Typed text stays here until you save or take. / El texto se queda aquí hasta guardar o sacar al aire."
+}

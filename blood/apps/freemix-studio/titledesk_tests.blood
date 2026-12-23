@@ -1,0 +1,359 @@
+namespace freemix_studio_main
+
+priv fn tt_server(project: str, epoch: u64) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: epoch, log_id: "log" }
+}
+
+priv fn tt_field(id: u64, revision: u64, value: freemix.protocol.WireTitleValue) -> freemix.protocol.TitleFieldState {
+    freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: id }, name: "Field ${id}", exposed: id != 3, revision, value: value.clone() }
+}
+
+priv fn tt_word(text: str) -> freemix.protocol.WireTitleValue { .Text { text: text.clone() } }
+
+priv fn tt_state(input: u64, revision: u64, fields: Vec<freemix.protocol.TitleFieldState>) -> freemix.protocol.TitleState {
+    freemix.protocol.TitleState { input: input_wire(input), name: "Lower", field_revision: revision, offset: 0, total: fields.len().to_u32(), fields: fields.clone() }
+}
+
+priv fn tt_plain(revision: u64) -> freemix.protocol.TitleState {
+    tt_state(2, revision, [tt_field(1, 0, tt_word("Guest")), tt_field(2, 0, .Number { value: 7 }), tt_field(3, 0, .Color { red: 1, green: 2, blue: 3, alpha: 255 }),
+        tt_field(4, 0, .Image { asset: .Some("asset://logo.png") })])
+}
+
+/// Input 1 is on Program. Titles are inputs 2 and 4. Title 2 is open.
+priv fn tt_data() -> TitleDeskData {
+    let view = input_check_view()
+    view.can_take_mix = true
+    let titles: Vec<freemix.protocol.TitleSummary> = []
+    for id in [2u64, 4] { titles.push(freemix.protocol.TitleSummary { input: input_wire(id), name: "Title ${id}", ready: true, field_revision: 5, fields: 4 }) }
+    let data = TitleDeskData { view, overlays: freemix.protocol.OverlayStatus.empty_channels(), titles, total: .Some(2) }
+    tt_show(mut data, tt_plain(5))
+    data
+}
+
+/// The host installs a newer state in a new project revision.
+priv fn tt_show(mut data: TitleDeskData, state: freemix.protocol.TitleState) {
+    data.view.revision += 1
+    let desk = freemix.protocol.TitleDeskView.new(tt_server("42", 1), state.input, data.view.revision)
+    let change = freemix.protocol.TitleChange { input: state.input, field_revision: state.field_revision, state: .Some(state.clone()) }
+    assert (try desk.observe(tt_server("42", 1), data.view.revision, change)) == .Ok(true)
+    data.desk = .Some(move desk)
+}
+
+priv fn tt_air(mut data: TitleDeskData, channel: u64, input: u64) {
+    data.overlays[channel - 1].source = .Some(input_wire(input))
+    data.overlays[channel - 1].active = true
+}
+
+priv fn tt_open(data: TitleDeskData) -> TitleDeskState {
+    let s = TitleDeskState {}
+    title_desk_sync(mut s, data)
+    assert s.loaded && s.title == 2
+    s
+}
+
+priv fn tt_why(s: TitleDeskState, data: TitleDeskData, tag: i64) -> str {
+    match title_desk_plan(s, data, tag) { .Ok(_) => "", .Err(why) => why }
+}
+
+test "studio title desk: every type reads back exactly and refuses anything else" {
+    let color: freemix.protocol.WireTitleValue = .Color { red: 0, green: 171, blue: 255, alpha: 9 }
+    let values: Vec<freemix.protocol.WireTitleValue> = [tt_word(" a\n\"字\" "), tt_word(""), .Number { value: std.i64.MIN }, .Number { value: std.i64.MAX },
+        color.clone(), .Color { red: 1, green: 2, blue: 3, alpha: 255 }, .Image { asset: .Some("asset://a/b c.png") }]
+    for v in values { assert title_desk_parse(v, title_desk_text(v)) == .Ok(v.clone()) }
+    let number: freemix.protocol.WireTitleValue = .Number { value: 0 }
+    for bad in ["", "1.5", "x", "9223372036854775808", "1 2"] { assert title_desk_parse(number, bad).is_err() }
+    for bad in ["", "12345", "1234567", "GG0000", "ééé", "0000000é", "123456789"] { assert title_desk_parse(color, bad).is_err() }
+    let image: freemix.protocol.WireTitleValue = .Image { asset: .None }
+    assert title_desk_parse(image, "logos/home.png") == .Ok(.Image { asset: .Some("asset://logos/home.png") })
+    for bad in ["", "/Users/me/secret.png", "~/secret.png", "file:///secret.png", "../secret.png", "asset://../secret.png"] {
+        let .Err(why) = title_desk_parse(image, bad) else { return assert false }
+        assert !why.contains("secret")
+    }
+    let long = ""
+    for _ in 0..4_097 { long.push("a") }
+    assert title_desk_parse(tt_word(""), long).is_err() && title_desk_parse(tt_word(""), long[1..].clone()).is_ok()
+}
+
+test "studio title desk: a remote edit of another field keeps the draft and moves its base" {
+    let data = tt_data()
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 1, "Ana")
+    assert s.drafts[0].seen == 5
+    let next = tt_plain(8)
+    next.fields[1] = tt_field(2, 8, .Number { value: 9 })
+    tt_show(mut data, next)
+    title_desk_sync(mut s, data)
+    assert s.drafts.len() == 1 && !s.drafts[0].conflict && s.drafts[0].mine == "Ana" && s.drafts[0].seen == 8
+    let .Some(.Submit { command: .Fields { base_revision, require, fields, .. }, .. }) = title_desk_press(mut s, data, TK_SAVE) else { return assert false }
+    assert base_revision == 8 && require == .OffAir && fields.len() == 1 && fields[0].value == tt_word("Ana")
+}
+
+test "studio title desk: a remote edit of the same field conflicts until it is reloaded or kept" {
+    let data = tt_data()
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 1, "Ana")
+    title_desk_typed(mut s, 2, 2, "8")
+    let next = tt_plain(6)
+    next.fields[0] = tt_field(1, 6, tt_word("Bo"))
+    tt_show(mut data, next)
+    title_desk_sync(mut s, data)
+    assert s.drafts[0].conflict && !s.drafts[1].conflict && s.drafts[0].seen == 5
+    assert tt_why(s, data, TK_SAVE).contains("Field 1") && tt_why(s, data, TK_TAKE).contains("Field 1")
+    assert !title_desk_hint(s, data).contains("Bo") && title_desk_field_text(s, next.fields[0], false).contains("Bo")
+    assert !title_desk_field_text(s, next.fields[0], true).contains("Bo")
+    // Keeping does not send anything by itself.
+    let kept = tt_open(data)
+    kept.drafts = s.drafts.clone()
+    assert title_desk_press(mut kept, data, TK_KEEP).is_none()
+    let .Ok(.Fields { base_revision, fields, .. }) = title_desk_plan(kept, data, TK_SAVE) else { return assert false }
+    assert base_revision == 6 && fields.len() == 2
+    assert title_desk_press(mut s, data, TK_RELOAD).is_none()
+    assert s.drafts.len() == 1 && title_desk_value(s, next.fields[0]) == "Bo"
+    // Put back by the other operator: no conflict is left.
+    title_desk_typed(mut s, 2, 1, "Cy")
+    let other = tt_plain(7)
+    other.fields[0] = tt_field(1, 7, tt_word("Di"))
+    tt_show(mut data, other)
+    title_desk_sync(mut s, data)
+    assert title_desk_draft(s, 2, 1) is .Some(i) && s.drafts[i].conflict
+    let back = tt_plain(9)
+    back.fields[0] = tt_field(1, 9, tt_word("Bo"))
+    tt_show(mut data, back)
+    title_desk_sync(mut s, data)
+    assert title_desk_draft(s, 2, 1) is .Some(k) && !s.drafts[k].conflict && s.drafts[k].seen == 9
+}
+
+test "studio title desk: a private picture that changed again is a conflict" {
+    let data = tt_data()
+    let hidden = tt_state(2, 6, [tt_field(4, 6, .Image { asset: .None })])
+    tt_show(mut data, hidden)
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 4, "new.png")
+    hidden.field_revision = 7
+    tt_show(mut data, hidden)
+    title_desk_sync(mut s, data)
+    assert !s.drafts[0].conflict
+    hidden.fields[0].revision = 7
+    tt_show(mut data, hidden)
+    title_desk_sync(mut s, data)
+    assert s.drafts[0].conflict
+}
+
+test "studio title desk: typing on while a save is out is not a conflict with oneself" {
+    let data = tt_data()
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 1, "Ana")
+    let .Some(.Submit { token, .. }) = title_desk_press(mut s, data, TK_SAVE) else { return assert false }
+    assert title_desk_press(mut s, data, TK_SAVE).is_none() && tt_why(s, data, TK_TAKE).contains("Waiting")
+    title_desk_typed(mut s, 2, 1, "Ana M")
+    // The receipt comes first: nothing more goes out until its state is here.
+    assert title_desk_answer(mut s, .Accepted { token, revision: data.view.revision + 1 }) && !title_desk_answer(mut s, .Accepted { token, revision: 99 })
+    assert tt_why(s, data, TK_SAVE).contains("Waiting")
+    let next = tt_plain(6)
+    next.fields[0] = tt_field(1, 6, tt_word("Ana"))
+    tt_show(mut data, next)
+    title_desk_sync(mut s, data)
+    assert !s.drafts[0].conflict && s.drafts[0].seen == 6 && tt_why(s, data, TK_SAVE).is_empty()
+    // The same value with nothing typed since clears the draft.
+    let .Some(.Submit { token: second, .. }) = title_desk_press(mut s, data, TK_SAVE) else { return assert false }
+    next.field_revision = 7
+    next.fields[0] = tt_field(1, 7, tt_word("Ana M"))
+    tt_show(mut data, next)
+    title_desk_sync(mut s, data)
+    assert s.drafts.is_empty() && title_desk_answer(mut s, .Accepted { token: second, revision: data.view.revision })
+    assert title_desk_hint(s, data).contains("Saved")
+}
+
+test "studio title desk: take carries the fields, and air state decides what is offered" {
+    let data = tt_data()
+    let s = tt_open(data)
+    s.channel = 3
+    assert title_desk_plan(s, data, TK_TAKE) == .Ok(.Take { input: input_wire(2), channel: 3, base_revision: 5, fields: [] })
+    assert tt_why(s, data, TK_SAVE).contains("already saved") && tt_why(s, data, TK_OFF).contains("not on an overlay")
+    title_desk_typed(mut s, 2, 3, "#0102037f")
+    title_desk_typed(mut s, 2, 1, "Ana")
+    let .Some(.Submit { token, command: .Take { channel, fields, .. } }) = title_desk_press(mut s, data, TK_TAKE) else { return assert false }
+    assert channel == 3 && fields.len() == 2 && fields[0].field.value == 1 && fields[1].field.value == 3
+    assert title_desk_answer(mut s, .Refused { token, issue: "title_revision_conflict" }) && s.drafts.len() == 2 && s.warn
+    tt_air(mut data, 3, 2)
+    assert tt_why(s, data, TK_TAKE).contains("on air") && title_desk_plan(s, data, TK_OFF) == .Ok(.OffAir { input: input_wire(2) })
+    assert title_desk_plan(s, data, TK_SAVE) is .Ok(.Fields { require: .OnAir, .. })
+    s.filter = .OnAir
+    assert title_desk_listed(s, data).map { row => row.input.value } == [2u64].to_vec()
+    s.filter = .OffAir
+    assert title_desk_listed(s, data).map { row => row.input.value } == [4u64].to_vec()
+    tt_air(mut data, 5, 2)
+    for tag in [TK_SAVE, TK_TAKE, TK_OFF] { assert tt_why(s, data, tag).contains("several") }
+    data.overlays = freemix.protocol.OverlayStatus.empty_channels()
+    data.view.program = 2
+    assert tt_why(s, data, TK_SAVE).contains("Program") && tt_why(s, data, TK_TAKE).contains("Program")
+    s.filter = .OnAir
+    assert title_desk_listed(s, data).len() == 1
+}
+
+test "studio title desk: each role gets only its own commands" {
+    let data = tt_data()
+    tt_air(mut data, 1, 4)
+    let s = tt_open(data)
+    // Operator: takes, but cannot edit while taking.
+    data.view.edit_refusal = .Some("needs the graphics or admin role")
+    assert tt_why(s, data, TK_TAKE).is_empty() && tt_why(s, data, TK_SAVE).contains("Read-only")
+    let more: i64 = TK_MORE + 1
+    assert title_desk_press(mut s, data, more).is_none() && s.drafts.is_empty()
+    title_desk_typed(mut s, 2, 1, "Ana")
+    assert tt_why(s, data, TK_TAKE).contains("Discard")
+    // Graphics: edits, but cannot take or clear.
+    data.view.edit_refusal = .None
+    data.view.can_take_mix = false
+    assert tt_why(s, data, TK_SAVE).is_empty() && tt_why(s, data, TK_TAKE).contains("operator")
+    title_desk_choose(mut s, 4)
+    assert tt_why(s, data, TK_OFF).contains("operator")
+    // Taking off air does not wait for the fields to load.
+    data.view.can_take_mix = true
+    assert !s.loaded && tt_why(s, data, TK_OFF).is_empty() && tt_why(s, data, TK_SAVE).contains("Loading")
+}
+
+test "studio title desk: number steps stay local and stop at the limits" {
+    let data = tt_data()
+    let s = tt_open(data)
+    let (less, more): (i64, i64) = (TK_LESS + 1, TK_MORE + 1)
+    assert title_desk_press(mut s, data, more).is_none() && s.drafts[0].mine == "8"
+    let _ = title_desk_press(mut s, data, less)
+    assert s.drafts.is_empty()
+    title_desk_typed(mut s, 2, 2, "${std.i64.MAX}")
+    let _ = title_desk_press(mut s, data, more)
+    assert s.drafts[0].mine == "${std.i64.MAX}"
+    title_desk_typed(mut s, 2, 2, "many")
+    let _ = title_desk_press(mut s, data, more)
+    assert s.drafts[0].mine == "many" && s.note.contains("whole number") && tt_why(s, data, TK_SAVE).contains("Field 2")
+}
+
+test "studio title desk: long lists of titles and fields page without losing drafts" {
+    let data = tt_data()
+    data.titles = []
+    for i in 0..64u64 { data.titles.push(freemix.protocol.TitleSummary { input: input_wire(i + 2), name: "T${i}", ready: true, field_revision: 0, fields: 128 }) }
+    data.total = .Some(100)
+    let fields: Vec<freemix.protocol.TitleFieldState> = []
+    for i in 1..=128u64 { fields.push(tt_field(i, 0, tt_word("v"))) }
+    tt_show(mut data, tt_state(2, 1, fields))
+    let s = tt_open(data)
+    assert title_desk_next(mut s, data, 5) == .Some(.Query { query: .Index { offset: 64 } })
+    assert title_desk_next(mut s, data, 900).is_none() && title_desk_next(mut s, data, 1_005).is_some()
+    title_desk_typed(mut s, 2, 1, "x")
+    for _ in 0..40 { let _ = title_desk_press(mut s, data, TK_FIELDS_NEXT) }
+    let last = title_desk_shown_fields(s)
+    assert s.fields_page == 21 && last.len() == 2 && last[1].field.value == 128
+    title_desk_typed(mut s, 2, 128, "y")
+    let .Ok(.Fields { fields: sent, .. }) = title_desk_plan(s, data, TK_SAVE) else { return assert false }
+    assert sent.len() == 2 && sent[1].field.value == 128
+    for _ in 0..40 { let _ = title_desk_press(mut s, data, TK_TITLES_NEXT) }
+    assert s.titles_page == 9 && title_desk_shown_titles(s, data).len() == 1
+    let _ = title_desk_press(mut s, data, TK_ROW)
+    assert s.title == 65 && !s.loaded && s.drafts.len() == 2
+    title_desk_sync(mut s, data)
+    assert title_desk_next(mut s, data, 2_000) == .Some(.Query { query: .Title { input: input_wire(65), offset: 0 } })
+    // Coming back finds the text again.
+    title_desk_choose(mut s, 2)
+    title_desk_sync(mut s, data)
+    assert title_desk_value(s, title_desk_shown_fields(s)[0]) == "x"
+    let _ = title_desk_press(mut s, data, TK_DISCARD)
+    assert s.drafts.is_empty()
+}
+
+test "studio title desk: drafts outlive a reconnect but not another show or a removed title" {
+    let data = tt_data()
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 1, "Ana")
+    assert title_desk_press(mut s, data, TK_SAVE).is_some()
+    data.view.online = false
+    title_desk_sync(mut s, data)
+    assert s.flight.is_none() && s.note.contains("Connection lost") && s.drafts.len() == 1 && tt_why(s, data, TK_OFF).contains("Waiting")
+    // The save did land. A restarted daemon counts revisions anew.
+    data.view.online = true
+    data.view.revision = 1
+    let saved = tt_plain(6)
+    saved.fields[0] = tt_field(1, 6, tt_word("Ana"))
+    let restarted = freemix.protocol.TitleDeskView.new(tt_server("42", 2), input_wire(2), 1)
+    restarted.state = .Some(saved)
+    data.desk = .Some(restarted)
+    title_desk_sync(mut s, data)
+    assert s.loaded && s.drafts.is_empty()
+    title_desk_typed(mut s, 2, 1, "Bo")
+    s.drafts.push(TitleDeskDraft { input: 4, field: 1, base: tt_word("a"), field_revision: 0, seen: 0, mine: "b" })
+    data.titles = [data.titles[0].clone()]
+    data.total = .Some(1)
+    title_desk_sync(mut s, data)
+    assert s.drafts.len() == 1 && s.note.contains("removed")
+    let other = freemix.protocol.TitleDeskView.new(tt_server("43", 1), input_wire(2), 1)
+    other.state = .Some(tt_plain(1))
+    data.desk = .Some(other)
+    title_desk_sync(mut s, data)
+    assert s.drafts.is_empty() && s.note.contains("Another show") && title_desk_value(s, title_desk_shown_fields(s)[0]) == "Guest"
+}
+
+test "studio title desk: refusals are fixed bilingual words, and tags stay in range" {
+    for issue in ["title_revision_conflict", "title_on_air", "title_not_on_air", "title_on_program", "title_on_several_channels", "unknown_title", "title_not_ready",
+        "unknown_field", "type_mismatch", "content_too_large", "title_not_saveable", "revision_exhausted", "permission_denied", "project_locked"] {
+        assert title_desk_reason(issue).contains(" / ") && title_desk_reason(issue) != title_desk_reason("")
+    }
+    assert !title_desk_reason("/Users/me/secret").contains("secret")
+    let data = tt_data()
+    let s = tt_open(data)
+    // A fault replaces the fields and keeps the reason on screen.
+    let gone = freemix.protocol.TitleDeskView.new(tt_server("42", 1), input_wire(2), 99)
+    gone.fault = .Some(.NotReady)
+    data.desk = .Some(gone)
+    title_desk_sync(mut s, data)
+    assert !s.loaded && tt_why(s, data, TK_TAKE).contains("template") && title_desk_hint(s, data).contains("template") && title_desk_next(mut s, data, 1).is_none()
+    let tags: Vec<i64> = []
+    for row in title_desk_menu() {
+        assert row.tag >= TK_FIRST && row.tag <= TK_LAST && row.key.is_empty() && !tags.contains(row.tag)
+        tags.push(row.tag)
+    }
+    let rows: i64 = TK_ROW + TK_ROWS.to_i64()
+    let blocks: i64 = TK_MORE + TK_FIELDS.to_i64() - 1
+    assert rows <= TK_RELOAD && blocks <= TK_LAST
+}
+
+test "studio title desk: a press only acts on the title and row that were on screen" {
+    let data = tt_data()
+    let s = tt_open(data)
+    let seen = TitleDeskPainted { title: 2, rows: [2, 4], fields: [1, 2, 3, 4] }
+    let _ = title_desk_press_seen(mut s, data, TK_ROW + 1, seen)
+    assert s.title == 4
+    title_desk_choose(mut s, 2)
+    // Title 2 is removed as Take is pressed: title 4 must not go on air.
+    data.titles = [data.titles[1].clone()]
+    data.total = .Some(1)
+    tt_show(mut data, tt_state(4, 5, [tt_field(1, 0, tt_word("Other"))]))
+    title_desk_sync(mut s, data)
+    assert s.title == 4 && s.loaded && tt_why(s, data, TK_TAKE).is_empty()
+    assert title_desk_press_seen(mut s, data, TK_TAKE, seen).is_none() && s.flight.is_none() && s.note.contains("changed")
+    assert title_desk_press_seen(mut s, data, TK_ROW, seen).is_none() && s.title == 4
+    assert title_desk_press_seen(mut s, data, TK_KEEP + 1, seen).is_none()
+    let now = TitleDeskPainted { title: 4, rows: [4], fields: [1] }
+    assert title_desk_press_seen(mut s, data, TK_TAKE, now).is_some()
+}
+
+test "studio title desk: a value sent long ago does not hide a later conflict" {
+    let data = tt_data()
+    let s = tt_open(data)
+    title_desk_typed(mut s, 2, 1, "Ana")
+    let .Some(.Submit { token, .. }) = title_desk_press(mut s, data, TK_SAVE) else { return assert false }
+    let next = tt_plain(6)
+    for step in [(6u64, "Ana"), (7, "Bo")] {
+        next.field_revision = step.0
+        next.fields[0] = tt_field(1, step.0, tt_word(step.1))
+        tt_show(mut data, next)
+        title_desk_sync(mut s, data)
+        if step.0 == 6 { assert title_desk_answer(mut s, .Accepted { token, revision: data.view.revision }) }
+    }
+    assert s.sent.is_empty() && s.drafts.is_empty()
+    title_desk_typed(mut s, 2, 1, "Cy")
+    // Another operator happens to type what this one once saved.
+    next.field_revision = 8
+    next.fields[0] = tt_field(1, 8, tt_word("Ana"))
+    tt_show(mut data, next)
+    title_desk_sync(mut s, data)
+    assert s.drafts[0].conflict
+}
