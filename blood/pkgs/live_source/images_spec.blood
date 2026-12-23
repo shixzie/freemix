@@ -78,19 +78,26 @@ pub fn ImagesSpec.slideshow(config: freemix.model.SlideshowConfig, canvas: Canva
         source: move source, canvas, fit: config.fit, slide_frames: config.slide_frames.to_u64()
         transition: config.transition, transition_frames: config.transition_frames.to_u64()
         order: if config.random_order { .Random { seed: config.seed ?? seed } } else { .Ordered }
-        repeat: config.loop_list
+        repeat: config.loop_list, motions: config.motions.map { m => ImageMotion { from: image_focus(m.from), to: image_focus(m.to) } }
     }
     let _ = image_geometry(spec)?
     spec
 }
 
-/// The model has no sequence kind: a still-image config names the seed frame and the fit.
-pub fn ImagesSpec.sequence(
-    config: freemix.model.ImageInputConfig, canvas: Canvas, rate: freemix.types.FrameRate,
-    gaps: freemix.playback.GapPolicy, end: freemix.playback.SequenceEndMode,
-) -> ImagesSpec fails { ImagesFault } {
+priv fn image_focus(f: freemix.model.SlideshowFocus) -> ImageFocus {
+    ImageFocus { x: f.x.to_u64(), y: f.y.to_u64(), size: f.size.to_u64() }
+}
+
+/// The numbered siblings of an image whose config opted in with `sequence`.
+pub fn ImagesSpec.sequence(config: freemix.model.ImageInputConfig, canvas: Canvas) -> ImagesSpec fails { ImagesFault } {
+    config.validate() catch { _ => fail ImagesFault.InvalidSpec }
+    let .Some(settings) = config.sequence else { fail ImagesFault.InvalidSpec }
+    let gaps: freemix.playback.GapPolicy = match settings.gaps {
+        .Reject => .Reject, .HoldPrevious => .HoldPrevious, .Skip => .Skip,
+    }
+    let end: freemix.playback.SequenceEndMode = match settings.end { .Once => .Once, .Loop => .Loop, .Hold => .Hold }
     let spec = ImagesSpec {
-        source: .Sequence { seed: config.asset_uri.clone(), rate, gaps, end }, canvas, fit: config.fit
+        source: .Sequence { seed: config.asset_uri.clone(), rate: settings.rate, gaps, end }, canvas, fit: config.fit
     }
     let _ = image_geometry(spec)?
     spec

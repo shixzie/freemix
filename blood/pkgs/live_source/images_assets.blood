@@ -50,9 +50,13 @@ priv fn image_io(e: std.sys.IoError) -> ImagesFault {
     if e.kind == .NotFound { .NotFound } else { .Unreadable }
 }
 
-/// The path of `uri` under the bundle's assets, after checking every directory above it.
+/// The path of `uri` under the bundle's assets, after checking the bundle and every directory
+/// between without following a link.
 priv fn image_path(root: str, uri: str) -> str needs { std.sys.Fs } fails { ImagesFault } {
     if !freemix.model.validate_asset_uri(uri, 1024) { fail ImagesFault.Unsafe }
+    // The bundle may have been swapped for a link since it was opened.
+    let bundle = std.sys.Fs.lstat(root) catch { e => fail image_io(e) }
+    if bundle.kind != .Dir { fail ImagesFault.Unsafe }
     let path = std.path.join(root, "assets")
     let key: str = uri["asset://".len()..uri.len()].clone()
     for segment in key.split("/") {

@@ -1,0 +1,114 @@
+namespace freemixd_main
+
+/// Jobs a worker has or will get, and replies not yet taken, across all inputs. Each can hold an
+/// encoded file and its decoded picture, so this also bounds memory outside the caches.
+priv const MAX_TIMED_JOBS: u64 = 2
+
+pub struct TimedImageRequest {
+    root: str
+    job: freemix.live_source.ImageJob
+}
+
+pub struct TimedImageReply {
+    ticket: freemix.live_source.ImageTicket
+    /// None when the job was cancelled before it started.
+    reply: Option<freemix.live_source.ImageReply> = .None
+}
+
+/// One foreground producer and at least one worker. A place stays taken until its reply is
+/// taken, even after `cancel`, so rapid edits cannot pile up decodes and `finish` never waits.
+pub shareable service TimedImageQueue default TimedImageQueue.Off {
+    fn room() -> bool
+    fn offer(move item: TimedImageRequest) -> bool
+    /// Blocks. None once closed.
+    fn next() -> Option<TimedImageRequest>
+    /// Withdraws every job of one reel.
+    fn cancel(reel: u64)
+    fn current(ticket: freemix.live_source.ImageTicket) -> bool
+    fn finish(move item: TimedImageReply) -> bool
+    fn take() -> Option<TimedImageReply>
+    fn close()
+}
+
+pub layer TimedImageQueue.Off: TimedImageQueue {
+    fn room() -> bool { false }
+    fn offer(move item: TimedImageRequest) -> bool { false }
+    fn next() -> Option<TimedImageRequest> { .None }
+    fn cancel(reel: u64) {}
+    fn current(ticket: freemix.live_source.ImageTicket) -> bool { false }
+    fn finish(move item: TimedImageReply) -> bool { false }
+    fn take() -> Option<TimedImageReply> { .None }
+    fn close() {}
+}
+
+@derive(Copy)
+priv struct TimedImagePlace {
+    ticket: freemix.live_source.ImageTicket
+    cancelled: bool = false
+}
+
+priv struct TimedImageWork {
+    places: Vec<TimedImagePlace> = []
+    closed: bool = false
+}
+
+priv fn empty_timed_work() -> std.sync.Mutex<TimedImageWork> { std.sync.Mutex.new(TimedImageWork {}) }
+priv fn timed_requests() -> std.sync.Channel<TimedImageRequest> { std.sync.Channel.new<TimedImageRequest>(MAX_TIMED_JOBS) }
+priv fn timed_replies() -> std.sync.Channel<TimedImageReply> { std.sync.Channel.new<TimedImageReply>(MAX_TIMED_JOBS) }
+priv fn release_timed_requests(move ch: std.sync.Channel<TimedImageRequest>) { std.sync.Channel.release(move ch) }
+priv fn release_timed_replies(move ch: std.sync.Channel<TimedImageReply>) { std.sync.Channel.release(move ch) }
+
+priv fn drop_place(mut w: TimedImageWork, ticket: freemix.live_source.ImageTicket) {
+    w.places.retain { p => p.ticket != ticket }
+}
+
+pub layer TimedImageQueue.Live: TimedImageQueue {
+    let work: std.sync.Mutex<TimedImageWork> = empty_timed_work()
+    let requests: std.sync.Channel<TimedImageRequest> = timed_requests()
+    let replies: std.sync.Channel<TimedImageReply> = timed_replies()
+    defer release_timed_requests(move requests)
+    defer release_timed_replies(move replies)
+
+    fn room() -> bool { work.with { w => !w.closed && w.places.len() < MAX_TIMED_JOBS } }
+    fn offer(move item: TimedImageRequest) -> bool {
+        let ticket = item.job.ticket
+        let ready = work.with { mut w =>
+            if w.closed || w.places.len() >= MAX_TIMED_JOBS { false }
+            else { w.places.push(TimedImagePlace { ticket }); true }
+        }
+        if !ready { return false }
+        if requests.try_send(move item).is_ok() { return true }
+        work.with { mut w => drop_place(mut w, ticket) }
+        false
+    }
+    fn next() -> Option<TimedImageRequest> { (try requests.recv()).ok() }
+    fn cancel(reel: u64) {
+        work.with { mut w => for p in mut w.places { if p.ticket.reel == reel { p.cancelled = true } } }
+    }
+    fn current(ticket: freemix.live_source.ImageTicket) -> bool {
+        work.with { w => !w.closed && (w.places.any { p => p.ticket == ticket && !p.cancelled }) }
+    }
+    fn finish(move item: TimedImageReply) -> bool { replies.try_send(move item).is_ok() }
+    fn take() -> Option<TimedImageReply> {
+        let .Some(item) = replies.try_recv().ok() else { return .None }
+        let ticket = item.ticket
+        work.with { mut w => drop_place(mut w, ticket) }
+        .Some(move item)
+    }
+    fn close() {
+        work.with { mut w => { w.closed = true } }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(replies)
+    }
+}
+
+/// Lists, reads and decodes until `TimedImageQueue.close`. Up to MAX_TIMED_JOBS of these may run.
+priv fn timed_image_worker() needs { TimedImageQueue, std.sys.Fs } {
+    while TimedImageQueue.next() is .Some(request) {
+        let answer = TimedImageReply { ticket: request.job.ticket }
+        if TimedImageQueue.current(answer.ticket) {
+            provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
+        }
+        if !TimedImageQueue.finish(move answer) { break }
+    }
+}

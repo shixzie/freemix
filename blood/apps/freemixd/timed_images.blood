@@ -1,0 +1,289 @@
+namespace freemixd_main
+
+// Slideshows and numbered sequences (IN-009, IN-010). The foreground plans, installs and draws;
+// its only file access is rechecking identities. Reading and decoding happen in a worker.
+
+/// Decoded pictures cached by all timed inputs together, shared equally.
+priv const TIMED_IMAGE_BYTES: u64 = 536_870_912
+priv const MAX_TIMED_CACHE: u64 = 268_435_456
+
+priv struct TimedImage {
+    ticket: InputTicket
+    /// Never reused, so replies to an earlier owner of the input find nobody.
+    reel_id: u64
+    reel: freemix.live_source.ImageReel
+    canvas: freemix.live_source.Canvas
+    status: FeedStatus
+    queue: PictureDelay = PictureDelay {}
+    /// The still now in the frame slot; zero for a finished sequence's clear picture.
+    shown: Option<u64> = .None
+}
+
+pub struct TimedImages {
+    root: str = ""
+    inputs: Vec<TimedImage> = []
+    budget: u64 = TIMED_IMAGE_BYTES
+    next_reel: u64 = 1
+    /// Whose turn it is to have a job planned.
+    turn: u64 = 0
+    last_frame: Option<u64> = .None
+}
+
+priv fn is_timed_image(kind: freemix.model.InputKind) -> bool {
+    kind is .Slideshow { .. } || (kind is .Image { config } && config.sequence.is_some())
+}
+
+priv fn timed_reason(fault: freemix.live_source.ImagesFault) -> freemix.protocol.InputOfflineReason {
+    match fault {
+        .NotFound => .SourceMissing,
+        .Unsafe | .Replaced => .SourceChanged,
+        .InvalidSpec | .Unsupported | .Empty | .TooLarge | .TooMany | .Gap { .. } | .DuplicateNumber { .. } => .Unsupported,
+        _ => .DecodeFailed,
+    }
+}
+
+priv fn timed_error(id: freemix.types.InputId, fault: freemix.live_source.ImagesFault) -> MediaError {
+    MediaError { message: "input ${id.value}: ${std.text.show(fault)}", offline: .Some(timed_reason(fault)) }
+}
+
+priv fn timed_spec(row: freemix.model.Input, canvas: freemix.live_source.Canvas, share: u64)
+    -> freemix.live_source.ImagesSpec fails { MediaError } {
+    let spec = match row.kind {
+        .Slideshow { config } => freemix.live_source.ImagesSpec.slideshow(config, canvas, row.id.value) catch {
+            e => fail timed_error(row.id, e)
+        },
+        .Image { config } => freemix.live_source.ImagesSpec.sequence(config, canvas) catch { e => fail timed_error(row.id, e) },
+        _ => fail input_error(row.id, "not a slideshow or image sequence"),
+    }
+    // Frames go by quickly: a short sequence is held whole where its share allows.
+    if row.kind is .Image { .. } { spec.limits.pictures = freemix.live_source.MAX_IMAGE_PICTURES }
+    spec.limits.jobs = MAX_TIMED_JOBS
+    spec.limits.cache_bytes = share
+    spec
+}
+
+priv fn timed_share(timed: TimedImages, count: u64) -> u64 {
+    std.num.min<u64>(timed.budget / std.num.max<u64>(count, 1), MAX_TIMED_CACHE)
+}
+
+/// Gives every input the same share. A moving show stored at twice the canvas size drops to the
+/// canvas size when its share no longer holds two such pictures.
+priv fn share_timed_cache(mut timed: TimedImages) {
+    let share = timed_share(timed, timed.inputs.len())
+    for item in mut timed.inputs {
+        if item.reel.set_cache(share) { continue }
+        let spec = item.reel.spec()
+        spec.limits.cache_bytes = share
+        let _ = try item.reel.reconfigure(spec)
+    }
+}
+
+/// Takes ownership of a slideshow or sequence row, without any I/O. It reports itself as
+/// buffering until a worker has listed and decoded enough. A failure registers nothing.
+priv fn register_timed_image(mut timed: TimedImages, row: freemix.model.Input, ticket: InputTicket,
+    canvas: freemix.live_source.Canvas) needs { TimedImageQueue } fails { MediaError } {
+    if ticket.input != row.id { fail input_error(row.id, "source no longer active") }
+    let others: u64 = 0
+    for item in timed.inputs { if item.ticket.input != row.id { others += 1 } }
+    // Everyone must keep room for the two pictures of a transition.
+    if (others + 1) * canvas.width * canvas.height * 8 > timed.budget { fail MediaError {
+        message: "input ${row.id.value}: image cache capacity", offline: .Some(.DecodeFailed)
+    } }
+    let spec = timed_spec(row, canvas, timed_share(timed, others + 1))?
+    let reel = freemix.live_source.ImageReel.new(timed.next_reel, spec) catch { e => fail timed_error(row.id, e) }
+    for k in 0..timed.inputs.len() {
+        if timed.inputs[k].ticket.input != row.id { continue }
+        TimedImageQueue.cancel(timed.inputs[k].reel_id)
+        let _ = timed.inputs.try_remove(k)
+        break
+    }
+    timed.inputs.push(TimedImage {
+        ticket, reel_id: timed.next_reel, reel: move reel, canvas
+        status: FeedStatus { input: row.id.value, kind: if row.kind is .Slideshow { .. } { "slideshow" } else { "sequence" } }
+    })
+    timed.next_reel += 1
+    share_timed_cache(mut timed)
+}
+
+/// Applies changed settings under a new ticket, keeping the slide on air and shared pictures.
+/// False when `old` owns nothing here: register instead. A failure changes nothing.
+priv fn edit_timed_image(mut timed: TimedImages, row: freemix.model.Input, old: InputTicket, ticket: InputTicket)
+    -> bool fails { MediaError } {
+    let share = timed_share(timed, timed.inputs.len())
+    for item in mut timed.inputs {
+        if item.ticket != old || ticket.input != old.input || row.id != old.input { continue }
+        let spec = timed_spec(row, item.canvas, share)?
+        item.reel.reconfigure(spec) catch { e => fail timed_error(row.id, e) }
+        item.ticket = ticket
+        item.status.kind = if row.kind is .Slideshow { .. } { "slideshow" } else { "sequence" }
+        return true
+    }
+    false
+}
+
+/// Ends one ownership. A newer owner of the same input is left alone, so late calls are harmless.
+/// The caller clears the input's frame slot.
+priv fn release_timed_image(mut timed: TimedImages, ticket: InputTicket) needs { TimedImageQueue } {
+    for k in 0..timed.inputs.len() {
+        if timed.inputs[k].ticket != ticket { continue }
+        TimedImageQueue.cancel(timed.inputs[k].reel_id)
+        let _ = timed.inputs.try_remove(k)
+        share_timed_cache(mut timed)
+        return
+    }
+}
+
+/// Drops every input. Call it when draining, then `TimedImageQueue.close` before joining workers.
+priv fn close_timed_images(mut timed: TimedImages) needs { TimedImageQueue } {
+    for item in timed.inputs { TimedImageQueue.cancel(item.reel_id) }
+    timed.inputs = []
+}
+
+priv fn take_timed_reply(mut timed: TimedImages, move answer: TimedImageReply) needs { std.sys.Fs } {
+    let root = timed.root.clone()
+    for item in mut timed.inputs {
+        if item.reel_id != answer.ticket.reel { continue }
+        if answer.reply.take() is .Some(reply) {
+            provide { freemix.live_source.ImageAssets.Bundle(root) } { let _ = item.reel.install(move reply) }
+        } else { item.reel.cancel(answer.ticket) }
+        return
+    }
+}
+
+/// The next job, in turn: first for inputs that cannot draw their current frame, then prefetch
+/// for running ones. A paused input asks only for the picture it is to hold.
+priv fn next_timed_job(mut timed: TimedImages) -> Option<freemix.live_source.ImageJob> {
+    let count = timed.inputs.len()
+    for urgent in [true, false] {
+        for step in 0..count {
+            let k = (timed.turn + step) % count
+            if timed.inputs[k].reel.waiting() != urgent { continue }
+            if !urgent && timed.inputs[k].reel.status().paused { continue }
+            if timed.inputs[k].reel.plan() is .Some(job) {
+                timed.turn = (k + 1) % count
+                return .Some(move job)
+            }
+        }
+    }
+    .None
+}
+
+/// Installs finished pictures and hands out new work. Never blocks; call it on every I/O turn.
+priv fn service_timed_images(mut timed: TimedImages) needs { TimedImageQueue, std.sys.Fs } {
+    for _ in 0..MAX_TIMED_JOBS {
+        let .Some(answer) = TimedImageQueue.take() else { break }
+        take_timed_reply(mut timed, move answer)
+    }
+    while TimedImageQueue.room() {
+        let .Some(job) = next_timed_job(mut timed) else { return }
+        let ticket = job.ticket
+        if TimedImageQueue.offer(TimedImageRequest { root: timed.root.clone(), job: move job }) { continue }
+        for item in mut timed.inputs { if item.reel_id == ticket.reel { item.reel.cancel(ticket) } }
+        return
+    }
+}
+
+priv fn note_timed_status(mut item: TimedImage, present: bool) {
+    let now = item.reel.status()
+    let status = item.status
+    status.fault = .None
+    status.offline = .None
+    status.state = match now.state {
+        .Loading => "buffering", .Playing => "playing", .Ended => "ended",
+        .Paused => if present { "paused" } else { "buffering" },
+        .Failed { fault } => {
+            status.offline = .Some(timed_reason(fault))
+            "failed"
+        },
+    }
+    // Lost pictures of a running show are a diagnostic; their neighbours stand in.
+    if now.last_fault is .Some(fault) { status.fault = .Some(std.text.show(fault)) }
+    status.generation = now.generation
+    status.clip = now.slide
+    status.position_ms = now.position_ms
+    status.duration_ms = now.duration_ms
+    status.buffered = now.held_pictures
+    status.dropped = now.failed_files
+    status.underruns = now.underruns
+    item.status = move status
+}
+
+priv fn timed_blank(canvas: freemix.live_source.Canvas) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: Vec.zeroed_u8(canvas.width * canvas.height * 4)
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: canvas.width, height: canvas.height }
+            rate: canvas.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 0, duration_ns: canvas.rate.frame_ns()
+    }
+}
+
+/// `needed` and `frozen` as `receive` treats them: a held row keeps its picture, but gets a first
+/// one, and a frozen row runs on unseen.
+priv fn timed_frame(mut item: TimedImage, row: freemix.engine.ShowInput, needed: bool, frozen: bool, gap: u64,
+    mut frames: Vec<freemix.render.SourceFrame>) {
+    let id = row.id.value
+    if needed { item.reel.resume() } else { item.reel.pause() }
+    if gap > 0 && item.reel.status().state == .Playing { item.reel.advance(gap) }
+    let present = frames.any { f => f.input == id }
+    if !present { item.shown = .None }
+    let draw = if needed { !frozen } else { !row.frozen && !present }
+    let delayed = needed && row.video_delay_frames > 0
+    let tick = item.reel.tick_after(draw, if delayed { .None } else { item.shown })
+    if tick.state is .Failed { .. } {
+        item.queue.pending.clear()
+        clear_picture(mut frames, id)
+    } else if draw {
+        let picture = tick.image.take()
+        let still = tick.still
+        if tick.blank && (delayed || item.shown != .Some(0)) {
+            picture = .Some(timed_blank(item.canvas))
+            still = .Some(0)
+        }
+        if picture is .Some(image) {
+            item.shown = if delayed { .None } else { still }
+            if !needed { put_picture(mut frames, id, move image) }
+            else if (try deliver_picture(mut item.queue, mut frames, row, move image)).is_err() {
+                clear_picture(mut frames, id)
+                note_timed_status(mut item, false)
+                item.status.state = "failed"
+                item.status.fault = .Some("Capacity")
+                item.status.offline = .Some(.DecodeFailed)
+                return
+            }
+        }
+    }
+    note_timed_status(mut item, frames.any { f => f.input == id })
+}
+
+/// Draws one show frame of every input into `frames`. Frames the show skipped are skipped here
+/// too, so a show keeps time; missing pictures instead hold it where it is.
+priv fn tick_timed_images(mut timed: TimedImages, show: freemix.engine.ShowState,
+    mut frames: Vec<freemix.render.SourceFrame>) needs { TimedImageQueue } {
+    let now = show.current_frame
+    if timed.last_frame == .Some(now) { return }
+    let gap = if timed.last_frame is .Some(last) && now > last { now - last - 1 } else { 0 }
+    timed.last_frame = .Some(now)
+    let k: u64 = 0
+    while k < timed.inputs.len() {
+        let ticket = timed.inputs[k].ticket
+        let .Some(i) = show.input_index(ticket.input) else {
+            clear_picture(mut frames, ticket.input.value)
+            release_timed_image(mut timed, ticket)
+            continue
+        }
+        if !owns_input(show, ticket) {
+            clear_picture(mut frames, ticket.input.value)
+            release_timed_image(mut timed, ticket)
+            continue
+        }
+        let needed = freemix.live_video.acquisition_needed(show, ticket.input)
+        let frozen = show.inputs[i].frozen && !freemix.live_video.acquisition_shared(show, ticket.input)
+        timed_frame(mut timed.inputs[k], show.inputs[i], needed, frozen, gap, mut frames)
+        k += 1
+    }
+}
+
+/// One line per input, for `describe_media`.
+priv fn timed_image_statuses(timed: TimedImages) -> Vec<FeedStatus> { timed.inputs.map { item => item.status.clone() } }

@@ -1,0 +1,327 @@
+namespace freemixd_main
+
+// Memory-backed files, inert queues and in-process fibers only.
+
+priv const TIMED_CANVAS: freemix.live_source.Canvas = freemix.live_source.Canvas { width: 2, height: 2, rate: freemix.types.FPS_25 }
+
+priv fn put_timed(name: str, red: u8, blue: u8) needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [red, 0, blue, 255] })?
+    std.sys.Fs.make_dir_all("show/assets/pics")?
+    std.sys.Fs.write_atomic("show/assets/pics/${name}", png.view_of())?
+}
+
+priv fn timed_show(folder: str) -> freemix.model.InputKind {
+    .Slideshow { config: freemix.model.SlideshowConfig {
+        source: .Folder { folder: folder.clone() }, slide_frames: 2, transition_frames: 0, transition: .Cut } }
+}
+
+priv fn timed_sequence(end: freemix.model.ImageSequenceEnd) -> freemix.model.InputKind {
+    .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://pics/f_1.png"
+        sequence: .Some(freemix.model.ImageSequenceConfig { end }) } }
+}
+
+/// A demo show whose first rows are the given sources.
+priv fn timed_project(kinds: Vec<freemix.model.InputKind>) -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    for i in 0..kinds.len() { p.inputs[i].kind = kinds[i].clone() }
+    p
+}
+
+priv fn mount_timed(show: freemix.engine.ShowState, p: freemix.model.Project, count: u64) -> TimedImages
+    needs { TimedImageQueue } fails { MediaError } {
+    let timed = TimedImages { root: "show" }
+    for i in 0..count { register_timed_image(mut timed, p.inputs[i], input_ticket(show.inputs[i]), TIMED_CANVAS)? }
+    timed
+}
+
+/// What one worker turn does, without its blocking loop.
+priv fn run_timed_job() -> bool needs { TimedImageQueue, std.sys.Fs } fails { MediaError } {
+    let .Some(request) = TimedImageQueue.next() else { fail MediaError { message: "queue closed" } }
+    let answer = TimedImageReply { ticket: request.job.ticket }
+    if TimedImageQueue.current(answer.ticket) {
+        provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
+    }
+    let ran = answer.reply.is_some()
+    assert_finished(TimedImageQueue.finish(move answer))?
+    ran
+}
+
+priv fn assert_finished(ok: bool) fails { MediaError } { if !ok { fail MediaError { message: "reply refused" } } }
+
+/// Services until nothing more is wanted. The places in use are the jobs to run.
+priv fn settle_timed(mut timed: TimedImages, mut order: Vec<u64>) needs { TimedImageQueue, std.sys.Fs } fails { MediaError } {
+    for _ in 0..200 {
+        service_timed_images(mut timed)
+        let out: u64 = 0
+        for item in timed.inputs { out += item.reel.outstanding() }
+        if out == 0 { return }
+        let .Some(request) = TimedImageQueue.next() else { fail MediaError { message: "queue closed" } }
+        order.push(request.job.ticket.reel)
+        let answer = TimedImageReply { ticket: request.job.ticket }
+        provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
+        assert_finished(TimedImageQueue.finish(move answer))?
+    }
+    fail MediaError { message: "work never settled" }
+}
+
+priv fn timed_red(frames: Vec<freemix.render.SourceFrame>, id: u64) -> Option<u8> {
+    for f in frames { if f.input == id { return .Some(f.frame.data[0]) } }
+    .None
+}
+
+priv fn timed_turn(mut timed: TimedImages, mut show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    needs { TimedImageQueue } {
+    show.current_frame += 1
+    tick_timed_images(mut timed, show, mut frames)
+}
+
+test "timed images: a slideshow and a sequence load, share the worker and follow the show clock" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        put_timed("f_4.png", 40, 0)?
+        let p = timed_project([timed_show("asset://pics"), timed_sequence(.Loop)])?
+        assert is_timed_image(p.inputs[0].kind) && is_timed_image(p.inputs[1].kind)
+        assert !is_timed_image(.Image { config: freemix.model.ImageInputConfig {} })
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 2)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let a = p.inputs[0].id.value
+        let b = p.inputs[1].id.value
+        timed_turn(mut timed, mut show, mut frames)
+        assert frames.is_empty()
+        for status in timed_image_statuses(timed) {
+            assert input_issue([status.clone()], status.input) is .Some(issue) && issue.reason.is_none()
+        }
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        // Neither input waits for the other to finish.
+        assert order[0] != order[1] && order[2] != order[3]
+        for step in 0..8u64 {
+            timed_turn(mut timed, mut show, mut frames)
+            assert timed_red(frames, a) == .Some([10u8, 10u8, 20u8, 20u8, 40u8, 40u8, 10u8, 10u8][step])
+            assert timed_red(frames, b) == .Some([10u8, 20u8, 20u8, 40u8, 10u8, 20u8, 20u8, 40u8][step])
+        }
+        let status = timed_image_statuses(timed)
+        assert status[0].kind == "slideshow" && status[1].kind == "sequence" && status[0].state == "playing"
+        assert status[0].underruns == 0 && status[0].duration_ms == .Some(240)
+        // Two skipped show frames are skipped here; a repeated frame is not counted twice.
+        show.current_frame += 2
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, a) == .Some(40) && timed_red(frames, b) == .Some(20)
+        tick_timed_images(mut timed, show, mut frames)
+        assert timed_red(frames, b) == .Some(20)
+        close_timed_images(mut timed)
+        assert timed_image_statuses(timed).is_empty()
+    }
+}
+
+test "timed images: pause follows running aliases, and a frozen row keeps its picture" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        let p = timed_project([timed_sequence(.Loop)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let id = p.inputs[0].id
+        // Held before its first picture: it gets one, and no prefetch beyond it.
+        show.inputs[0].lifecycle.paused = true
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.inputs[0].status.state == "buffering"
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        assert order.len() == 2
+        for _ in 0..3 {
+            timed_turn(mut timed, mut show, mut frames)
+            assert timed_red(frames, id.value) == .Some(10) && timed.inputs[0].status.state == "paused"
+        }
+        show.inputs[2].saved_kind = .Some(.Alias { target: id })
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(20) && timed.inputs[0].status.state == "playing"
+        show.inputs[2].lifecycle.closed = true
+        show.inputs[0].lifecycle.paused = false
+        show.inputs[0].frozen = true
+        for _ in 0..3 { timed_turn(mut timed, mut show, mut frames) }
+        assert timed_red(frames, id.value) == .Some(20)
+        // Time ran on while frozen, so the live frame is the next in step.
+        show.inputs[0].frozen = false
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(20)
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(10)
+    }
+}
+
+test "timed images: a stale worker reply never reaches a newer owner of the same input" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("a.png", 10, 0)?
+        let p = timed_project([timed_show("asset://pics")])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let first = input_ticket(show.inputs[0])
+        service_timed_images(mut timed)
+        let .Some(slow) = TimedImageQueue.next() else { fail MediaError { message: "no job" } }
+        let old = slow.job.ticket
+        // Reopened again and again while the worker is still busy.
+        for _ in 0..20 {
+            show.inputs[0].generation += 1
+            register_timed_image(mut timed, p.inputs[0], input_ticket(show.inputs[0]), TIMED_CANVAS)?
+            service_timed_images(mut timed)
+            assert timed.inputs.len() == 1 && !TimedImageQueue.current(old)
+        }
+        assert !TimedImageQueue.room()
+        release_timed_image(mut timed, first)
+        assert timed.inputs.len() == 1 && timed.inputs[0].ticket == input_ticket(show.inputs[0])
+        let done = TimedImageReply { ticket: old }
+        provide { freemix.live_source.ImageAssets.Bundle("show") } { done.reply = .Some(slow.job.run()) }
+        assert TimedImageQueue.finish(move done)
+        service_timed_images(mut timed)
+        assert timed.inputs[0].reel.status().slides == 0
+        // The second place held a job withdrawn before it started.
+        assert !run_timed_job()?
+        service_timed_images(mut timed)
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, p.inputs[0].id.value) == .Some(10)
+        // Closing the row ends the ownership at the next frame even without a release.
+        show.inputs[0].lifecycle.closed = true
+        timed_turn(mut timed, mut show, mut frames)
+        assert frames.is_empty() && timed.inputs.is_empty()
+    }
+}
+
+test "timed images: links, lost folders and swapped bundles go offline without leaking paths" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("a.png", 10, 0)?
+        std.sys.Fs.symlink("pics", "show/assets/linked")?
+        std.sys.Fs.symlink("show", "alias")?
+        for (folder, root, reason) in [
+            ("asset://linked", "show", freemix.protocol.InputOfflineReason.SourceChanged),
+            ("asset://missing", "show", freemix.protocol.InputOfflineReason.SourceMissing),
+            ("asset://pics", "alias", freemix.protocol.InputOfflineReason.SourceChanged),
+        ] {
+            let p = timed_project([timed_show(folder)])?
+            let show = freemix.engine.from_project(p)?
+            let timed = mount_timed(show, p, 1)?
+            timed.root = root.clone()
+            let frames: Vec<freemix.render.SourceFrame> = [freemix.render.SourceFrame { input: p.inputs[0].id.value, frame: timed_blank(TIMED_CANVAS) }]
+            let order: Vec<u64> = []
+            settle_timed(mut timed, mut order)?
+            timed_turn(mut timed, mut show, mut frames)
+            let status = timed_image_statuses(timed)
+            assert status[0].state == "failed" && status[0].offline == .Some(reason) && frames.is_empty()
+            assert !std.json.encode(status).contains("asset")
+        }
+        let p = timed_project([timed_show("pics")])?
+        let show = freemix.engine.from_project(p)?
+        assert (try mount_timed(show, p, 1)) is .Err(e) && e.offline == .Some(.Unsupported)
+    }
+}
+
+test "timed images: a finished sequence clears, and an edit keeps the slide on air" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        let p = timed_project([timed_sequence(.Once), timed_show("asset://pics")])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 2)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        for _ in 0..3 { timed_turn(mut timed, mut show, mut frames) }
+        assert frames.len() == 2 && frames[0].frame.data.len() == 16 && frames[0].frame.data[3] == 0
+        assert timed.inputs[0].status.state == "ended" && timed_red(frames, p.inputs[1].id.value) == .Some(20)
+        put_timed("f_0.png", 5, 0)?
+        std.sys.Fs.make_dir_all("show/assets/more")?
+        std.sys.Fs.write_atomic("show/assets/more/x.png", std.sys.Fs.read("show/assets/pics/f_1.png")?)?
+        let old = input_ticket(show.inputs[1])
+        show.inputs[1].generation += 1
+        let now = input_ticket(show.inputs[1])
+        p.inputs[1].kind = .Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: [
+            freemix.model.SlideshowItem { asset_uri: "asset://more/x.png" },
+            freemix.model.SlideshowItem { asset_uri: "asset://pics/f_2.png" },
+        ] }, slide_frames: 5, transition: .Cut } }
+        assert !edit_timed_image(mut timed, p.inputs[1], now, now)?
+        assert edit_timed_image(mut timed, p.inputs[1], old, now)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, p.inputs[1].id.value) == .Some(20) && timed.inputs[1].status.clip == 1
+        assert timed.inputs[1].ticket == now && timed.inputs[1].status.state == "playing"
+    }
+}
+
+test "timed images: caches share one budget and an input that cannot fit is refused" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        for i in 0..9u64 { put_timed("f_${i}.png", i.to_u8(), 0)? }
+        let kinds: Vec<freemix.model.InputKind> = [timed_show("asset://pics"), timed_sequence(.Loop), timed_show("asset://pics")]
+        let p = timed_project(kinds)?
+        if p.inputs[0].kind is .Slideshow { config } {
+            let moving = config.clone()
+            moving.motions = [freemix.model.SlideshowMotion { to: freemix.model.SlideshowFocus { size: 5000 } }]
+            p.inputs[0].kind = .Slideshow { config: move moving }
+        }
+        let show = freemix.engine.from_project(p)?
+        let timed = TimedImages { root: "show", budget: 200 }
+        let order: Vec<u64> = []
+        for i in 0..3u64 {
+            register_timed_image(mut timed, p.inputs[i], input_ticket(show.inputs[i]), TIMED_CANVAS)?
+            settle_timed(mut timed, mut order)?
+            let held: u64 = 0
+            for item in timed.inputs {
+                let status = item.reel.status()
+                assert status.held_bytes <= 200 / (i + 1) && status.preloaded
+                held += status.held_bytes
+            }
+            assert held <= 200
+        }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        for _ in 0..30 {
+            timed_turn(mut timed, mut show, mut frames)
+            settle_timed(mut timed, mut order)?
+        }
+        for status in timed_image_statuses(timed) { assert status.state == "playing" && status.underruns == 0 }
+        timed.budget = 120
+        let extra = p.inputs[3].clone()
+        extra.kind = timed_show("asset://pics")
+        assert (try register_timed_image(mut timed, extra, input_ticket(show.inputs[3]), TIMED_CANVAS)) is .Err(e) &&
+            e.offline == .Some(.DecodeFailed)
+        assert timed.inputs.len() == 3
+        release_timed_image(mut timed, input_ticket(show.inputs[0]))
+        assert timed.inputs.len() == 2 && timed.inputs[0].reel.status().state == .Playing
+    }
+}
+
+test "timed images: the worker drains jobs and stops when the queue closes" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, std.tasks.PoolTasks } {
+        put_timed("f_1.png", 10, 0)?
+        let p = timed_project([timed_sequence(.Loop)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let (joined, loaded) = scope {
+            let worker = fork { timed_image_worker() }
+            let turns: u64 = 0
+            while turns < 5_000_000 && !timed.inputs[0].reel.status().preloaded {
+                service_timed_images(mut timed)
+                turns += 1
+            }
+            close_timed_images(mut timed)
+            TimedImageQueue.close()
+            (std.tasks.Task.join(move worker), turns < 5_000_000)
+        }
+        assert joined.is_ok() && loaded
+        assert !TimedImageQueue.room() && TimedImageQueue.next().is_none()
+    }
+    provide { TimedImageQueue.Off, std.sys.MemFs } {
+        let p = timed_project([timed_sequence(.Loop)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        service_timed_images(mut timed)
+        assert timed_image_statuses(timed)[0].state == "buffering"
+        timed_image_worker()
+    }
+}

@@ -1,0 +1,42 @@
+namespace freemix.model
+
+test "timed images: sequence settings are opt-in, bounded and absent from older documents" {
+    let still = ImageInputConfig { asset_uri: "asset://sting/f_0001.png" }
+    still.validate()?
+    let text = std.json.encode(still)
+    assert !text.contains("sequence") && std.json.decode<ImageInputConfig>(text)? == still
+    let moving = still.clone()
+    moving.sequence = .Some(ImageSequenceConfig {
+        rate: freemix.types.FrameRate { num: 30_000, den: 1001 }, gaps: .Skip, end: .Once
+    })
+    moving.validate()?
+    assert std.json.decode<ImageInputConfig>(std.json.encode(moving))? == moving
+    (InputSourceSpec.Image { config: moving.clone() }).validate()?
+    for uri in ["asset://sting/logo.png", "asset://f_0001.png", "asset://sting/f_0001.svg", "asset://sting/f_0001.tif",
+        "asset://sting/1234567890123456789.png", "asset://sting/../f_1.png"] {
+        let bad = moving.clone()
+        bad.asset_uri = uri.clone()
+        assert (try bad.validate()).is_err() && !is_numbered_image(uri)
+        assert (try (InputSourceSpec.Image { config: bad.clone() }).validate()).is_err()
+    }
+    for rate in [(0u64, 1u64), (1u64, 0u64), (1u64, 2u64), (1001u64, 1u64), (200_000u64, 100_001u64)] {
+        let bad = moving.clone()
+        bad.sequence = .Some(ImageSequenceConfig { rate: freemix.types.FrameRate { num: rate.0, den: rate.1 } })
+        assert (try bad.validate()).is_err()
+    }
+}
+
+test "timed images: slideshow motion is optional and stays on the canvas" {
+    let show = SlideshowConfig { source: .Folder { folder: "asset://pics" } }
+    show.validate()?
+    assert !std.json.encode(show).contains("motions") && std.json.decode<SlideshowConfig>(std.json.encode(show))? == show
+    show.motions = [SlideshowMotion { to: SlideshowFocus { x: 2500, y: 1000, size: 5000 } }]
+    show.validate()?
+    assert std.json.decode<SlideshowConfig>(std.json.encode(show))? == show
+    for bad in [SlideshowFocus { size: 999 }, SlideshowFocus { x: 1 }, SlideshowFocus { y: 6000, size: 5000 }, SlideshowFocus { size: 10_001 }] {
+        show.motions[0].from = bad
+        assert (try show.validate()).is_err()
+    }
+    show.motions = Vec.filled(65, SlideshowMotion {})
+    assert (try show.validate()).is_err()
+}

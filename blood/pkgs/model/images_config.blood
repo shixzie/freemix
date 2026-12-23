@@ -1,0 +1,91 @@
+namespace freemix.model
+
+pub const MAX_SLIDESHOW_MOTIONS: u64 = 64
+
+/// What a missing frame number does.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum ImageSequenceGaps {
+    /// The sequence does not load.
+    Reject
+    /// The frame before the gap stays up for its length.
+    @std.Default(default) HoldPrevious
+    /// The gap takes no time.
+    Skip
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum ImageSequenceEnd {
+    /// Ends on nothing.
+    Once
+    @std.Default(default) Loop
+    /// Ends on the last frame.
+    Hold
+}
+
+/// Plays an image and its numbered siblings as one clip (IN-010).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImageSequenceConfig {
+    pub rate: freemix.types.FrameRate = freemix.types.FPS_25
+    pub gaps: ImageSequenceGaps = ImageSequenceGaps.HoldPrevious
+    pub end: ImageSequenceEnd = ImageSequenceEnd.Loop
+}
+
+/// Whether the file name ends in a frame number, as in `asset://sting/f_0001.png`. The number is
+/// the last run of 1..=18 digits before the extension. SVG and TIFF have no sequences.
+pub fn is_numbered_image(uri: str) -> bool {
+    if !has_extension_in(uri, ["png", "jpg", "jpeg", "webp", "gif", "bmp"]) { return false }
+    // A sequence needs a directory of its own below the assets.
+    if !validate_asset_uri(uri, 1024) || !uri["asset://".len()..uri.len()].contains("/") { return false }
+    let stem = media_input_name(uri)
+    let end = stem.len()
+    while end > 0 && !is_ascii_digit(stem, end - 1) { end -= 1 }
+    let start = end
+    while start > 0 && is_ascii_digit(stem, start - 1) { start -= 1 }
+    end > start && end - start <= 18
+}
+
+priv fn is_ascii_digit(text: str, at: u64) -> bool {
+    let b = std.text.byte(text, at)
+    b >= 48 && b <= 57
+}
+
+pub fn ImageInputConfig.validate(config: ImageInputConfig) -> () fails { ModelError } {
+    if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) {
+        fail ModelError.OutOfRange { field: "kind.image.asset_uri" }
+    }
+    if !is_image_file_name(config.asset_uri) { fail ModelError.FormatMismatch { field: "kind.image.asset_uri" } }
+    if config.sequence is .Some(sequence) {
+        let rate = sequence.rate
+        if rate.den == 0 || rate.den > 100_000 || rate.num < rate.den || rate.num > rate.den * 1000 {
+            fail ModelError.OutOfRange { field: "kind.image.sequence.rate" }
+        }
+        if !is_numbered_image(config.asset_uri) { fail ModelError.FormatMismatch { field: "kind.image.sequence" } }
+    }
+}
+
+/// A window with the canvas's shape onto the placed picture, in ten-thousandths of the canvas.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlideshowFocus {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    /// 1000..=10_000; the whole canvas is 10_000.
+    pub size: u32 = 10_000
+}
+
+/// A Ken Burns move over the whole time a slide is visible.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlideshowMotion {
+    pub from: SlideshowFocus = SlideshowFocus {}
+    pub to: SlideshowFocus = SlideshowFocus {}
+}
+
+pub fn SlideshowFocus.is_valid(focus: SlideshowFocus) -> bool {
+    focus.size >= 1000 && focus.size <= 10_000 && focus.x <= 10_000 - focus.size && focus.y <= 10_000 - focus.size
+}
+
+priv fn validate_motions(motions: Vec<SlideshowMotion>) -> () fails { ModelError } {
+    if motions.len() > MAX_SLIDESHOW_MOTIONS { fail ModelError.OutOfRange { field: "kind.slideshow.motions" } }
+    for motion in motions {
+        if !motion.from.is_valid() || !motion.to.is_valid() { fail ModelError.OutOfRange { field: "kind.slideshow.motions" } }
+    }
+}

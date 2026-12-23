@@ -390,3 +390,30 @@ test "image acquisition: Ken Burns samples the exact crop and returns straight a
         }
     }
 }
+
+test "image acquisition: saved sequence settings, held stills and a shrinking cache" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            for i in 1..=6u64 { put_png("f_0${i}.png", 0xff00_0000 + i.to_u32())? }
+            let config = freemix.model.ImageInputConfig { asset_uri: "asset://pics/f_01.png" }
+            assert (try ImagesSpec.sequence(config, TINY)) is .Err(.InvalidSpec)
+            config.sequence = .Some(freemix.model.ImageSequenceConfig { end: .Hold })
+            let r = ImageReel.new(1, ImagesSpec.sequence(config, TINY)?)?
+            let _ = drain_jobs(mut r)
+            assert r.status().held_pictures == 6 && !r.waiting()
+            assert r.set_cache(40) && r.status().held_pictures == 2 && r.status().preloaded
+            assert !r.set_cache(31) && first_pixel(r.tick()) == 0xff00_0001
+            r.seek_frame(5)?
+            assert r.waiting()
+            let _ = drain_jobs(mut r)
+            let last = r.tick_after(true, .None)
+            assert last.still.is_some() && first_pixel(last) == 0xff00_0006
+            // Held on its last frame, the same still is not drawn again.
+            assert r.tick_after(true, last.still).image.is_none() && r.tick_after(false, .None).image.is_none()
+            std.sys.Fs.symlink("show", "link")?
+        }
+        provide { ImageAssets.Bundle("link") } {
+            assert (try ImageAssets.list("asset://pics", 99)) is .Err(.Unsafe)
+        }
+    }
+}

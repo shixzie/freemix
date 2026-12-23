@@ -21,6 +21,10 @@ pub struct ImageTick {
     pub position_ms: u64 = 0
     /// Changes whenever a seek or edit breaks continuity.
     pub generation: u64 = 0
+    /// Names the picture when the frame is one unmoving picture. Never zero, never reused.
+    pub still: Option<u64> = .None
+    /// A `Once` sequence is over: show nothing.
+    pub blank: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -50,6 +54,8 @@ pub struct ImagesStatus {
 
 priv struct CachedImage {
     file: u64
+    /// The job that decoded it.
+    serial: u64
     uri: str
     original: std.sys.Stat
     frame: freemix.video.FrameBuffer
@@ -374,8 +380,10 @@ pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs
             if cached(r, file).is_some() || p.frame.pixels.len() != geometry_bytes(r.geometry) { return false }
             if !r.window.contains(file) && r.cache.len() >= r.geometry.slots { return false }
             if !make_room(mut r) { return false }
+            // It changed under an earlier read, and is whole now.
+            if r.health[file] > 0 { r.fault = .None }
             r.health[file] = 0
-            r.cache.push(CachedImage { file, uri: move uri, original: p.original, frame: move p.frame, opaque: p.opaque })
+            r.cache.push(CachedImage { file, serial: job.serial, uri: move uri, original: p.original, frame: move p.frame, opaque: p.opaque })
             true
         }
     }
@@ -464,12 +472,26 @@ pub fn ImageReel.advance(mut r: ImageReel, frames: u64) {
     settle(mut r)
 }
 
+/// The installed picture that alone makes up the current frame.
+priv fn still_picture(r: ImageReel) -> Option<u64> {
+    let .Some(shot) = r.now else { return .None }
+    if shot.hidden || shot.outgoing.is_some() || r.geometry.premultiplied { return .None }
+    if cached(r, shot.incoming.file) is .Some(i) { .Some(r.cache[i].serial) } else { .None }
+}
+
 /// Draws one output frame and advances if it was Playing.
-pub fn ImageReel.tick(mut r: ImageReel) -> ImageTick {
+pub fn ImageReel.tick(mut r: ImageReel) -> ImageTick { r.tick_after(true, .None) }
+
+/// As `tick`, but leaves `image` empty when not asked to `draw`, or when the frame is the still
+/// the caller already `shown`. A held slide then costs nothing.
+pub fn ImageReel.tick_after(mut r: ImageReel, draw: bool, shown: Option<u64>) -> ImageTick {
     let state = reel_state(r)
+    let still = still_picture(r)
+    let repeated = still.is_some() && still == shown
     let out = ImageTick {
-        state, image: r.render(), slide: current_slide(r), frame: r.frame
-        position_ms: frame_ms(r, r.frame), generation: r.generation
+        state, image: if draw && !repeated { r.render() } else { .None }, slide: current_slide(r), frame: r.frame
+        position_ms: frame_ms(r, r.frame), generation: r.generation, still
+        blank: r.now is .Some(shot) && shot.hidden
     }
     if state == .Playing { r.advance(1) }
     else if state == .Loading && r.frame > 0 { r.underruns += 1 }
@@ -524,6 +546,38 @@ pub fn ImageReel.previous_slide(mut r: ImageReel) -> bool {
     move_reel(mut r, (slot.ordinal - 1) * (t.hold + t.fade))
     true
 }
+
+/// Whether the current frame cannot be drawn and nothing is under way to change that.
+pub fn ImageReel.waiting(r: ImageReel) -> bool {
+    if !r.jobs.is_empty() { return false }
+    if r.catalogue.slides.is_empty() { return r.scan }
+    if r.now is .Some(shot) { !shot.hidden && !shot_ready(r, shot) } else { false }
+}
+
+/// Jobs handed out and neither installed nor cancelled.
+pub fn ImageReel.outstanding(r: ImageReel) -> u64 { r.jobs.len() }
+
+/// Changes the cache budget without disturbing playback. False, changing nothing, when two
+/// pictures of the present size do not fit; `reconfigure` may then choose a smaller size.
+pub fn ImageReel.set_cache(mut r: ImageReel, bytes: u64) -> bool {
+    let slots = std.num.min<u64>(bytes / geometry_bytes(r.geometry), r.spec.limits.pictures)
+    if slots < 2 || bytes > MAX_VIDEO_BYTES { return false }
+    r.spec.limits.cache_bytes = bytes
+    if r.next.take() is .Some(coming) {
+        coming.limits.cache_bytes = bytes
+        r.next = .Some(move coming)
+    }
+    r.geometry.slots = slots
+    settle(mut r)
+    let i: u64 = 0
+    while r.cache.len() > slots && i < r.cache.len() {
+        if r.window.contains(r.cache[i].file) { i += 1 } else { let _ = r.cache.try_remove(i) }
+    }
+    true
+}
+
+/// The spec in force, or the one about to be.
+pub fn ImageReel.spec(r: ImageReel) -> ImagesSpec { if r.next is .Some(coming) { coming.clone() } else { r.spec.clone() } }
 
 /// A page of the show in list order, whatever order it plays in.
 pub fn ImageReel.slides(r: ImageReel, offset: u64, limit: u64) -> Vec<ImageLabel> {

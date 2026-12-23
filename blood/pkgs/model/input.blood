@@ -271,11 +271,13 @@ pub fn SystemAudioConfig.validate(config: SystemAudioConfig) -> () fails { Model
 pub struct ImageInputConfig {
     pub asset_uri: str = "asset://image.png"
     pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    /// Plays the numbered files beside this one instead of a still (IN-010).
+    @std.Json(omit_empty: true) pub sequence: Option<ImageSequenceConfig> = Option.None
 }
 
 impl std.Default for ImageInputConfig {
     fn default() -> Self {
-        ImageInputConfig { asset_uri: "asset://image.png", fit: freemix.types.OutputScaling.Fit }
+        ImageInputConfig { asset_uri: "asset://image.png", fit: freemix.types.OutputScaling.Fit, sequence: Option.None }
     }
 }
 
@@ -432,6 +434,8 @@ pub struct SlideshowConfig {
     pub random_order: bool = false
     pub loop_list: bool = true
     pub seed: Option<u64> = Option.None
+    /// Ken Burns moves, taken in turn by the slides. Empty keeps them still.
+    @std.Json(omit_empty: true) pub motions: Vec<SlideshowMotion> = []
 }
 
 impl std.Default for SlideshowConfig {
@@ -445,6 +449,7 @@ impl std.Default for SlideshowConfig {
             random_order: false,
             loop_list: true,
             seed: Option.None,
+            motions: [],
         }
     }
 }
@@ -456,6 +461,7 @@ pub fn SlideshowConfig.validate(config: SlideshowConfig) -> () fails { ModelErro
     if config.transition_frames > 3_600 {
         fail ModelError.OutOfRange { field: "kind.slideshow.transition_frames" }
     }
+    validate_motions(config.motions)?
     match config.source {
         .Folder { folder } => {
             if folder.is_empty() || folder.len() > 256 {
@@ -1004,6 +1010,7 @@ pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError 
             if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) || !is_image_file_name(config.asset_uri) {
                 fail ModelError.FormatMismatch { field: "source.asset_uri" }
             }
+            config.validate()?
         },
         .Slideshow { config } => { config.validate()? },
         .Document { asset_uri } => {
