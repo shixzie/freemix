@@ -1,0 +1,100 @@
+namespace freemix.live_audio
+
+// Project buses carry the same pre-fade Program signal through a graph of
+// unity sends. A scalar per node suffices, even for nonlinear mix-minus DSP:
+// each output scales its own already processed Program block. Aux A–G have
+// separate samples, faders, sends and processors.
+priv const PROJECT_BUSES: u64 = 256
+
+priv struct ProjectGraph {
+    index: Map<u64, u64>
+    order: Vec<u64>
+    roots: u64
+    starts: Vec<u64>
+    edges: Vec<u64>
+    fader: Vec<f64>
+    gain: Vec<f64>
+}
+
+priv fn project_bus(g: ProjectGraph, id: freemix.types.BusId) -> u64 fails { RenderError } {
+    let .Some(i) = g.index.lookup(id.value) else { fail RenderError.Routing }
+    i
+}
+
+// Build compact adjacency lists once. Order starts with all roots, then
+// each destination after its final upstream bus. Both endpoints are opaque
+// IDs, never array indices. A missing ID or cycle rejects the entire plan.
+priv fn project_graph(buses: [freemix.model.AudioBus]) -> ProjectGraph fails { RenderError } {
+    if buses.len() > PROJECT_BUSES { fail RenderError.Capacity }
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..buses.len() {
+        let key = buses[i].id.value
+        if key == 0 || index.contains(key) { fail RenderError.Routing }
+        index.insert(key, i)
+    }
+    // ShowState supplies one implicit Master for a show without buses.
+    if buses.is_empty() { index.insert(1, 0) }
+    let n = index.len()
+    let g = ProjectGraph {
+        index, order: Vec.with_capacity(n), roots: 0, starts: Vec.with_capacity(n+1), edges: [],
+        fader: Vec.filled(n, 1.0f64), gain: Vec.filled(n, 0.0f64),
+    }
+    let incoming = Vec.filled(n, 0u64)
+    let seen = Vec.filled(n, n)
+    for i in 0..n {
+        g.starts.push(g.edges.len())
+        if i >= buses.len() { continue }
+        if buses[i].sends.len() >= n { fail RenderError.Routing }
+        for send in buses[i].sends {
+            let to = project_bus(g, send.destination)?
+            if to == i || seen[to] == i { fail RenderError.Routing }
+            seen[to] = i
+            incoming[to] += 1
+            g.edges.push(to)
+        }
+    }
+    g.starts.push(g.edges.len())
+    for i in 0..n { if incoming[i] == 0 { g.order.push(i) } }
+    g.roots = g.order.len()
+    let cursor = 0u64
+    while cursor < g.order.len() {
+        let i = g.order[cursor]
+        for j in g.starts[i]..g.starts[i+1] {
+            let dest = g.edges[j]
+            incoming[dest] -= 1
+            if incoming[dest] == 0 { g.order.push(dest) }
+        }
+        cursor += 1
+    }
+    if cursor != n { fail RenderError.Routing }
+    move g
+}
+
+// The engine can change mute/gain and reorder controls between blocks.
+// Missing controls have unity gain. An explicit control may appear once.
+priv fn project_gains(mut g: ProjectGraph, buses: [freemix.engine.ShowBus]) fails { RenderError } {
+    if buses.len() > PROJECT_BUSES { fail RenderError.Capacity }
+    for k in 0..g.order.len() { g.fader[k] = -1.0 }
+    for row in buses {
+        if row.gain_millidb < -96000 || row.gain_millidb > 12000 { fail RenderError.Controls }
+        let k = project_bus(g, row.bus)?
+        if g.fader[k] >= 0.0 { fail RenderError.Routing }
+        g.fader[k] = if row.muted { 0.0 } else { linear(row.gain_millidb).to_f64() }
+    }
+    propagate(g.order, g.roots, g.starts, g.edges, g.fader, mut g.gain)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn propagate(order: [u64], roots: u64, starts: [u64], edges: [u64], fader: [f64], mut gain: [f64]) {
+    for i in 0..order.len() { gain[order[i]] = if i < roots { 1.0 } else { 0.0 } }
+    for k in order {
+        // Bound combinatorial path counts like saturating u64 addition.
+        let level = if fader[k] < 0.0 { 1.0 } else { fader[k] }
+        let out = std.f64.min(std.u64.MAX.to_f64(), gain[k] * level)
+        gain[k] = out
+        for j in starts[k]..starts[k+1] {
+            let to = edges[j]
+            gain[to] = std.f64.min(std.u64.MAX.to_f64(), gain[to] + out)
+        }
+    }
+}

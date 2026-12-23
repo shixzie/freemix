@@ -1,0 +1,133 @@
+namespace freemix.live_audio
+
+priv fn bid(id: u64) -> freemix.types.BusId { freemix.types.BusId { value: id } }
+
+priv fn project_node(id: u64, sends: [u64]) -> freemix.model.AudioBus {
+    let node = freemix.model.AudioBus { id: bid(id) }
+    for k in sends { node.sends.push(freemix.model.BusSend { destination: bid(k) }) }
+    move node
+}
+
+test "project sends sum Program paths through full width IDs and live faders without touching aux" {
+    let hi = 4_294_967_339u64
+    let out = std.u64.MAX
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    show.buses = [
+        freemix.engine.ShowBus { bus: bid(2), name: "Other" },
+        freemix.engine.ShowBus { bus: bid(out), name: "Sum" },
+        freemix.engine.ShowBus { bus: bid(hi), name: "Branch" },
+        freemix.engine.ShowBus { bus: bid(1), name: "Root" },
+    ]
+    let p = routed([(.Program, .Bus { bus: bid(out) }), (.Preview, .Master), (.Program, .Bus { bus: bid(hi) })])
+    p.outputs.push(freemix.model.Output { id: oid(4), audio_source: bid(out) })
+    p.audio_buses = [project_node(out, []), project_node(1, [hi, out]), project_node(hi, [out]), project_node(2, [hi])]
+    p.output_aux_buses = [
+        freemix.model.OutputAuxAssignment { output: oid(1), bus: 1 },
+        freemix.model.OutputAuxAssignment { output: oid(2), bus: 1 },
+    ]
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(4), input: iid(2) }]
+    let a = LiveAudio.new(p, show)?
+    let blocks = [constant(1, 0.125), constant(2, 0.25)]
+    let _ = a.render(show, blocks)?
+    assert all_near(left(a, 1), [1.125f32; 4]) && all_near(left(a, 2), [0.125f32; 4])
+    assert all_near(left(a, 3), [0.75f32; 4]) && all_near(left(a, 4), [0.375f32; 4])
+    show.buses[0].muted = true
+    show.buses[2].gain_millidb = -6000
+    let _ = a.render(show, blocks)?
+    let gain = freemix.audio.db_to_linear(-6000)
+    assert near(left(a, 1)[0], 0.375*(1.0+gain)) && near(left(a, 4)[0], 0.125*(1.0+gain))
+    assert near(left(a, 3)[0], 0.375*gain) && near(left(a, 2)[0], 0.125)
+    show.buses[1].muted = true
+    let _ = a.render(show, blocks)?
+    assert near(a.master()[0], 0.375) && near(left(a, 1)[0], 0.0) && near(left(a, 4)[0], 0.0)
+    show.buses[1].muted = false
+    show.buses[3].muted = true
+    let _ = a.render(show, blocks)?
+    assert near(a.master()[0], 0.375) && near(left(a, 1)[0], 0.0) && near(left(a, 2)[0], 0.125)
+}
+
+test "project graph rejects ambiguous, cyclic, over-capacity and stale controls before rendering" {
+    let show = left_show()
+    let p = routed([(.Program, .Bus { bus: bid(2) })])
+    p.audio_buses = [project_node(1, [2]), project_node(2, [])]
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.2)])?
+    for invalid in [
+        [project_node(1, []), project_node(1, [])].to_vec(),
+        [project_node(1, [1]), project_node(2, [])].to_vec(),
+        [project_node(1, [3]), project_node(2, [])].to_vec(),
+        [project_node(1, []), project_node(0, [])].to_vec(),
+        [project_node(1, [2, 2]), project_node(2, []), project_node(3, [])].to_vec(),
+        [project_node(1, [2]), project_node(2, [3]), project_node(3, [2])].to_vec(),
+        [project_node(1, []), project_node(3, [])].to_vec(),
+    ] {
+        p.audio_buses = invalid.clone()
+        assert (try a.reconcile_outputs(p)) is .Err(.Routing)
+        assert near(left(a, 1)[0], 0.2)
+    }
+    p.audio_buses = []
+    for i in 1..=257 { p.audio_buses.push(project_node(i, [])) }
+    assert (try a.reconcile_outputs(p)) is .Err(.Capacity)
+    show.buses.push(freemix.engine.ShowBus { bus: bid(1), name: "Repeated" })
+    assert (try a.render(show, [])) is .Err(.Routing)
+    show.buses[1].bus = bid(500)
+    assert (try a.render(show, [])) is .Err(.Routing)
+    show.buses[1].bus = bid(2)
+    show.buses[1].gain_millidb = 12001
+    assert (try a.render(show, [])) is .Err(.Controls)
+    show.buses[1].gain_millidb = 0
+    assert a.render(show, [constant(1, 0.4)])?.first_sample == 4
+    assert near(left(a, 1)[0], 0.4)
+}
+
+test "graph replacement preserves delayed audio and respects independent output fades" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 4
+    let p = routed([(.Program, .Bus { bus: bid(9) }), (.Input { input: iid(1) }, .FollowVideo), (.Preview, .FollowVideo)])
+    p.audio_buses = [project_node(1, [9]), project_node(9, []), project_node(7, [])]
+    p.fade_to_black_excluded_outputs = [oid(1), oid(3)]
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.25)])?
+    p.audio_buses[2] = project_node(7, [9])
+    a.reconcile_outputs(p)?
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let r = a.render(show, [constant(2, 0.125)])?
+    assert r.first_sample == 4 && near(a.master()[0], 0.375)
+    assert near(left(a, 1)[0], 0.75) && near(left(a, 2)[0], 0.0) && near(left(a, 3)[0], 0.125)
+}
+
+test "256-node project graph saturates without recursion, overflow or nonfinite output" {
+    let buses: Vec<freemix.model.AudioBus> = []
+    for i in 1..=256 {
+        let links: Vec<u64> = []
+        if i < 256 { links.push(i+1) }
+        if i < 255 { links.push(i+2) }
+        buses.push(project_node(i, links))
+    }
+    let graph = project_graph(buses)?
+    project_gains(mut graph, [])?
+    assert graph.gain[0] == 1.0 && graph.gain[1] == 1.0 && graph.gain[4] == 5.0
+    assert graph.gain[255] == std.u64.MAX.to_f64() && std.f32.is_finite(graph.gain[255].to_f32())
+}
+
+test "root path gains match a seeded acyclic reference" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1, 24)
+    let buses: Vec<freemix.model.AudioBus> = []
+    let expected = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let links: Vec<u64> = []
+        if expected[i] == 0 { expected[i] = 1 }
+        let level = expected[i]
+        for j in (i + 1)..n {
+            if t.uint_span(0, 4) == 0 {
+                links.push(std.u64.MAX - j)
+                expected[j] += level
+            }
+        }
+        buses.push(project_node(std.u64.MAX - i, links))
+    }
+    let graph = project_graph(buses)?
+    project_gains(mut graph, [])?
+    for i in 0..n { assert graph.gain[i] == expected[i].to_f64() }
+}

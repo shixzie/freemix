@@ -179,8 +179,8 @@ priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowSt
     }
 }
 
-// Preview and single inputs stay live through Fade to Black, like their
-// pictures; a mix carries its own fade and those of the mixes inside it.
+// A mix carries its own fade and those of the mixes inside it. The output
+// fade is applied after summing, and never touches the metering lanes.
 priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState) {
     for k in 0..STRIPS { lane.gains[k] = NOTHING }
     for i in 0..lane.samples.len() { lane.samples[i] = 0.0 }

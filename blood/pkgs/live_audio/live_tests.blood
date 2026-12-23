@@ -143,23 +143,29 @@ test "mix minus precedes delayed aux return and master plugin" {
         show.inputs[i].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
     }
     let p = freemix.model.Project {}
-    p.audio_buses.push(freemix.model.AudioBus {
-        id: freemix.types.BusId { value: 2 }, sends: [freemix.model.BusSend {}].to_vec()
-    })
     p.aux_buses.buses[0].dsp.delay = freemix.model.StripDelay { enabled: true, delay_us: 83 }
     p.master_audio_plugins.slots.push(freemix.model.PluginSlot { plugin: "freemix.reference.polarity" })
     p.outputs.push(freemix.model.Output {})
     p.output_mix_minus.push(freemix.model.OutputMixMinus {})
     let a = LiveAudio.new(p, show)?
+    let returns = freemix.audio.BusReturnGraph.new()
+    let _ = returns.set_route(freemix.audio.BusReturnRoute { from: .A, to: .Master, enabled: true, level_millidb: 0 })?
+    a.set_returns(returns)?
     let _ = a.render(show, [constant(2, 0.25), constant(1, 0.5)])?
     assert a.master()[0] == 0.0
     let _ = a.render(show, [])?
     assert a.master()[0] == -0.75
     assert a.output(p.outputs[0].id) is .Some(out) && out[0] == -0.25
-    p.audio_buses.push(freemix.model.AudioBus {
-        sends: [freemix.model.BusSend { destination: freemix.types.BusId { value: 2 } }].to_vec()
-    })
-    assert (try LiveAudio.new(p, show)).is_err()
+    let _ = returns.set_route(freemix.audio.BusReturnRoute { from: .A, to: .Master, enabled: true, level_millidb: -6000 })?
+    a.set_returns(returns)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    let _ = a.render(show, [])?
+    assert near(a.master()[0], -freemix.audio.db_to_linear(-6000))
+    let _ = returns.set_route(freemix.audio.BusReturnRoute { from: .A, to: .Master, enabled: false, level_millidb: 0 })?
+    a.set_returns(returns)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    let _ = a.render(show, [])?
+    assert a.master()[0] == 0.0
 }
 
 test "saved strip DSP, alignment delay, parameter trim and live bypass" {
@@ -186,11 +192,12 @@ test "saved strip DSP, alignment delay, parameter trim and live bypass" {
     assert a.strip_meter(show.inputs[0].id) is .Some(m) && m.peak_hold > 0.0
 }
 
-test "nested group gain and solo, aux output override and live bus mute" {
+test "nested group gain and solo, aux output override ignores project bus mute" {
     let show = tiny()
     show.inputs[1].strip.aux_sends[6] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
     show.buses.push(freemix.engine.ShowBus { bus: freemix.types.BusId { value: 8 }, name: "G" })
     let p = freemix.model.Project {}
+    p.audio_buses = [freemix.model.AudioBus {}, freemix.model.AudioBus { id: freemix.types.BusId { value: 8 } }]
     p.outputs.push(freemix.model.Output {})
     p.output_aux_buses.push(freemix.model.OutputAuxAssignment { bus: freemix.model.AuxBusNumber(7) })
     p.input_audio_strips.push(freemix.model.InputAudioStrip { group: .Some(1) })
@@ -203,7 +210,7 @@ test "nested group gain and solo, aux output override and live bus mute" {
     assert a.output(p.outputs[0].id) is .Some(feed) && feed[0] == 0.25
     show.buses[1].muted = true
     let _ = a.render(show, [constant(2, 0.25)])?
-    assert a.output(p.outputs[0].id) is .Some(silent) && silent[0] == 0.0
+    assert a.output(p.outputs[0].id) is .Some(live) && live[0] == 0.25
     p.audio_groups.groups[1].parent = .Some(1)
     assert (try LiveAudio.new(p, show)).is_err()
 }

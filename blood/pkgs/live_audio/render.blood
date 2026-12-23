@@ -68,6 +68,7 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     if show.switcher.mixes.len() > BANK { fail RenderError.Capacity }
     if show.frame_rate != a.rate || show.inputs.len() != a.channels.len() { fail RenderError.Topology }
     check_controls(show)?
+    project_gains(mut a.project, show.buses)?
     let solo = false
     for i in 0..a.channels.len() {
         if a.channels[i].id != show.inputs[i].id { fail RenderError.Topology }
@@ -153,8 +154,9 @@ priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix
         if gains[k] != 1.0 { freemix.audio.apply_gain_simd(mut block, gains[k]) }
         for i in 0..n { mix.samples[base+i] = block[i] }
         for route in routes {
-            if route.from == bus {
-                freemix.audio.mix_accumulate_stereo_at(block, 1.0, 1.0, mut mix.samples, route.to.index() * n)
+            if route.enabled && route.from == bus {
+                let gain = linear(route.level_millidb)
+                freemix.audio.mix_accumulate_stereo_at(block, gain, gain, mut mix.samples, route.to.index() * n)
             }
         }
     }
@@ -170,10 +172,6 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
     let solo = sync_controls(mut a, show)?
     let gains = a.gains
     gains[0] = if show.master_muted { 0.0 } else { freemix.audio.db_to_linear(show.master_gain_millidb) }
-    for bus in show.buses {
-        let k = bus.bus.value - 1
-        gains[k] *= if bus.muted { 0.0 } else { freemix.audio.db_to_linear(bus.gain_millidb) }
-    }
     for mix in mut a.mixes {
         for i in 0..n * 8 { mix.samples[i] = 0.0 }
     }
@@ -205,10 +203,18 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
         apply_ramp(mut a.program[0..n], a.fade)
     }
     for d in mut a.destinations {
-        if d.faded.is_empty() { continue }
-        let ramp = if main is .Some(row) {
+        let ramp = if d.excluded { Ramp {} } else if main is .Some(row) {
             fade_ramp(show.output_fade(d.id, show.switcher.mixes[row].fade_to_black))
         } else { a.fade }
+        if d.lane is .Some(i) {
+            apply_ramp(mut a.lanes[i].samples[0..n], ramp)
+            continue
+        }
+        if d.project_bus is .Some(i) {
+            let gain = a.project.gain[i].to_f32()
+            ramp.from *= gain
+            ramp.to *= gain
+        }
         d.using_fade = !is_unity(ramp)
         if !d.using_fade { continue }
         let base = d.bus * n
