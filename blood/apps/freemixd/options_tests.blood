@@ -25,6 +25,33 @@ priv fn opt_strings(parts: [str]) -> Vec<str> {
     out
 }
 
+test "host import: grants are explicit absolute media files restricted to authenticated local Admin" {
+    let base = opt_strings(["serve", "show.freemix", "--port", "8123", "--allow-import", "/private/Studio A.mov"])
+    assert opt_error(base).contains("--native-media")
+    base.push("--native-media")
+    assert opt_error(base).contains("Admin")
+    base.push("--admin-token")
+    base.push("correctly-distinct-test-admin-token-abcdef")
+    assert opt_error(base).contains("--control-listen")
+    base.push("--control-listen=127.0.0.1:8111")
+    base.push("--allow-import=/media/épilogue.MKV")
+    let options = opt_serve(base)?
+    assert options.import_files == ["/private/Studio A.mov", "/media/épilogue.MKV"].to_vec()
+    assert !describe_runtime_options(options).contains("private")
+    for path in ["/private/Studio A.mov", "/private/a.txt", "relative.mov", "/private/../a.mp4", "//private/a.mp4",
+        "/private/a\\b.mov", "/private/a\nb.mp4", "asset://movie.mov"] {
+        let args = base.clone()
+        args.push("--allow-import")
+        args.push(path.clone())
+        let detail = opt_error(args)
+        assert detail.contains("--allow-import") && !detail.contains("private") && !detail.contains(path)
+    }
+    for i in 2..64 { base.push("--allow-import=/clips/${i}.mov") }
+    assert opt_serve(base)?.import_files.len() == 64
+    base.push("--allow-import=/clips/64.mov")
+    assert opt_error(base).contains("64")
+}
+
 test "options: serve resolves default loopback listener and deterministic tokens" {
     let opts = opt_serve(opt_strings(["serve", "show.freemix", "--port", "8123"]))?
     assert opts.bundle == "show.freemix"

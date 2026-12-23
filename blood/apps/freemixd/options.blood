@@ -39,6 +39,8 @@ pub struct DaemonRuntimeOptions {
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
+    /// One launch only. Do not persist, advertise or render in diagnostics.
+    import_files: Vec<str> = []
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -73,6 +75,7 @@ priv struct Credentials {
     operator: Option<str> = .None
     viewer: Option<str> = .None
     admin: Option<str> = .None
+    imports: Vec<str> = []
 }
 
 priv fn extract_extra_tokens(
@@ -86,7 +89,7 @@ priv fn extract_extra_tokens(
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
-        if name != "--token" && name != "--viewer-token" && name != "--admin-token" {
+        if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" {
             filtered.push(raw.clone())
             continue
         }
@@ -100,6 +103,17 @@ priv fn extract_extra_tokens(
             args[at - 1].clone()
         }
         if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if name == "--allow-import" {
+            if !value.starts_with("/") || value.len() > freemix.model.MAX_INPUT_SOURCE_BYTES ||
+                !freemix.persistence.is_safe_relative(value[1..]) || !freemix.model.is_media_file_name(value) {
+                fail freemix.daemon_arguments.ArgError { message: "--allow-import needs an absolute media file path" }
+            }
+            if secrets.imports.len() >= freemix.model.MAX_BATCH_IMPORT_ITEMS || secrets.imports.contains(value) {
+                fail freemix.daemon_arguments.ArgError { message: "--allow-import accepts up to 64 distinct files" }
+            }
+            secrets.imports.push(move value)
+            continue
+        }
         if (name == "--token" && secrets.operator is .Some(_)) ||
             (name == "--viewer-token" && secrets.viewer is .Some(_)) ||
             (name == "--admin-token" && secrets.admin is .Some(_)) {
@@ -122,6 +136,8 @@ pub fn daemon_help_text() -> str {
     out.push("  FREEMIX_OPERATOR_TOKEN and FREEMIX_VIEWER_TOKEN supply defaults without argv.\n")
     out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
     out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
+    out.push("  --allow-import FILE            grant one absolute media file to local Admin\n")
+    out.push("                                input import/replace (repeat up to 64; requires --native-media)\n")
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
@@ -358,6 +374,14 @@ priv fn resolve_options_with_tokens(
             if secrets.viewer is .None { secrets.viewer = viewer.clone() }
             if secrets.admin is .None { secrets.admin = admin.clone() }
             let options = resolve_serve(config, secrets.operator, secrets.viewer, secrets.admin)?
+            if !secrets.imports.is_empty() {
+                if options.native.is_none() || options.keys.admin.is_none() {
+                    fail freemix.daemon_arguments.ArgError {
+                        message: "--allow-import requires --native-media, --control-listen and an Admin token"
+                    }
+                }
+                options.import_files = move secrets.imports
+            }
             DaemonCliCommand.Serve { options }
         },
     }
