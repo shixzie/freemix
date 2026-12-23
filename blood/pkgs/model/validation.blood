@@ -344,6 +344,9 @@ priv fn validate_input_kind_counts(project: Project, mut errors: Vec<ValidationE
             .Replay => {
                 replay_count += 1
                 if replay_count > MAX_REPLAY_INPUTS { errors.push(ValidationError { entity: Option.None, field: "inputs.replay", kind: ValidationErrorKind.OutOfRange }) }
+                if project.replay.sources.contains(input.id) {
+                    errors.push(ValidationError { entity, field: "replay.sources", kind: ValidationErrorKind.OutOfRange })
+                }
             },
             _ => {},
         }

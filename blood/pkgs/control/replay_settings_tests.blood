@@ -1,5 +1,88 @@
 namespace freemix.control
 
+priv layer NoReturnWrites: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence } {
+    fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+        previous: freemix.model.Project, next: freemix.model.Project)
+        -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "write failed" }
+    }
+    ..
+}
+
+test "recorded replay grants apply to camera edits, undo and ID reuse without being saved" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "grants.freemix"
+        let config = pc_config(root)
+        let project = pc_new_project()?
+        project.inputs[3].kind = .Replay
+        project.replay.sources = [project.inputs[1].id]
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        let camera = project.inputs[2].id
+        assert !core.attach_replay([camera])
+        let settings = freemix.protocol.ReplaySettings.default()
+        settings.sources = [pc_id(3)]
+        let replace = pc_cmd("replace", "replace", .Replay { operation: .Configure { settings: settings.clone() } })
+        let edit = pc_caller(.Graphics)
+        assert control_submit_at(mut core, edit, replace, 1)? is .Accepted { revision: 1, .. }
+        assert !core.attach_replay([camera, camera])
+        assert !core.attach_replay([camera, project.inputs[3].id])
+        assert core.attach_replay([camera])
+        assert !core.attach_replay([camera, project.inputs[1].id])
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 1 })
+        assert refusal_of(control_submit_at(mut core, edit, undo, 2)?) == "forbidden"
+        settings.sources = [pc_id(2)]
+        let denied = pc_cmd("extend", "extend", .Replay { operation: .Configure { settings: settings.clone() } })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Admin), denied, 3)?) == "forbidden"
+        assert core.journal_sequence == 1 && core.revision() == 1
+        let play = pc_cmd("play", "play", .Replay { operation: .Play { input: pc_id(4), speed: .Full } })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Replay), play, 4)?) == "unavailable"
+        settings.sources = []
+        let disable = pc_cmd("off", "off", .Replay { operation: .Configure { settings } })
+        assert control_submit_at(mut core, edit, disable, 5)? is .Accepted { revision: 2, .. }
+        let remove = pc_cmd("remove", "remove", .RemoveInput { input: pc_id(3) })
+        assert refusal_of(control_submit_at(mut core, edit, remove, 6)?) == "conflict"
+        let back = recover_control_core(config, root)?
+        assert back.attach_replay([project.inputs[1].id])
+        assert back.on_air_generation() == 1
+    }
+}
+
+test "automatic replay return follows the last live cut, cancels stale ends and retries a failed journal write" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "returns.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.inputs[2].kind = .Replay
+        project.replay.auto_return_frames = .Some(0)
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        let deck = project.inputs[2].id
+        assert core.attach_replay([project.inputs[0].id])
+        let op = pc_caller(.Operator)
+        let _ = control_submit_at(mut core, op, pc_cmd("first", "first", .Cut), 0)?
+        let _ = control_submit_at(mut core, op, pc_cmd("cue", "cue", .SelectPreview { input: pc_id(3) }), 1)?
+        let _ = control_submit_at(mut core, op, pc_cmd("on", "on", .Cut), 2)?
+        let old = core.on_air_generation()
+        assert core.snapshot().realized_program == pc_id(3)
+        let _ = control_submit_at(mut core, op, pc_cmd("off", "off", .Cut), 3)?
+        let _ = control_submit_at(mut core, op, pc_cmd("again", "again", .Cut), 4)?
+        let _ = control_submit_at(mut core, op, pc_cmd("preview", "preview", .SelectPreview { input: pc_id(1) }), 5)?
+        assert automatic_replay_return(mut core, deck, old) == .Cancelled
+        let generation = core.on_air_generation()
+        assert generation > old && core.revision() == 6
+        provide { NoReturnWrites } {
+            assert automatic_replay_return(mut core, deck, generation) == .Waiting
+            assert core.revision() == 6 && core.snapshot().realized_program == pc_id(3)
+        }
+        assert automatic_replay_return(mut core, deck, generation) == .Submitted
+        assert automatic_replay_return(mut core, deck, generation) == .Cancelled
+        assert core.revision() == 7 && core.snapshot().realized_program == pc_id(2)
+        let restored = recover_control_core(config, root)?
+        assert restored.snapshot().desired_program == pc_id(2) && restored.journal_sequence == 7
+    }
+}
+
 test "replay camera edits round trip privately, and a recovery during return lands on the live source" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "replay.freemix"

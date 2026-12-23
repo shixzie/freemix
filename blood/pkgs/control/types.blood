@@ -140,6 +140,8 @@ pub fn ControlConfig.with_now(config: ControlConfig, now_ms: u64) -> ControlConf
 /// bounded retained durable log, runtime tracker, and persistence bookkeeping.
 pub struct ControlCore {
     pub engine: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>
+    /// Process-local capability and tally. Neither belongs in a project file.
+    priv recorded_replay: Option<RecordedReplay> = .None
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
@@ -325,6 +327,7 @@ pub fn ControlCore.tick(
     now_ms: u64,
 ) -> freemix.engine.TickResult {
     let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms)
+    observe_program(mut core)
     core.runtime = result.runtime.clone()
     core.now_frame = frame
     core.now_ms = now_ms

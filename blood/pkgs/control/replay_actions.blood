@@ -22,6 +22,12 @@ priv fn unknown_action(core: ControlCore, id: str) -> freemix.protocol.CommandRe
         core.revision(), false, .Some(.Unavailable))
 }
 
+/// For an evicted answer or a disk failure after the worker acted, keep the
+/// original reservation. A final refusal would falsely imply no change.
+pub fn uncertain_replay_action(core: ControlCore, permit: ReplayPermit) -> freemix.protocol.CommandResult {
+    unknown_action(core, permit.id)
+}
+
 priv fn write_decision(
     mut core: ControlCore, permit: ReplayPermit, key: str, error: Option<freemix.protocol.CommandResult>, now_ms: u64,
 ) -> bool needs { freemix.persistence.ProjectPersistence } {

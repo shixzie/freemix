@@ -314,6 +314,11 @@ pub fn control_submit_at(
     }
 
     // (e) Pure protocol -> engine mapping (never silently drops).
+    if core.recorded_replay.is_some() && cmd.payload is .Replay { operation } &&
+        !(operation is .Configure { .. } | .Return { .. }) {
+        return simple_rejected(cmd.id, "unavailable", "use the recorded replay command service",
+            core.revision(), false, .Some(.Unavailable))
+    }
     let plan = match command_payload_to_engine_plan(
         cmd.payload.clone(),
         core.show(),
@@ -368,6 +373,9 @@ pub fn control_submit_at(
                 .Accepted { command_id, acceptance } => {
                     // Persist BEFORE commit: journal accepted record + receipt.
                     let draft_show = prepared.draft()
+                    if replay_restriction(core, draft_show) is .Some(refusal) {
+                        return refused_result(cmd.id, refusal, core.revision())
+                    }
                     let new_revision = acceptance.revision.value
                     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result.clone())
                     let target_frame: u64 = match scheduled_frame {
@@ -423,6 +431,7 @@ pub fn control_submit_at(
                             )
                         }
                     }
+                    observe_program(mut core)
                     let committed_receipt = committed.receipt.clone()
                     let committed_events = committed.events.clone()
                     let accepted_id = match committed_receipt.clone() {

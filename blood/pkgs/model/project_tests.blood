@@ -273,6 +273,14 @@ pub fn sample_project() -> Project fails { ModelError } {
     project
 }
 
+test "a saved replay deck cannot be its own recorder source" {
+    let p = Project {}
+    p.add_input(Input { id: iid(1), name: "Replay A", kind: .Replay })?
+    assert p.validate().is_valid()
+    p.replay.sources = [iid(1)]
+    assert !p.validate().is_valid()
+}
+
 test "default project validates and minimal JSON decodes" {
     let minimal = std.json.decode<Project>("{}")?
     assert minimal.schema_version == CURRENT_SCHEMA_VERSION

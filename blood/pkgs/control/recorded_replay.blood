@@ -1,0 +1,108 @@
+namespace freemix.control
+
+/// The grants are bound to a loaded project, never copied to a new project
+/// or recovered from the journal. The last live Program is observed after
+/// every commit as well as every frame: several cuts may fit in one tick.
+priv struct RecordedReplay {
+    grants: Vec<freemix.types.InputId>
+    live: Option<freemix.types.InputId> = .None
+    program: Option<freemix.types.InputId> = .None
+    generation: u64 = 0
+}
+
+pub fn ControlCore.attach_replay(mut core: ControlCore, grants: [freemix.types.InputId]) -> bool {
+    if core.recorded_replay.is_some() || grants.len() == 0 ||
+        grants.len() > freemix.protocol.MAX_REPLAY_RECORD_SOURCES { return false }
+    let show = freemix.engine.authority_show_view(core.engine)
+    for i in 0..grants.len() {
+        let .Some(index) = show.input_index(grants[i]) else { return false }
+        if show.inputs[index].source is .Replay | .Scene { .. } | .Title { return false }
+        for j in 0..i { if grants[j] == grants[i] { return false } }
+    }
+    let cameras = grants.to_vec()
+    for id in show.replay_settings.sources { if !cameras.contains(id) { return false } }
+    core.recorded_replay = .Some(RecordedReplay { grants: cameras })
+    observe_program(mut core)
+    true
+}
+
+/// Validate the prepared state, including changes through undo and redo.
+/// Removing a granted input would let a new input inherit the same ID.
+priv fn replay_restriction(core: ControlCore, draft: freemix.engine.ShowState) -> Option<ControlRefusal> {
+    let .Some(binding) = core.recorded_replay else { return .None }
+    for id in draft.replay_settings.sources {
+        if !binding.grants.contains(id) {
+            return .Some(ControlRefusal {
+                code: "forbidden", field: "sources", issue: "missing_replay_grant",
+                message: "this camera was not granted for replay at startup",
+                retryable: false, reason: .Some(.PermissionDenied),
+            })
+        }
+    }
+    for id in binding.grants {
+        if draft.input_index(id).is_none() {
+            return .Some(ControlRefusal {
+                code: "conflict", field: "input", issue: "camera_granted",
+                message: "restart without the replay grant before removing this input",
+                retryable: false, reason: .Some(.Conflict),
+            })
+        }
+    }
+    .None
+}
+
+priv fn observe_program(mut core: ControlCore) {
+    if core.recorded_replay.is_none() { return }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let program = show.current_program()
+    let .Some(binding) = core.recorded_replay.take() else { return }
+    if binding.program != program {
+        binding.generation = binding.generation.saturating_add(1)
+        binding.program = program
+        if program is .Some(id) && show.input_index(id) is .Some(i) && !(show.inputs[i].source is .Replay) {
+            binding.live = .Some(id)
+        }
+    }
+    // Do not let a later reuse of the same ID restore a forgotten destination.
+    if binding.live is .Some(id) && show.input_index(id).is_none() { binding.live = .None }
+    core.recorded_replay = .Some(move binding)
+}
+
+/// Identifies a continuous stay on Program, even across unrelated edits.
+/// A cut away and back between two frame callbacks invalidates older ends.
+pub fn ControlCore.on_air_generation(core: ControlCore) -> u64 {
+    if core.recorded_replay is .Some(binding) { binding.generation } else { 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReturnOutcome { Cancelled, Waiting, Submitted }
+
+/// Call under the same authority lock as the frame that observed the end.
+/// Storage failures are retryable; a later cut, a disabled return or a closed
+/// target cancels it. An operator's T-bar always takes precedence.
+pub fn automatic_replay_return(mut core: ControlCore, deck: freemix.types.InputId, generation: u64)
+    -> ReturnOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let .Some(binding) = core.recorded_replay else { return .Cancelled }
+    let .Some(to) = binding.live else { return .Cancelled }
+    if binding.generation != generation || binding.program != .Some(deck) || to == deck { return .Cancelled }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(index) = show.input_index(to) else { return .Cancelled }
+    if show.replay_settings.auto_return_frames.is_none() || show.inputs[index].lifecycle.closed { return .Cancelled }
+    let .Some(main) = show.switcher.mix(1) else { return .Cancelled }
+    if main.transition.is_some() || main.t_bar.is_some() { return .Cancelled }
+    let token = freemix.persistence.sha256_text("${core.server.log_id}:${generation}:${deck.value}:${core.revision()}")
+    let id = "return-${token}"
+    let caller = freemix.ingress.CallerContext { principal_id: 6, session_id: 6, role: .Operator }
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id,
+        expected_revision: .Some(core.revision()), deadline_ms: .None,
+        payload: .Replay { operation: .Return { input: snapshot_wire_input(deck), to: snapshot_wire_input(to) } },
+    }
+    let before = core.revision()
+    let now = core.now_ms
+    match (try control_submit_at(mut core, caller, command, now)) {
+        .Ok(.Accepted { .. }) if core.revision() > before => .Submitted,
+        .Err(_) => .Waiting,
+        _ => .Cancelled,
+    }
+}
