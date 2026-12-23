@@ -100,9 +100,12 @@ pub fn Rational.text(r: Rational) -> str {
 }
 
 pub fn Rational.checked_add(a: Rational, b: Rational) -> Rational fails { PlanError } {
-    let left = mul_i64(a.numer, b.denom)?
-    let right = mul_i64(b.numer, a.denom)?
-    Rational.new(add_i64(left, right)?, mul_i64(a.denom, b.denom)?)?
+    // Scale to the least common denominator so long camera moves whose terms
+    // share a grid do not overflow on the plain denominator product.
+    let shared = gcd_u64(a.denom.to_u64(), b.denom.to_u64()).to_i64()
+    let left = mul_i64(a.numer, b.denom / shared)?
+    let right = mul_i64(b.numer, a.denom / shared)?
+    Rational.new(add_i64(left, right)?, mul_i64(a.denom / shared, b.denom)?)?
 }
 
 pub fn Rational.checked_sub(a: Rational, b: Rational) -> Rational fails { PlanError } {
@@ -110,14 +113,20 @@ pub fn Rational.checked_sub(a: Rational, b: Rational) -> Rational fails { PlanEr
 }
 
 pub fn Rational.checked_mul(a: Rational, b: Rational) -> Rational fails { PlanError } {
-    Rational.new(mul_i64(a.numer, b.numer)?, mul_i64(a.denom, b.denom)?)?
+    // Cross-reduce first: both inputs are in lowest terms.
+    let left = gcd_u64(abs_to_u64(a.numer), b.denom.to_u64()).to_i64()
+    let right = gcd_u64(abs_to_u64(b.numer), a.denom.to_u64()).to_i64()
+    Rational.new(
+        mul_i64(a.numer / left, b.numer / right)?,
+        mul_i64(a.denom / right, b.denom / left)?,
+    )?
 }
 
 pub fn Rational.checked_div(a: Rational, b: Rational) -> Rational fails { PlanError } {
     if b.numer == 0 {
         fail PlanError.ZeroDenominator
     }
-    Rational.new(mul_i64(a.numer, b.denom)?, mul_i64(a.denom, b.numer)?)?
+    a.checked_mul(Rational.new(b.denom, b.numer)?)?
 }
 
 pub fn Rational.checked_neg(a: Rational) -> Rational fails { PlanError } {
@@ -152,11 +161,53 @@ pub fn Rational.round_half_up(r: Rational) -> i64 {
 
 /// Rounds onto the grid `k / denom` using `round_half_up`.
 pub fn Rational.quantize(r: Rational, denom: i64) -> Rational fails { PlanError } {
-    if denom == 0 {
+    if denom <= 0 {
         fail PlanError.ZeroDenominator
     }
-    let scaled = r.checked_mul(Rational.new(denom, 1)?)?
-    Rational.new(scaled.round_half_up(), denom)?
+    // Long multiplication of the fractional part by `denom`, so only the
+    // final numerator can overflow, never an intermediate product.
+    let divisor = r.denom.to_u64()
+    let part = rem_euclid(r.numer, r.denom).to_u64()
+    let grid = denom.to_u64()
+    let quotient: u64 = 0
+    let rest: u64 = 0
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        quotient *= 2
+        if rest >= divisor - rest {
+            rest = rest - (divisor - rest)
+            quotient += 1
+        } else {
+            rest *= 2
+        }
+        if (grid >> bit) & 1 == 1 {
+            if rest >= divisor - part {
+                rest = rest - (divisor - part)
+                quotient += 1
+            } else {
+                rest += part
+            }
+        }
+    }
+    if rest != 0 && rest >= divisor - rest {
+        quotient += 1
+    }
+    let whole = mul_i64(floor_div(r.numer, r.denom), denom)?
+    Rational.new(add_i64(whole, quotient.to_i64())?, denom)?
+}
+
+/// Keeps small denominators exact and snaps larger ones to `denom`.
+priv fn grid_rational(r: Rational, denom: i64) -> Rational fails { PlanError } {
+    if r.denom <= denom {
+        return r
+    }
+    r.quantize(denom)?
+}
+
+/// Nearest `f64`, for pixel sampling after exact planning.
+pub fn Rational.to_f64(r: Rational) -> f64 {
+    r.numer.to_f64() / r.denom.to_f64()
 }
 
 pub fn Rational.clamp_to(r: Rational, min: Rational, max: Rational) -> Rational {

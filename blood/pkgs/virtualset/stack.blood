@@ -1,7 +1,8 @@
 namespace freemix.virtualset
 
 // Virtual-set scene stack validation and exact frame-plan compilation.
-// Ported from crates/features/fm-virtual-set/src/stack.rs.
+// Ported from crates/features/fm-virtual-set/src/stack.rs and extended with
+// four-corner projective planes, masks, and sampling policy (IN-021).
 
 /// Maximum layers in one composition stack (hooks do not count).
 pub const MAX_STACK_LAYERS: u64 = 32
@@ -36,6 +37,39 @@ priv fn set_rect_is_valid(r: SetRect) -> bool {
         && 0 <= r.top && r.top < r.bottom && r.bottom <= 1000
 }
 
+/// Set coordinate in millionths, clamped to the set; non-finite becomes 0.
+priv fn plane_value_micro(value: f32) -> i64 {
+    if !std.f32.is_finite(value) || value <= 0.0 {
+        return 0
+    }
+    if value >= 1.0 {
+        return 1_000_000
+    }
+    (value.to_f64() * 1_000_000.0 + 0.5).to_i64()
+}
+
+/// Smallest permille rectangle containing a normalized plane.
+pub fn SetRect.from_plane(plane: NormalizedPlane) -> SetRect {
+    let left: i64 = 1_000_000
+    let top: i64 = 1_000_000
+    let right: i64 = 0
+    let bottom: i64 = 0
+    for p in plane.corners.points() {
+        let x = plane_value_micro(p.x)
+        let y = plane_value_micro(p.y)
+        if x < left { left = x }
+        if x > right { right = x }
+        if y < top { top = y }
+        if y > bottom { bottom = y }
+    }
+    SetRect {
+        left: left / 1000
+        top: top / 1000
+        right: (right + 999) / 1000
+        bottom: (bottom + 999) / 1000
+    }
+}
+
 /// Where a talent slot's matte comes from.
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum KeyReference {
@@ -68,6 +102,43 @@ pub fn StackRole.matte(role: StackRole) -> Option<KeyReference> {
     }
 }
 
+/// Resampling policy for projective source lookups.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SamplingMode {
+    /// Deterministic point sampling.
+    Nearest
+    /// Bilinear sampling in premultiplied alpha.
+    Bilinear
+}
+
+/// Rectangular source-space mask in normalized source UV permille.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SourceMask {
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+    pub invert: bool
+}
+
+pub fn SourceMask.new(
+    left: u64,
+    top: u64,
+    right: u64,
+    bottom: u64,
+) -> SourceMask {
+    SourceMask { left, top, right, bottom, invert: false }
+}
+
+pub fn SourceMask.with_invert(mask: SourceMask, invert: bool) -> SourceMask {
+    SourceMask { invert, ..mask }
+}
+
+pub fn SourceMask.is_valid(mask: SourceMask) -> bool {
+    0 <= mask.left && mask.left < mask.right && mask.right <= 1000
+        && 0 <= mask.top && mask.top < mask.bottom && mask.bottom <= 1000
+}
+
 /// A floor reflection: the layer mirrored about the horizontal line
 /// `axis_y_permille`, starting at `opacity_permille` and fading linearly to
 /// zero over `fade_permille` of the reflected height.
@@ -88,17 +159,22 @@ pub struct ShadowHook {
 }
 
 /// One authored layer of a virtual-set composition.
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct StackLayer {
     pub id: LayerId
     pub role: StackRole
     pub source: freemix.types.InputId
     pub z_order: i64
     pub rect: SetRect
+    /// Optional four-corner projective plane in normalized set space. When
+    /// present, `rect` is its permille bounds; `None` draws `rect` itself.
+    pub plane: Option<NormalizedPlane>
     pub parallax_permille: u64
     pub opacity_permille: u64
     pub reflection: Option<ReflectionHook>
     pub shadow: Option<ShadowHook>
+    pub mask: Option<SourceMask>
+    pub sampling: SamplingMode
 }
 
 /// A fully opaque, set-locked layer without hooks.
@@ -115,11 +191,18 @@ pub fn StackLayer.new(
         source
         z_order
         rect
+        plane: .None
         parallax_permille: 1000
         opacity_permille: 1000
         reflection: .None
         shadow: .None
+        mask: .None
+        sampling: .Bilinear
     }
+}
+
+pub fn StackLayer.with_plane(l: StackLayer, plane: NormalizedPlane) -> StackLayer {
+    StackLayer { plane: .Some(plane), rect: SetRect.from_plane(plane), ..l }
 }
 
 pub fn StackLayer.with_parallax(l: StackLayer, parallax_permille: u64) -> StackLayer {
@@ -138,10 +221,34 @@ pub fn StackLayer.with_shadow(l: StackLayer, shadow: ShadowHook) -> StackLayer {
     StackLayer { shadow: .Some(shadow), ..l }
 }
 
+pub fn StackLayer.with_mask(l: StackLayer, mask: SourceMask) -> StackLayer {
+    StackLayer { mask: .Some(mask), ..l }
+}
+
+pub fn StackLayer.with_sampling(l: StackLayer, sampling: SamplingMode) -> StackLayer {
+    StackLayer { sampling, ..l }
+}
+
 priv fn stack_layer_validate(layer: StackLayer) -> () fails { PlanError } {
     let id = layer.id
+    match layer.plane {
+        .Some(plane) => {
+            if !plane.is_valid() {
+                fail PlanError.InvalidPlaneGeometry
+            }
+        }
+        .None => ()
+    }
     if !set_rect_is_valid(layer.rect) {
         fail PlanError.InvalidSetRect(id)
+    }
+    match layer.mask {
+        .Some(mask) => {
+            if !mask.is_valid() {
+                fail PlanError.InvalidSourceMask(id)
+            }
+        }
+        .None => ()
     }
     if layer.parallax_permille > 1000 {
         fail PlanError.ParallaxOutOfRange(id)
@@ -226,8 +333,14 @@ pub fn LayerStack.new(layers: Vec<StackLayer>) -> LayerStack fails { PlanError }
     let ids: Vec<LayerId> = Vec.new<LayerId>()
     let talents: Vec<TalentId> = Vec.new<TalentId>()
     let z_orders: Vec<(u8, i64, LayerId)> = Vec.new<(u8, i64, LayerId)>()
-    for layer in layers {
+    let worked: Vec<StackLayer> = Vec.new<StackLayer>()
+    for authored in layers {
+        let layer: StackLayer = match authored.plane {
+            .Some(plane) => authored.with_plane(plane)
+            .None => authored
+        }
         stack_layer_validate(layer)?
+        worked.push(layer)
         let duplicate_id = false
         for id in ids {
             if id.value == layer.id.value { duplicate_id = true }
@@ -266,7 +379,6 @@ pub fn LayerStack.new(layers: Vec<StackLayer>) -> LayerStack fails { PlanError }
         }
         z_orders.push((band, layer.z_order, layer.id))
     }
-    let worked = layers.clone()
     worked.sort_by { (a: StackLayer, b: StackLayer) -> Ordering => compare_stack_layer(a, b) }
     LayerStack { layers: worked }
 }
@@ -359,8 +471,12 @@ pub struct PlannedLayer {
     pub source: freemix.types.InputId
     pub element: PlannedElement
     pub rect: PixelRect
+    /// Exact projected four-corner geometry for this draw.
+    pub quad: ProjectedQuad
     pub opacity: Rational
     pub flip_vertical: bool
+    pub mask: Option<SourceMask>
+    pub sampling: SamplingMode
 }
 
 /// The complete, ordered draw list for one output frame.
@@ -372,57 +488,104 @@ pub struct FramePlan {
     pub layers: Vec<PlannedLayer>
 }
 
-/// Maps set space to output pixels for one parallax depth.
-struct Projection {
-    priv origin_x: Rational
-    priv origin_y: Rational
-    priv scale_x: Rational
-    priv scale_y: Rational
-    priv zoom: Rational
+@derive(Copy)
+priv struct PlanCorner {
+    priv x: Rational
+    priv y: Rational
 }
 
-priv fn projection_new(
-    camera: CameraState,
+priv fn rect_plan_corners(rect: SetRect) -> [PlanCorner; 4] {
+    [
+        PlanCorner { x: Rational.permille(rect.left), y: Rational.permille(rect.top) },
+        PlanCorner { x: Rational.permille(rect.right), y: Rational.permille(rect.top) },
+        PlanCorner { x: Rational.permille(rect.right), y: Rational.permille(rect.bottom) },
+        PlanCorner { x: Rational.permille(rect.left), y: Rational.permille(rect.bottom) },
+    ]
+}
+
+priv fn plane_plan_corners(plane: NormalizedPlane) -> [PlanCorner; 4] fails { PlanError } {
+    let pts = plane.corners.points()
+    [
+        PlanCorner { x: normalized_coordinate(pts[0].x)?, y: normalized_coordinate(pts[0].y)? },
+        PlanCorner { x: normalized_coordinate(pts[1].x)?, y: normalized_coordinate(pts[1].y)? },
+        PlanCorner { x: normalized_coordinate(pts[2].x)?, y: normalized_coordinate(pts[2].y)? },
+        PlanCorner { x: normalized_coordinate(pts[3].x)?, y: normalized_coordinate(pts[3].y)? },
+    ]
+}
+
+priv fn layer_plan_corners(layer: StackLayer) -> [PlanCorner; 4] fails { PlanError } {
+    match layer.plane {
+        .Some(plane) => plane_plan_corners(plane)?
+        .None => rect_plan_corners(layer.rect)
+    }
+}
+
+priv fn offset_plan_corner(
+    corner: PlanCorner,
+    dx: Rational,
+    dy: Rational,
+) -> PlanCorner fails { PlanError } {
+    PlanCorner {
+        x: corner.x.checked_add(dx)?
+        y: corner.y.checked_add(dy)?
+    }
+}
+
+priv fn offset_plan_corners(
+    corners: [PlanCorner; 4],
+    dx_permille: i64,
+    dy_permille: i64,
+) -> [PlanCorner; 4] fails { PlanError } {
+    let dx = Rational.permille(dx_permille)
+    let dy = Rational.permille(dy_permille)
+    [
+        offset_plan_corner(corners[0], dx, dy)?,
+        offset_plan_corner(corners[1], dx, dy)?,
+        offset_plan_corner(corners[2], dx, dy)?,
+        offset_plan_corner(corners[3], dx, dy)?,
+    ]
+}
+
+priv fn reflected_plan_corners(
+    corners: [PlanCorner; 4],
+    axis_y_permille: i64,
+) -> [PlanCorner; 4] fails { PlanError } {
+    let axis = Rational.permille(axis_y_permille)
+    let double = axis.checked_mul(Rational.integer(2))?
+    let top_left = PlanCorner {
+        x: corners[3].x
+        y: double.checked_sub(corners[3].y)?
+    }
+    let top_right = PlanCorner {
+        x: corners[2].x
+        y: double.checked_sub(corners[2].y)?
+    }
+    let bottom_right = PlanCorner {
+        x: corners[1].x
+        y: double.checked_sub(corners[1].y)?
+    }
+    let bottom_left = PlanCorner {
+        x: corners[0].x
+        y: double.checked_sub(corners[0].y)?
+    }
+    [top_left, top_right, bottom_right, bottom_left]
+}
+
+priv fn project_plan_corners(
+    projector: VirtualSetProjector,
+    corners: [PlanCorner; 4],
     parallax_permille: u64,
-    output: OutputSize,
-) -> Projection fails { PlanError } {
-    let parallax = Rational.permille(parallax_permille.to_i64())
-    let half = Rational.new(1, 2)?
-    let zoom = Rational.ONE.checked_add(
-        camera.zoom().checked_sub(Rational.ONE)?.checked_mul(parallax)?
-    )?
-    let centre_x = half.checked_add(camera.pan_x().checked_sub(half)?.checked_mul(parallax)?)?
-    let centre_y = half.checked_add(camera.pan_y().checked_sub(half)?.checked_mul(parallax)?)?
-    let two = Rational.integer(2)
-    let half_window = Rational.ONE.checked_div(zoom.checked_mul(two)?)?
-    Projection {
-        origin_x: centre_x.checked_sub(half_window)?
-        origin_y: centre_y.checked_sub(half_window)?
-        scale_x: zoom.checked_mul(Rational.integer(output.width().to_i64()))?
-        scale_y: zoom.checked_mul(Rational.integer(output.height().to_i64()))?
-        zoom
-    }
-}
-
-priv fn projection_x(p: Projection, permille: i64) -> Rational fails { PlanError } {
-    Rational.permille(permille).checked_sub(p.origin_x)?.checked_mul(p.scale_x)?
-}
-
-priv fn projection_y(p: Projection, permille: i64) -> Rational fails { PlanError } {
-    Rational.permille(permille).checked_sub(p.origin_y)?.checked_mul(p.scale_y)?
-}
-
-priv fn projection_rect(p: Projection, rect: SetRect) -> PixelRect fails { PlanError } {
-    PixelRect {
-        left: projection_x(p, rect.left)?
-        top: projection_y(p, rect.top)?
-        right: projection_x(p, rect.right)?
-        bottom: projection_y(p, rect.bottom)?
-    }
+) -> ProjectedQuad fails { PlanError } {
+    let p0 = projector.project_point(corners[0].x, corners[0].y, parallax_permille)?
+    let p1 = projector.project_point(corners[1].x, corners[1].y, parallax_permille)?
+    let p2 = projector.project_point(corners[2].x, corners[2].y, parallax_permille)?
+    let p3 = projector.project_point(corners[3].x, corners[3].y, parallax_permille)?
+    ProjectedQuad { top_left: p0, top_right: p1, bottom_right: p2, bottom_left: p3 }
 }
 
 /// Plans one output frame: for every layer in stack order, its shadow, then
-/// its reflection, then the layer itself, each as an exact pixel-space draw.
+/// its reflection, then the layer itself, each as an exact pixel-space draw
+/// with both a legacy rectangle and exact projected four-corner quad.
 /// The camera is clamped before projection.
 pub fn plan_frame(
     stack: LayerStack,
@@ -430,12 +593,16 @@ pub fn plan_frame(
     output: OutputSize,
     frame: u64,
 ) -> FramePlan fails { PlanError } {
-    let clamped = camera.clamped()?
+    let projector = VirtualSetProjector.new(camera, output)?
+    let clamped = projector.camera()
     let planned: Vec<PlannedLayer> = Vec.new<PlannedLayer>()
     for layer in stack.layers {
-        let projection = projection_new(clamped, layer.parallax_permille, output)?
+        let parallax = layer.parallax_permille
+        let zoom = projector.effective_zoom(parallax)?
         let opacity = Rational.permille(layer.opacity_permille.to_i64())
         let matte = layer.role.matte()
+        let base_corners = layer_plan_corners(layer)?
+        let base_quad = project_plan_corners(projector, base_corners, parallax)?
         match layer.shadow {
             .Some(shadow) => {
                 let rect = SetRect.new(
@@ -444,8 +611,14 @@ pub fn plan_frame(
                     layer.rect.right + shadow.offset_x_permille,
                     layer.rect.bottom + shadow.offset_y_permille,
                 )
+                let offset_corners = offset_plan_corners(
+                    base_corners,
+                    shadow.offset_x_permille,
+                    shadow.offset_y_permille,
+                )?
+                let quad = project_plan_corners(projector, offset_corners, parallax)?
                 let blur = Rational.integer(shadow.blur_radius_px.to_i64())
-                    .checked_mul(projection.zoom)?
+                    .checked_mul(zoom)?
                 let op = opacity.checked_mul(
                     Rational.permille(shadow.opacity_permille.to_i64())
                 )?
@@ -453,9 +626,12 @@ pub fn plan_frame(
                     layer_id: layer.id
                     source: layer.source
                     element: .Shadow { matte, blur_radius_px: blur }
-                    rect: projection_rect(projection, rect)?
+                    rect: projector.project_rect(rect, parallax)?
+                    quad
                     opacity: op
                     flip_vertical: false
+                    mask: layer.mask
+                    sampling: layer.sampling
                 })
             }
             .None => ()
@@ -469,24 +645,34 @@ pub fn plan_frame(
                     layer.rect.right,
                     2 * axis - layer.rect.top,
                 )
-                let rect = projection_rect(projection, mirrored)?
-                let fade = rect.bottom.checked_sub(rect.top)?.checked_mul(
-                    Rational.permille(reflection.fade_permille.to_i64())
+                let reflected = reflected_plan_corners(base_corners, axis)?
+                let quad = project_plan_corners(projector, reflected, parallax)?
+                let fade_span = quad.max_y().checked_sub(quad.min_y())?
+                let fade = grid_rational(
+                    grid_rational(fade_span, CAMERA_STATE_QUANTUM)?.checked_mul(
+                        Rational.permille(reflection.fade_permille.to_i64())
+                    )?,
+                    CAMERA_STATE_QUANTUM,
                 )?
                 let op = opacity.checked_mul(
                     Rational.permille(reflection.opacity_permille.to_i64())
                 )?
+                let fade_start = quad.min_y()
+                let fade_end = fade_start.checked_add(fade)?
                 planned.push(PlannedLayer {
                     layer_id: layer.id
                     source: layer.source
                     element: .Reflection {
                         matte
-                        fade_start_y: rect.top
-                        fade_end_y: rect.top.checked_add(fade)?
+                        fade_start_y: fade_start
+                        fade_end_y: fade_end
                     }
-                    rect
+                    rect: projector.project_rect(mirrored, parallax)?
+                    quad
                     opacity: op
                     flip_vertical: true
+                    mask: layer.mask
+                    sampling: layer.sampling
                 })
             }
             .None => ()
@@ -500,9 +686,12 @@ pub fn plan_frame(
             layer_id: layer.id
             source: layer.source
             element
-            rect: projection_rect(projection, layer.rect)?
+            rect: projector.project_rect(layer.rect, parallax)?
+            quad: base_quad
             opacity
             flip_vertical: false
+            mask: layer.mask
+            sampling: layer.sampling
         })
     }
     FramePlan { frame, camera: clamped, output, layers: planned }

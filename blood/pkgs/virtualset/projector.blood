@@ -1,0 +1,220 @@
+namespace freemix.virtualset
+
+// Exact set-space -> output-pixel projector shared by the frame planner and
+// the CPU virtual-set compositor. Plane corners enter on a one-millionth grid
+// and projected pixel coordinates with larger denominators are snapped to one
+// millionth of a pixel, so planning is deterministic and cannot overflow.
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PixelPoint {
+    pub x: Rational
+    pub y: Rational
+}
+
+pub fn PixelPoint.new(x: Rational, y: Rational) -> PixelPoint {
+    PixelPoint { x, y }
+}
+
+/// Four output-pixel corners in clockwise order.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ProjectedQuad {
+    pub top_left: PixelPoint
+    pub top_right: PixelPoint
+    pub bottom_right: PixelPoint
+    pub bottom_left: PixelPoint
+}
+
+pub fn ProjectedQuad.points(q: ProjectedQuad) -> [PixelPoint; 4] {
+    [q.top_left, q.top_right, q.bottom_right, q.bottom_left]
+}
+
+pub fn ProjectedQuad.min_y(q: ProjectedQuad) -> Rational {
+    let values = [q.top_left.y, q.top_right.y, q.bottom_right.y, q.bottom_left.y]
+    let best = values[0]
+    for v in values {
+        if v < best {
+            best = v
+        }
+    }
+    best
+}
+
+pub fn ProjectedQuad.max_y(q: ProjectedQuad) -> Rational {
+    let values = [q.top_left.y, q.top_right.y, q.bottom_right.y, q.bottom_left.y]
+    let best = values[0]
+    for v in values {
+        if v > best {
+            best = v
+        }
+    }
+    best
+}
+
+/// Clamped camera + output size, ready to project any parallax depth.
+@derive(Copy, Eq, Show)
+pub struct VirtualSetProjector {
+    priv camera: CameraState
+    priv output: OutputSize
+}
+
+pub fn VirtualSetProjector.new(
+    camera: CameraState,
+    output: OutputSize,
+) -> VirtualSetProjector fails { PlanError } {
+    let clamped = camera_on_grid(camera)?.clamped()?
+    VirtualSetProjector { camera: clamped, output }
+}
+
+pub fn VirtualSetProjector.camera(projector: VirtualSetProjector) -> CameraState {
+    projector.camera
+}
+
+pub fn VirtualSetProjector.output(projector: VirtualSetProjector) -> OutputSize {
+    projector.output
+}
+
+/// Depth-scaled offset from the neutral camera value: parallax 0 keeps
+/// `neutral` and parallax 1 follows `value`.
+priv fn at_depth(value: Rational, neutral: Rational, parallax: Rational) -> Rational fails { PlanError } {
+    neutral.checked_add(value.checked_sub(neutral)?.checked_mul(parallax)?)?
+}
+
+/// Effective zoom at `parallax_permille`.
+pub fn VirtualSetProjector.effective_zoom(
+    projector: VirtualSetProjector,
+    parallax_permille: u64,
+) -> Rational fails { PlanError } {
+    at_depth(projector.camera.zoom(), Rational.ONE, Rational.permille(parallax_permille.to_i64()))?
+}
+
+/// `(set - centre) * zoom * extent + extent / 2`.
+priv fn scale_axis(set: Rational, centre: Rational, zoom: Rational, extent: Rational) -> Rational fails { PlanError } {
+    let half = extent.checked_div(Rational.integer(2))?
+    set.checked_sub(centre)?.checked_mul(zoom)?.checked_mul(extent)?.checked_add(half)?
+}
+
+/// Projects one axis exactly when it fits in 64 bits. An eased mid-move camera
+/// can need more, so it falls back to inputs snapped to one millionth.
+priv fn project_axis(
+    set: Rational,
+    pan: Rational,
+    zoom: Rational,
+    extent_px: u64,
+    parallax_permille: u64,
+) -> Rational fails { PlanError } {
+    let parallax = Rational.permille(parallax_permille.to_i64())
+    let extent = Rational.integer(extent_px.to_i64())
+    let centre = at_depth(pan, Rational.permille(500), parallax)?
+    let depth_zoom = at_depth(zoom, Rational.ONE, parallax)?
+    let exact: Option<Rational> = try {
+        .Some(scale_axis(set, centre, depth_zoom, extent)?)
+    } catch {
+        e => .None
+    }
+    let value = match exact {
+        .Some(v) => v
+        .None => scale_axis(
+            set.quantize(CAMERA_STATE_QUANTUM)?,
+            centre.quantize(CAMERA_STATE_QUANTUM)?,
+            depth_zoom.quantize(CAMERA_STATE_QUANTUM)?,
+            extent,
+        )?
+    }
+    grid_rational(value, CAMERA_STATE_QUANTUM)?
+}
+
+/// Projects a set-space point (normalized `0..=1` on both axes).
+pub fn VirtualSetProjector.project_point(
+    projector: VirtualSetProjector,
+    set_x: Rational,
+    set_y: Rational,
+    parallax_permille: u64,
+) -> PixelPoint fails { PlanError } {
+    let camera = projector.camera
+    PixelPoint {
+        x: project_axis(set_x, camera.pan_x(), camera.zoom(), projector.output.width(), parallax_permille)?
+        y: project_axis(set_y, camera.pan_y(), camera.zoom(), projector.output.height(), parallax_permille)?
+    }
+}
+
+/// Projects an axis-aligned set rectangle (permille) to exact pixel edges.
+pub fn VirtualSetProjector.project_rect(
+    projector: VirtualSetProjector,
+    rect: SetRect,
+    parallax_permille: u64,
+) -> PixelRect fails { PlanError } {
+    let first = projector.project_point(
+        Rational.permille(rect.left), Rational.permille(rect.top), parallax_permille,
+    )?
+    let last = projector.project_point(
+        Rational.permille(rect.right), Rational.permille(rect.bottom), parallax_permille,
+    )?
+    PixelRect { left: first.x, top: first.y, right: last.x, bottom: last.y }
+}
+
+/// Converts one normalized coordinate into an exact set-space rational.
+priv fn normalized_coordinate(value: f32) -> Rational fails { PlanError } {
+    let scaled = value.to_f64() * 1_000_000.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    Rational.new(rounded, 1_000_000)?
+}
+
+/// Projects a four-corner normalized plane onto the output raster.
+pub fn VirtualSetProjector.project_plane(
+    projector: VirtualSetProjector,
+    plane: NormalizedPlane,
+    parallax_permille: u64,
+) -> ProjectedQuad fails { PlanError } {
+    if !plane.is_valid() {
+        fail PlanError.InvalidPlaneGeometry
+    }
+    let points = plane.corners.points()
+    let p0 = projector.project_point(
+        normalized_coordinate(points[0].x)?,
+        normalized_coordinate(points[0].y)?,
+        parallax_permille,
+    )?
+    let p1 = projector.project_point(
+        normalized_coordinate(points[1].x)?,
+        normalized_coordinate(points[1].y)?,
+        parallax_permille,
+    )?
+    let p2 = projector.project_point(
+        normalized_coordinate(points[2].x)?,
+        normalized_coordinate(points[2].y)?,
+        parallax_permille,
+    )?
+    let p3 = projector.project_point(
+        normalized_coordinate(points[3].x)?,
+        normalized_coordinate(points[3].y)?,
+        parallax_permille,
+    )?
+    ProjectedQuad {
+        top_left: p0
+        top_right: p1
+        bottom_right: p2
+        bottom_left: p3
+    }
+}
+
+/// Projects a set rectangle as a clockwise four-corner quad.
+pub fn VirtualSetProjector.project_rect_quad(
+    projector: VirtualSetProjector,
+    rect: SetRect,
+    parallax_permille: u64,
+) -> ProjectedQuad fails { PlanError } {
+    let left = Rational.permille(rect.left)
+    let top = Rational.permille(rect.top)
+    let right = Rational.permille(rect.right)
+    let bottom = Rational.permille(rect.bottom)
+    ProjectedQuad {
+        top_left: projector.project_point(left, top, parallax_permille)?
+        top_right: projector.project_point(right, top, parallax_permille)?
+        bottom_right: projector.project_point(right, bottom, parallax_permille)?
+        bottom_left: projector.project_point(left, bottom, parallax_permille)?
+    }
+}

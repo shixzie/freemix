@@ -110,8 +110,25 @@ pub fn NormalizedPlane.is_degenerate(plane: NormalizedPlane) -> bool {
         || segments_intersect(p1, p2, p3, p0)
 }
 
+/// Whether every corner turns the same way. Only a strictly convex quad has a
+/// finite projective map over its whole interior.
+pub fn NormalizedPlane.is_convex(plane: NormalizedPlane) -> bool {
+    let pts = plane.corners.points()
+    let positive: u64 = 0
+    let negative: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let turn = segment_side(pts[i], pts[(i + 1) % 4], pts[(i + 2) % 4])
+        if turn > 0.0 { positive += 1 }
+        if turn < 0.0 { negative += 1 }
+        i += 1
+    }
+    positive == 4 || negative == 4
+}
+
+/// Whether the plane is normalized, non-degenerate, and projectively mappable.
 pub fn NormalizedPlane.is_valid(plane: NormalizedPlane) -> bool {
-    plane.is_normalized() && !plane.is_degenerate()
+    plane.is_normalized() && !plane.is_degenerate() && plane.is_convex()
 }
 
 /// A homography mapping the unit square `(u, v) in [0, 1]^2` onto a quad.

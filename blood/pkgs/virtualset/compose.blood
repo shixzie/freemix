@@ -1,0 +1,524 @@
+namespace freemix.virtualset
+
+// CPU compositor for a FramePlan: inverse-homography source sampling with
+// antialiased quad edges, talent keys, source masks, fading reflections, and
+// blurred matte shadows. Surfaces are tightly packed straight-alpha RGBA8;
+// blending is source-over in premultiplied f32 on the encoded values.
+
+/// Maximum pixels in one source or output surface (8192 x 4320).
+pub const MAX_SURFACE_PIXELS: u64 = 35_389_440
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompositeError {
+    InvalidSurface { width: u64, height: u64, bytes: u64 }
+    /// The plan draws or keys from an input that was not supplied.
+    MissingSource(freemix.types.InputId)
+    /// A hand-built plan carries a quad that has no projective map.
+    InvalidQuad(LayerId)
+}
+
+/// A tightly packed straight-alpha RGBA8 image.
+@derive(Eq, Show)
+pub struct SetSurface {
+    priv width: u64
+    priv height: u64
+    priv pixels: Vec<u8>
+}
+
+pub fn SetSurface.new(width: u64, height: u64, move pixels: Vec<u8>) -> SetSurface fails { CompositeError } {
+    let bytes = pixels.len()
+    if !surface_size_is_valid(width, height) || bytes != width * height * 4 {
+        fail CompositeError.InvalidSurface { width, height, bytes }
+    }
+    SetSurface { width, height, pixels }
+}
+
+priv fn surface_size_is_valid(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= MAX_OUTPUT_DIMENSION && height <= MAX_OUTPUT_DIMENSION
+        && width * height <= MAX_SURFACE_PIXELS
+}
+
+pub fn SetSurface.solid(width: u64, height: u64, color: [u8; 4]) -> SetSurface fails { CompositeError } {
+    if !surface_size_is_valid(width, height) {
+        fail CompositeError.InvalidSurface { width, height, bytes: 0 }
+    }
+    let pixels: Vec<u8> = Vec.filled<u8>(width * height * 4, 0)
+    let i: u64 = 0
+    while i < pixels.len() {
+        pixels[i] = color[i % 4]
+        i += 1
+    }
+    SetSurface { width, height, pixels }
+}
+
+pub fn SetSurface.width(s: SetSurface) -> u64 { s.width }
+pub fn SetSurface.height(s: SetSurface) -> u64 { s.height }
+pub fn SetSurface.bytes(s: SetSurface) -> [u8] { s.pixels.view_of() }
+
+/// RGBA at `(x, y)`; traps outside the surface.
+pub fn SetSurface.pixel(s: SetSurface, x: u64, y: u64) -> [u8; 4] requires x < s.width && y < s.height {
+    let i = (y * s.width + x) * 4
+    [s.pixels[i], s.pixels[i + 1], s.pixels[i + 2], s.pixels[i + 3]]
+}
+
+/// The current picture of one input: a fill, or an external matte.
+@derive(Eq, Show)
+pub struct SetSource {
+    pub input: freemix.types.InputId
+    pub surface: SetSurface
+}
+
+pub fn SetSource.new(input: freemix.types.InputId, move surface: SetSurface) -> SetSource {
+    SetSource { input, surface }
+}
+
+@derive(Copy)
+priv struct Sample {
+    priv r: f32
+    priv g: f32
+    priv b: f32
+    priv a: f32
+}
+
+priv const CLEAR_SAMPLE: Sample = Sample { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+/// One texel, premultiplied; `opaque` ignores the stored alpha.
+priv fn texel(s: SetSurface, x: u64, y: u64, opaque: bool) -> Sample {
+    let i = (y * s.width + x) * 4
+    let a: f32 = if opaque { 1.0 } else { s.pixels[i + 3].to_f32() / 255.0 }
+    let k = a / 255.0
+    Sample {
+        r: s.pixels[i].to_f32() * k
+        g: s.pixels[i + 1].to_f32() * k
+        b: s.pixels[i + 2].to_f32() * k
+        a
+    }
+}
+
+priv fn mix(a: Sample, b: Sample, t: f32) -> Sample {
+    Sample {
+        r: a.r + (b.r - a.r) * t
+        g: a.g + (b.g - a.g) * t
+        b: a.b + (b.b - a.b) * t
+        a: a.a + (b.a - a.a) * t
+    }
+}
+
+/// Splits a normalized coordinate into two texel indices and a weight.
+priv fn bilinear_axis(value: f64, size: u64) -> (u64, u64, f32) {
+    let position = std.f64.clamp(value * size.to_f64() - 0.5, 0.0, (size - 1).to_f64())
+    let low = position.to_u64()
+    let high = if low + 1 < size { low + 1 } else { low }
+    (low, high, (position - low.to_f64()).to_f32())
+}
+
+priv fn nearest_axis(value: f64, size: u64) -> u64 {
+    let index = (value * size.to_f64() + 1.0e-9).to_u64()
+    if index < size { index } else { size - 1 }
+}
+
+/// Samples at source UV in `0..=1`, clamping at the source edge.
+priv fn sample_surface(s: SetSurface, u: f64, v: f64, sampling: SamplingMode, opaque: bool) -> Sample {
+    match sampling {
+        .Nearest => texel(s, nearest_axis(u, s.width), nearest_axis(v, s.height), opaque)
+        .Bilinear => {
+            let x = bilinear_axis(u, s.width)
+            let y = bilinear_axis(v, s.height)
+            let upper = mix(texel(s, x.0, y.0, opaque), texel(s, x.1, y.0, opaque), x.2)
+            let lower = mix(texel(s, x.0, y.1, opaque), texel(s, x.1, y.1, opaque), x.2)
+            mix(upper, lower, y.2)
+        }
+    }
+}
+
+priv fn mask_allows(mask: Option<SourceMask>, u: f64, v: f64) -> bool {
+    match mask {
+        .Some(m) => {
+            let x = u * 1000.0
+            let y = v * 1000.0
+            let inside = x >= m.left.to_f64() && (x < m.right.to_f64() || m.right == 1000)
+                && y >= m.top.to_f64() && (y < m.bottom.to_f64() || m.bottom == 1000)
+            inside != m.invert
+        }
+        .None => true
+    }
+}
+
+@derive(Copy)
+priv struct EdgeLine {
+    priv a: f64
+    priv b: f64
+    priv c: f64
+}
+
+/// Signed pixel distance to an edge, positive towards the interior.
+priv fn edge_line(px: f64, py: f64, qx: f64, qy: f64, winding: f64) -> EdgeLine {
+    let dx = qx - px
+    let dy = qy - py
+    let k = winding / std.f64.hypot(dx, dy)
+    EdgeLine { a: -dy * k, b: dx * k, c: (dy * px - dx * py) * k }
+}
+
+priv fn edge_cover(e: EdgeLine, x: f64, y: f64) -> f64 {
+    std.f64.clamp(e.a * x + e.b * y + e.c + 0.5, 0.0, 1.0)
+}
+
+/// Output pixel -> source UV for one projected quad, with its edges.
+@derive(Copy)
+priv struct QuadMap {
+    priv m: [f64; 9]
+    priv edges: [EdgeLine; 4]
+    priv left: f64
+    priv top: f64
+    priv right: f64
+    priv bottom: f64
+}
+
+priv fn quad_map(quad: ProjectedQuad) -> Option<QuadMap> {
+    let points = quad.points()
+    let xs: [f64; 4] = [points[0].x.to_f64(), points[1].x.to_f64(), points[2].x.to_f64(), points[3].x.to_f64()]
+    let ys: [f64; 4] = [points[0].y.to_f64(), points[1].y.to_f64(), points[2].y.to_f64(), points[3].y.to_f64()]
+    // Every corner must turn the same way, or the map has a pole inside.
+    let winding: f64 = 0.0
+    let left = xs[0]
+    let right = xs[0]
+    let top = ys[0]
+    let bottom = ys[0]
+    let i: u64 = 0
+    while i < 4 {
+        let j = (i + 1) % 4
+        let k = (i + 2) % 4
+        let turn = (xs[j] - xs[i]) * (ys[k] - ys[j]) - (ys[j] - ys[i]) * (xs[k] - xs[j])
+        let side: f64 = if turn > 1.0e-12 { 1.0 } else if turn < -1.0e-12 { -1.0 } else { 0.0 }
+        if side == 0.0 || (i > 0 && side != winding) {
+            return .None
+        }
+        winding = side
+        left = std.f64.min(left, xs[i])
+        right = std.f64.max(right, xs[i])
+        top = std.f64.min(top, ys[i])
+        bottom = std.f64.max(bottom, ys[i])
+        i += 1
+    }
+    let dx1 = xs[1] - xs[2]
+    let dx2 = xs[3] - xs[2]
+    let sx = xs[0] - xs[1] + xs[2] - xs[3]
+    let dy1 = ys[1] - ys[2]
+    let dy2 = ys[3] - ys[2]
+    let sy = ys[0] - ys[1] + ys[2] - ys[3]
+    let denom = dx1 * dy2 - dx2 * dy1
+    let g = (sx * dy2 - dx2 * sy) / denom
+    let h = (dx1 * sy - sx * dy1) / denom
+    let a = xs[1] - xs[0] + g * xs[1]
+    let b = xs[3] - xs[0] + h * xs[3]
+    let c = xs[0]
+    let d = ys[1] - ys[0] + g * ys[1]
+    let e = ys[3] - ys[0] + h * ys[3]
+    let f = ys[0]
+    let det = a * (e - f * h) - b * (d - f * g) + c * (d * h - e * g)
+    if det == 0.0 || !std.f64.is_finite(det) {
+        return .None
+    }
+    .Some(QuadMap {
+        m: [
+            (e - f * h) / det, (c * h - b) / det, (b * f - c * e) / det,
+            (f * g - d) / det, (a - c * g) / det, (c * d - a * f) / det,
+            (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det,
+        ]
+        edges: [
+            edge_line(xs[0], ys[0], xs[1], ys[1], winding),
+            edge_line(xs[1], ys[1], xs[2], ys[2], winding),
+            edge_line(xs[2], ys[2], xs[3], ys[3], winding),
+            edge_line(xs[3], ys[3], xs[0], ys[0], winding),
+        ]
+        left
+        top
+        right
+        bottom
+    })
+}
+
+/// Fraction of the pixel centred on `(x, y)` inside the quad: exact for
+/// axis-aligned edges, a one-pixel linear ramp for slanted ones.
+priv fn quad_cover(q: QuadMap, x: f64, y: f64) -> f64 {
+    let vertical = edge_cover(q.edges[0], x, y) + edge_cover(q.edges[2], x, y) - 1.0
+    let horizontal = edge_cover(q.edges[1], x, y) + edge_cover(q.edges[3], x, y) - 1.0
+    if vertical <= 0.0 || horizontal <= 0.0 { 0.0 } else { vertical * horizontal }
+}
+
+/// Half-open integer pixel window.
+@derive(Copy)
+priv struct Window {
+    priv left: i64
+    priv top: i64
+    priv right: i64
+    priv bottom: i64
+}
+
+priv fn quad_window(q: QuadMap, margin: i64, width: u64, height: u64, overscan: i64) -> Window {
+    let left = q.left.floor().to_i64() - margin
+    let top = q.top.floor().to_i64() - margin
+    let right = q.right.ceil().to_i64() + margin
+    let bottom = q.bottom.ceil().to_i64() + margin
+    let max_right = width.to_i64() + overscan
+    let max_bottom = height.to_i64() + overscan
+    Window {
+        left: if left < -overscan { -overscan } else { left }
+        top: if top < -overscan { -overscan } else { top }
+        right: if right > max_right { max_right } else { right }
+        bottom: if bottom > max_bottom { max_bottom } else { bottom }
+    }
+}
+
+/// The keyed, masked, coverage-weighted layer colour at one output pixel.
+priv fn shade(
+    layer: PlannedLayer,
+    q: QuadMap,
+    fill: SetSurface,
+    matte: Option<view SetSurface>,
+    x: f64,
+    y: f64,
+) -> Sample {
+    let cover = quad_cover(q, x, y)
+    if cover <= 0.0 {
+        return CLEAR_SAMPLE
+    }
+    let w = q.m[6] * x + q.m[7] * y + q.m[8]
+    if w <= 1.0e-12 {
+        return CLEAR_SAMPLE
+    }
+    let u = std.f64.clamp((q.m[0] * x + q.m[1] * y + q.m[2]) / w, 0.0, 1.0)
+    let mapped = std.f64.clamp((q.m[3] * x + q.m[4] * y + q.m[5]) / w, 0.0, 1.0)
+    let v = if layer.flip_vertical { 1.0 - mapped } else { mapped }
+    if !mask_allows(layer.mask, u, v) {
+        return CLEAR_SAMPLE
+    }
+    match matte {
+        .Some(key_surface) => {
+            // An external matte replaces the fill's own alpha: BT.709 luma
+            // of the matte picture, times the matte's alpha.
+            let key = sample_surface(key_surface, u, v, layer.sampling, false)
+            let level = key.r * 0.2126 + key.g * 0.7152 + key.b * 0.0722
+            scale_sample(sample_surface(fill, u, v, layer.sampling, true), level * cover.to_f32())
+        }
+        .None => scale_sample(sample_surface(fill, u, v, layer.sampling, false), cover.to_f32())
+    }
+}
+
+priv fn scale_sample(s: Sample, k: f32) -> Sample {
+    Sample { r: s.r * k, g: s.g * k, b: s.b * k, a: s.a * k }
+}
+
+/// Premultiplied source-over into the accumulator.
+priv fn blend_over(mut target: Vec<f32>, i: u64, s: Sample) -> () {
+    let keep = 1.0 - s.a
+    target[i] = s.r + target[i] * keep
+    target[i + 1] = s.g + target[i + 1] * keep
+    target[i + 2] = s.b + target[i + 2] * keep
+    target[i + 3] = s.a + target[i + 3] * keep
+}
+
+/// One box-blur pass of radius `r` along `lines` runs of `len` cells. Cells
+/// past either end count as empty.
+priv fn box_pass(cells: Vec<u32>, lines: u64, line_stride: u64, len: u64, step: u64, r: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(cells.len(), 0)
+    let size = 2 * r + 1
+    let line: u64 = 0
+    while line < lines {
+        let base = line * line_stride
+        let sum: u64 = 0
+        let k: u64 = 0
+        while k <= r && k < len {
+            sum += cells[base + k * step].to_u64()
+            k += 1
+        }
+        let i: u64 = 0
+        while i < len {
+            out[base + i * step] = ((sum + r) / size).to_u32()
+            if i + r + 1 < len {
+                sum += cells[base + (i + r + 1) * step].to_u64()
+            }
+            if i >= r {
+                sum -= cells[base + (i - r) * step].to_u64()
+            }
+            i += 1
+        }
+        line += 1
+    }
+    out
+}
+
+/// Two box passes per axis whose combined reach is exactly `radius` pixels.
+priv fn blur_cells(move cells: Vec<u32>, width: u64, height: u64, radius: u64) -> Vec<u32> {
+    let work = cells
+    let first = radius / 2
+    let second = radius - first
+    for r in [first, second] {
+        if r > 0 {
+            work = box_pass(work, height, width, width, 1, r)
+            work = box_pass(work, width, 1, height, width, r)
+        }
+    }
+    work
+}
+
+priv fn draw_shadow(
+    mut target: Vec<f32>,
+    width: u64,
+    height: u64,
+    layer: PlannedLayer,
+    q: QuadMap,
+    fill: SetSurface,
+    matte: Option<view SetSurface>,
+    radius: u64,
+) -> () {
+    // The matte is rasterized past the frame edge by the blur radius so
+    // off-screen talent still casts its shadow into the picture.
+    let reach = radius.to_i64()
+    let win = quad_window(q, reach + 1, width, height, reach)
+    if win.right <= win.left || win.bottom <= win.top {
+        return
+    }
+    let w = (win.right - win.left).to_u64()
+    let h = (win.bottom - win.top).to_u64()
+    let cells: Vec<u32> = Vec.filled<u32>(w * h, 0)
+    for row in 0..h {
+        let y = (win.top + row.to_i64()).to_f64() + 0.5
+        for col in 0..w {
+            let x = (win.left + col.to_i64()).to_f64() + 0.5
+            let a = shade(layer, q, fill, matte, x, y).a
+            cells[row * w + col] = (a.to_f64() * 65535.0 + 0.5).to_u32()
+        }
+    }
+    let soft = blur_cells(cells, w, h, radius)
+    let opacity = layer.opacity.to_f64()
+    for row in 0..h {
+        let y = win.top + row.to_i64()
+        if y >= 0 && y < height.to_i64() {
+            for col in 0..w {
+                let x = win.left + col.to_i64()
+                let level = soft[row * w + col]
+                if level > 0 && x >= 0 && x < width.to_i64() {
+                    let a = (level.to_f64() / 65535.0 * opacity).to_f32()
+                    let i = (y.to_u64() * width + x.to_u64()) * 4
+                    blend_over(mut target, i, Sample { r: 0.0, g: 0.0, b: 0.0, a })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_picture(
+    mut target: Vec<f32>,
+    width: u64,
+    height: u64,
+    layer: PlannedLayer,
+    q: QuadMap,
+    fill: SetSurface,
+    matte: Option<view SetSurface>,
+) -> () {
+    let win = quad_window(q, 1, width, height, 0)
+    let opacity = layer.opacity.to_f64()
+    let y = win.top
+    while y < win.bottom {
+        let cy = y.to_f64() + 0.5
+        let strength = match layer.element {
+            .Reflection { fade_start_y, fade_end_y, .. } => {
+                let start = fade_start_y.to_f64()
+                let end = fade_end_y.to_f64()
+                if cy <= start {
+                    opacity
+                } else if cy >= end {
+                    0.0
+                } else {
+                    opacity * (end - cy) / (end - start)
+                }
+            }
+            _ => opacity
+        }
+        if strength > 0.0 {
+            let x = win.left
+            while x < win.right {
+                let s = shade(layer, q, fill, matte, x.to_f64() + 0.5, cy)
+                if s.a > 0.0 {
+                    let i = (y.to_u64() * width + x.to_u64()) * 4
+                    blend_over(mut target, i, scale_sample(s, strength.to_f32()))
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn source_index(sources: [SetSource], input: freemix.types.InputId) -> u64 fails { CompositeError } {
+    let i: u64 = 0
+    while i < sources.len() {
+        if sources[i].input == input {
+            return i
+        }
+        i += 1
+    }
+    fail CompositeError.MissingSource(input)
+}
+
+priv fn element_key(element: PlannedElement) -> Option<KeyReference> {
+    match element {
+        .Talent { key, .. } => .Some(key)
+        .Shadow { matte, .. } => matte
+        .Reflection { matte, .. } => matte
+        .Background | .Foreground => .None
+    }
+}
+
+priv fn encode_channel(value: f32) -> u8 {
+    let scaled = std.f64.clamp(value.to_f64() * 255.0 + 0.5, 0.0, 255.0)
+    scaled.to_u8()
+}
+
+/// Draws every planned layer in order over transparent black and returns a
+/// straight-alpha surface of the planned output size. The first source with a
+/// matching input id is used; a missing one fails before anything is returned.
+pub fn composite_frame(plan: FramePlan, sources: [SetSource]) -> SetSurface fails { CompositeError } {
+    let width = plan.output.width()
+    let height = plan.output.height()
+    if !surface_size_is_valid(width, height) {
+        fail CompositeError.InvalidSurface { width, height, bytes: 0 }
+    }
+    let target: Vec<f32> = Vec.filled<f32>(width * height * 4, 0.0)
+    for layer in plan.layers {
+        let fill = source_index(sources, layer.source)?
+        let key: Option<u64> = match element_key(layer.element) {
+            .Some(.ExternalMatte(input)) => .Some(source_index(sources, input)?)
+            _ => .None
+        }
+        let q = match quad_map(layer.quad) {
+            .Some(map) => map
+            .None => fail CompositeError.InvalidQuad(layer.layer_id),
+        }
+        let matte: Option<view SetSurface> = match key {
+            .Some(i) => .Some(sources[i].surface)
+            .None => .None
+        }
+        match layer.element {
+            .Shadow { blur_radius_px, .. } => {
+                let radius = blur_radius_px.round_half_up().to_u64()
+                draw_shadow(mut target, width, height, layer, q, sources[fill].surface, matte, radius)
+            }
+            _ => draw_picture(mut target, width, height, layer, q, sources[fill].surface, matte)
+        }
+    }
+    let pixels: Vec<u8> = Vec.filled<u8>(width * height * 4, 0)
+    let i: u64 = 0
+    while i < pixels.len() {
+        let a = target[i + 3]
+        if a > 0.0 {
+            pixels[i] = encode_channel(target[i] / a)
+            pixels[i + 1] = encode_channel(target[i + 1] / a)
+            pixels[i + 2] = encode_channel(target[i + 2] / a)
+            pixels[i + 3] = encode_channel(a)
+        }
+        i += 4
+    }
+    SetSurface { width, height, pixels }
+}

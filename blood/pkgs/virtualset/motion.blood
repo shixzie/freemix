@@ -1,0 +1,249 @@
+namespace freemix.virtualset
+
+// Immutable virtual-camera motion: a bounded timeline of preset recalls and
+// holds, sampled purely at any frame and in any order. A cue that lands inside
+// an earlier move interrupts it from the camera state reached at that frame.
+
+/// Maximum recalls and holds in one camera timeline.
+pub const MAX_TIMELINE_SEGMENTS: u64 = 256
+
+@derive(Eq, Show)
+pub struct CameraSegment {
+    priv start_frame: u64
+    /// `None` is a hold: the camera freezes where it was at `start_frame`.
+    priv recall: Option<VirtualSetPreset>
+    priv motion: CameraMove
+}
+
+pub fn CameraSegment.start_frame(segment: CameraSegment) -> u64 { segment.start_frame }
+pub fn CameraSegment.motion(segment: CameraSegment) -> CameraMove { segment.motion.clone() }
+
+pub fn CameraSegment.preset(segment: CameraSegment) -> Option<PresetId> {
+    match segment.recall {
+        .Some(preset) => .Some(preset.id())
+        .None => .None
+    }
+}
+
+/// An immutable camera timeline resting at `initial` from `start_frame`.
+@derive(Eq, Show)
+pub struct CameraTimeline {
+    priv initial: CameraPose
+    priv start_frame: u64
+    priv segments: Vec<CameraSegment>
+}
+
+pub fn CameraTimeline.new(initial: CameraPose, start_frame: u64) -> CameraTimeline {
+    CameraTimeline { initial, start_frame, segments: Vec.new<CameraSegment>() }
+}
+
+pub fn CameraTimeline.initial(timeline: CameraTimeline) -> CameraPose { timeline.initial }
+pub fn CameraTimeline.start_frame(timeline: CameraTimeline) -> u64 { timeline.start_frame }
+pub fn CameraTimeline.segments(timeline: CameraTimeline) -> [CameraSegment] { timeline.segments.view_of() }
+
+/// The camera state a cue at `at_frame` starts from, after checking bounds.
+priv fn timeline_cue_state(timeline: CameraTimeline, at_frame: u64) -> CameraState fails { PlanError } {
+    if timeline.segments.len() >= MAX_TIMELINE_SEGMENTS {
+        fail PlanError.TimelineFull(MAX_TIMELINE_SEGMENTS)
+    }
+    let earliest = if timeline.segments.is_empty() {
+        timeline.start_frame
+    } else {
+        timeline.segments[timeline.segments.len() - 1].start_frame.saturating_add(1)
+    }
+    if at_frame < earliest || (at_frame == std.u64.MAX && earliest == std.u64.MAX) {
+        fail PlanError.RecallInPast { requested: at_frame, earliest }
+    }
+    timeline.state_at(at_frame)?.quantized()?
+}
+
+priv fn timeline_with(timeline: CameraTimeline, segment: CameraSegment) -> CameraTimeline {
+    let segments = timeline.segments.clone()
+    segments.push(segment.clone())
+    CameraTimeline { initial: timeline.initial, start_frame: timeline.start_frame, segments }
+}
+
+/// Appends a recall of `preset`, which is snapshotted so later store edits do
+/// not change the timeline. Cues must be in strictly increasing frame order.
+pub fn CameraTimeline.recall_preset(
+    timeline: CameraTimeline,
+    preset: VirtualSetPreset,
+    at_frame: u64,
+) -> CameraTimeline fails { PlanError } {
+    let start = timeline_cue_state(timeline, at_frame)?
+    let motion = CameraMove.new(
+        start,
+        preset.pose().state(),
+        at_frame,
+        preset.move_frames(),
+        preset.easing(),
+    )?
+    timeline_with(timeline, CameraSegment { start_frame: at_frame, recall: .Some(preset.clone()), motion })
+}
+
+/// Looks up `preset_id` in `store` and appends its recall.
+pub fn CameraTimeline.request_recall(
+    timeline: CameraTimeline,
+    store: PresetStore,
+    preset_id: PresetId,
+    at_frame: u64,
+) -> CameraTimeline fails { PlanError } {
+    match store.get(preset_id) {
+        .Some(preset) => timeline.recall_preset(preset, at_frame)?
+        .None => fail PlanError.UnknownPreset(preset_id),
+    }
+}
+
+/// Stops the camera at `at_frame`, interrupting any move in progress.
+pub fn CameraTimeline.hold_at(timeline: CameraTimeline, at_frame: u64) -> CameraTimeline fails { PlanError } {
+    let state = timeline_cue_state(timeline, at_frame)?
+    timeline_with(timeline, CameraSegment {
+        start_frame: at_frame
+        recall: .None
+        motion: CameraMove.hold(state, at_frame)
+    })
+}
+
+/// Index one past the last segment that has started by `frame`.
+priv fn timeline_started(timeline: CameraTimeline, frame: u64) -> u64 {
+    let low: u64 = 0
+    let high = timeline.segments.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if timeline.segments[middle].start_frame <= frame {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Evaluates the timeline at `frame`; no state is mutated.
+pub fn CameraTimeline.state_at(timeline: CameraTimeline, frame: u64) -> CameraState fails { PlanError } {
+    let started = timeline_started(timeline, frame)
+    if started == 0 {
+        return timeline.initial.state()
+    }
+    timeline.segments[started - 1].motion.state_at(frame)?
+}
+
+/// The recalled preset active at `frame`; `None` before any cue or in a hold.
+pub fn CameraTimeline.active_preset_at(timeline: CameraTimeline, frame: u64) -> Option<PresetId> {
+    let started = timeline_started(timeline, frame)
+    if started == 0 {
+        return .None
+    }
+    timeline.segments[started - 1].preset()
+}
+
+/// Plans one frame of `stack` using the timeline camera.
+pub fn plan_timeline_frame(
+    stack: LayerStack,
+    timeline: CameraTimeline,
+    output: OutputSize,
+    frame: u64,
+) -> FramePlan fails { PlanError } {
+    let camera = timeline.state_at(frame)?
+    plan_frame(stack, camera, output, frame)?
+}
+
+// Canonical timeline document. Recalls embed the preset's own document line,
+// and motion is rebuilt by replaying the cues:
+//   freemix-virtual-set-timeline 1
+//   start <frame> <pan x> <pan y> <zoom>
+//   recall <frame> preset <id> <name hex> ...
+//   hold <frame>
+
+priv const TIMELINE_HEADER: str = "freemix-virtual-set-timeline 1"
+priv const PRESET_HEADER: str = "freemix-virtual-set-presets 1"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimelineDocumentError {
+    Header
+    /// A line is malformed or not in canonical form.
+    Line
+    Preset(PresetDocumentError)
+    Plan(PlanError)
+}
+
+/// Encodes the timeline as canonical text.
+pub fn CameraTimeline.to_document(timeline: CameraTimeline) -> str fails { PlanError } {
+    let pose = timeline.initial
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("${TIMELINE_HEADER}\n")
+    out.push_str("start ${timeline.start_frame} ${pose.pan_x_permille()} ${pose.pan_y_permille()} ${pose.zoom_permille()}\n")
+    for segment in timeline.segments {
+        match segment.recall {
+            .Some(preset) => {
+                let store = PresetStore.new()
+                store.insert(preset)?
+                let document = store.to_document()
+                let line = document.lines()[1]
+                out.push_str("recall ${segment.start_frame} ${line}\n")
+            }
+            .None => out.push_str("hold ${segment.start_frame}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn timeline_number(text: str) -> u64 fails { TimelineDocumentError } {
+    try { std.num.parse_u64(text)? } catch { e => fail TimelineDocumentError.Line }
+}
+
+/// Restores a timeline, rejecting any text `to_document` would not produce.
+pub fn CameraTimeline.from_document(document: str) -> CameraTimeline fails { TimelineDocumentError } {
+    let lines = document.lines()
+    if lines.len() == 0 || lines[0] != TIMELINE_HEADER {
+        fail TimelineDocumentError.Header
+    }
+    if lines.len() < 2 {
+        fail TimelineDocumentError.Line
+    }
+    let head = lines[1].split(" ")
+    if head.len() != 5 || head[0] != "start" {
+        fail TimelineDocumentError.Line
+    }
+    let start = timeline_number(head[1])?
+    let pan_x = timeline_number(head[2])?
+    let pan_y = timeline_number(head[3])?
+    let zoom = timeline_number(head[4])?
+    let initial = try { CameraPose.new(pan_x, pan_y, zoom)? } catch { e => fail TimelineDocumentError.Plan(e) }
+    let timeline = CameraTimeline.new(initial, start)
+    let i: u64 = 2
+    while i < lines.len() {
+        let parts = lines[i].split(" ")
+        if parts.len() < 2 {
+            fail TimelineDocumentError.Line
+        }
+        let frame = timeline_number(parts[1])?
+        if parts[0] == "hold" {
+            timeline = try { timeline.hold_at(frame)? } catch { e => fail TimelineDocumentError.Plan(e) }
+        } else if parts[0] == "recall" {
+            let prefix = "recall ${parts[1]} "
+            if !lines[i].starts_with(prefix) {
+                fail TimelineDocumentError.Line
+            }
+            let line: str = lines[i][prefix.len()..].clone()
+            let store = try {
+                PresetStore.from_document("${PRESET_HEADER}\n${line}\n")?
+            } catch {
+                e => fail TimelineDocumentError.Preset(e)
+            }
+            timeline = try {
+                timeline.recall_preset(store.items()[0], frame)?
+            } catch {
+                e => fail TimelineDocumentError.Plan(e)
+            }
+        } else {
+            fail TimelineDocumentError.Line
+        }
+        i += 1
+    }
+    let canonical = try { timeline.to_document()? } catch { e => fail TimelineDocumentError.Plan(e) }
+    if canonical != document {
+        fail TimelineDocumentError.Line
+    }
+    timeline
+}

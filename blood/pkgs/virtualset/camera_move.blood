@@ -68,6 +68,37 @@ pub fn CameraState.pan_x(s: CameraState) -> Rational { s.pan_x }
 pub fn CameraState.pan_y(s: CameraState) -> Rational { s.pan_y }
 pub fn CameraState.zoom(s: CameraState) -> Rational { s.zoom }
 
+/// Builds an exact camera state. Pan must lie in `0..=1` and zoom in the same
+/// 1x to 8x range as `CameraPose`; below 1x the window would leave the set.
+pub fn CameraState.new(
+    pan_x: Rational,
+    pan_y: Rational,
+    zoom: Rational,
+) -> CameraState fails { PlanError } {
+    if pan_x < Rational.ZERO || pan_x > Rational.ONE
+        || pan_y < Rational.ZERO || pan_y > Rational.ONE
+        || zoom < Rational.permille(MIN_ZOOM_PERMILLE.to_i64())
+        || zoom > Rational.permille(MAX_ZOOM_PERMILLE.to_i64())
+    {
+        fail PlanError.InvalidCameraState
+    }
+    CameraState { pan_x, pan_y, zoom }
+}
+
+/// Converts a normalized scene camera preset into an exact camera state.
+pub fn CameraState.from_normalized(
+    position: NormalizedPoint,
+    zoom: f32,
+) -> CameraState fails { PlanError } {
+    if !position.is_normalized() || !std.f32.is_finite(zoom) || zoom < 1.0 || zoom > 8.0 {
+        fail PlanError.InvalidCameraState
+    }
+    let pan_x = normalized_coordinate(position.x)?
+    let pan_y = normalized_coordinate(position.y)?
+    let zoom_r = normalized_coordinate(zoom)?
+    CameraState.new(pan_x, pan_y, zoom_r)?
+}
+
 /// Returns the state with its window centre clamped so the visible window
 /// `[centre - 1/(2 zoom), centre + 1/(2 zoom)]` stays inside the set.
 pub fn CameraState.clamped(s: CameraState) -> CameraState fails { PlanError } {
@@ -87,6 +118,15 @@ pub fn CameraState.quantized(s: CameraState) -> CameraState fails { PlanError } 
         pan_x: s.pan_x.quantize(CAMERA_STATE_QUANTUM)?
         pan_y: s.pan_y.quantize(CAMERA_STATE_QUANTUM)?
         zoom: s.zoom.quantize(CAMERA_STATE_QUANTUM)?
+    }
+}
+
+/// Snaps only components finer than the quantum, so authored poses stay exact.
+priv fn camera_on_grid(s: CameraState) -> CameraState fails { PlanError } {
+    CameraState {
+        pan_x: grid_rational(s.pan_x, CAMERA_STATE_QUANTUM)?
+        pan_y: grid_rational(s.pan_y, CAMERA_STATE_QUANTUM)?
+        zoom: grid_rational(s.zoom, CAMERA_STATE_QUANTUM)?
     }
 }
 

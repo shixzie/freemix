@@ -1,0 +1,386 @@
+namespace freemix.virtualset
+
+// Pixel tests for the compositor and planning tests for camera timelines.
+
+fn near(actual: u8, expected: u64, tolerance: u64) -> bool {
+    let a = actual.to_u64()
+    if a > expected { a - expected <= tolerance } else { expected - a <= tolerance }
+}
+
+fn is_color(p: [u8; 4], r: u64, g: u64, b: u64, a: u64) -> bool {
+    near(p[0], r, 1) && near(p[1], g, 1) && near(p[2], b, 1) && near(p[3], a, 1)
+}
+
+fn solid_source(id: u64, color: [u8; 4]) -> SetSource fails { CompositeError } {
+    SetSource.new(input(id), SetSurface.solid(4, 4, color)?)
+}
+
+fn backdrop() -> StackLayer {
+    StackLayer.new(LayerId.new(1), .Background, input(1), 0, SetRect.full())
+}
+
+fn talent_layer(key: KeyReference, rect: SetRect) -> StackLayer {
+    StackLayer.new(LayerId.new(2), .Talent { talent_id: TalentId.new(1), key }, input(2), 0, rect)
+}
+
+fn render(layers: Vec<StackLayer>, sources: Vec<SetSource>, width: u64, height: u64) -> SetSurface fails { PlanError, CompositeError } {
+    let stack = LayerStack.new(layers)?
+    let plan = plan_frame(stack, CameraPose.wide().state(), OutputSize.new(width, height)?, 0)?
+    composite_frame(plan, sources)?
+}
+
+fn wall_plane() -> NormalizedPlane {
+    NormalizedPlane.new(NormalizedCorners.new(
+        NormalizedPoint.new(0.2, 0.1),
+        NormalizedPoint.new(0.9, 0.3),
+        NormalizedPoint.new(0.8, 0.7),
+        NormalizedPoint.new(0.1, 0.95),
+    ))
+}
+
+// Four quadrants: red, green / blue, white.
+fn quadrants() -> SetSurface fails { CompositeError } {
+    let pixels: Vec<u8> = [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ]
+    SetSurface.new(2, 2, pixels)?
+}
+
+test "identity plane reproduces the source exactly" {
+    let pixels: Vec<u8> = Vec.new<u8>()
+    for i in 0..48 {
+        pixels.push((i * 5 % 251).to_u8())
+        pixels.push((i * 11 % 251).to_u8())
+        pixels.push((i * 17 % 251).to_u8())
+        pixels.push(255)
+    }
+    let sources: Vec<SetSource> = [SetSource.new(input(1), SetSurface.new(8, 6, pixels.clone())?)]
+    for mode in [SamplingMode.Nearest, SamplingMode.Bilinear] {
+        let out = render([backdrop().with_sampling(mode)], sources, 8, 6)?
+        assert out.bytes().to_vec() == pixels
+    }
+}
+
+test "projective wall samples through the homography" {
+    let wall = wall_plane()
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.full())
+        .with_plane(wall)
+        .with_sampling(.Nearest)
+    let sources: Vec<SetSource> = [solid_source(1, [10, 20, 30, 255])?, SetSource.new(input(2), quadrants()?)]
+    let out = render([backdrop(), layer], sources, 200, 200)?
+    // Reference UV comes from the independent normalized homography.
+    let checked: u64 = 0
+    let probes: Vec<(f32, f32, u64, u64, u64)> = [
+        (0.1, 0.1, 255, 0, 0), (0.45, 0.45, 255, 0, 0),
+        (0.55, 0.45, 0, 255, 0), (0.9, 0.1, 0, 255, 0),
+        (0.1, 0.9, 0, 0, 255), (0.45, 0.55, 0, 0, 255),
+        (0.55, 0.55, 255, 255, 255), (0.9, 0.9, 255, 255, 255),
+    ]
+    for (u, v, r, g, b) in probes {
+        let p = wall.map_uv(u, v)
+        let pixel = out.pixel((p.x * 200.0).to_u64(), (p.y * 200.0).to_u64())
+        assert is_color(pixel, r, g, b, 255)
+        checked += 1
+    }
+    assert checked == 8
+    // The bounding rectangle's corners lie outside the quad.
+    assert is_color(out.pixel(22, 22), 10, 20, 30, 255)
+    assert is_color(out.pixel(178, 188), 10, 20, 30, 255)
+    // The perspective centre differs from the average of the corners.
+    let centre = wall.map_uv(0.5, 0.5)
+    assert centre.x > 0.51
+}
+
+test "projected quad keeps all four authored corners" {
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.full()).with_plane(wall_plane())
+    let plan = plan_frame(LayerStack.new([backdrop(), layer])?, CameraPose.wide().state(), OutputSize.new(1000, 1000)?, 0)?
+    let quad = plan.layers[1].quad
+    assert quad.top_left == PixelPoint.new(Rational.integer(200), Rational.integer(100))
+    assert quad.top_right == PixelPoint.new(Rational.integer(900), Rational.integer(300))
+    assert quad.bottom_right == PixelPoint.new(Rational.integer(800), Rational.integer(700))
+    assert quad.bottom_left == PixelPoint.new(Rational.integer(100), Rational.integer(950))
+    assert plan.layers[1].rect.left == Rational.integer(100) && plan.layers[1].rect.bottom == Rational.integer(950)
+}
+
+test "fractional edges are antialiased" {
+    // 250 permille of 10 px puts the edge halfway through column 2.
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.new(250, 0, 1000, 1000))
+    let sources: Vec<SetSource> = [solid_source(1, [0, 0, 0, 255])?, solid_source(2, [200, 200, 200, 255])?]
+    let out = render([backdrop(), layer], sources, 10, 10)?
+    assert is_color(out.pixel(1, 5), 0, 0, 0, 255)
+    assert is_color(out.pixel(2, 5), 100, 100, 100, 255)
+    assert is_color(out.pixel(3, 5), 200, 200, 200, 255)
+}
+
+test "fill alpha keys the talent without fringe" {
+    // Left texel is invisible green; it must never tint the blend.
+    let pixels: Vec<u8> = [0, 255, 0, 0, 200, 0, 0, 255]
+    let sources: Vec<SetSource> = [
+        solid_source(1, [0, 0, 100, 255])?,
+        SetSource.new(input(2), SetSurface.new(2, 1, pixels)?),
+    ]
+    let out = render([backdrop(), talent_layer(.FillAlpha, SetRect.full())], sources, 8, 8)?
+    assert is_color(out.pixel(0, 4), 0, 0, 100, 255)
+    assert is_color(out.pixel(7, 4), 200, 0, 0, 255)
+    for x in 0..8 {
+        assert out.pixel(x, 4)[1] == 0
+    }
+    // Half key over the backdrop, then layer opacity.
+    let half: Vec<SetSource> = [solid_source(1, [0, 0, 100, 255])?, solid_source(2, [200, 0, 0, 128])?]
+    let faded = render([backdrop(), talent_layer(.FillAlpha, SetRect.full()).with_opacity(500)], half, 4, 4)?
+    assert is_color(faded.pixel(1, 1), 50, 0, 75, 255)
+}
+
+test "external matte replaces fill alpha" {
+    let matte: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255]
+    let layer = talent_layer(.ExternalMatte(input(3)), SetRect.full()).with_sampling(.Nearest)
+    let sources: Vec<SetSource> = [
+        solid_source(1, [0, 0, 100, 255])?,
+        solid_source(2, [200, 0, 0, 0])?,
+        SetSource.new(input(3), SetSurface.new(2, 1, matte)?),
+    ]
+    let out = render([backdrop(), layer], sources, 8, 4)?
+    assert is_color(out.pixel(1, 1), 0, 0, 100, 255)
+    assert is_color(out.pixel(6, 1), 200, 0, 0, 255)
+    let missing: Vec<SetSource> = [solid_source(1, [0, 0, 0, 255])?, solid_source(2, [0, 0, 0, 255])?]
+    assert (try { render([backdrop(), layer], missing, 8, 4)?; false } catch { CompositeError.MissingSource(id) => id == input(3), _ => false })
+}
+
+test "source mask and its inverse partition the layer" {
+    let mask = SourceMask.new(0, 0, 500, 1000)
+    let layer = talent_layer(.FillAlpha, SetRect.full()).with_mask(mask)
+    let sources: Vec<SetSource> = [solid_source(1, [0, 0, 100, 255])?, solid_source(2, [200, 0, 0, 255])?]
+    let out = render([backdrop(), layer], sources, 8, 4)?
+    let inverse = render([backdrop(), layer.with_mask(mask.with_invert(true))], sources, 8, 4)?
+    for x in 0..8 {
+        let first = is_color(out.pixel(x, 2), 200, 0, 0, 255)
+        let second = is_color(inverse.pixel(x, 2), 200, 0, 0, 255)
+        assert first == (x < 4) && second == (x >= 4)
+    }
+}
+
+test "reflection flips the source and fades" {
+    let pixels: Vec<u8> = [200, 0, 0, 255, 0, 200, 0, 255]
+    let layer = talent_layer(.FillAlpha, SetRect.new(0, 0, 1000, 400))
+        .with_sampling(.Nearest)
+        .with_reflection(ReflectionHook { axis_y_permille: 500, opacity_permille: 1000, fade_permille: 1000 })
+    let sources: Vec<SetSource> = [
+        solid_source(1, [0, 0, 0, 255])?,
+        SetSource.new(input(2), SetSurface.new(1, 2, pixels)?),
+    ]
+    let out = render([backdrop(), layer], sources, 10, 100)?
+    // Upright: red above green, rows 0..40. Mirrored in rows 60..100.
+    assert is_color(out.pixel(5, 5), 200, 0, 0, 255) && is_color(out.pixel(5, 35), 0, 200, 0, 255)
+    assert is_color(out.pixel(5, 50), 0, 0, 0, 255)
+    assert is_color(out.pixel(5, 60), 0, 198, 0, 255)
+    assert is_color(out.pixel(5, 70), 0, 148, 0, 255)
+    assert is_color(out.pixel(5, 90), 48, 0, 0, 255)
+}
+
+test "projective reflection mirrors the wall about its axis" {
+    let plane = NormalizedPlane.new(NormalizedCorners.new(
+        NormalizedPoint.new(0.2, 0.1),
+        NormalizedPoint.new(0.8, 0.2),
+        NormalizedPoint.new(0.8, 0.4),
+        NormalizedPoint.new(0.2, 0.5),
+    ))
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.full())
+        .with_plane(plane)
+        .with_sampling(.Nearest)
+        .with_reflection(ReflectionHook { axis_y_permille: 500, opacity_permille: 1000, fade_permille: 1000 })
+    let sources: Vec<SetSource> = [solid_source(1, [0, 0, 0, 255])?, SetSource.new(input(2), quadrants()?)]
+    let out = render([backdrop(), layer], sources, 100, 100)?
+    let lit: u64 = 0
+    for y in 0..50 {
+        for x in 0..100 {
+            let up = out.pixel(x, y)
+            let down = out.pixel(x, 99 - y)
+            for c in 0..3 {
+                // Fading only darkens; it never moves or recolours a pixel.
+                assert down[c] <= up[c]
+            }
+            if up[0].to_u64() + up[1].to_u64() + up[2].to_u64() > 0 && y > 12 {
+                assert down[0].to_u64() + down[1].to_u64() + down[2].to_u64() > 0
+                lit += 1
+            }
+        }
+    }
+    assert lit > 1000
+}
+
+test "shadow follows the matte offset opacity and blur" {
+    // Only the right half of the fill is keyed in, so only it casts.
+    let pixels: Vec<u8> = [0, 0, 0, 0, 200, 0, 0, 255]
+    let sources: Vec<SetSource> = [
+        solid_source(1, [200, 200, 200, 255])?,
+        SetSource.new(input(2), SetSurface.new(2, 1, pixels)?),
+    ]
+    let layer = talent_layer(.FillAlpha, SetRect.new(200, 200, 600, 400)).with_sampling(.Nearest)
+    let hard = ShadowHook { offset_x_permille: 0, offset_y_permille: 200, blur_radius_px: 0, opacity_permille: 500 }
+    let crisp = render([backdrop(), layer.with_shadow(hard)], sources, 100, 100)?
+    assert is_color(crisp.pixel(50, 30), 200, 0, 0, 255)
+    assert is_color(crisp.pixel(50, 50), 100, 100, 100, 255)
+    assert is_color(crisp.pixel(30, 50), 200, 200, 200, 255)
+    assert is_color(crisp.pixel(50, 61), 200, 200, 200, 255)
+    let soft = render([backdrop(), layer.with_shadow(ShadowHook { blur_radius_px: 8, ..hard })], sources, 100, 100)?
+    // Dark core, monotonic falloff, and nothing past the blur radius.
+    assert is_color(soft.pixel(50, 50), 100, 100, 100, 255)
+    for y in 51..70 {
+        assert soft.pixel(50, y)[0] >= soft.pixel(50, y - 1)[0]
+    }
+    let edge = soft.pixel(50, 61)[0]
+    assert edge > 110 && edge < 190
+    assert is_color(soft.pixel(50, 68), 200, 200, 200, 255)
+}
+
+test "off screen talent still casts a blurred shadow" {
+    let layer = talent_layer(.FillAlpha, SetRect.new(0, 0, 200, 1000))
+        .with_shadow(ShadowHook { offset_x_permille: -250, offset_y_permille: 0, blur_radius_px: 20, opacity_permille: 1000 })
+        .with_opacity(1000)
+    // Keep the talent itself invisible in the picture by masking nothing and
+    // reading the shadow draw alone.
+    let plan = plan_frame(LayerStack.new([backdrop(), layer])?, CameraPose.wide().state(), OutputSize.new(100, 100)?, 0)?
+    let only_shadow = FramePlan {
+        frame: plan.frame
+        camera: plan.camera
+        output: plan.output
+        layers: [plan.layers[0], plan.layers[1]]
+    }
+    let sources: Vec<SetSource> = [solid_source(1, [200, 200, 200, 255])?, solid_source(2, [9, 9, 9, 255])?]
+    let out = composite_frame(only_shadow, sources)?
+    // The matte ends 5 px left of the frame.
+    assert out.pixel(0, 50)[0] < 190
+    assert is_color(out.pixel(16, 50), 200, 200, 200, 255)
+}
+
+test "transparent output stays straight alpha" {
+    let sources: Vec<SetSource> = [solid_source(1, [80, 160, 240, 128])?]
+    let out = render([backdrop()], sources, 4, 4)?
+    assert is_color(out.pixel(2, 2), 80, 160, 240, 128)
+    let empty: Vec<SetSource> = [solid_source(1, [80, 160, 240, 0])?]
+    assert render([backdrop()], empty, 4, 4)?.pixel(0, 0) == [0, 0, 0, 0]
+}
+
+test "surface and plane validation" {
+    let short: Vec<u8> = [1, 2, 3]
+    assert (try { SetSurface.new(1, 1, short)?; false } catch { e => e == CompositeError.InvalidSurface { width: 1, height: 1, bytes: 3 } })
+    let concave = NormalizedPlane.new(NormalizedCorners.new(
+        NormalizedPoint.new(0.0, 0.0),
+        NormalizedPoint.new(1.0, 0.0),
+        NormalizedPoint.new(0.3, 0.3),
+        NormalizedPoint.new(0.0, 1.0),
+    ))
+    assert concave.is_degenerate() == false && concave.is_valid() == false
+    assert (try { LayerStack.new([backdrop().with_plane(concave)])?; false } catch { e => e == PlanError.InvalidPlaneGeometry })
+}
+
+test "scene plans refuse interleaved bands and unsupported zoom" {
+    let output = OutputSize.new(64, 36)?
+    let plan = plan_scene_frame(make_scene(), make_shot(), output, 7)?
+    assert plan.frame == 7 && plan.layers.len() == 3
+    let scene = make_scene()
+    scene.layers[2].z_order = -1
+    assert (try { plan_scene_frame(scene, make_shot(), output, 0)?; false } catch { PlanError.LayerBandOrder(id) => id.value == 1, _ => false })
+    let wide = make_scene()
+    wide.camera_presets[0].zoom = 0.5
+    assert (try { plan_scene_frame(wide, make_shot(), output, 0)?; false } catch { PlanError.InvalidCameraState => true, _ => false })
+}
+
+fn timeline_store() -> PresetStore fails { PlanError } {
+    let store = PresetStore.new()
+    let fine = EasingCurve.new([EasingPoint.new(0, 0), EasingPoint.new(333, 71), EasingPoint.new(667, 911), EasingPoint.new(1000, 1000)])?
+    store.insert(VirtualSetPreset.new(PresetId.new(1), "Café wide", CameraPose.wide(), 35_999, fine)?)?
+    store.insert(VirtualSetPreset.new(PresetId.new(2), "Close", CameraPose.new(251, 503, 7_919)?, 60, EasingCurve.ease_in_out())?)?
+    store
+}
+
+test "timeline interrupts moves without a jump and holds" {
+    let store = timeline_store()?
+    let base = CameraTimeline.new(CameraPose.wide(), 100)
+    let first = base.request_recall(store, PresetId.new(2), 110)?
+    let cut_in = first.request_recall(store, PresetId.new(1), 133)?
+    // The interrupting move starts where the first one had reached.
+    assert cut_in.state_at(133)? == first.state_at(133)?.quantized()?
+    assert cut_in.state_at(132)? == first.state_at(132)?
+    assert first.state_at(170)? == CameraPose.new(251, 503, 7_919)?.state()
+    let held = cut_in.hold_at(150)?
+    assert held.state_at(9_000)? == cut_in.state_at(150)?.quantized()?
+    assert held.active_preset_at(109) is .None
+    assert held.active_preset_at(132) == .Some(PresetId.new(2))
+    assert held.active_preset_at(133) == .Some(PresetId.new(1))
+    assert held.active_preset_at(150) is .None
+    // Earlier timelines are untouched, and cues are ordered and bounded.
+    assert base.segments().is_empty() && first.segments().len() == 1
+    assert (try { base.hold_at(99)?; false } catch { e => e == PlanError.RecallInPast { requested: 99, earliest: 100 } })
+    assert (try { held.hold_at(150)?; false } catch { e => e == PlanError.RecallInPast { requested: 150, earliest: 151 } })
+    let full = base
+    for i in 0..MAX_TIMELINE_SEGMENTS {
+        full = full.hold_at(200 + i)?
+    }
+    assert (try { full.hold_at(1_000)?; false } catch { e => e == PlanError.TimelineFull(MAX_TIMELINE_SEGMENTS) })
+}
+
+test "long interrupted moves plan every frame without overflow" {
+    let store = timeline_store()?
+    let timeline = CameraTimeline.new(CameraPose.wide(), 0)
+        .request_recall(store, PresetId.new(2), 1)?
+        .request_recall(store, PresetId.new(1), 38)?
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.full())
+        .with_plane(NormalizedPlane.rectangle(0.123_457, 0.234_561, 0.765_433, 0.498_765))
+        .with_parallax(337)
+        .with_reflection(ReflectionHook { axis_y_permille: 501, opacity_permille: 333, fade_permille: 997 })
+    let stack = LayerStack.new([backdrop(), layer])?
+    let output = OutputSize.new(16_383, 8_191)?
+    let frame: u64 = 0
+    let planned: u64 = 0
+    while frame < 36_100 {
+        let plan = plan_timeline_frame(stack, timeline, output, frame)?
+        assert plan.layers.len() == 3
+        // The clamped camera always keeps the set over the whole raster.
+        assert plan.layers[0].rect.left <= Rational.permille(100)
+        assert plan.layers[0].rect.right >= Rational.integer(16_383).checked_sub(Rational.permille(100))?
+        planned += 1
+        frame += 37
+    }
+    assert planned == 976
+}
+
+test "timeline document round trips and is canonical" {
+    let store = timeline_store()?
+    let timeline = CameraTimeline.new(CameraPose.new(400, 600, 1_500)?, 5)
+        .request_recall(store, PresetId.new(2), 10)?
+        .request_recall(store, PresetId.new(1), 40)?
+        .hold_at(77)?
+    let document = timeline.to_document()?
+    let restored = CameraTimeline.from_document(document)?
+    assert restored == timeline
+    assert restored.to_document()? == document
+    assert document.starts_with("freemix-virtual-set-timeline 1\nstart 5 400 600 1500\nrecall 10 preset 2 436c6f7365 251 503 7919 60 5 ")
+    assert document.ends_with("\nhold 77\n")
+    let bad: Vec<str> = [
+        ""
+        "freemix-virtual-set-timeline 2\nstart 0 500 500 1000\n"
+        "freemix-virtual-set-timeline 1\n"
+        "freemix-virtual-set-timeline 1\nstart 0 500 500 999\n"
+        "freemix-virtual-set-timeline 1\nstart 00 500 500 1000\n"
+        "freemix-virtual-set-timeline 1\nstart 0 500 500 1000"
+        "freemix-virtual-set-timeline 1\nstart 5 500 500 1000\nhold 4\n"
+        "freemix-virtual-set-timeline 1\nstart 5 500 500 1000\nhold 9\nhold 9\n"
+        "freemix-virtual-set-timeline 1\nstart 5 500 500 1000\nhold 9 1\n"
+        "freemix-virtual-set-timeline 1\nstart 5 500 500 1000\nrecall 9 preset 1 57\n"
+        "freemix-virtual-set-timeline 1\nstart 5 500 500 1000\n\n"
+    ]
+    for text in bad {
+        assert (try { let _ = CameraTimeline.from_document(text)?; false } catch { e => true })
+    }
+}
+
+test "rational quantize never overflows mid way" {
+    let fine = Rational.new(4_611_686_018_427_387_847, 9_223_372_036_854_775_783)?
+    let snapped = fine.quantize(1_000_000)?
+    assert snapped == Rational.new(1, 2)?
+    assert Rational.new(-1, 3)?.quantize(10)? == Rational.new(-3, 10)?
+    assert Rational.new(5, 4)?.quantize(2)? == Rational.new(3, 2)?
+    assert Rational.new(-5, 4)?.quantize(2)? == Rational.ONE.checked_neg()?
+}

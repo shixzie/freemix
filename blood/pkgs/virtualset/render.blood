@@ -134,3 +134,75 @@ priv fn find_key_source(shot: Shot, talent_id: TalentId) -> Option<freemix.types
     }
     .None
 }
+
+/// Exact camera state for a compiled scene camera preset.
+pub fn RenderCamera.state(cam: RenderCamera) -> CameraState fails { PlanError } {
+    CameraState.from_normalized(cam.position, cam.zoom)?
+}
+
+/// Builds a validated layer stack from a compiled render description. Each
+/// layer keeps its four-corner plane; parallax, opacity, masks and hooks take
+/// their neutral defaults unless the caller composes a custom stack. A scene
+/// whose z order interleaves the background, talent, and foreground bands
+/// fails with `LayerBandOrder` instead of being silently reordered.
+pub fn LayerStack.from_description(desc: RenderDescription) -> LayerStack fails { PlanError } {
+    let layers: Vec<StackLayer> = Vec.new<StackLayer>()
+    let band: u8 = 0
+    for rendered in desc.layers {
+        let source: freemix.types.InputId = match rendered.binding {
+            .Background { source } => source
+            .Foreground { source } => source
+            .Talent { source, .. } => source
+        }
+        let role: StackRole = match rendered.binding {
+            .Background { .. } => .Background
+            .Foreground { .. } => .Foreground
+            .Talent { talent_id, key_source, .. } => {
+                let key: KeyReference = match key_source {
+                    .Some(id) => .ExternalMatte(id)
+                    .None => .FillAlpha
+                }
+                .Talent { talent_id, key }
+            }
+        }
+        if role.band() < band {
+            fail PlanError.LayerBandOrder(rendered.id)
+        }
+        band = role.band()
+        let rect = SetRect.from_plane(rendered.plane)
+        let layer = StackLayer.new(rendered.id, role, source, rendered.z_order, rect)
+            .with_plane(rendered.plane)
+        layers.push(layer)
+    }
+    LayerStack.new(layers)?
+}
+
+/// Validates a scene + shot, resolves bindings, and builds the public planner
+/// stack with four-corner projective layers.
+pub fn compile_stack(scene: VirtualSetScene, shot: Shot) -> LayerStack fails { ValidationErrors, PlanError } {
+    let desc = compile(scene, shot)?
+    LayerStack.from_description(desc)?
+}
+
+/// Plans a compiled render description at one frame through the public
+/// `plan_frame` planner.
+pub fn plan_description(
+    desc: RenderDescription,
+    output: OutputSize,
+    frame: u64,
+) -> FramePlan fails { PlanError } {
+    let stack = LayerStack.from_description(desc)?
+    let camera = desc.camera.state()?
+    plan_frame(stack, camera, output, frame)?
+}
+
+/// Plans a scene + shot at one frame through the public planner.
+pub fn plan_scene_frame(
+    scene: VirtualSetScene,
+    shot: Shot,
+    output: OutputSize,
+    frame: u64,
+) -> FramePlan fails { ValidationErrors, PlanError } {
+    let desc = compile(scene, shot)?
+    plan_description(desc, output, frame)?
+}
