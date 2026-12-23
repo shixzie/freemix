@@ -112,6 +112,37 @@ test "multiview: tally marks both sides of a transition and overlays on air" {
     assert mv_pixel(busy, 0, 0) == red && mv_pixel(busy, 64, 0) == red && mv_pixel(busy, 0, 36) == red
 }
 
+test "multiview: scene tally follows nested visible inputs and mix feeds, and ignores hidden layers" {
+    let show = test_show()
+    let input = freemix.switcher.input(3)
+    let parent = freemix.types.SceneId { value: 1 }
+    let child = freemix.types.SceneId { value: 2 }
+    show.inputs[0].source = .Scene { scene: parent }
+    show.scenes = [
+        freemix.model.Scene { id: parent, layers: [freemix.model.Layer { source: .Scene { id: child } }] },
+        freemix.model.Scene { id: child, layers: [freemix.model.Layer { source: .Input { id: input } }] },
+    ]
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(input) }))
+    let definition = mv_plain([mv_input(3), .Mix(2), .Program, .Preview])
+    definition.overlays.tally = true
+    definition.overlays.meters = true
+    definition.audio_meters = [.Mix(2)]
+    let project = mv_project(definition)
+    let cache = Cache.new()
+    let audio = MultiviewAudio { mixes: [(2u8, MultiviewLevel.from_peaks([1_000_000, 0]))] }
+    let picture = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .None, .Some(audio))?
+    assert picture.failures.is_empty()
+    assert mv_pixel(picture, 0, 0) == (255u8, 0u8, 0u8)
+    assert mv_pixel(picture, 245, 50) == (0u8, 220u8, 0u8)
+    assert mv_pixel(picture, 249, 50) != (0u8, 220u8, 0u8)
+    show.scenes[1].layers[0].enabled = false
+    let hidden = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .None, .None)?
+    assert mv_pixel(hidden, 0, 0) != (255u8, 0u8, 0u8)
+    let original = render(mut cache, show, project, [], .Input(input), 128, 72)?
+    assert render(mut cache, show, project, [], .Mix(2), 128, 72)?.data == original.data
+    assert (try render(mut cache, show, project, [], .Mix(3), 128, 72)) is .Err(.MissingBus)
+}
+
 test "multiview: chosen meters follow measured levels by input, then labels and clock draw" {
     let show = test_show()
     let definition = mv_plain([freemix.model.MultiviewSource.Program, .Preview, mv_input(3), mv_input(1)])

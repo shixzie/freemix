@@ -1,7 +1,7 @@
 namespace freemix.live_video
 
 @derive(Copy, Eq, Show)
-pub enum Bus { Program, Preview, Scene(freemix.types.SceneId), Input(freemix.types.InputId) }
+pub enum Bus { Program, Preview, Scene(freemix.types.SceneId), Input(freemix.types.InputId), Mix(u8) }
 
 @derive(Eq, Show)
 pub enum VideoError {
@@ -49,6 +49,15 @@ pub fn Cache.new() -> Cache {
 
 pub fn Cache.title_hits(c: Cache) -> u64 { c.titles.hits }
 pub fn Cache.grade_reuses(c: Cache) -> u64 { c.grades.reuses }
+
+/// Keep raster caches at each consumer's resolution, using the same loaded
+/// fonts and title images. Call again after the draw, including on failure.
+pub fn Cache.swap_rasters(mut c: Cache, mut other: Cache) {
+    std.mem.swap(mut c.titles, mut other.titles)
+    std.mem.swap(mut c.grades, mut other.grades)
+    std.mem.swap(mut c.bars, mut other.bars)
+    std.mem.swap(mut c.diagnostics, mut other.diagnostics)
+}
 
 pub fn Cache.replace_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) {
     c.titles.entries.clear()
@@ -127,11 +136,12 @@ priv fn render_on(
             move out
         }
         .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?
+        .Mix(number) if number != 1 => bus_source(mut cache, c, show, project, sources, .Mix(number), 0)?
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
             bus_source(mut cache, c, show, project, sources, source, 0)?
         }
-        .Program => {
+        .Program | .Mix(_) => {
             let base = switched(mut cache, c, show, project, sources, mix, 0)?
             let out = overlays(mut cache, c, show, project, sources, move base)?
             if show.grading.program is .Some(g) {

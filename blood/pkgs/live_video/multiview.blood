@@ -33,11 +33,13 @@ pub struct MultiviewInputLevel {
 }
 
 /// One measured mixer interval. Program and Mix 1 show `master`; Preview shows
-/// its input. An input absent from `inputs` and any other mix are silent.
+/// its input. Secondary mixes use their measured program output. An
+/// unmeasured input or disconnected mix is silent.
 @derive(Eq, Show)
 pub struct MultiviewAudio {
     pub master: MultiviewLevel = MultiviewLevel {}
     pub inputs: Vec<MultiviewInputLevel> = []
+    pub mixes: Vec<(u8, MultiviewLevel)> = []
 }
 
 /// A cell left black because its source has no picture.
@@ -144,6 +146,38 @@ priv fn mark_program(show: freemix.engine.ShowState, mix: freemix.switcher.MixSt
     }
 }
 
+/// Resolve visible scene layers using the render clock. The separate work
+/// list permits shared sub-scenes and prevents feedback from looping.
+priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>) {
+    let scenes: Vec<freemix.types.SceneId> = []
+    let input_index = 0u64
+    let scene_index = 0u64
+    while input_index < feeds.len() || scene_index < scenes.len() {
+        while input_index < feeds.len() {
+            if feeds[input_index] is .Input(id) && show.input_index(id) is .Some(i) &&
+                show.inputs[i].source is .Scene { scene } && !scenes.contains(scene) {
+                scenes.push(scene)
+            }
+            input_index += 1
+        }
+        if scene_index >= scenes.len() { break }
+        let id = scenes[scene_index]
+        scene_index += 1
+        let .Some(i) = show.scene_index(id) else { continue }
+        let scene = show.scenes[i]
+        let at: Option<freemix.animation.ClipPosition> =
+            if scene.animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
+        for layer in scene.layers {
+            if !layer.enabled { continue }
+            let .Ok(.Some(visible)) = (try posed_layer(c, scene, layer, at)) else { continue }
+            match visible.source {
+                .Input { id: input } => mark_feeds(show, .Input(input), mut feeds),
+                .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },
+            }
+        }
+    }
+}
+
 priv fn holds(feeds: [freemix.switcher.MixSource], source: freemix.compositor.MultiviewSource) -> bool {
     for feed in feeds {
         match feed {
@@ -180,6 +214,10 @@ priv fn strip_level(show: freemix.engine.ShowState, id: freemix.types.InputId) -
 
 priv fn input_level(show: freemix.engine.ShowState, audio: Option<MultiviewAudio>, feed: Option<freemix.switcher.MixSource>) -> MultiviewLevel {
     let .Some(source) = feed else { return MultiviewLevel {} }
+    if source is .Mix(number) && audio is .Some(a) {
+        if number == 1 { return a.master }
+        for (n, level) in a.mixes { if n == number { return level } }
+    }
     let .Input(id) = source else { return MultiviewLevel {} }
     let .Some(measured) = audio else { return strip_level(show, id) }
     for item in measured.inputs { if item.input == id { return item.level } }
@@ -187,7 +225,7 @@ priv fn input_level(show: freemix.engine.ShowState, audio: Option<MultiviewAudio
 }
 
 priv fn overlay_state(
-    show: freemix.engine.ShowState, plan: freemix.compositor.MultiviewPlan, main: freemix.switcher.MixState,
+    c: Canvas, show: freemix.engine.ShowState, plan: freemix.compositor.MultiviewPlan, main: freemix.switcher.MixState,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> freemix.compositor.MultiviewOverlayState {
     let on_air: Vec<freemix.switcher.MixSource> = [freemix.switcher.MixSource.Mix(1)].to_vec()
@@ -197,6 +235,8 @@ priv fn overlay_state(
     }
     let ready: Vec<freemix.switcher.MixSource> = []
     if main.preview is .Some(source) { mark_feeds(show, source, mut ready) }
+    mark_scenes(c, show, mut on_air)
+    mark_scenes(c, show, mut ready)
     let state = freemix.compositor.MultiviewOverlayState.new()
     for cell in plan.cells {
         let source = cell.source
@@ -215,9 +255,8 @@ priv fn overlay_state(
             .Program => if audio is .Some(a) { a.master } else { input_level(show, audio, .Some(main.program)) }
             .Preview => input_level(show, audio, main.preview)
             .Input { id } => input_level(show, audio, .Some(.Input(freemix.types.InputId { value: id })))
-            .Mix { number } => if number != 1 { MultiviewLevel {} }
-                else if audio is .Some(a) { a.master }
-                else { input_level(show, audio, .Some(main.program)) }
+            .Mix { number } => if number == 1 && audio is .None { input_level(show, audio, .Some(main.program)) }
+                else { input_level(show, audio, .Some(.Mix(number))) }
         }
         let _ = state.meters.insert(source, freemix.compositor.MultiviewAudioMeter {
             left: level.left, right: level.right, peak_left: level.peak_left, peak_right: level.peak_right
@@ -262,10 +301,7 @@ priv fn cell_frame(
         .Program | .Mix { number: 1 } => render_on(mut cache, show, project, sources, .Program, width, height)?
         .Preview => render_on(mut cache, show, project, sources, .Preview, width, height)?
         .Input { id } => render_on(mut cache, show, project, sources, .Input(freemix.types.InputId { value: id }), width, height)?
-        .Mix { number } => {
-            let c = begin(mut cache, show, project, width, height)?
-            bus_source(mut cache, c, show, project, sources, .Mix(number), 0)?
-        }
+        .Mix { number } => render_on(mut cache, show, project, sources, .Mix(number), width, height)?
     }
 }
 
@@ -293,7 +329,7 @@ priv fn multiview_on(
         }
     }
     cache.diagnostics = diagnostics
-    freemix.compositor.draw_multiview_overlays(plan, overlay_state(show, plan, main, clock, audio), mut out.data)
+    freemix.compositor.draw_multiview_overlays(plan, overlay_state(c, show, plan, main, clock, audio), mut out.data)
     out.keyframe = true
     MultiviewPicture { frame: move out, failures: move failures }
 }

@@ -80,17 +80,24 @@ priv fn route_strip(mut ch: Channel, strip: freemix.engine.EngineStrip, mut bloc
     let l = pl * bl * fader
     let r = pr * br * fader
     let selected = strip.soloed || ch.group_solo
+    ch.stereo = StereoPeaks {}
     if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
     if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }
     if !active || strip.muted || ch.group_mute {
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
         return
     }
+    let peaks = StereoPeaks {}
     for f in 0..block.len() / 2 {
-        scratch[2*f] = block[2*f] * l
-        scratch[2*f+1] = block[2*f+1] * r
+        let left = block[2*f] * l
+        let right = block[2*f+1] * r
+        scratch[2*f] = left
+        scratch[2*f+1] = right
+        if std.f32.abs(left) > peaks.left { peaks.left = std.f32.abs(left) }
+        if std.f32.abs(right) > peaks.right { peaks.right = std.f32.abs(right) }
     }
     let audible = !solo || selected || !(mode is .InPlace)
+    if audible { ch.stereo = peaks }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
         send(mut mixes, ch.id, 0, scratch, 1.0, 1.0)

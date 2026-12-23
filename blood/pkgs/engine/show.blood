@@ -273,6 +273,13 @@ fn source_from_kind(kind: freemix.model.InputKind) -> EngineInputSource {
     }
 }
 
+priv fn loaded_mix_source(s: freemix.model.SecondaryMixSource) -> freemix.switcher.MixSource {
+    match s {
+        .Mix { number } => .Mix(number.to_u8()),
+        .Input { input } => .Input(input),
+    }
+}
+
 /// Builds a ShowState from a persisted project. History starts empty; runtime
 /// collections start clean.
 pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineLoadError } {
@@ -340,6 +347,16 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         freemix.switcher.SwitcherState.new(ids.clone(), program, preview)?
     } catch {
         _ => fail EngineLoadError.SwitcherRefused { token: "refusal" }
+    }
+    // The project validator checks the whole directed graph. Loading one
+    // AddMix at a time would incorrectly refuse forward references.
+    for mix in project.secondary_mixes {
+        let source = loaded_mix_source(mix.program)
+        let config: freemix.switcher.MixConfig = match mix.preview {
+            .Some(target) => .PreviewProgram { program: source, preview: loaded_mix_source(target) },
+            .None => .OutputOnly { program: source },
+        }
+        switcher.mixes.push(freemix.switcher.MixState.new(mix.number.to_u8(), config))
     }
     if project.stream_targets.len() > freemix.switcher.MAX_STREAM_COUNT {
         fail EngineLoadError.SwitcherRefused { token: "too_many_streams" }

@@ -18,6 +18,22 @@ priv fn tone_project() -> freemix.model.Project {
     p
 }
 
+test "multiview: stereo peaks retain side and polarity magnitude, and mute clears them immediately" {
+    let show = tiny()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let input = show.inputs[0].id
+    let blocks = [SourceBlock { input, samples: [0.0, -0.25, -1.0, 0.0, 0.0, 0.0, 0.0, 0.1] }]
+    let _ = a.render(show, blocks)?
+    let .Some(peak) = a.strip_peaks(input) else { assert false; return }
+    assert peak.left > 0.5 && peak.right == peak.left * 0.25
+    let master = stereo_peaks(a.master())
+    assert master.left == peak.left && master.right == peak.right
+    show.inputs[0].strip.muted = true
+    let _ = a.render(show, blocks)?
+    assert a.strip_peaks(input) is .Some(s) && s.left == 0.0 && s.right == 0.0
+    assert stereo_peaks(a.master()).left == 0.0
+}
+
 test "fractional frames carry exact phase and persistent loudness across blocks" {
     let show = freemix.engine.ShowState.demo()
     show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }

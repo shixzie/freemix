@@ -30,6 +30,14 @@ pub struct RenderReport {
     pub loudness: freemix.audio.LoudnessReading
 }
 
+/// Linear channel peaks after fader, pan, balance and mute. Kept separate
+/// from the mono strip meter so a stereo display never invents a channel.
+@derive(Copy, Show)
+pub struct StereoPeaks {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+}
+
 priv struct Channel {
     id: freemix.types.InputId
     tone: u64
@@ -42,6 +50,7 @@ priv struct Channel {
     processor: Processor
     alignment: freemix.audio.SampleDelay
     meter: freemix.audio.MeterState
+    stereo: StereoPeaks = StereoPeaks {}
 }
 
 priv struct Mix {
@@ -321,4 +330,21 @@ pub fn LiveAudio.bus_meter(a: LiveAudio, bus: freemix.audio.MixBus) -> freemix.a
 pub fn LiveAudio.strip_meter(a: LiveAudio, input: freemix.types.InputId) -> Option<freemix.audio.MeterState> {
     for ch in a.channels { if ch.id == input { return .Some(ch.meter) } }
     .None
+}
+
+pub fn LiveAudio.strip_peaks(a: LiveAudio, input: freemix.types.InputId) -> Option<StereoPeaks> {
+    for ch in a.channels { if ch.id == input { return .Some(ch.stereo) } }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn stereo_peaks(samples: [f32]) -> StereoPeaks {
+    let result = StereoPeaks {}
+    for i in 0..samples.len() / 2 {
+        let l = std.f32.abs(samples[2*i])
+        let r = std.f32.abs(samples[2*i+1])
+        if l > result.left { result.left = l }
+        if r > result.right { result.right = r }
+    }
+    result
 }

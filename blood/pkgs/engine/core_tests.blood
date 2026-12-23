@@ -642,6 +642,29 @@ test "script definition validation, run, action batch and stop" {
     assert out.show.script_runs.len() == 0
 }
 
+test "restored secondary mixes resolve forward references, preserve mode and guard inputs" {
+    let p = freemix.model.Project { name: "Banks" }
+    for id in [input1(), input2(), input3()] {
+        p.inputs.push(freemix.model.Input { id, name: "Cam ${id.value}", kind: .Color })
+        p.input_audio_strips.push(freemix.model.InputAudioStrip { input: id })
+    }
+    p.secondary_mixes = [
+        freemix.model.SecondaryMixConfig {
+            number: freemix.model.MixBankIndex(2), name: "West",
+            program: .Mix { number: freemix.model.MixBankIndex(7) }, preview: .Some(.Input { input: input1() }),
+        },
+        freemix.model.SecondaryMixConfig {
+            number: freemix.model.MixBankIndex(7), name: "East", mode: .OutputOnly, program: .Input { input: input3() },
+        },
+    ]
+    let s = from_project(p)?
+    assert s.switcher.mix(2) is .Some(m) && m.program == .Mix(7) && m.preview == .Some(.Input(input1()))
+    assert s.switcher.mix(7) is .Some(m) && m.program == .Input(input3()) && m.mode() == .OutputOnly
+    let _ = refused(s, .RemoveInput { input: input3() })
+    p.secondary_mixes[1].program = .Mix { number: freemix.model.MixBankIndex(2) }
+    assert !can_load(p)
+}
+
 test "project load and replace keep inputs, scenes, grading and reset history" {
     let project = freemix.model.Project {
         name: "Loaded"
