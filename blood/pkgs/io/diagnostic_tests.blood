@@ -1,0 +1,33 @@
+namespace freemix.io
+
+test "capture inventory rejects duplicate selectors and fields and enforces format and device bounds" {
+    let row = "key=one\tpath=/private/a\tformats=1920x1080@30000/1001:yuyv:tff"
+    let mode = "640x360@30/1:nv12:p"
+    for malformed in [
+        "${row}\tkey=two", "${row}\tstalled=0\tstalled=1", "${row}\n${row}",
+        "${row}\nkey=two\tpath=/private/a\tformats=${mode}",
+        "${row}\nkey=one\tpath=/private/b\tformats=${mode}",
+        "key=one\tpath= \tformats=${mode}", "key=\tpath=/private/a\tformats=${mode}",
+        "key=one\tpath=/private/a\tformats=", "${row}\tname=a\rx",
+    ] {
+        assert (try v4l2_parse_fake_inventory(malformed)).is_err()
+    }
+    let many = row.clone()
+    for _ in 1..MAX_CAPTURE_DEVICE_FORMATS { many.push(",${mode}") }
+    assert v4l2_parse_fake_inventory(many)?[0].info.formats.len() == MAX_CAPTURE_DEVICE_FORMATS
+    assert (try v4l2_parse_fake_inventory("${many},${mode}")).is_err()
+    let devices = ""
+    for i in 0..MAX_CAPTURE_DEVICES { devices.push("key=${i}\tpath=/video${i}\tformats=${mode}\n") }
+    assert v4l2_parse_fake_inventory(devices)?.len() == MAX_CAPTURE_DEVICES
+    assert (try v4l2_parse_fake_inventory("${devices}${row}")).is_err()
+}
+
+test "capture handles wide rational rates without wrapping negotiation or labels" {
+    let rate = CaptureFormat.from_token("1920x1080@18446744073709551615/18446744073709551614:yuyv:p")?
+    assert rate.millihertz() == 1000
+    assert rate.label() == "1920x1080 1p YUYV"
+    assert (try CaptureFormat.from_token("1920x1080@18446744073709551615/1:yuyv:p")).is_err()
+    let near = CaptureFormat.from_token("1920x1080@18446744073709551614/18446744073709551615:nv12:p")?
+    assert near.millihertz() == 999
+    assert capture_negotiate([near, rate], .None, capture_target(1920, 1080, freemix.types.FPS_30)) == .Some(rate)
+}

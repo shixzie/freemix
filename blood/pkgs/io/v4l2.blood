@@ -539,6 +539,7 @@ priv fn v4l2_fake_inventory_error(line_num: u64, what: str) -> IoError {
 // line is `key=... name=... path=... formats=...` with optional driver, bus,
 // audio, rgba, stalled, no_signal fields.
 pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoError } {
+    if text.len() > 262_144 { fail v4l2_fake_inventory_error(1, "inventory too large") }
     let devices: Vec<V4l2FakeDevice> = []
     let lines = text.split("\n")
     let line_number: u64 = 1
@@ -548,6 +549,7 @@ pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoErr
         let line = raw_line.trim_end()
         let trimmed = line.trim()
         if trimmed.len() == 0 || io_starts_with(trimmed, "#") { continue }
+        if devices.len() >= MAX_CAPTURE_DEVICES { fail v4l2_fake_inventory_error(line_num, "too many devices") }
         // field-error helper is a free function so no local closure is kept.
         let key: Option<str> = .None
         let name: Option<str> = .None
@@ -559,6 +561,7 @@ pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoErr
         let rgba: u32 = 0x808080FF
         let stalled = false
         let no_signal = false
+        let seen: Vec<str> = []
         for field in line.split("\t") {
             let pair = match io_split_once(field, "=") {
                 .Some(p) => p,
@@ -566,6 +569,15 @@ pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoErr
             }
             let field_name = pair.before
             let value = pair.after
+            if seen.contains(field_name) { fail v4l2_fake_inventory_error(line_num, "duplicate field") }
+            seen.push(field_name.clone())
+            if field_name != "formats" {
+                let bound = if field_name == "key" { MAX_CAPTURE_KEY_BYTES }
+                    else if field_name == "audio" { MAX_ALSA_DEVICE_BYTES } else { MAX_CAPTURE_TEXT_BYTES }
+                if value.len() > bound || capture_bounded_text(value, bound) != value {
+                    fail v4l2_fake_inventory_error(line_num, "invalid text field")
+                }
+            }
             match field_name {
                 "key" => key = .Some(value.clone()),
                 "name" => name = .Some(value.clone()),
@@ -576,6 +588,9 @@ pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoErr
                 "formats" => {
                     let parsed: Vec<CaptureFormat> = []
                     for token in value.split(",") {
+                        if parsed.len() >= MAX_CAPTURE_DEVICE_FORMATS {
+                            fail v4l2_fake_inventory_error(line_num, "too many formats")
+                        }
                         match (try CaptureFormat.from_token(token)) {
                             .Ok(f) => parsed.push(f),
                             _ => fail v4l2_fake_inventory_error(line_num, "bad format `${token}`"),
@@ -612,6 +627,12 @@ pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoErr
         let formats_value = match formats {
             .Some(f) => f,
             .None => fail v4l2_fake_inventory_error(line_num, "missing `formats`"),
+        }
+        if formats_value.is_empty() || path_text.trim().is_empty() || (try capture_validate_stable_key(key_text)).is_err() {
+            fail v4l2_fake_inventory_error(line_num, "empty or invalid key, path or formats")
+        }
+        if (devices.any { d => d.info.stable_key == key_text || d.info.path == path_text }) {
+            fail v4l2_fake_inventory_error(line_num, "ambiguous device")
         }
         let parsed_key = v4l2_key_parse(key_text)
         let device_name = match name {

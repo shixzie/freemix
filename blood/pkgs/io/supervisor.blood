@@ -187,6 +187,9 @@ pub fn CaptureSupervisor.phase(s: CaptureSupervisor) -> CapturePhase {
 priv fn supervisor_stop_active(mut s: CaptureSupervisor) -> () {
     s.active_device = .None
     s.active_format = .None
+    s.status.device = .None
+    s.status.format = .None
+    s.status.audio = false
     s.started_at_ms = .None
     s.last_picture_ms = .None
 }
@@ -294,7 +297,7 @@ pub fn CaptureSupervisor.update(
         .OpenFailed { detail } => {
             supervisor_stop_active(mut s)
             if s.consecutive_failures < std.u64.MAX { s.consecutive_failures += 1 }
-            let retry_at = now_ms + s.timing.retry_after_ms
+            let retry_at = now_ms.saturating_add(s.timing.retry_after_ms)
             s.retry_at_ms = .Some(retry_at)
             supervisor_lose(mut s, .Error, .Some(detail))
             if s.consecutive_failures >= s.backoff.max_consecutive_failures {
@@ -307,25 +310,19 @@ pub fn CaptureSupervisor.update(
         }
         _ => (),
     }
-    let resolved = v4l2_resolve(s.key, devices.clone())
+    let resolved = v4l2_resolve(s.key, devices)
     let position = match resolved {
         .Some(i) => i,
         .None => {
             supervisor_stop_active(mut s)
-            s.status.device = .None
-            s.status.audio = false
             supervisor_lose(mut s, .Unplugged, .Some("device not present"))
-            if s.phase != .Streaming {
-                s.phase = .Restarting { attempt: s.consecutive_failures }
-            } else {
-                s.phase = .Restarting { attempt: s.consecutive_failures }
-            }
+            s.phase = .Restarting { attempt: s.consecutive_failures }
             return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
         }
     }
-    let device = devices[position].clone()
+    let device = devices[position]
     let negotiated = capture_negotiate(
-        device.info.formats.clone(),
+        device.info.formats,
         s.settings.format,
         s.target,
     )
@@ -378,7 +375,7 @@ pub fn CaptureSupervisor.update(
                     .Failed { detail } => {
                         supervisor_stop_active(mut s)
                         if s.consecutive_failures < std.u64.MAX { s.consecutive_failures += 1 }
-                        let retry_at = now_ms + s.timing.retry_after_ms
+                        let retry_at = now_ms.saturating_add(s.timing.retry_after_ms)
                         s.retry_at_ms = .Some(retry_at)
                         supervisor_lose(mut s, .Error, .Some(detail))
                         if s.consecutive_failures >= s.backoff.max_consecutive_failures {
@@ -474,18 +471,28 @@ pub fn CaptureSupervisor.pull(
     picture: Option<Vec<u8>>,
     audio: Option<Vec<Vec<f32>>>,
 ) -> CapturePull {
+    s.pull_owned(now_ms, picture.clone(), audio.clone())
+}
+
+/// Transfer acquired frames into the renderer without copying their payload.
+pub fn CaptureSupervisor.pull_owned(
+    mut s: CaptureSupervisor,
+    now_ms: u64,
+    move picture: Option<Vec<u8>>,
+    move audio: Option<Vec<Vec<f32>>>,
+) -> CapturePull {
     if s.closed {
         return CapturePull { picture: .Keep, audio: .None }
     }
     if s.active_device is .None {
         return CapturePull { picture: supervisor_take_slate(mut s), audio: .None }
     }
-    match picture.clone() {
+    match move picture {
         .None => {
             let lost = s.status.state == .SignalLost
             CapturePull {
                 picture: supervisor_take_slate(mut s),
-                audio: if lost { .None } else { audio.clone() },
+                audio: if lost { .None } else { move audio },
             }
         }
         .Some(frame) => {
@@ -493,7 +500,7 @@ pub fn CaptureSupervisor.pull(
             if s.status.frames < std.u64.MAX { s.status.frames += 1 }
             if supervisor_reason_is(s, .NoSignal) {
                 s.slate_pending = false
-                return CapturePull { picture: .New { picture: frame }, audio: .None }
+                return CapturePull { picture: .New { picture: move frame }, audio: .None }
             }
             if s.status.state != .Live {
                 if s.ever_live && s.status.state == .SignalLost {
@@ -508,7 +515,7 @@ pub fn CaptureSupervisor.pull(
                 s.retry_at_ms = .None
                 s.phase = .Streaming
             }
-            CapturePull { picture: .New { picture: frame }, audio: audio.clone() }
+            CapturePull { picture: .New { picture: move frame }, audio: move audio }
         }
     }
 }

@@ -158,7 +158,7 @@ pub fn CaptureFormat.validate(f: CaptureFormat) -> () fails { CaptureError } {
     if f.rate.den == 0 || f.rate.num == 0 {
         fail CaptureError.Rate
     }
-    let limit = MAX_CAPTURE_FPS * f.rate.den
+    let limit = MAX_CAPTURE_FPS.saturating_mul(f.rate.den)
     if f.rate.num > limit {
         fail CaptureError.Rate
     }
@@ -170,7 +170,11 @@ pub fn CaptureFormat.token(f: CaptureFormat) -> str {
 
 pub fn CaptureFormat.millihertz(f: CaptureFormat) -> u64 {
     let den = if f.rate.den == 0 { 1 } else { f.rate.den }
-    f.rate.num * 1_000 / den
+    if f.rate.num <= std.u64.MAX / 1_000 { return f.rate.num * 1_000 / den }
+    let (scaled, _) = std.u64.div_rem_wide(std.u64.mul_wide(f.rate.num, 1_000), den) catch {
+        _ => return std.u64.MAX,
+    }
+    scaled
 }
 
 pub fn CaptureFormat.class(f: CaptureFormat) -> ResolutionClass {
@@ -179,11 +183,11 @@ pub fn CaptureFormat.class(f: CaptureFormat) -> ResolutionClass {
 
 pub fn CaptureFormat.label(f: CaptureFormat) -> str {
     let mh = f.millihertz()
-    if f.scan.is_interlaced() { mh = mh * 2 }
+    if f.scan.is_interlaced() { mh = mh.saturating_mul(2) }
     let rate = if mh % 1_000 == 0 {
         "${mh / 1_000}"
     } else {
-        let hundredths = (mh + 5) / 10
+        let hundredths = mh.saturating_add(5) / 10
         let frac = hundredths % 100
         if frac < 10 {
             "${hundredths / 100}.0${frac}"
