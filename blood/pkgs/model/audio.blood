@@ -647,7 +647,7 @@ pub fn validate_audio_monitor_device(device: str) -> bool {
     if device.is_empty() || device.len() > MAX_AUDIO_MONITOR_DEVICE_BYTES {
         return false
     }
-    if device[0..1] == "-" { return false }
+    if device.byte(0) == '-' { return false }
     let i = 0
     while i < device.len() {
         let byte = std.text.byte(device, i)

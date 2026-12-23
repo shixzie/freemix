@@ -97,7 +97,7 @@ pub fn validate_alsa_device_name(device: str) -> bool {
     if device.len() == 0 || device.len() > 128 {
         return false
     }
-    if device[0..1] == "-" { return false }
+    if device.byte(0) == '-' { return false }
     let i = 0
     while i < device.len() {
         let byte = std.text.byte(device, i)

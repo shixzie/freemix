@@ -1,0 +1,10 @@
+namespace freemix.model
+
+test "device tokens refuse non-ASCII prefixes without splitting a UTF-8 scalar" {
+    for token in ["écran", "🎤", "-device", "", "path\nbad"] {
+        assert !validate_alsa_device_name(token)
+        assert !validate_audio_monitor_device(token)
+    }
+    let key = "macos.avfoundation.audio.v1.248890186047893035632987641835178390072"
+    assert validate_alsa_device_name(key) && validate_audio_monitor_device(key)
+}
