@@ -1,0 +1,258 @@
+namespace freemix.live_replay
+
+/// Checks that an export lands in a new .mp4 or .mkv below `dir`, following symbolic links.
+priv fn check_export_path(dir: str, path: str) needs { std.sys.Fs } fails { LiveReplayError } {
+    if !path.starts_with("${dir}/") || path.len() > 800 { fail LiveReplayError.BadPath { detail: "must be inside ${dir}" } }
+    if !path.ends_with(".mp4") && !path.ends_with(".mkv") { fail LiveReplayError.BadPath { detail: "must end in .mp4 or .mkv" } }
+    for b in std.bytes.of_str(path) {
+        if b < 32 || b == 127 { fail LiveReplayError.BadPath { detail: "has a control character" } }
+    }
+    let rest = path[dir.len() + 1..].clone()
+    for part in std.text.split(rest, "/") {
+        if part.len() == 0 || part.starts_with(".") { fail LiveReplayError.BadPath { detail: "has an empty, hidden or relative part" } }
+    }
+    let parent = std.path.parent(path) ?? dir
+    let inside = try {
+        let real = std.sys.Fs.resolve(parent)?
+        std.sys.Fs.stat(real)?.kind == .Dir && is_within(real, std.sys.Fs.resolve(dir)?)
+    } catch { e => fail LiveReplayError.BadPath { detail: "${e.path}: ${e.kind}" } }
+    if !inside { fail LiveReplayError.BadPath { detail: "its directory is not a directory inside ${dir}" } }
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(there) => { if there { fail LiveReplayError.BadPath { detail: "already exists" } } }
+        .Err(e) => fail LiveReplayError.BadPath { detail: "${e.path}: ${e.kind}" },
+    }
+}
+
+/// Newest time that every camera still delivering has recorded.
+priv fn live_point(w: Worker) -> i64 fails { LiveReplayError } {
+    let ends: Vec<i64> = []
+    let newest: i64 = std.i64.MIN
+    for camera in w.config.store.cameras {
+        if freemix.replay.RollingSegmentCatalog.coverage_bounds(w.store.state.catalog, camera) is .Some(r) {
+            ends.push(r.end_ns)
+            newest = std.num.max<i64>(newest, r.end_ns)
+        }
+    }
+    if ends.len() == 0 { refuse("nothing is recorded yet")? }
+    let point = newest
+    for end in ends { if newest - end < EDGE_GAP_NS { point = std.num.min<i64>(point, end) } }
+    point
+}
+
+priv fn deck_position(w: Worker, deck: freemix.replay.ReplayChannelId) -> i64 fails { LiveReplayError } {
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    if cued(c) is .Some(_) { c.cursor_ns } else { live_point(w)? }
+}
+
+/// Turns a finished change into its answer once it is saved.
+priv fn save_done(mut w: Worker, done: ReplayDone) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if (try w.store.save()) is .Err(e) {
+        w.unsaved = true
+        fail LiveReplayError.Unsaved { done, detail: "${e}" }
+    }
+    w.unsaved = false
+    done
+}
+
+priv fn save_event(
+    mut w: Worker, name: str, range: freemix.replay.TimelineRange, wanted: Vec<freemix.replay.CameraId>,
+) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    let angles = wanted.clone()
+    if angles.len() == 0 {
+        for camera in w.config.store.cameras {
+            let covered = freemix.replay.RollingSegmentCatalog.coverage(w.store.state.catalog, camera, range)
+            if covered.gaps.len() == 0 { angles.push(camera) }
+        }
+        if angles.len() == 0 { refuse("no camera recorded all of that time")? }
+    }
+    let next: u64 = 1
+    for e in w.store.state.events.events { next = std.num.max<u64>(next, e.id.value + 1) }
+    let id = freemix.replay.EventId { value: next }
+    let first = angles[0]
+    let event = freemix.replay.ReplayEvent {
+        id, name: name.clone(), timeline: range, angles, preferred_angle: first, tags: [], note: "", folders: []
+    }
+    if (try w.store.capture_event(event)) is .Err(e) {
+        if freemix.replay.EventDatabase.event(w.store.state.events, id) is .Some(_) {
+            w.unsaved = true
+            fail LiveReplayError.Unsaved { done: .Event(id), detail: "${e}" }
+        }
+        refuse("${e}")?
+    }
+    w.unsaved = false
+    .Event(id)
+}
+
+priv fn remove_event(mut w: Worker, id: freemix.replay.EventId) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    for reel in w.store.state.reels {
+        for c in reel.timeline.clips { if c.event_id == id { fail LiveReplayError.ReelInUse { reel: reel.id } } }
+    }
+    for c in [w.decks.a, w.decks.b] {
+        if cued(c) is .Some((shown, _)) { if shown == id { refuse("a deck shows this event")? } }
+    }
+    if freemix.replay.EventDatabase.event(w.store.state.events, id) is .None { refuse("there is no event ${id.value}")? }
+    if (try w.store.remove_event(id)) is .Err(e) {
+        w.unsaved = true
+        fail LiveReplayError.Unsaved { done: .Done, detail: "${e}" }
+    }
+    w.unsaved = false
+    .Done
+}
+
+priv fn protect_reel(
+    mut w: Worker, wanted: Option<freemix.replay.ReelId>, name: str, timeline: freemix.replay.ReelTimeline,
+) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) is .Err(e) { refuse("${e}")? }
+    let next: u64 = 1
+    for r in w.store.state.reels { next = std.num.max<u64>(next, r.id.value + 1) }
+    let id = wanted ?? freemix.replay.ReelId { value: next }
+    let reel = freemix.replay.NamedReel { id, name: name.clone(), timeline: timeline.clone() }
+    try { freemix.replay.ReplayState.put_reel(mut w.store.state, reel)? } catch {
+        _ => fail LiveReplayError.Refused { detail: "the reel's id or name is not valid, or there are too many reels" }
+    }
+    save_done(mut w, .Reel(id))?
+}
+
+priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str) -> ReplayDone
+    needs { std.sys.Fs } fails { LiveReplayError } {
+    let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
+        fail LiveReplayError.Refused { detail: "there is no reel ${id.value}" }
+    }
+    check_export_path(w.config.export_dir, path)?
+    let next: u64 = 1
+    let ended: Option<freemix.replay.ExportJobId> = .None
+    for j in w.store.state.exports.jobs {
+        next = std.num.max<u64>(next, j.id.value + 1)
+        if j.state.is_terminal() {
+            if ended is .None { ended = .Some(j.id) }
+        } else if j.output_path == path { fail LiveReplayError.BadPath { detail: "another export writes it" } }
+    }
+    if w.store.state.exports.jobs.len() >= freemix.replay.MAX_RECORD_EXPORT_JOBS {
+        // The oldest finished job makes room; its file stays.
+        if ended is .Some(old) { let _ = try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, old) }
+    }
+    let job = freemix.replay.ExportJobId { value: next }
+    if (try w.store.submit_export(job, path, reel.timeline)) is .Err(e) { refuse("${e}")? }
+    .Export(job)
+}
+
+/// Drops output that belongs to the deck's old position.
+priv fn drop_output(w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
+    ReplayFeed.clear(deck)
+    if w.decks.linked { ReplayFeed.clear(freemix.replay.ReplayChannelId.other(deck)) }
+}
+
+/// Makes a deck's next tick read its picture again, because the last one may have been cleared.
+priv fn refresh_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
+    drop_output(w, deck)
+    if deck == .A || w.decks.linked { w.a.seen = .None }
+    if deck == .B || w.decks.linked { w.b.seen = .None }
+}
+
+priv fn need_cue(w: Worker, deck: freemix.replay.ReplayChannelId) fails { LiveReplayError } {
+    if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("the deck has no event cued")? }
+}
+
+priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } fails { LiveReplayError } {
+    match action {
+        .MarkIn { deck } => {
+            let at = deck_position(w, deck)?
+            freemix.replay.ReplayMarks.set_in(mut w.marks, at)
+            .Done
+        }
+        .MarkOut { deck } => {
+            let at = deck_position(w, deck)?
+            freemix.replay.ReplayMarks.set_out(mut w.marks, at)
+            .Done
+        }
+        .ClearMarks => {
+            freemix.replay.ReplayMarks.clear(mut w.marks)
+            .Done
+        }
+        .SaveMarked { name, angles } => {
+            let range = try { freemix.replay.ReplayMarks.range(w.marks)? } catch {
+                e => fail LiveReplayError.Refused { detail: "${e}" }
+            }
+            save_event(mut w, name, range, angles)?
+        }
+        .SaveLast { seconds, name, angles } => {
+            let end = live_point(w)?
+            let range = try { freemix.replay.ReplayMarks.last_n(end, seconds)? } catch {
+                e => fail LiveReplayError.Refused { detail: "${e}" }
+            }
+            save_event(mut w, name, range, angles)?
+        }
+        .RemoveEvent { event } => remove_event(mut w, event)?,
+        .Cue { deck, event } => {
+            let .Some(found) = freemix.replay.EventDatabase.event(w.store.state.events, event) else {
+                fail LiveReplayError.Refused { detail: "there is no event ${event.value}" }
+            }
+            freemix.replay.ReplayDecks.cue_event(mut w.decks, deck, found)
+            refresh_deck(mut w, deck)
+            .Done
+        }
+        .Play { deck, permille } => {
+            need_cue(w, deck)?
+            let rate = try { freemix.replay.PlaybackRate.from_milli(permille)? } catch {
+                e => fail LiveReplayError.Refused { detail: "${e}" }
+            }
+            freemix.replay.ReplayDecks.play(mut w.decks, deck, rate)
+            .Done
+        }
+        .Pause { deck } => {
+            need_cue(w, deck)?
+            freemix.replay.ReplayDecks.pause(mut w.decks, deck)
+            .Done
+        }
+        .Seek { deck, offset_ns } => {
+            need_cue(w, deck)?
+            // A "frame" of one nanosecond makes the offset exact.
+            if (try freemix.replay.ReplayDecks.seek_frame(mut w.decks, deck, offset_ns, 1)) is .Err(e) { refuse("${e}")? }
+            refresh_deck(mut w, deck)
+            .Done
+        }
+        .Jog { deck, frames } => {
+            need_cue(w, deck)?
+            if frames == 0 || frames > freemix.replay.MAX_JOG_FRAMES || frames < 0 - freemix.replay.MAX_JOG_FRAMES {
+                refuse("jog must be 1 to ${freemix.replay.MAX_JOG_FRAMES} frames")?
+            }
+            if (try freemix.replay.ReplayDecks.jog(mut w.decks, deck, frames, tick_ns(w.rate, 1))) is .Err(e) { refuse("${e}")? }
+            refresh_deck(mut w, deck)
+            .Done
+        }
+        .Angle { deck, camera } => {
+            need_cue(w, deck)?
+            if (try freemix.replay.ReplayDecks.select_event_angle(mut w.decks, deck, camera, w.store.state.events)) is .Err(e) {
+                refuse("${e}")?
+            }
+            .Done
+        }
+        .Audio { deck, policy } => {
+            if policy.variable_speed == .PitchCorrect { refuse("pitch correction is not supported")? }
+            if policy.gain_milli_db > 24_000 || policy.gain_milli_db < -120_000 { refuse("gain is out of range")? }
+            freemix.replay.ReplayDecks.set_audio_policy(mut w.decks, deck, policy)
+            .Done
+        }
+        .Link { on } => {
+            freemix.replay.ReplayDecks.set_linked(mut w.decks, on)
+            .Done
+        }
+        .GoLive { deck } => {
+            freemix.replay.ReplayDecks.go_live(mut w.decks, deck, w.store.live_edge_ns() ?? w.start_ns)
+            drop_output(w, deck)
+            .Done
+        }
+        .ProtectReel { id, name, timeline } => protect_reel(mut w, id, name, timeline)?,
+        .RemoveReel { reel } => {
+            if (try freemix.replay.ReplayState.remove_reel(mut w.store.state, reel)) is .Err(e) { refuse("${e}")? }
+            save_done(mut w, .Done)?
+        }
+        .Export { reel, path } => export_reel(mut w, reel, path)?,
+        .CancelExport { job } => {
+            if (try w.exporter.cancel(mut w.store, job)) is .Err(e) { refuse("${e}")? }
+            w.export = .Idle
+            .Done
+        }
+    }
+}

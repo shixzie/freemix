@@ -1,0 +1,102 @@
+namespace freemix.live_replay
+
+/// Ticks of the output frame rate since the decks started, exact for rates like 30000/1001.
+@derive(Copy, Eq, Show)
+priv struct TickRate { num: u64, den: u64 }
+
+/// `den` seconds hold `num` ticks, so whole blocks keep the products small.
+priv fn tick_ns(r: TickRate, tick: u64) -> u64 {
+    let block = r.den * 1_000_000_000
+    tick / r.num * block + tick % r.num * block / r.num
+}
+
+priv fn tick_sample(r: TickRate, tick: u64) -> u64 {
+    let block = r.den * freemix.replay_io.REPLAY_AUDIO_RATE
+    tick / r.num * block + tick % r.num * block / r.num
+}
+
+/// The last tick due at a time.
+priv fn due_tick(r: TickRate, elapsed_ns: u64) -> u64 {
+    let block = r.den * 1_000_000_000
+    let near = elapsed_ns / block * r.num + elapsed_ns % block * r.num / block
+    // `tick_ns` rounds down, so the next tick may be due already.
+    if tick_ns(r, near + 1) <= elapsed_ns { near + 1 } else { near }
+}
+
+/// Continuous sound of one deck: a clip that started at `base_ns`, and how much of it has played.
+@derive(Copy)
+priv struct Player {
+    playing: bool = false
+    camera: u64 = 0
+    permille: i64 = 0
+    base_ns: i64 = 0
+    skip: u64 = 0
+    /// Where the cursor is if nothing but time moved it.
+    expect_ns: i64 = 0
+    /// Camera and time of the picture last read, or last tried.
+    seen: Option<(u64, i64)> = .None
+}
+
+priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId, freemix.replay.TimelineRange)> {
+    match c.mode {
+        .Live => .None,
+        .Recorded { event_id, timeline } => .Some((event_id, timeline)),
+    }
+}
+
+/// One tick of a deck's sound, always `count` stereo samples.
+priv fn deck_audio(
+    s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
+    count: u64, mut out: Vec<f32>,
+) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+    let rate = c.rate.permille
+    let camera: Option<freemix.replay.CameraId> = match c.audio.source {
+        .FollowAngle => .Some(c.angle),
+        .Camera(id) => .Some(id),
+        .Muted => .None,
+    }
+    let moving = rate != 0 && (c.transport == .Playing || c.transport == .Shuttle)
+    let audible = moving && (rate == 1000 || c.audio.variable_speed == .Resample)
+    let .Some(from) = camera else {
+        silence(count, mut out)
+        p.playing = false
+        return
+    }
+    if !audible {
+        silence(count, mut out)
+        p.playing = false
+        return
+    }
+    if !p.playing || p.camera != from.value || p.permille != rate || p.expect_ns != c.cursor_ns {
+        p.playing = true
+        p.camera = from.value
+        p.permille = rate
+        p.base_ns = c.cursor_ns
+        p.skip = 0
+    }
+    let reverse = rate < 0
+    let range = if reverse {
+        freemix.replay.TimelineRange { start_ns: clip.start_ns, end_ns: p.base_ns + 1 }
+    } else {
+        freemix.replay.TimelineRange { start_ns: p.base_ns, end_ns: clip.end_ns }
+    }
+    let size = freemix.replay.abs_i64(rate).to_u64()
+    let speed = freemix.replay.ReelSpeed { numerator: size, denominator: 1000 }
+    if rate == 1000 { speed = freemix.replay.REEL_SPEED_REAL_TIME }
+    let skip = p.skip
+    // Time passes even when this tick cannot be read.
+    p.skip += count
+    if (try s.audio_at(from, range, speed, reverse, skip, count, mut out)) is .Err(e) {
+        silence(count, mut out)
+        fail e
+    }
+    if c.audio.gain_milli_db != 0 {
+        let gain = std.f64.pow(10.0, c.audio.gain_milli_db.to_f64() / 20_000.0).to_f32()
+        for i in 0..out.len() { out[i] = out[i] * gain }
+    }
+}
+
+priv fn silence(count: u64, mut out: Vec<f32>) {
+    out.clear()
+    for _ in 0..count * 2 { out.push(0.0) }
+}

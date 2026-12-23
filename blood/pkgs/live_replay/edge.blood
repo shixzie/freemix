@@ -1,0 +1,61 @@
+namespace freemix.live_replay
+
+// Recorded frames alone cannot keep store time from repeating: the newest ones may be evicted, lost
+// in a power cut or deleted by hand, while the wall clock may have been set back. So a time is
+// reserved on disk before any frame uses it, a stretch at a time.
+
+priv const EDGE_VERSION: u64 = 1
+priv const EDGE_LEASE_NS: i64 = 10_000_000_000
+/// More than twice the longest frame, so a restart never joins the segment before it.
+priv const EDGE_GAP_NS: i64 = 2_000_000_001
+
+@derive(Eq, Show, std.Json)
+priv struct EdgeRecord { version: u64, reserved_ns: i64 }
+
+priv struct Edge {
+    path: str
+    /// No frame at or after this may be stored before the file says so.
+    reserved_ns: i64
+    used_ns: i64
+}
+
+priv fn edge_failed(e: std.sys.IoError) -> LiveReplayError { LiveReplayError.Edge { detail: "${e.path}: ${e.kind}" } }
+
+priv fn read_edge(path: str) -> Option<i64> needs { std.sys.Fs } fails { LiveReplayError } {
+    let there = match (try std.sys.Fs.exists(path)) { .Ok(x) => x, .Err(e) => fail edge_failed(e) }
+    if !there { return .None }
+    let raw = match (try std.sys.Fs.read_regular_bounded(path, 4096)) { .Ok(x) => x, .Err(e) => fail edge_failed(e) }
+    let record = try { std.json.decode<EdgeRecord>(raw.to_str()?)? } catch {
+        _ => fail LiveReplayError.Edge { detail: "${path} is damaged" }
+    }
+    if record.version != EDGE_VERSION || record.reserved_ns > freemix.replay_io.REPLAY_MAX_PTS_NS || record.reserved_ns < 0 {
+        fail LiveReplayError.Edge { detail: "${path} is not valid" }
+    }
+    .Some(record.reserved_ns)
+}
+
+priv fn write_edge(path: str, at_ns: i64) needs { std.sys.Fs } fails { LiveReplayError } {
+    let text = std.json.encode<EdgeRecord>(EdgeRecord { version: EDGE_VERSION, reserved_ns: at_ns })
+    if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) { fail edge_failed(e) }
+}
+
+/// Store time for the start of this run: wall-clock time, or just after everything before it.
+priv fn first_time(wall_ns: i64, saved: Option<i64>, recorded: Option<i64>) -> i64 fails { LiveReplayError } {
+    let start = std.num.max<i64>(wall_ns, 0)
+    if saved is .Some(at) { start = std.num.max<i64>(start, at + EDGE_GAP_NS) }
+    if recorded is .Some(at) { start = std.num.max<i64>(start, at + EDGE_GAP_NS) }
+    // Leaves room for a year of recording.
+    if start > freemix.replay_io.REPLAY_MAX_PTS_NS - 31_536_000_000_000_000 {
+        fail LiveReplayError.Edge { detail: "the clock is past the last time the store can hold" }
+    }
+    start
+}
+
+priv fn reserve_edge(mut e: Edge, at_ns: i64) needs { std.sys.Fs } fails { LiveReplayError } {
+    if at_ns >= e.reserved_ns {
+        let next = std.num.min<i64>(at_ns + EDGE_LEASE_NS, freemix.replay_io.REPLAY_MAX_PTS_NS)
+        write_edge(e.path, next)?
+        e.reserved_ns = next
+    }
+    if at_ns > e.used_ns { e.used_ns = at_ns }
+}

@@ -1,0 +1,246 @@
+namespace freemix.live_replay
+
+pub const REPLAY_MAX_REPLIES: u64 = 256
+
+@derive(Eq, Show)
+pub struct LiveReplayConfig {
+    pub store: freemix.replay_io.ReplayStoreConfig
+    pub export: freemix.replay_io.ReplayExportSettings
+    /// Existing absolute directory that every export must land in, outside `store.dir`.
+    pub export_dir: str
+    /// Rate at which decks produce pictures and audio.
+    pub fps_num: u64
+    pub fps_den: u64
+    /// Frames each camera may have waiting for the disk.
+    pub queue_frames: u64 = 60
+    /// Bytes all cameras together may have waiting. The worker holds one more frame.
+    pub queue_bytes: u64 = 536_870_912
+    pub queue_actions: u64 = 64
+    /// How long a shutdown may spend on frames that are still queued.
+    pub drain_ms: u64 = 5_000
+}
+
+/// One frame offered for recording. `at_ns` is `std.sys.Clock.now()` at capture; the worker turns
+/// it into store time, which never repeats across restarts.
+@derive(Eq)
+pub struct ReplayInput {
+    pub camera: freemix.replay.CameraId
+    pub at_ns: u64
+    pub duration_ns: u64
+    pub width: u64
+    pub height: u64
+    /// May start over when a source restarts, as long as `at_ns` advances.
+    pub source_sequence: u64
+    pub source_frame: u64
+    /// Tightly packed RGBA8.
+    pub rgba: Vec<u8>
+    /// Interleaved 48 kHz stereo.
+    pub audio: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayOffer {
+    Queued
+    /// The disk is behind, so this frame was dropped and counted.
+    QueueFull
+    NotRunning
+    UnknownCamera
+    /// Pixels or audio do not match the stated size, or the frame can never fit the queue.
+    BadShape
+}
+
+/// Operator actions, run in order with the frames offered before them. They change recordings and
+/// write files: only accept them from an administrator or operator session.
+@derive(Eq, Show)
+pub enum ReplayAction {
+    /// Marks the deck's position, or the newest time all running cameras have when it is live.
+    MarkIn { deck: freemix.replay.ReplayChannelId }
+    MarkOut { deck: freemix.replay.ReplayChannelId }
+    ClearMarks
+    /// Protects the media between the marks. No `angles` means every camera that has all of it.
+    SaveMarked { name: str, angles: Vec<freemix.replay.CameraId> }
+    SaveLast { seconds: u64, name: str, angles: Vec<freemix.replay.CameraId> }
+    /// Refused while a reel uses the event or a deck shows it.
+    RemoveEvent { event: freemix.replay.EventId }
+    Cue { deck: freemix.replay.ReplayChannelId, event: freemix.replay.EventId }
+    /// 1000 is real time; negative plays backwards.
+    Play { deck: freemix.replay.ReplayChannelId, permille: i64 }
+    Pause { deck: freemix.replay.ReplayChannelId }
+    /// Pauses at an offset from the start of the cued event.
+    Seek { deck: freemix.replay.ReplayChannelId, offset_ns: u64 }
+    Jog { deck: freemix.replay.ReplayChannelId, frames: i64 }
+    Angle { deck: freemix.replay.ReplayChannelId, camera: freemix.replay.CameraId }
+    Audio { deck: freemix.replay.ReplayChannelId, policy: freemix.replay.AudioPolicy }
+    Link { on: bool }
+    GoLive { deck: freemix.replay.ReplayChannelId }
+    /// Saves a reel, or replaces the one with the same `id`. Its events cannot be removed, and so
+    /// stay protected, until the reel is.
+    ProtectReel { id: Option<freemix.replay.ReelId>, name: str, timeline: freemix.replay.ReelTimeline }
+    RemoveReel { reel: freemix.replay.ReelId }
+    /// Writes a new .mp4 or .mkv at this absolute path below `export_dir`.
+    Export { reel: freemix.replay.ReelId, path: str }
+    CancelExport { job: freemix.replay.ExportJobId }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayDone {
+    Done
+    Event(freemix.replay.EventId)
+    Reel(freemix.replay.ReelId)
+    Export(freemix.replay.ExportJobId)
+}
+
+@derive(Eq, Show)
+pub enum LiveReplayError {
+    InvalidConfig { detail: str }
+    /// Too many actions are waiting. Nothing was queued.
+    Busy
+    NotRunning
+    /// This desk already has or had a worker.
+    AlreadyRun
+    /// The action is not possible now. Nothing changed.
+    Refused { detail: str }
+    ReelInUse { reel: freemix.replay.ReelId }
+    BadPath { detail: str }
+    /// The action took effect in memory, but saving failed. Saving is retried until it works.
+    Unsaved { done: ReplayDone, detail: str }
+    Store { error: freemix.replay_io.ReplayIoError }
+    /// The saved time could not be read or written, so recording could repeat old times.
+    Edge { detail: str }
+}
+
+/// The answer to one submitted action.
+@derive(Eq, Show)
+pub enum ReplayAnswer {
+    Pending
+    Done(ReplayDone)
+    Failed(LiveReplayError)
+    /// Never submitted, already collected, or pushed out by 256 newer answers.
+    Unknown
+}
+
+@derive(Eq)
+pub struct ReplayPicture {
+    pub frame: freemix.replay_io.StoredFrame
+    pub rgba: Vec<u8>
+}
+
+/// What a cued deck produced since the last `take`.
+@derive(Eq)
+pub struct ReplayOutput {
+    pub event: freemix.replay.EventId
+    pub position_ns: i64
+    /// The newest picture, or nothing when it has not changed.
+    pub picture: Option<ReplayPicture>
+    /// Everything since the last `take`, at most half a second. Silent while paused.
+    pub audio: Vec<f32>
+    /// Stereo samples lost because nobody took them in time.
+    pub lost_samples: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayPhase { Starting, Running, Draining, Stopped, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum CaptureNote {
+    Stored
+    /// Protected media fills the budget.
+    Full
+    /// The frame was invalid, for example because its time did not advance.
+    Rejected
+    /// The disk failed.
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraHealth {
+    pub camera: freemix.replay.CameraId
+    pub offered: u64 = 0
+    pub stored: u64 = 0
+    pub dropped_queue: u64 = 0
+    /// Offered while the worker was not accepting, or still queued when the drain ran out.
+    pub dropped_stopped: u64 = 0
+    pub bad_shape: u64 = 0
+    pub full: u64 = 0
+    pub rejected: u64 = 0
+    pub failed: u64 = 0
+    pub restarts: u64 = 0
+    pub queued: u64 = 0
+    pub last: Option<CaptureNote> = .None
+}
+
+/// Everything not stored, whatever the reason.
+pub fn CameraHealth.lost(c: CameraHealth) -> u64 {
+    c.dropped_queue + c.dropped_stopped + c.bad_shape + c.full + c.rejected + c.failed
+}
+
+/// The worker's side of the health report, refreshed about ten times a second.
+@derive(Eq, Show)
+pub struct ReplayView {
+    pub store: Option<freemix.replay_io.ReplayStoreStatus> = .None
+    pub mount: Option<freemix.replay_io.ReplayMountReport> = .None
+    pub live_edge_ns: Option<i64> = .None
+    pub decks: Option<freemix.replay.ReplayDecks> = .None
+    pub marks: freemix.replay.ReplayMarks = freemix.replay.ReplayMarks { mark_in_ns: .None, mark_out_ns: .None }
+    pub export: freemix.replay_io.ExportStep = .Idle
+    /// Changes wait in memory because the state could not be saved.
+    pub unsaved: bool = false
+    /// Deck ticks skipped because the worker was late.
+    pub skipped_ticks: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ReplayHealth {
+    pub phase: ReplayPhase
+    pub cameras: Vec<CameraHealth>
+    pub queued_bytes: u64
+    pub queued_actions: u64
+    pub faults: u64
+    pub last_fault: str
+    pub view: ReplayView
+}
+
+/// Running, saved, and every camera's latest frame reached the disk.
+pub fn ReplayHealth.is_healthy(h: ReplayHealth) -> bool {
+    if h.phase != .Running || h.view.unsaved { return false }
+    for c in h.cameras { if c.last is .Some(note) { if note != .Stored { return false } } }
+    true
+}
+
+@derive(Eq, Show)
+pub struct ReplayLibrary {
+    pub events: Vec<freemix.replay.ReplayEvent> = []
+    pub reels: Vec<freemix.replay.NamedReel> = []
+    pub exports: Vec<ReplayExportInfo> = []
+}
+
+@derive(Eq, Show)
+pub struct ReplayExportInfo {
+    pub job: freemix.replay.ExportJobId
+    pub path: str
+    pub state: freemix.replay.RecordExportState
+    pub progress: freemix.replay.RecordExportProgress
+}
+
+priv fn bad_live_config(detail: str) fails { LiveReplayError } {
+    fail LiveReplayError.InvalidConfig { detail: detail.clone() }
+}
+
+priv fn refuse(detail: str) fails { LiveReplayError } { fail LiveReplayError.Refused { detail: detail.clone() } }
+
+/// True for `path` itself and anything below it.
+priv fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with("${dir}/") }
+
+pub fn check_live_replay_config(c: LiveReplayConfig) fails { LiveReplayError } {
+    try { freemix.replay_io.check_replay_config(c.store)? } catch { error => fail LiveReplayError.Store { error } }
+    try { let _ = freemix.replay_io.ReplayExporter.new(c.export)? } catch { error => fail LiveReplayError.Store { error } }
+    if !c.export_dir.starts_with("/") || c.export_dir.ends_with("/") { bad_live_config("export_dir must be absolute")? }
+    if is_within(c.export_dir, c.store.dir) { bad_live_config("export_dir must be outside the replay store")? }
+    if c.fps_den == 0 || c.fps_den > 1001 || c.fps_num < c.fps_den || c.fps_num > c.fps_den * 240 {
+        bad_live_config("frame rate must be 1 to 240 with a denominator up to 1001")?
+    }
+    if c.queue_frames == 0 || c.queue_frames > 1000 { bad_live_config("queue_frames must be 1 to 1000")? }
+    if c.queue_bytes < 4096 || c.queue_bytes > 17_179_869_184 { bad_live_config("queue_bytes must be 4 KiB to 16 GiB")? }
+    if c.queue_actions == 0 || c.queue_actions > 1000 { bad_live_config("queue_actions must be 1 to 1000")? }
+    if c.drain_ms > 600_000 { bad_live_config("drain_ms must be at most 10 minutes")? }
+}

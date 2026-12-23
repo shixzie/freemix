@@ -1,0 +1,14 @@
+/// `freemix.live_replay`: one worker that owns a `freemix.replay_io` store, behind a bounded
+/// inbox that a reactor can use without waiting for the disk.
+Package {
+    name: "freemix.live_replay"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.replay" }
+        Dep { name: "freemix.replay_io", allow_ffi: true }
+        Dep { name: "freemix.live_sink", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,323 @@
+namespace freemix.live_replay
+
+/// The reactor's side. No operation touches the disk or waits for the worker; each holds a lock
+/// only to move a buffer or copy a small report. `library` copies up to every event.
+pub shareable service ReplayDesk {
+    fn offer(move frame: ReplayInput) -> ReplayOffer
+    /// Queues an action and returns a ticket for `answer`.
+    fn submit(action: ReplayAction) -> u64 fails { LiveReplayError }
+    /// A finished answer is given once.
+    fn answer(ticket: u64) -> ReplayAnswer
+    /// Moves out what a deck produced, for one consumer. Nothing while the deck is live.
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput>
+    fn health() -> ReplayHealth
+    fn library() -> ReplayLibrary
+    /// Refuses new work and lets the worker drain, save and return. Safe to call twice.
+    fn shutdown()
+}
+
+priv struct Request { ticket: u64, action: ReplayAction }
+
+priv enum Item {
+    Frame(ReplayInput)
+    Action(Request)
+}
+
+/// The worker's side of the same layer; only `run_live_replay` uses it.
+pub shareable service ReplayFeed {
+    fn config() -> LiveReplayConfig
+    /// True for the first worker only.
+    fn claim() -> bool
+    fn enter(phase: ReplayPhase)
+    fn stopping() -> bool
+    fn rest(timeout_ns: u64)
+    fn next() -> Option<Item>
+    /// True while the queue is less than half full.
+    fn relaxed() -> bool
+    fn finish(ticket: u64, answer: ReplayAnswer)
+    fn captured(camera: freemix.replay.CameraId, note: CaptureNote)
+    fn restarted(camera: freemix.replay.CameraId)
+    fn fault(detail: str)
+    fn publish(move view: ReplayView)
+    fn publish_library(move library: ReplayLibrary)
+    fn show(deck: freemix.replay.ReplayChannelId, move out: ReplayOutput)
+    fn clear(deck: freemix.replay.ReplayChannelId)
+    /// Drops queued frames, answers queued actions `NotRunning` and accepts nothing more.
+    fn abandon()
+}
+
+priv struct Inbox {
+    phase: ReplayPhase = .Starting
+    open: bool = true
+    claimed: bool = false
+    items: std.VecDeque<Item>
+    bytes: u64 = 0
+    actions: u64 = 0
+    cameras: Vec<CameraHealth>
+    next_ticket: u64 = 1
+    pending: Vec<u64> = []
+    answers: std.VecDeque<Answered>
+    faults: u64 = 0
+    last_fault: str = ""
+}
+
+priv struct Answered { ticket: u64, answer: ReplayAnswer }
+
+priv struct Outputs {
+    a: Option<ReplayOutput> = .None
+    b: Option<ReplayOutput> = .None
+}
+
+priv struct Reports {
+    view: ReplayView
+    library: ReplayLibrary
+}
+
+/// Half a second of interleaved stereo.
+priv const HELD_AUDIO: u64 = 48_000
+
+priv fn frame_bytes(f: ReplayInput) -> u64 { f.rgba.len() + f.audio.len() * 4 }
+
+priv fn camera_index(b: Inbox, camera: freemix.replay.CameraId) -> Option<u64> {
+    for i in 0..b.cameras.len() { if b.cameras[i].camera == camera { return .Some(i) } }
+    .None
+}
+
+priv fn well_formed(f: ReplayInput, limit: u64) -> bool {
+    f.width > 0 && f.height > 0 && f.width <= 8192 && f.height <= 8192 && f.rgba.len() == f.width * f.height * 4 &&
+        f.audio.len() % 2 == 0 && f.audio.len() / 2 <= freemix.replay_io.REPLAY_MAX_FRAME_SAMPLES &&
+        f.at_ns <= 4_000_000_000_000_000_000 && frame_bytes(f) <= limit
+}
+
+priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayOffer {
+    let .Some(i) = camera_index(b, f.camera) else { return .UnknownCamera }
+    b.cameras[i].offered += 1
+    if !well_formed(f, c.queue_bytes) {
+        b.cameras[i].bad_shape += 1
+        return .BadShape
+    }
+    if !b.open {
+        b.cameras[i].dropped_stopped += 1
+        return .NotRunning
+    }
+    let size = frame_bytes(f)
+    if b.cameras[i].queued >= c.queue_frames || b.bytes + size > c.queue_bytes {
+        b.cameras[i].dropped_queue += 1
+        return .QueueFull
+    }
+    b.cameras[i].queued += 1
+    b.bytes += size
+    b.items.push_back(.Frame(move f))
+    .Queued
+}
+
+priv fn settle(mut b: Inbox, ticket: u64, answer: ReplayAnswer) {
+    let kept: Vec<u64> = []
+    for t in b.pending { if t != ticket { kept.push(t) } }
+    b.pending = kept
+    if b.answers.len() >= REPLAY_MAX_REPLIES { let _ = b.answers.pop_front() }
+    b.answers.push_back(Answered { ticket, answer: answer.clone() })
+}
+
+priv fn collect(mut b: Inbox, ticket: u64) -> ReplayAnswer {
+    if b.pending.contains(ticket) { return .Pending }
+    let found: ReplayAnswer = .Unknown
+    for _ in 0..b.answers.len() {
+        let .Some(a) = b.answers.pop_front() else { break }
+        if a.ticket == ticket { found = a.answer.clone() } else { b.answers.push_back(move a) }
+    }
+    found
+}
+
+/// Joins a new tick to what the consumer has not taken yet.
+priv fn merge(mut slot: Option<ReplayOutput>, move out: ReplayOutput) {
+    let .Some(old) = std.mem.take(mut slot) else {
+        slot = .Some(move out)
+        return
+    }
+    let held = old
+    held.event = out.event
+    held.position_ns = out.position_ns
+    for x in out.audio { held.audio.push(x) }
+    if held.audio.len() > HELD_AUDIO {
+        let extra = held.audio.len() - HELD_AUDIO
+        held.audio = held.audio[extra..].to_vec()
+        held.lost_samples += extra / 2
+    }
+    if out.picture is .Some(_) { held.picture = std.mem.take(mut out.picture) }
+    slot = .Some(move held)
+}
+
+pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFeed {
+    let inbox: std.sync.Mutex<Inbox> = empty_inbox(settings)
+    let outputs: std.sync.Mutex<Outputs> = std.sync.Mutex.new(Outputs {})
+    let reports: std.sync.Mutex<Reports> = empty_reports()
+    let wake: std.sync.Channel<u64> = new_wake()
+    defer release_wake(move wake)
+
+    fn offer(move frame: ReplayInput) -> ReplayOffer {
+        let got = inbox.with { mut b => admit(mut b, settings, move frame) }
+        if got == .Queued { let _ = wake.try_send(1) }
+        got
+    }
+
+    fn submit(action: ReplayAction) -> u64 fails { LiveReplayError } {
+        let ticket = inbox.with_try { mut b =>
+            if !b.open { fail LiveReplayError.NotRunning }
+            if b.actions >= settings.queue_actions { fail LiveReplayError.Busy }
+            let t = b.next_ticket
+            b.next_ticket += 1
+            b.actions += 1
+            b.pending.push(t)
+            b.items.push_back(.Action(Request { ticket: t, action: action.clone() }))
+            t
+        }
+        let _ = wake.try_send(1)
+        ticket
+    }
+
+    fn answer(ticket: u64) -> ReplayAnswer { inbox.with { mut b => collect(mut b, ticket) } }
+
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput> {
+        outputs.with { mut o =>
+            match deck {
+                .A => std.mem.take(mut o.a),
+                .B => std.mem.take(mut o.b),
+            }
+        }
+    }
+
+    fn health() -> ReplayHealth {
+        let view = reports.with { r => r.view.clone() }
+        inbox.with { b =>
+            ReplayHealth {
+                phase: b.phase, cameras: b.cameras.clone(), queued_bytes: b.bytes, queued_actions: b.actions
+                faults: b.faults, last_fault: b.last_fault.clone(), view: view.clone()
+            }
+        }
+    }
+
+    fn library() -> ReplayLibrary { reports.with { r => r.library.clone() } }
+
+    fn shutdown() {
+        inbox.with { mut b => { b.open = false } }
+        let _ = wake.try_send(1)
+    }
+
+    fn config() -> LiveReplayConfig { settings.clone() }
+
+    fn claim() -> bool {
+        inbox.with { mut b =>
+            let first = !b.claimed
+            b.claimed = true
+            first
+        }
+    }
+
+    fn enter(phase: ReplayPhase) { inbox.with { mut b => { b.phase = phase } } }
+
+    fn stopping() -> bool { inbox.with { b => !b.open } }
+
+    fn rest(timeout_ns: u64) { let _ = wake.recv_timeout(timeout_ns) }
+
+    fn next() -> Option<Item> {
+        inbox.with { mut b =>
+            let item = b.items.pop_front()
+            if item is .Some(.Frame(f)) {
+                b.bytes -= frame_bytes(f)
+                if camera_index(b, f.camera) is .Some(i) { b.cameras[i].queued -= 1 }
+            } else if item is .Some(.Action(_)) { b.actions -= 1 }
+            move item
+        }
+    }
+
+    fn relaxed() -> bool {
+        inbox.with { b =>
+            let calm = b.bytes * 2 <= settings.queue_bytes
+            for c in b.cameras { if c.queued * 2 > settings.queue_frames { calm = false } }
+            calm
+        }
+    }
+
+    fn finish(ticket: u64, answer: ReplayAnswer) { inbox.with { mut b => settle(mut b, ticket, answer) } }
+
+    fn captured(camera: freemix.replay.CameraId, note: CaptureNote) {
+        inbox.with { mut b =>
+            if camera_index(b, camera) is .Some(i) {
+                b.cameras[i].last = .Some(note)
+                match note {
+                    .Stored => { b.cameras[i].stored += 1 },
+                    .Full => { b.cameras[i].full += 1 },
+                    .Rejected => { b.cameras[i].rejected += 1 },
+                    .Failed => { b.cameras[i].failed += 1 },
+                }
+            }
+        }
+    }
+
+    fn restarted(camera: freemix.replay.CameraId) {
+        inbox.with { mut b => if camera_index(b, camera) is .Some(i) { b.cameras[i].restarts += 1 } }
+    }
+
+    fn fault(detail: str) {
+        inbox.with { mut b =>
+            b.faults += 1
+            b.last_fault = detail.clone()
+        }
+    }
+
+    fn publish(move view: ReplayView) { reports.with { mut r => { r.view = move view } } }
+
+    fn publish_library(move library: ReplayLibrary) { reports.with { mut r => { r.library = move library } } }
+
+    fn show(deck: freemix.replay.ReplayChannelId, move out: ReplayOutput) {
+        outputs.with { mut o =>
+            match deck {
+                .A => merge(mut o.a, move out),
+                .B => merge(mut o.b, move out),
+            }
+        }
+    }
+
+    fn clear(deck: freemix.replay.ReplayChannelId) {
+        outputs.with { mut o =>
+            match deck {
+                .A => { o.a = .None },
+                .B => { o.b = .None },
+            }
+        }
+    }
+
+    fn abandon() {
+        inbox.with { mut b =>
+            b.open = false
+            while b.items.pop_front() is .Some(item) {
+                match item {
+                    .Frame(f) => {
+                        if camera_index(b, f.camera) is .Some(i) {
+                            b.cameras[i].queued -= 1
+                            b.cameras[i].dropped_stopped += 1
+                        }
+                    }
+                    .Action(r) => settle(mut b, r.ticket, .Failed(.NotRunning)),
+                }
+            }
+            b.bytes = 0
+            b.actions = 0
+        }
+    }
+}
+
+priv fn empty_inbox(c: LiveReplayConfig) -> std.sync.Mutex<Inbox> {
+    let cameras: Vec<CameraHealth> = []
+    for id in c.store.cameras { cameras.push(CameraHealth { camera: id }) }
+    std.sync.Mutex.new(Inbox { items: std.VecDeque.new<Item>(), cameras, answers: std.VecDeque.new<Answered>() })
+}
+
+priv fn empty_reports() -> std.sync.Mutex<Reports> {
+    std.sync.Mutex.new(Reports { view: ReplayView {}, library: ReplayLibrary {} })
+}
+
+priv fn new_wake() -> std.sync.Channel<u64> { std.sync.Channel.new<u64>(1) }
+
+priv fn release_wake(move wake: std.sync.Channel<u64>) { std.sync.Channel.release(move wake) }
