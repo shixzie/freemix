@@ -210,45 +210,25 @@ fn clip_receipt_message(message: str) -> str {
     message[0..cut].clone()
 }
 
-/// Pure tick advancement used to stage a transition to completion before
-/// persistence (Fade N starts an N-frame transition; N Tick frames swap
-/// Program/Preview and clear the transition, matching the Rust CLI which
-/// executes `ticks = frames` engine ticks after accepting the command).
-pub fn apply_ticks(show: freemix.engine.ShowState, ticks: u32) -> freemix.engine.ShowState {
+/// Settle an offline switch without running the daemon's clocks. A local
+/// fade must never take a scheduled entry or fire an unrelated cue.
+priv fn settle_switcher(show: freemix.engine.ShowState, ticks: u32) -> freemix.engine.ShowState fails { CliFailure } {
     let current = show.clone()
-    let runtime = freemix.engine.EngineRuntime.new()
-    let frame = 0u64
-    let total = ticks.to_u64()
-    while frame < total {
-        frame += 1u64
-        let result = freemix.engine.tick_frame(current.clone(), runtime.clone(), frame, frame * 33u64)
-        current = result.show
-        runtime = result.runtime
+    let events: Vec<freemix.engine.EngineEvent> = []
+    for _ in 0..ticks.to_u64() {
+        events.clear()
+        if freemix.engine.apply_switcher(mut current, .Tick, mut events) is .Err(reason) {
+            fail CliFailure.domain(reason.message.clone())
+        }
     }
     current
-}
-
-priv fn tick_authority_show(
-    mut authority: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>,
-    ticks: u32,
-) -> freemix.engine.ShowState {
-    let runtime = freemix.engine.EngineRuntime.new()
-    let frame = 0u64
-    let total = ticks.to_u64()
-    while frame < total {
-        frame += 1u64
-        let tick = freemix.engine.tick_authority(mut authority, runtime.clone(), frame, frame * 33u64)
-        runtime = tick.runtime
-    }
-    freemix.engine.authority_show(authority)
 }
 
 /// Applies one engine command through the single-writer authority:
 ///   1. restore CommandState at the persisted journal revision;
 ///   2. `prepare` validates against an isolated draft;
 ///   3. accepted: stage fade ticks, journal the new main mix with its receipt
-///      before publishing the manifest, then `commit` and advance through
-///      `tick_authority`;
+///      before publishing the manifest, then `commit` and return the settled show;
 ///   4. refused: append a rejected receipt (revision unchanged), abort the
 ///      prepared draft and surface the typed engine refusal as exit code 1.
 pub fn apply_engine_command(
@@ -293,7 +273,7 @@ pub fn apply_engine_command(
                 .Accepted { acceptance, .. } => {
                     let new_revision = acceptance.revision.value
                     let draft_show = prepared.draft()
-                    let staged_show = apply_ticks(draft_show, ticks)
+                    let staged_show = settle_switcher(draft_show, ticks)?
                     // Project edits must preserve unrelated model fields, including
                     // an absent main_mix on a bundle created without a switcher.
                     let updated_project = match command {
@@ -336,7 +316,7 @@ pub fn apply_engine_command(
                             key.clone(),
                             command_id.clone(),
                             payload.clone(),
-                            if command is .PlaylistControl { frame, .. } { frame } else { ticks.to_u64() },
+                            if command is .PlaylistControl { frame, .. } { frame } else { staged_show.current_frame },
                             session.project,
                             updated_project,
                         )?
@@ -357,10 +337,9 @@ pub fn apply_engine_command(
                     } catch {
                         e => fail CliFailure.domain("commit failed: ${freemix.command.CommitError.message(e)}")
                     }
-                    let committed_show = tick_authority_show(mut authority, ticks)
                     CliSession {
                         project: updated_project
-                        show: committed_show
+                        show: staged_show
                         revision: new_revision
                         head_sequence: session.head_sequence + 1u64
                     }

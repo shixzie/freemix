@@ -1,5 +1,21 @@
 namespace freemix_cli_main
 
+test "offline fades cannot fire an armed playlist or move its saved show clock" {
+    provide { std.sys.MemFs } {
+        let path = "armed.freemix"
+        assert run_cli(["new", path.clone()]).exit_code == 0
+        assert run_cli(["playlist-set", path.clone(), "off", "1:4:60"]).exit_code == 0
+        assert run_cli(["playlist-start", path.clone(), "after:3"]).exit_code == 0
+        let before = load_session(path)?
+        assert run_cli(["preview", path.clone(), "2"]).exit_code == 0
+        assert run_cli(["fade", path.clone(), "5"]).stdout.contains("program=2 ")
+        let after = load_session(path)?
+        assert after.show.current_program() is .Some(id) && id.value == 2
+        assert after.show.playlist == before.show.playlist && after.show.current_frame == before.show.current_frame
+        assert after.show.playlist.due_frame() == .Some(3)
+    }
+}
+
 test "CLI playlists persist settings, scheduling, destination and paused navigation at the saved frame" {
     provide { std.sys.MemFs } {
         let p = "rundown.freemix"
