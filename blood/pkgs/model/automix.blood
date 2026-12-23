@@ -1,0 +1,155 @@
+namespace freemix.model
+
+// Microphone gain sharing (AU-007). Separate from `AutomixConfig`, whose
+// `enabled` and `master_afv` switch audio-follow-video. No groups means every
+// strip plays at its own fader.
+
+pub const MAX_MIC_AUTOMIX_GROUPS: u64 = 8
+/// Over all groups; the live mixer has 64 strips.
+pub const MAX_MIC_AUTOMIX_MEMBERS: u64 = 64
+/// +12 dB of microphone power.
+pub const MAX_MIC_AUTOMIX_WEIGHT_MILLI: u64 = 16_000
+pub const MAX_MIC_AUTOMIX_PRIORITY: u64 = 255
+pub const MIN_MIC_AUTOMIX_RESPONSE_US: u64 = 1_000
+pub const MAX_MIC_AUTOMIX_RESPONSE_US: u64 = 2_000_000
+pub const MAX_MIC_AUTOMIX_HOLD_US: u64 = 5_000_000
+pub const MAX_MIC_AUTOMIX_JSON_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MicAutomixMember {
+    pub input: freemix.types.InputId
+    /// Multiplies measured power, in thousandths. 1000 is neutral.
+    pub weight_milli: u64 = 1_000
+    /// While a higher priority is open, lower ones get the group's duck.
+    pub priority: u64 = 0
+    /// A disabled member plays unshared.
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicAutomixGroup {
+    /// 1–8, unique. Live gains follow the number through an edit.
+    pub number: u64 = 1
+    pub name: str = "Microphones"
+    pub enabled: bool = true
+    /// Time constant of every gain change. One value for the whole group
+    /// keeps the summed power of its gains constant during the change too.
+    pub response_us: u64 = 30_000
+    /// A microphone keeps its level this long after it stops, so a pause
+    /// between words neither opens the others nor ends a priority.
+    pub hold_us: u64 = 300_000
+    /// RMS after the strip's DSP at which a microphone counts as open.
+    pub threshold_millidb: i64 = -50_000
+    /// For members below the highest open priority. -96 dB closes them.
+    pub priority_duck_millidb: i64 = -20_000
+    /// With nobody open, keep the last shares instead of equal ones.
+    pub hold_last: bool = true
+    pub members: Vec<MicAutomixMember> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicAutomix {
+    pub groups: Vec<MicAutomixGroup> = []
+}
+
+impl std.Default for MicAutomix {
+    fn default() -> Self { MicAutomix {} }
+}
+
+/// Ranges and repeats. An input that is not in the show is not an error here;
+/// the live mixer waits for it. See `validate_inputs`.
+pub fn MicAutomix.validate(c: MicAutomix) -> () fails { ModelError } {
+    if c.groups.len() > MAX_MIC_AUTOMIX_GROUPS {
+        fail ModelError.TooMany { what: "mic_automix.groups", count: c.groups.len(), maximum: MAX_MIC_AUTOMIX_GROUPS }
+    }
+    let count = 0u64
+    for i in 0..c.groups.len() {
+        check_mic_group(c.groups[i])?
+        for j in 0..i {
+            if c.groups[j].number == c.groups[i].number {
+                fail ModelError.DuplicateId { what: "mic_automix.groups", id: c.groups[i].number }
+            }
+        }
+        count += c.groups[i].members.len()
+    }
+    if count > MAX_MIC_AUTOMIX_MEMBERS {
+        fail ModelError.TooMany { what: "mic_automix.members", count, maximum: MAX_MIC_AUTOMIX_MEMBERS }
+    }
+    // One strip has one gain, so it belongs to at most one group.
+    for i in 0..c.groups.len() {
+        for m in 0..c.groups[i].members.len() {
+            let input = c.groups[i].members[m].input
+            for j in 0..=i {
+                let end = if j == i { m } else { c.groups[j].members.len() }
+                for k in 0..end {
+                    if c.groups[j].members[k].input == input {
+                        fail ModelError.DuplicateId { what: "mic_automix.members", id: input.value }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_mic_group(g: MicAutomixGroup) fails { ModelError } {
+    if g.number == 0 || g.number > MAX_MIC_AUTOMIX_GROUPS { fail ModelError.OutOfRange { field: "mic_automix.number" } }
+    if g.name.trim().is_empty() { fail ModelError.EmptyName { what: "mic_automix.name" } }
+    if g.name.len() > MAX_AUDIO_LABEL_BYTES {
+        fail ModelError.NameTooLong { what: "mic_automix.name", bytes: g.name.len(), maximum: MAX_AUDIO_LABEL_BYTES }
+    }
+    for c in g.name.chars() { if c < 32 || c == 127 { fail ModelError.OutOfRange { field: "mic_automix.name" } } }
+    if g.response_us < MIN_MIC_AUTOMIX_RESPONSE_US || g.response_us > MAX_MIC_AUTOMIX_RESPONSE_US {
+        fail ModelError.OutOfRange { field: "mic_automix.response_us" }
+    }
+    if g.hold_us > MAX_MIC_AUTOMIX_HOLD_US { fail ModelError.OutOfRange { field: "mic_automix.hold_us" } }
+    if g.threshold_millidb < -96_000 || g.threshold_millidb > 0 {
+        fail ModelError.OutOfRange { field: "mic_automix.threshold_millidb" }
+    }
+    if g.priority_duck_millidb < -96_000 || g.priority_duck_millidb > 0 {
+        fail ModelError.OutOfRange { field: "mic_automix.priority_duck_millidb" }
+    }
+    for m in g.members {
+        if m.input.value == 0 { fail ModelError.InvalidId { value: 0 } }
+        if m.weight_milli == 0 || m.weight_milli > MAX_MIC_AUTOMIX_WEIGHT_MILLI {
+            fail ModelError.OutOfRange { field: "mic_automix.weight_milli" }
+        }
+        if m.priority > MAX_MIC_AUTOMIX_PRIORITY { fail ModelError.OutOfRange { field: "mic_automix.priority" } }
+    }
+}
+
+/// For an editor that must name only inputs of the project.
+pub fn MicAutomix.validate_inputs(c: MicAutomix, inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    c.validate()?
+    for g in c.groups {
+        for m in g.members {
+            if !(inputs.any { id => id == m.input }) { fail ModelError.UnknownInput { id: m.input.value } }
+        }
+    }
+}
+
+/// Forget a removed input. True if a group named it.
+pub fn MicAutomix.remove_input(mut c: MicAutomix, input: freemix.types.InputId) -> bool {
+    let found = false
+    for g in mut c.groups {
+        let i = 0u64
+        while i < g.members.len() {
+            if g.members[i].input == input {
+                let _ = try { g.members.remove(i)? } catch { _ => return found }
+                found = true
+            } else { i += 1 }
+        }
+    }
+    found
+}
+
+/// A launch grant or saved setting. Absent fields take their defaults.
+pub fn parse_mic_automix(text: str) -> MicAutomix fails { ModelError } {
+    if text.len() > MAX_MIC_AUTOMIX_JSON_BYTES {
+        fail ModelError.TooMany { what: "mic_automix.bytes", count: text.len(), maximum: MAX_MIC_AUTOMIX_JSON_BYTES }
+    }
+    let c = try { std.json.decode<MicAutomix>(text)? } catch {
+        _ => fail ModelError.Invalid { field: "mic_automix", detail: "not a microphone automix record" }
+    }
+    c.validate()?
+    move c
+}

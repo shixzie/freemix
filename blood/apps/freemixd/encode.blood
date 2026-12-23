@@ -316,8 +316,10 @@ priv fn render_route(
 /// matching encoder and display. Free the frame before rendering another route.
 priv fn output_tick(
     mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
-) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe } {
-    if live.destinations.is_empty() && !live.presenting { return }
+) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.process.Processes } {
+    if live.destinations.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
+        live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() { return }
     let routes: Vec<PictureRoute> = []
     let windows: Vec<(freemix.presenter.Route, PictureRoute)> = []
     if live.presenting {
@@ -338,6 +340,7 @@ priv fn output_tick(
         if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
         if !routes.contains(slot.route) { routes.push(slot.route) }
     }
+    virtual_routes(live.virtual_cameras, mut routes)
     let i = live.output_caches.len()
     while i > 0 {
         i -= 1
@@ -377,10 +380,23 @@ priv fn output_tick(
                 },
             }
         }
+        if !live.virtual_cameras.lanes.is_empty() {
+            let picture: Option<freemix.types.RawVideo> = match move result {
+                .Ok(frame) => .Some(move frame), .Err(_) => .None,
+            }
+            if live.meters.error.is_none() {
+                feed_virtual(mut live.virtual_cameras, route, picture, live.audio, show.current_frame, now_ms)
+            } else {
+                feed_virtual(mut live.virtual_cameras, route, picture, .None, show.current_frame, now_ms)
+            }
+        }
     }
     if live.presenting { refresh_screens(mut live, p, unavailable) }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
-    if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(iso_pump_us(live.iso)) }
+    if !live.destinations.is_empty() || live.key_fill.sink.is_some() || live.iso.group.is_some() {
+        let _ = try freemix.live_sink.Sinks.pump(iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill))
+        let _ = poll_key_fill(mut live.key_fill, now_ms)
+    }
 }
 
 priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavailable: Vec<PictureRoute>)
@@ -410,7 +426,7 @@ priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavaila
 
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     needs { freemix.live_sink.Sinks, std.sys.Clock } {
-    if live.destinations.is_empty() && live.iso.plans.is_empty() { return true }
+    if live.destinations.is_empty() && live.iso.plans.is_empty() && live.key_fill.plan.is_none() { return true }
     let start = std.sys.Clock.now() / 1_000_000
     let ok = true
     if draining {
@@ -420,9 +436,11 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
             finish_segment(mut slot, start)
         }
         request_iso(mut live.iso, false, start)
+        request_key_fill(mut live.key_fill, false, start)
     }
     loop {
-        if (try freemix.live_sink.Sinks.pump(if draining { 10_000 } else { iso_pump_us(live.iso) })).is_err() { ok = false }
+        let budget = if draining { 10_000u64 } else { iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) }
+        if (try freemix.live_sink.Sinks.pump(budget)).is_err() { ok = false }
         let now = std.sys.Clock.now() / 1_000_000
         let pending = false
         for slot in mut live.destinations {
@@ -432,6 +450,7 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         }
         // Before the deadline below, which matches the ISO desk's own.
         if poll_iso(mut live.iso, now) { pending = true }
+        if poll_key_fill(mut live.key_fill, now) { pending = true }
         if !draining || !pending { break }
         if now.saturating_sub(start) >= 18_000 {
             for slot in mut live.destinations {
@@ -445,5 +464,5 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
-    ok && iso_ok(live.iso)
+    ok && iso_ok(live.iso) && key_fill_ok(live.key_fill)
 }

@@ -1,0 +1,68 @@
+namespace freemix.engine
+
+priv fn md_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+
+priv fn md_group(ids: [u64], number: u64 = 1) -> freemix.model.MicAutomixGroup {
+    let g = freemix.model.MicAutomixGroup { number }
+    for id in ids { g.members.push(freemix.model.MicAutomixMember { input: md_in(id) }) }
+    g
+}
+
+priv fn md_set(groups: [freemix.model.MicAutomixGroup]) -> Option<freemix.model.MicAutomix> {
+    .Some(freemix.model.MicAutomix { groups: groups.to_vec() })
+}
+
+priv fn md_issue(show: ShowState, old: Option<freemix.model.MicAutomix>, new: Option<freemix.model.MicAutomix>) -> str {
+    match check_mic_automix(show, old, new) {
+        .Ok(_) => "",
+        .Err(why) => if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() },
+    }
+}
+
+test "mic desk: the first group can be made and taken back" {
+    let show = ShowState.demo()
+    let first = md_set([md_group([1, 2])])
+    let .Ok(made) = check_mic_automix(show, .None, first) else { assert false; return }
+    assert made.changed && made.config == first
+    let back = mic_automix_inverse(.None)
+    assert back.is_none()
+    let .Ok(undone) = check_mic_automix(show, made.config, back) else { assert false; return }
+    assert undone.changed && undone.config.is_none() && mic_automix_inverse(first) == first
+    // No groups and an empty record are the same thing.
+    let .Ok(same) = check_mic_automix(show, .None, md_set([])) else { assert false; return }
+    assert !same.changed && same.config.is_none()
+}
+
+test "mic desk: padlocks hold every edit that would be heard" {
+    let show = ShowState.demo()
+    let old = md_set([md_group([1, 2]), md_group([3], 2)])
+    show.inputs[0].locked = true
+    let duck = md_group([1, 2])
+    duck.priority_duck_millidb = -10_000
+    assert md_issue(show, old, md_set([duck, md_group([3], 2)])) == "input_locked"
+    assert md_issue(show, old, md_set([md_group([1]), md_group([3], 2)])) == "input_locked"
+    assert md_issue(show, old, md_set([md_group([1, 2, 4]), md_group([3], 2)])) == "input_locked"
+    assert md_issue(show, old, .None) == "input_locked"
+    let named = md_group([1, 2])
+    named.name = "Desk"
+    assert md_issue(show, old, md_set([named.clone(), md_group([3, 4], 2)])) == ""
+    show.project_locked = true
+    assert md_issue(show, old, md_set([named])) == "project_locked"
+}
+
+test "mic desk: unknown inputs, feeds and repeats are refused, but a saved absentee stays" {
+    let show = ShowState.demo()
+    assert md_issue(show, .None, md_set([md_group([77])])) == "unknown_input"
+    assert md_issue(show, md_set([md_group([77])]), md_set([md_group([77, 1])])) == ""
+    assert md_issue(show, .None, md_set([md_group([1]), md_group([1], 2)])) == "duplicate_microphone"
+    show.inputs[2].saved_kind = .Some(.MixFeed(.Program))
+    show.inputs[3].saved_kind = .Some(.Alias { target: md_in(3), crop: .None, effects: [], opacity: 255, mask: .None })
+    assert md_issue(show, .None, md_set([md_group([3])])) == "not_a_microphone"
+    assert md_issue(show, .None, md_set([md_group([4])])) == "not_a_microphone"
+}
+
+test "mic desk: a removed input leaves its group" {
+    let old = md_set([md_group([1, 2])])
+    assert mic_automix_without(old, md_in(2)) == md_set([md_group([1])])
+    assert mic_automix_names(old, md_in(2)) && !mic_automix_names(old, md_in(3)) && mic_automix_without(.None, md_in(1)).is_none()
+}

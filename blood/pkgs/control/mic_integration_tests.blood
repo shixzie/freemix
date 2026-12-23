@@ -1,0 +1,59 @@
+namespace freemix.control
+
+test "mic integration: authority journals the edit once and publishes only a fingerprint with undo" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "groups.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let group = freemix.protocol.MicDeskGroup { name: "Private panel", members: [md_member(1), md_member(2)] }
+        let fingerprint = mic_desk_change(.None).fingerprint
+        let edit = freemix.protocol.MicDeskCommand { fingerprint, operation: .SetGroup { group: group.clone() } }
+        let add = pc_cmd("new", "new", .MicAutomix { operation: edit })
+        let line = freemix.protocol.encode_client_line(.Command(add))?
+        let .Command(order) = freemix.protocol.decode_client_line(line)? else { assert false; return }
+        let audio = pc_caller(.Audio)
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
+            assert recovery_submit(mut core, pc_caller(role), order)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        provide { NoReturnWrites } { assert (try recovery_submit(mut core, audio, order)).is_err() }
+        assert core.revision() == 0 && core.show().mic_automix.is_none()
+        assert pc_accepted_revision(recovery_submit(mut core, audio, order)?) == 1
+        assert pc_accepted_revision(recovery_submit(mut core, audio, order)?) == 1
+        let batch = core.batches[0].clone()
+        let encoded = freemix.protocol.encode_server_line(.DurableEventBatch(batch))?
+        assert !encoded.contains("Private panel") && !encoded.contains("members")
+        let .DurableEventBatch(read) = freemix.protocol.decode_server_line(encoded)? else { assert false; return }
+        let event = std.json.decode<freemix.protocol.EventPayload>(read.events[0].payload)?
+        let .MicAutomixChanged { change, history } = event else { assert false; return }
+        assert change == mic_desk_change(core.show().mic_automix)
+        let .Some(undo) = history.next_undo else { assert false; return }
+        let stale = pc_cmd("old", "old", .MicAutomix { operation: freemix.protocol.MicDeskCommand { fingerprint, operation: .Clear } })
+        assert recovery_submit(mut core, audio, stale)? is .Rejected { code: "conflict", .. }
+        let back = recover_control_core(config, root)?
+        assert mic_desk_config(back.show().mic_automix).groups == [group].to_vec()
+        assert pc_accepted_revision(recovery_submit(mut back, audio, order)?) == 1
+        let rollback = pc_cmd("undo", "undo", .Undo { expected_edit: undo })
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), rollback)?) == 2
+        assert core.show().mic_automix.is_none() && core.project_template.mic_automix.is_none()
+    }
+}
+
+test "mic integration: a launch override is atomic, persists and skips an unchanged opening" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let root = "mic.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let group = freemix.protocol.MicDeskGroup { members: [md_member(2), md_member(3)] }
+        let wanted = mic_desk_model(freemix.protocol.MicDeskConfig { groups: [group] })
+        provide { NoReturnWrites } { assert (try apply_mic_launch(mut core, wanted)).is_err() }
+        assert core.show().mic_automix.is_none()
+        assert apply_mic_launch(mut core, wanted)?
+        let back = recover_control_core(config, root)?
+        assert back.show().mic_automix == wanted
+        assert apply_mic_launch(mut back, wanted)? && back.revision() == 1
+        assert apply_mic_launch(mut back, .None)? && back.revision() == 2
+        assert recover_control_core(config, root)?.show().mic_automix.is_none()
+    }
+}

@@ -1,0 +1,73 @@
+namespace freemix.server
+
+/// The daemon owns the camera grants. A session names an input, never an
+/// address. `now_ms` is the reactor's clock.
+pub service PtzHost default PtzHost.Off {
+    fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
+        -> freemix.protocol.CommandResult
+    fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult>
+}
+
+priv fn no_ptz(id: str) -> freemix.protocol.CommandResult {
+    rejected_command_result(id, "unavailable", "no PTZ service", 0, false, .Some(.Unavailable))
+}
+
+pub layer PtzHost.Off: PtzHost {
+    fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
+        -> freemix.protocol.CommandResult { no_ptz(request.request_id) }
+    fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> { .Err(no_ptz(request.request_id)) }
+}
+
+priv fn dispatch_ptz_read(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PtzDeskRequest, now_ms: u64) -> SubmitReport needs { PtzHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    let status = match PtzHost.ptz_read(caller, request, now_ms) {
+        .Ok(value) => value,
+        .Err(result) => {
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+            return dispatch_report(core, session, .Handled, true)
+        },
+    }
+    if status.request_id != id || core.sessions[index].server != .Some(status.server.clone()) ||
+        enqueue_server_message_at(mut core, index, .PtzDesk(status), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid PTZ status", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+/// A stop spends from the rate limit like any command, but an empty limit does
+/// not hold it back: repeated drives may be what emptied it. The desk itself
+/// limits how often a stop reaches the camera.
+priv fn dispatch_ptz_control(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PtzControlRequest, now_ms: u64) -> SubmitReport needs { PtzHost } {
+    let id = request.request_id
+    let revision = core.sessions[index].current_revision
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    let allowed = caller.role.allows_transition()
+    let within = core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed
+    if !within && !(allowed && request.command is .Stop { .. }) {
+        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded",
+            revision, true, .Some(.ResourceExhausted))
+        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
+    }
+    core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    let result = if allowed { PtzHost.ptz_control(caller, request, now_ms) } else {
+        rejected_command_result(id, "forbidden", "not authorized to move cameras", revision, false, .Some(.PermissionDenied))
+    }
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .Handled, allowed)
+}

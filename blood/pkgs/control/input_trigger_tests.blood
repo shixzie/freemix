@@ -1,0 +1,480 @@
+namespace freemix.control
+
+// Real commands and ticks only. `it_do` learns the events of a command from
+// the same reducer the authority runs, then submits it for real.
+
+priv struct ItRig {
+    core: ControlCore
+    watch: freemix.engine.InputTriggerWatch
+    triggers: InputTriggers
+}
+
+priv fn it_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+
+priv fn it_rule(id: u64, input: u64, event: freemix.model.InputTriggerEvent, shortcut: u64, delay: u32 = 0) -> freemix.model.InputTriggerRule {
+    freemix.model.InputTriggerRule { id, input: it_in(input), event: event.clone(), shortcut, delay_frames: delay }
+}
+
+/// Shortcuts 1 to 4 take that input. 5 mutes input 1, 6 edits title text,
+/// 7 takes the selected input and 8 takes input 1 to overlay channel 1.
+priv fn it_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    for id in 1..=4u64 { it_key(mut show, .Take { input: .Fixed { input: it_in(id) } }) }
+    it_key(mut show, .AudioMute { input: .Fixed { input: it_in(1) }, muted: true })
+    it_key(mut show, .TitleText { input: .Fixed { input: it_in(2) }, field: 1, text: "SECRET" })
+    it_key(mut show, .Take { input: .Selected })
+    it_key(mut show, .Overlay { channel: 1, input: .Fixed { input: it_in(1) } })
+    show
+}
+
+priv fn it_key(mut show: freemix.engine.ShowState, action: freemix.model.CueAction) {
+    let id = show.shortcuts.len() + 1
+    show.shortcuts.push(freemix.model.Shortcut { id, name: "Key ${id}", action: .Actions { actions: [action.clone()] } })
+}
+
+priv fn it_step(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> freemix.engine.ShowState {
+    let out = freemix.engine.step(show, command)
+    assert out.accepted()
+    out.show
+}
+
+priv fn it_rig(show: freemix.engine.ShowState, rules: Vec<freemix.model.InputTriggerRule>) -> ItRig
+    fails { freemix.model.ModelError } {
+    let watch = match freemix.engine.InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules: rules.clone() }, show) {
+        .Ok(value) => move value,
+        .Err(_) => { assert false; freemix.engine.InputTriggerWatch.off() },
+    }
+    let triggers = InputTriggers.new(watch)
+    ItRig { core: ControlCore.new(show, pc_new_project()?, ControlConfig.demo()), watch: move watch, triggers: move triggers }
+}
+
+/// One peer command: the events it causes, the commit, then the commit hook.
+priv fn it_send(mut core: ControlCore, mut watch: freemix.engine.InputTriggerWatch, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage) -> InputTriggerReply
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let before = core.show()
+    if command_payload_to_engine_plan(cmd.payload, before, core.now_frame) is .Ok(plan) {
+        for command in plan.commands {
+            let out = freemix.engine.step(before, command)
+            for event in out.events { events.push(event.clone()) }
+            before = out.show
+        }
+    }
+    let revision = core.revision()
+    let now = core.now_ms
+    let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = try control_submit_at(mut core, caller, cmd, now)
+    if core.revision() > revision { watch.observe(core.show(), events, core.now_frame) }
+    InputTriggerReply { result, signals: watch.drain() }
+}
+
+priv fn it_do(mut rig: ItRig, tag: str, payload: freemix.protocol.CommandPayload) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let reply = it_send(mut rig.core, mut rig.watch, pc_caller(.Admin), pc_cmd(tag, tag, payload))
+    rig.triggers.ingest(reply.signals, rig.core.now_frame)
+    reply.result is .Ok(.Accepted { .. })
+}
+
+/// The tick as the host composes it.
+priv fn it_tick(mut rig: ItRig, frame: u64) -> freemix.engine.TickResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let tick = rig.core.tick(frame, frame * 33)
+    rig.watch.observe_tick(tick.show, tick.events, frame)
+    rig.triggers.ingest(rig.watch.drain(), frame)
+    let watch = std.mem.replace(mut rig.watch, freemix.engine.InputTriggerWatch.off())
+    run_input_triggers(mut rig.core, mut rig.triggers, mut tick, { mut core, cmd =>
+        it_send(mut core, mut watch, input_trigger_caller(), cmd)
+    })
+    rig.watch = move watch
+    move tick
+}
+
+priv fn it_program(rig: ItRig) -> u64 { if rig.core.show().current_program() is .Some(id) { id.value } else { 0 } }
+
+priv fn it_last(rig: ItRig) -> Option<InputTriggerOutcome> {
+    let rows = rig.triggers.reports()
+    if rows.is_empty() { .None } else { .Some(rows[rows.len() - 1].outcome.clone()) }
+}
+
+priv fn it_hit(rule: u64, frame: u64) -> freemix.engine.InputTriggerSignal {
+    .Hit { rule, input: it_in(rule), generation: 0, frame }
+}
+
+priv fn it_hits(signals: Vec<freemix.engine.InputTriggerSignal>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for signal in signals { if signal is .Hit { rule, .. } { out.push(rule) } }
+    out
+}
+
+/// Runs a command on the bare show and returns the rules it matched.
+priv fn it_match(mut watch: freemix.engine.InputTriggerWatch, mut show: freemix.engine.ShowState,
+    command: freemix.engine.EngineCommand) -> Vec<u64> {
+    let out = freemix.engine.step(show, command)
+    assert out.accepted()
+    show = out.show.clone()
+    watch.observe(show, out.events, show.current_frame)
+    it_hits(watch.drain())
+}
+
+priv fn it_advance(mut watch: freemix.engine.InputTriggerWatch, mut show: freemix.engine.ShowState) -> Vec<u64> {
+    let frame = show.current_frame + 1
+    let tick = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), frame, frame * 33)
+    show = tick.show.clone()
+    watch.observe_tick(show, tick.events, frame)
+    it_hits(watch.drain())
+}
+
+priv fn it_watch(show: freemix.engine.ShowState, rules: Vec<freemix.model.InputTriggerRule>) -> freemix.engine.InputTriggerWatch {
+    match freemix.engine.InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules: rules.clone() }, show) {
+        .Ok(watch) => move watch,
+        .Err(_) => { assert false; freemix.engine.InputTriggerWatch.off() },
+    }
+}
+
+test "input trigger: program and overlay events match in event order and then rule order" {
+    let show = it_show()
+    let watch = it_watch(show, [
+        it_rule(9, 2, .TransitionIn, 1), it_rule(1, 2, .TransitionIn, 1), it_rule(2, 1, .TransitionOut, 1),
+        it_rule(3, 3, .OverlayIn, 1), it_rule(4, 3, .OverlayOut, 1), it_rule(5, 4, .OverlayIn, 1),
+    ])
+    // Input 2 is on Preview. The outgoing input is reported first.
+    assert it_match(mut watch, mut show, .Cut) == [2, 9, 1]
+    assert it_match(mut watch, mut show, .TakeInput { input: it_in(1) }).is_empty()
+    // A fade reaches Program at its end, once.
+    assert it_match(mut watch, mut show, .TakeWithTransition { input: it_in(2), kind: .Fade, duration_frames: 3 }).is_empty()
+    assert it_advance(mut watch, mut show).is_empty() && it_advance(mut watch, mut show).is_empty()
+    assert it_advance(mut watch, mut show) == [2, 9, 1]
+    assert it_advance(mut watch, mut show).is_empty()
+    assert it_match(mut watch, mut show, .TakeOverlay { channel: 1, source: it_in(3) }) == [3]
+    assert it_match(mut watch, mut show, .TakeOverlay { channel: 1, source: it_in(3) }).is_empty()
+    assert it_match(mut watch, mut show, .TakeOverlay { channel: 1, source: it_in(4) }) == [4, 5]
+    assert it_match(mut watch, mut show, .OverlayOff { channel: 1 }).is_empty()
+}
+
+test "input trigger: a clip reports its marks and its end once, and a seek or stop reports nothing" {
+    let clip = it_in(5)
+    let show = it_step(it_show(), .AddInput { input: clip, name: "Clip", source: .Media { asset_uri: "asset://clip" } })
+    show = it_step(show, .MediaConfigure { input: clip, config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 6, complete: true,
+        audio_tracks: [], selected_audio: .None,
+    } })
+    let watch = it_watch(show, [
+        it_rule(1, 5, .PlaybackTime { frames: 2 }, 1), it_rule(2, 5, .PlaybackRemaining { frames: 1 }, 1),
+        it_rule(3, 5, .Completed, 1), it_rule(4, 5, .PlaybackRemaining { frames: 60 }, 1),
+    ])
+    assert it_match(mut watch, mut show, .MediaControl { input: clip, operation: .Play }).is_empty()
+    let seen: Vec<u64> = []
+    for _ in 0..12 { for rule in it_advance(mut watch, mut show) { seen.push(rule) } }
+    assert seen == [1, 2, 3]
+    assert it_match(mut watch, mut show, .MediaControl { input: clip, operation: .Restart }).is_empty()
+    assert it_match(mut watch, mut show, .MediaControl { input: clip, operation: .Seek { frame: 4 } }).is_empty()
+    assert it_match(mut watch, mut show, .MediaControl { input: clip, operation: .Stop }).is_empty()
+    for _ in 0..3 { assert it_advance(mut watch, mut show).is_empty() }
+}
+
+test "input trigger: countdowns cross their marks while they run and not when they are set" {
+    let show = it_step(it_show(), .ControlClock { name: "show", operation: .Set { value_ms: -100 } })
+    let watch = it_watch(show, [
+        it_rule(1, 1, .CountdownCompleted { clock: "show" }, 1), it_rule(2, 1, .CountdownRemaining { clock: "show", remaining_ms: 50 }, 1),
+        it_rule(3, 1, .CountdownTime { clock: "show", value_ms: 60 }, 1), it_rule(4, 1, .CountdownCompleted { clock: "other" }, 1),
+    ])
+    assert it_match(mut watch, mut show, .ControlClock { name: "show", operation: .Start }).is_empty()
+    let seen: Vec<u64> = []
+    for _ in 0..10 { for rule in it_advance(mut watch, mut show) { seen.push(rule) } }
+    assert seen == [2, 1, 3]
+    // Jumping back and forth over every mark is not time passing.
+    assert it_match(mut watch, mut show, .ControlClock { name: "show", operation: .Set { value_ms: -500 } }).is_empty()
+    assert it_match(mut watch, mut show, .ControlClock { name: "show", operation: .Set { value_ms: 500 } }).is_empty()
+}
+
+priv fn it_timer(mut show: freemix.engine.ShowState, name: str, setup: freemix.model.ProductionClockSetup) {
+    show.clocks.push(freemix.engine.ShowClock { name: name.clone(), value_ms: setup.preset_ms, setup: .Some(setup) })
+}
+
+priv fn it_run(mut watch: freemix.engine.InputTriggerWatch, mut show: freemix.engine.ShowState, frames: u64) -> Vec<u64> {
+    let seen: Vec<u64> = []
+    for _ in 0..frames { for rule in it_advance(mut watch, mut show) { seen.push(rule) } }
+    seen
+}
+
+test "input trigger: a timer counting down reports its marks and the tick that ends it" {
+    for overrun in [false, true] {
+        let show = it_show()
+        it_timer(mut show, "down", freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 200, overrun })
+        let watch = it_watch(show, [
+            it_rule(1, 1, .CountdownCompleted { clock: "down" }, 1), it_rule(2, 1, .CountdownRemaining { clock: "down", remaining_ms: 50 }, 1),
+            it_rule(3, 1, .CountdownTime { clock: "down", value_ms: 120 }, 1), it_rule(4, 1, .CountdownRemaining { clock: "down", remaining_ms: 500 }, 1),
+            it_rule(5, 1, .CountdownTime { clock: "down", value_ms: -60 }, 1),
+        ])
+        assert it_run(mut watch, mut show, 10).is_empty()
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Start }).is_empty()
+        // The timer that stops at zero reports it on the tick that stops it.
+        let seen = it_run(mut watch, mut show, 12)
+        assert seen == (if overrun { [3, 2, 1, 5] } else { [3, 2, 1] })
+        assert show.clocks[0].expired && show.clocks[0].running == overrun
+        // Resetting it arms the marks again. Setting it past them does not fire.
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Reset }).is_empty()
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Start }).is_empty()
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Set { value_ms: 80 } }).is_empty()
+        assert it_run(mut watch, mut show, 4) == [2, 1]
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Set { value_ms: 100 } }).is_empty()
+        assert it_match(mut watch, mut show, .ControlClock { name: "down", operation: .Adjust { delta_ms: -100 } }).is_empty()
+    }
+}
+
+test "input trigger: a timer counting up completes at its limit and a time of day never does" {
+    let show = it_show()
+    it_timer(mut show, "up", freemix.model.ProductionClockSetup { clock: 1, limit_ms: .Some(200) })
+    let rules: Vec<freemix.model.InputTriggerRule> = [
+        it_rule(1, 1, .CountdownCompleted { clock: "up" }, 1), it_rule(2, 1, .CountdownRemaining { clock: "up", remaining_ms: 120 }, 1),
+        it_rule(3, 1, .CountdownTime { clock: "up", value_ms: 120 }, 1),
+    ]
+    let watch = it_watch(show, rules)
+    assert it_match(mut watch, mut show, .ControlClock { name: "up", operation: .Start }).is_empty()
+    assert it_run(mut watch, mut show, 12) == [2, 3, 1]
+    show.clocks[0].saved = .Some(freemix.model.ProductionClock { id: 1, name: "up", kind: .TimeOfDay })
+    assert freemix.engine.InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules }, show) is .Err(.WrongClock { rule: 1 })
+}
+
+test "input trigger: the replay deck completes at its end and not when it is stopped" {
+    let deck = it_in(5)
+    let show = it_step(it_show(), .AddInput { input: deck, name: "Replay", source: .Replay })
+    show.replay.duration_ms = 100
+    show.replay.mode = .ReplayOutput
+    let watch = it_watch(show, [it_rule(1, 5, .ReplayCompleted, 1)])
+    assert it_match(mut watch, mut show, .ReplayControl { operation: .Play }).is_empty()
+    assert it_advance(mut watch, mut show).is_empty()
+    assert it_match(mut watch, mut show, .ReplayControl { operation: .Stop }).is_empty()
+    assert it_match(mut watch, mut show, .ReplayControl { operation: .Play }).is_empty()
+    let seen: Vec<u64> = []
+    for _ in 0..8 { for rule in it_advance(mut watch, mut show) { seen.push(rule) } }
+    assert seen == [1]
+}
+
+test "input trigger: a launch refuses bad rules and stays silent without any" {
+    let show = it_show()
+    let bad: Vec<(freemix.model.InputTriggerRule, freemix.engine.InputTriggerLaunchIssue)> = [
+        (it_rule(1, 88, .TransitionIn, 1), .UnknownInput { rule: 1 }), (it_rule(1, 1, .TransitionIn, 99), .UnknownShortcut { rule: 1 }),
+        (it_rule(1, 1, .Completed, 1), .WrongInput { rule: 1 }), (it_rule(0, 1, .TransitionIn, 1), .InvalidConfig),
+        (it_rule(1, 1, .PlaybackTime { frames: 0 }, 1), .InvalidConfig), (it_rule(1, 1, .CountdownCompleted { clock: " " }, 1), .InvalidConfig),
+        (it_rule(1, 1, .TransitionIn, 1, 90_001), .InvalidConfig),
+    ]
+    for row in bad {
+        let .Err(issue) = freemix.engine.InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules: [row.0.clone()] }, show) else {
+            assert false
+            return
+        }
+        assert issue == row.1
+    }
+    let twice = freemix.model.InputTriggerConfig { rules: [it_rule(1, 1, .TransitionIn, 1), it_rule(1, 2, .TransitionIn, 1)] }
+    assert (try freemix.model.validate_input_triggers(twice)).is_err()
+    let config = freemix.model.InputTriggerConfig { rules: [it_rule(1, 1, .TransitionIn, 1), it_rule(2, 1, .CountdownTime { clock: "a", value_ms: -5 }, 2, 9)] }
+    assert freemix.model.input_triggers_from_json(std.json.encode(config))? == config
+    assert (try freemix.model.input_triggers_from_json("{\"rules\":[{}]}")).is_err()
+    let off = freemix.engine.InputTriggerWatch.off()
+    assert off.is_off() && it_match(mut off, mut show, .Cut).is_empty()
+}
+
+test "input trigger: due actions run by due frame and then by event order, each in its own revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = it_rig(it_show(), [
+            it_rule(1, 2, .TransitionIn, 3, 5), it_rule(2, 2, .TransitionIn, 5, 2), it_rule(3, 1, .TransitionOut, 8, 2),
+        ])?
+        let _ = it_tick(mut rig, 10)
+        assert it_do(mut rig, "cut", .Cut) && rig.core.revision() == 1
+        // The commit itself fires nothing.
+        assert rig.triggers.pending_len() == 3 && rig.triggers.reports().is_empty()
+        let _ = it_tick(mut rig, 11)
+        assert rig.core.revision() == 1
+        let tick = it_tick(mut rig, 12)
+        assert rig.core.revision() == 3 && tick.show == rig.core.show() && tick.show.inputs[0].strip.muted
+        assert rig.triggers.reports().map { r => r.rule } == [3, 2]
+        assert it_program(rig) == 2
+        // A stalled host fires late but still once.
+        let _ = it_tick(mut rig, 40)
+        assert it_program(rig) == 3 && rig.core.revision() == 4 && rig.triggers.pending_len() == 0
+        let _ = it_tick(mut rig, 41)
+        assert rig.core.revision() == 4
+    }
+}
+
+test "input trigger: the shortcut's selection is the input that caused it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = it_rig(it_show(), [it_rule(1, 4, .OverlayIn, 7)])?
+        let _ = it_tick(mut rig, 1)
+        let show = it_step(rig.core.show(), .TakeOverlay { channel: 2, source: it_in(4) })
+        let out = freemix.engine.step(rig.core.show(), .TakeOverlay { channel: 2, source: it_in(4) })
+        rig.watch.observe(show, out.events, 1)
+        let _ = it_tick(mut rig, 2)
+        assert it_program(rig) == 4 && it_last(rig) == .Some(.Fired { revision: 1 })
+    }
+}
+
+test "input trigger: a fixed operator fires, and rights it lacks are refused without a change" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let caller = input_trigger_caller()
+        assert caller.role == .Operator && caller.web
+        assert authorize_action(caller, .FireShortcut).is_ok()
+        for action in [freemix.auth.Action.EditProject, .SetTitleFields, .CueEdit, .ManageUsers, .ProjectSave] {
+            assert authorize_action(caller, action).is_err()
+        }
+        // Shortcut 6 was saved by an editor. An admin's cut does not lend rights either.
+        let rig = it_rig(it_show(), [it_rule(1, 2, .TransitionIn, 6), it_rule(2, 2, .TransitionIn, 5)])?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "cut", .Cut)
+        let tick = it_tick(mut rig, 2)
+        assert rig.triggers.reports()[0] == InputTriggerReport { rule: 1, frame: 2, outcome: .Refused { code: "forbidden" } }
+        assert it_last(rig) == .Some(.Fired { revision: 2 }) && rig.core.revision() == 2
+        assert tick.diagnostics.len() == 1 && rig.triggers.pending_len() == 0
+        // A role written into the document changes nothing.
+        let text = std.json.encode(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 6)] })
+        let forged = "{\"role\":\"Admin\",${text[1..text.len()]}"
+        if (try freemix.model.input_triggers_from_json(forged)) is .Ok(config) {
+            assert !std.json.encode(config).contains("Admin")
+        }
+        assert input_trigger_caller() == caller
+    }
+}
+
+test "input trigger: closing, replacing or leaving cancels a delayed action" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let hold = it_rule(1, 2, .TransitionIn, 4, 5)
+        hold.while_active = true
+        let rig = it_rig(it_show(), [hold, it_rule(2, 1, .TransitionOut, 3, 5)])?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "in", .Cut) && rig.triggers.pending_len() == 2
+        assert it_do(mut rig, "out", .Cut) && rig.triggers.pending_len() == 1
+        assert it_last(rig) == .Some(.Cancelled)
+        // Rule 2 belongs to this opening of input 1.
+        let show = rig.core.show()
+        show.inputs[0].generation += 1
+        input_trigger_prune(mut rig.triggers, show, 2)
+        assert rig.triggers.pending_len() == 0 && it_last(rig) == .Some(.Cancelled)
+        let _ = it_tick(mut rig, 9)
+        assert rig.core.revision() == 2
+        // A real close and reopen is a new opening, and a removal unbinds.
+        let watch = it_watch(it_show(), [it_rule(1, 4, .TransitionIn, 1)])
+        let live = it_show()
+        live.shortcuts.clear()
+        let first = live.inputs[3].generation
+        assert it_match(mut watch, mut live, .SetInputLifecycle { edit: .SetClosed { input: it_in(4), closed: true } }).is_empty()
+        assert it_match(mut watch, mut live, .SetInputLifecycle { edit: .SetClosed { input: it_in(4), closed: false } }).is_empty()
+        assert live.inputs[3].generation > first && watch.unbound().is_empty()
+        assert it_match(mut watch, mut live, .RemoveInput { input: it_in(4) }).is_empty() && watch.unbound() == [1]
+        assert it_match(mut watch, mut live, .AddInput { input: it_in(4), name: "Other", source: .Bars }).is_empty()
+        assert it_match(mut watch, mut live, .TakeInput { input: it_in(4) }).is_empty()
+    }
+}
+
+test "input trigger: cooldown, the queue and the runaway limit hold" {
+    let watch = it_watch(it_show(), [it_rule(1, 1, .TransitionIn, 1, 100), it_rule(2, 2, .TransitionIn, 1)])
+    let triggers = InputTriggers.new(watch)
+    triggers.rows[0].rule.cooldown_frames = 10
+    triggers.ingest([it_hit(1, 5), it_hit(1, 14), it_hit(1, 15)], 15)
+    assert triggers.pending_len() == 2 && triggers.reports().map { r => r.outcome.clone() } == [.Cooldown]
+    for i in 0..MAX_INPUT_TRIGGER_HITS_PER_WINDOW { triggers.ingest([it_hit(2, 20 + i)], 20 + i) }
+    assert triggers.pending_len() == 2 + MAX_INPUT_TRIGGER_HITS_PER_WINDOW
+    triggers.ingest([it_hit(2, 60)], 60)
+    // The rule stops, and what it had queued goes with it.
+    assert triggers.pending_len() == 2
+    let rows = triggers.reports()
+    assert rows[rows.len() - 1].outcome == .Runaway && rows.len() <= MAX_INPUT_TRIGGER_REPORTS
+    triggers.ingest([it_hit(2, 5000)], 5000)
+    assert triggers.pending_len() == 2
+    triggers.rows[0].rule.cooldown_frames = 0
+    triggers.rows[0].hits = 0
+    while triggers.pending.len() < MAX_INPUT_TRIGGER_PENDING { triggers.pending.push(triggers.pending[0]) }
+    triggers.ingest([it_hit(1, 6000)], 6000)
+    assert triggers.pending_len() == MAX_INPUT_TRIGGER_PENDING
+}
+
+test "input trigger: rules that fire each other advance one frame at a time and then stop" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // Input 1 takes input 2 and input 2 takes input 1, for ever.
+        let rig = it_rig(it_show(), [it_rule(1, 1, .TransitionIn, 2), it_rule(2, 2, .TransitionIn, 1)])?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "cut", .Cut)
+        for frame in 2..=20u64 {
+            let before = rig.core.revision()
+            let _ = it_tick(mut rig, frame)
+            assert rig.core.revision() <= before + 1
+        }
+        assert rig.core.revision() == 2 + MAX_INPUT_TRIGGER_DEPTH && it_last(rig) == .Some(.ChainLimit)
+        assert rig.triggers.pending_len() == 0
+        // The operator can still start the chain again.
+        assert it_do(mut rig, "again", .Cut) && rig.triggers.pending_len() == 1
+    }
+}
+
+test "input trigger: one frame submits a bounded number and keeps the rest due" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rules: Vec<freemix.model.InputTriggerRule> = []
+        for id in 1..=10u64 { rules.push(it_rule(id, 2, .TransitionIn, 5)) }
+        let rig = it_rig(it_show(), rules)?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "cut", .Cut)
+        let _ = it_tick(mut rig, 2)
+        assert rig.triggers.reports().len() == MAX_INPUT_TRIGGER_FIRES_PER_FRAME && rig.triggers.pending_len() == 2
+        let _ = it_tick(mut rig, 3)
+        assert rig.triggers.pending_len() == 0 && rig.triggers.reports().map { r => r.rule } == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    }
+}
+
+test "input trigger: a failed append keeps the action, and refusals end" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = it_rig(it_show(), [it_rule(1, 2, .TransitionIn, 3), it_rule(2, 2, .TransitionIn, 4)])?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "cut", .Cut)
+        let keys: Vec<str> = []
+        let tick = rig.core.tick(2, 66)
+        let shown = tick.show.clone()
+        run_input_triggers(mut rig.core, mut rig.triggers, mut tick, { mut core, cmd =>
+            keys.push(cmd.id.clone())
+            InputTriggerReply { result: .Err(.Internal { detail: "disk" }), signals: [] }
+        })
+        // Rule 2 did not overtake rule 1, and the picture did not move.
+        assert keys == ["input-trigger-1-2-1-1"] && tick.show == shown && tick.diagnostics.len() == 1
+        assert rig.triggers.pending_len() == 2
+        for frame in 3..=9u64 {
+            let next = rig.core.tick(frame, frame * 33)
+            run_input_triggers(mut rig.core, mut rig.triggers, mut next, { mut core, cmd =>
+                keys.push(cmd.id.clone())
+                InputTriggerReply { result: .Err(.Internal { detail: "disk" }), signals: [] }
+            })
+        }
+        assert keys.len() == 5 && rig.triggers.pending_len() == 2
+        // The journal works again; both run in their order.
+        let _ = it_tick(mut rig, 40)
+        assert it_program(rig) == 4 && rig.core.revision() == 3
+        assert rig.triggers.reports().map { r => r.rule } == [1, 2]
+
+        // A retryable refusal is tried a few times, each with its own key.
+        assert it_do(mut rig, "back", .SelectPreview { input: pc_id(2) }) && it_do(mut rig, "cut2", .Cut)
+        let _ = rig.triggers.cancel(.Some(2), 40)
+        keys.clear()
+        for frame in 41..=50u64 {
+            let next = rig.core.tick(frame, frame * 33)
+            run_input_triggers(mut rig.core, mut rig.triggers, mut next, { mut core, cmd =>
+                keys.push(cmd.id.clone())
+                InputTriggerReply { result: .Ok(simple_rejected(cmd.id, "busy", "busy", core.revision(), true, .None)), signals: [] }
+            })
+        }
+        assert keys.len() == 4 && keys[0] != keys[1] && rig.triggers.pending_len() == 0
+        assert it_last(rig) == .Some(.Refused { code: "busy" })
+    }
+}
+
+test "input trigger: an action too late for the picture expires and a new project drops everything" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = it_rig(it_show(), [it_rule(1, 2, .TransitionIn, 3, 2)])?
+        let _ = it_tick(mut rig, 1)
+        assert it_do(mut rig, "cut", .Cut)
+        let _ = it_tick(mut rig, 3 + MAX_INPUT_TRIGGER_LATE_FRAMES + 1)
+        assert rig.core.revision() == 1 && it_last(rig) == .Some(.Expired)
+        rig.triggers.ingest([.Hit { rule: 1, input: it_in(2), generation: 0, frame: 300 }], 300)
+        assert rig.triggers.pending_len() == 1
+        rig.watch.observe(rig.core.show(), [.ProjectReplaced { name: "Other" }], 300)
+        rig.triggers.ingest(rig.watch.drain(), 300)
+        assert rig.triggers.pending_len() == 0 && rig.watch.unbound() == [1]
+    }
+}

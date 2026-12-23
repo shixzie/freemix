@@ -297,6 +297,10 @@ pub fn command_payload_to_engine_plan(
         .Scene { edit } => scene_plan(edit),
         .Title { operation } => title_plan(show, operation, web),
         .Mixer { operation } => mixer_plan(operation, show),
+        .MicAutomix { operation } => {
+            let config = mic_desk_plan(operation, show.mic_automix)?
+            .Ok(ControlCommandPlan { commands: [.SetMicAutomix { config }] })
+        },
         .ProductionClock { operation } => {
             let command: freemix.engine.EngineCommand = match clock_desk_plan(operation, show)? {
                 .Operate { name, operation } => .ControlClock { name, operation },
@@ -663,6 +667,7 @@ pub fn payload_required_action(
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,
         .Mixer { operation } => mixer_action(operation),
+        .MicAutomix { operation } => mic_desk_action(operation),
         .ProductionClock { operation } => clock_desk_action(operation),
         .Cue { .. } => .CueGo,
         // Submission also checks what a fired shortcut would run.

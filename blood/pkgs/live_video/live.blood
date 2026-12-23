@@ -35,6 +35,9 @@ pub enum VideoError {
 /// One cache per loaded show. Replace on project reload (title IDs and
 /// revision numbers are show-local). Ordinary provider frames are borrowed.
 pub struct Cache {
+    /// Set once for the show. Rasters may be exchanged between consumers,
+    /// but this choice and these counters stay with the live compositor.
+    pub linear: LinearVideoStatus = LinearVideoStatus {}
     priv titles: freemix.render.TitleRenderCache
     priv assets: freemix.titles.TitleAssets
     priv asset_revision: u64
@@ -164,6 +167,15 @@ priv fn render_on(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    if cache.linear.enabled {
+        match (try render_float(mut cache, show, project, sources, bus, width, height, FloatOptions {})) {
+            .Ok(frame) => {
+                cache.linear.pictures = cache.linear.pictures.saturating_add(1)
+                return move frame
+            }
+            .Err(error) => linear_fallback(mut cache.linear, error)?
+        }
+    }
     let c = begin(mut cache, show, project, width, height)?
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {

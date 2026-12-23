@@ -1,0 +1,35 @@
+namespace freemix.protocol
+
+test "ptz control: requests are bounded and round-trip" {
+    let target = PtzTarget { input: WireInputId { value: 3 }, run: 9, generation: 0, epoch: 1 }
+    let good: Vec<PtzCommand> = [.Stop { input: target.input }, .Recall { target, slot: 4 }, .Focus { target, auto: false }, .Clear { target, slot: 1 },
+        .Drive { target, serial: 1, pan: -1000, tilt: 1000, zoom: 0, focus: 5, hold_ms: 100 }]
+    for command in good {
+        let req = PtzControlRequest { request_id: "a", expected_revision: .None, deadline_ms: .Some(5), command }
+        req.validate()?
+        assert std.json.decode<PtzControlRequest>(std.json.encode(req))? == req
+        assert req.command.input() == target.input
+    }
+    let bad: Vec<PtzCommand> = [.Stop { input: WireInputId { value: 0 } }, .Recall { target: PtzTarget { run: 0, ..target }, slot: 4 },
+        .Drive { target, serial: 0, pan: 0, tilt: 0, zoom: 0, focus: 0, hold_ms: 100 },
+        .Drive { target, serial: 1, pan: 1001, tilt: 0, zoom: 0, focus: 0, hold_ms: 100 },
+        .Drive { target, serial: 1, pan: 0, tilt: 0, zoom: 0, focus: -1001, hold_ms: 100 },
+        .Drive { target, serial: 1, pan: 0, tilt: 0, zoom: 0, focus: 0, hold_ms: 99 },
+        .Drive { target, serial: 1, pan: 0, tilt: 0, zoom: 0, focus: 0, hold_ms: 1001 }]
+    for command in bad { assert (try command.validate()).is_err() }
+}
+
+test "ptz control: a status names each camera once and carries only tokens" {
+    let camera = PtzDeskCamera { input: WireInputId { value: 3 }, generation: 2, epoch: 5, serial: 1, state: .Ready, resting: false, held: true,
+        yours: true, recalling: .Some(2), presets: 4, position: .Some(PtzDeskPosition { pan: -5, tilt: 6 }), last: .Some("no_answer") }
+    let status = PtzDeskStatus { request_id: "a", revision: 3, run: 9, closing: false,
+        server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, cameras: [camera.clone()] }
+    status.validate()?
+    assert std.json.decode<PtzDeskStatus>(std.json.encode(status))? == status
+    assert camera.target(9) == (PtzTarget { input: camera.input, run: 9, generation: 2, epoch: 5 })
+    let leak = status.clone()
+    leak.cameras[0].last = .Some("192.0.2.7:52381")
+    assert (try leak.validate()).is_err()
+    status.cameras.push(camera.clone())
+    assert (try status.validate()).is_err()
+}

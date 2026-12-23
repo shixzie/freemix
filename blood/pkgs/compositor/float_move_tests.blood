@@ -1,0 +1,120 @@
+namespace freemix.compositor
+
+priv const MOVES: [FloatMove; 5] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom]
+
+// Red counts columns and green counts rows, both times `gain`.
+priv fn mv_ramp(w: u64, h: u64, gain: f32) -> FloatPicture {
+    let p = FloatPicture.solid(w, h, [0.0, 0.0, 0.0, 1.0])
+    for y in 0..h {
+        for x in 0..w {
+            p.data[(y * w + x) * 4] = x.to_f32() * gain
+            p.data[(y * w + x) * 4 + 1] = y.to_f32() * gain
+        }
+    }
+    p
+}
+
+priv fn mv_is(p: FloatPicture, x: u64, y: u64, want: [f32; 4]) -> bool {
+    for k in 0..4 { if (p.data[(y * p.width + x) * 4 + k] - want[k]).abs() > 2.0e-5 { return false } }
+    true
+}
+
+test "float motion: a halfway fly keeps highlights and negative light at its soft edge" {
+    let from = FloatPicture.solid(4, 2, [0.0, 0.0, 1.0, 1.0])
+    let to = FloatPicture.solid(4, 2, [8.0, -0.5, 0.0, 1.0])
+    let out = float_move(.Fly, from, to, 1, 2)?
+    // Scale 3/4 and two pixels right: columns 2 and 3 are covered 5/12 and 5/6.
+    assert mv_is(out, 1, 0, [0.0, 0.0, 1.0, 1.0])
+    assert mv_is(out, 2, 1, [3.333333, -0.2083333, 0.5833333, 1.0])
+    assert mv_is(out, 3, 0, [6.666667, -0.4166667, 0.1666667, 1.0])
+}
+
+test "float motion: turn, zoom and cube positions match hand-worked fractions" {
+    let ramp = mv_ramp(4, 4, 1.0)
+    let clear = FloatPicture.solid(4, 4, [0.0, 0.0, 0.0, 0.0])
+    // A quarter turn: columns read rows, at 5/6 and 13/6.
+    assert mv_is(float_move(.FlyRotate, clear, ramp, 1, 2)?, 3, 1, [0.8333333, 2.1666667, 0.0, 1.0])
+    // Outgoing at 1.5x and incoming at 2.5x, mixed 3 to 1.
+    assert mv_is(float_move(.CrossZoom, mv_ramp(8, 8, 1.0), mv_ramp(8, 8, 10.0), 1, 4)?, 5, 2, [13.625, 9.125, 0.0, 1.0])
+    // Half a cube turn, worked out in f64 from the two face planes.
+    let cube = float_move(.Cube, mv_ramp(8, 2, 1.0), FloatPicture.solid(8, 2, [9.0, 9.0, 9.0, 1.0]), 1, 2)?
+    assert mv_is(cube, 3, 1, [6.8456687, 0.9626821, 0.0, 1.0])
+    assert mv_is(cube, 1, 1, [3.6267481, 0.9687724, 0.0, 0.9687724])
+}
+
+test "float motion: a half-turned cube mirrors itself with no gap at the edge" {
+    let from = mv_ramp(12, 5, 1.0)
+    let to = from.clone()
+    for y in 0..5 { for x in 0..12 { to.data[(y * 12 + x) * 4] = (11 - x).to_f32() } }
+    for kind in [FloatMove.Cube, FloatMove.CubeZoom] {
+        let out = float_move(kind, from, to, 1, 2)?
+        for y in 0..5 {
+            for x in 0..12 {
+                for k in 0..4 { assert fc_near(out.data[(y * 12 + x) * 4 + k], out.data[(y * 12 + 11 - x) * 4 + k], 2.0e-5) }
+            }
+        }
+        assert out.data[(2 * 12 + 5) * 4 + 3] > 0.9999 && out.data[(2 * 12 + 6) * 4 + 3] > 0.9999
+    }
+}
+
+test "float motion: bands painted apart are the whole move and the ends are copies" {
+    let from = mv_ramp(9, 7, 0.3)
+    let to = FloatPicture.solid(9, 7, [0.1, 5.0, -0.2, 0.6])
+    for kind in MOVES {
+        for n in [0u32, 1, 3, 6, 7] {
+            let whole = float_move(kind, from, to, n, 7)?
+            if n == 0 { assert whole == from }
+            if n == 7 { assert whole == to }
+            let at: u64 = 0
+            while at < 7 {
+                let rows = std.num.min(at + 1, 7 - at)
+                let band: Vec<f32> = Vec.filled(rows * 36, 9.0f32)
+                float_move_band(kind, from, to, n, 7, mut band, at)?
+                assert band == whole.data[at * 36..(at + rows) * 36].to_vec()
+                at += rows
+            }
+        }
+    }
+}
+
+test "float motion: tiny frames and extreme progress stay finite, bounded and continuous" {
+    let top: u32 = 4_294_967_295
+    let sizes: [(u64, u64); 5] = [(1, 1), (1, 6), (6, 1), (2, 3), (33, 2)]
+    for size in sizes {
+        let from = FloatPicture.solid(size.0, size.1, [1.0, 0.0, 0.5, 1.0])
+        let to = FloatPicture.solid(size.0, size.1, [0.0, 1.0, 0.5, 1.0])
+        for kind in MOVES {
+            for n in [1u32, 2, 1_431_655_765, 2_147_483_647, 2_147_483_648, 4_294_967_294] {
+                let out = float_move(kind, from, to, n, top)?
+                for v in out.data { assert v >= -1.0e-6 && v <= 1.00001 }
+                // Only a cube uncovers the canvas.
+                if kind != .Cube && kind != .CubeZoom {
+                    for i in 0..size.0 * size.1 { assert fc_near(out.data[i * 4 + 3], 1.0, 1.0e-5) }
+                }
+            }
+            // One step in four billion from an end is that end. Angles are whole
+            // millidegrees, so a turn may lag by one of them.
+            let near = float_move(kind, from, to, top - 1, top)?
+            for i in 0..near.data.len() { assert fc_near(near.data[i], to.data[i], 2.0e-3) }
+        }
+    }
+}
+
+test "float motion: bad progress, sizes and bands are refused before drawing" {
+    let a = FloatPicture.solid(3, 2, [1.0, 1.0, 1.0, 1.0])
+    let b = FloatPicture.solid(2, 3, [1.0, 1.0, 1.0, 1.0])
+    for kind in MOVES {
+        assert (try float_move(kind, a, a, 1, 0)) is .Err(.Unsupported { .. })
+        assert (try float_move(kind, a, a, 3, 2)) is .Err(.Unsupported { .. })
+        assert (try float_move(kind, a, b, 1, 2)) is .Err(.Layout { .. })
+    }
+    let band: Vec<f32> = Vec.filled(12, 7.0f32)
+    assert (try float_move_band(.Fly, a, a, 1, 2, mut band, 2)) is .Err(.Layout { .. })
+    assert (try float_move_band(.Fly, a, a, 1, 2, mut band, 18_446_744_073_709_551_615)) is .Err(.Layout { .. })
+    for v in band { assert v == 7.0 }
+    let uneven: Vec<f32> = Vec.filled(11, 7.0f32)
+    assert (try float_move_band(.Fly, a, a, 1, 2, mut uneven, 0)) is .Err(.Layout { .. })
+    let short = a.clone()
+    short.data.truncate(20)
+    assert (try float_move(.Cube, a, short, 1, 2)) is .Err(.Layout { .. })
+}

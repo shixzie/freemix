@@ -1,0 +1,123 @@
+namespace freemix.routing
+
+// PTZ camera control for the CLI and the Studio console: the grammar, the
+// binding of a command to the camera state the operator saw, and the text.
+
+pub const PTZ_BOARD_USAGE: str = "ptz [status] | ptz stop INPUT | ptz nudge INPUT PAN TILT [ZOOM [FOCUS]] | ptz recall INPUT SLOT | ptz focus INPUT auto|manual"
+/// How long one typed nudge moves the camera.
+pub const PTZ_NUDGE_MS: u64 = 300
+
+@derive(Copy, Eq, Show)
+pub enum PtzBoardAction {
+    Help
+    Status
+    Stop { input: u64 }
+    Nudge { input: u64, pan: i32, tilt: i32, zoom: i32, focus: i32 }
+    Recall { input: u64, slot: u16 }
+    Focus { input: u64, auto: bool }
+}
+
+/// The least role. The daemon checks the permission itself.
+pub fn PtzBoardAction.role(action: PtzBoardAction) -> freemix.protocol.Role {
+    match action { .Help | .Status => .Viewer, _ => .Operator }
+}
+
+pub fn ptz_board_help() -> str {
+    "  ${PTZ_BOARD_USAGE}\n    Moves a camera launched with --ptz. Speeds are -1000 to 1000: right, up, tele and far are positive\n"
+}
+
+/// Whether `parse_ptz_board` takes this line.
+pub fn is_ptz_board(words: [str]) -> bool { !words.is_empty() && words[0] == "ptz" }
+
+priv fn ptz_speed(text: str) -> i32 fails { Usage } {
+    let full = freemix.protocol.PTZ_FULL_SPEED.to_i64()
+    let .Some(n) = freemix.protocol.parse_canonical_i64(text) else { fail problem("PTZ speeds are whole numbers from -1000 to 1000") }
+    if n < -full || n > full { fail problem("PTZ speeds are whole numbers from -1000 to 1000") }
+    n.to_i32()
+}
+
+/// Errors repeat no argument.
+pub fn parse_ptz_board(words: [str]) -> PtzBoardAction fails { Usage } {
+    let count = words.len()
+    if !is_ptz_board(words) { fail problem(PTZ_BOARD_USAGE) }
+    if count == 1 { return .Status }
+    match words[1] {
+        "status" if count == 2 => .Status,
+        "help" if count == 2 => .Help,
+        "stop" if count == 3 => .Stop { input: positive(words[2], "input")? },
+        "nudge" if count >= 5 && count <= 7 => {
+            let zoom: i32 = 0
+            let focus: i32 = 0
+            if count > 5 { zoom = ptz_speed(words[5])? }
+            if count > 6 { focus = ptz_speed(words[6])? }
+            .Nudge { input: positive(words[2], "input")?, pan: ptz_speed(words[3])?, tilt: ptz_speed(words[4])?, zoom, focus }
+        },
+        "recall" if count == 4 => {
+            let .Some(slot) = freemix.protocol.parse_canonical_u64(words[3]) else { fail problem("slot must be a number") }
+            if slot > 254 { fail problem("slot must be 0-254") }
+            .Recall { input: positive(words[2], "input")?, slot: slot.to_u16() }
+        },
+        "focus" if count == 4 && (words[3] == "auto" || words[3] == "manual") =>
+            .Focus { input: positive(words[2], "input")?, auto: words[3] == "auto" },
+        _ => fail problem(PTZ_BOARD_USAGE),
+    }
+}
+
+priv fn ptz_camera(status: freemix.protocol.PtzDeskStatus, input: u64) -> Option<freemix.protocol.PtzDeskCamera> {
+    for camera in status.cameras { if camera.input.value == input { return .Some(camera.clone()) } }
+    .None
+}
+
+/// A stop needs no status, so send it without waiting for one.
+pub fn ptz_stop_now(action: PtzBoardAction) -> Option<freemix.protocol.PtzCommand> {
+    match action { .Stop { input } => .Some(.Stop { input: freemix.protocol.WireInputId { value: input } }), _ => .None }
+}
+
+/// Binds a command to the status just read. Send the result once. After a
+/// lost answer read the status again.
+pub fn bind_ptz_board(status: freemix.protocol.PtzDeskStatus, action: PtzBoardAction)
+    -> Result<freemix.protocol.PtzCommand, freemix.protocol.PtzFault> {
+    if ptz_stop_now(action) is .Some(cmd) { return .Ok(cmd) }
+    let input: u64 = match action {
+        .Nudge { input, .. } => input,
+        .Recall { input, .. } => input,
+        .Focus { input, .. } => input,
+        _ => return .Err(.Invalid),
+    }
+    let .Some(camera) = ptz_camera(status, input) else { return .Err(.NotGranted) }
+    if status.closing { return .Err(.Closing) }
+    match camera.state {
+        .Unbound | .Replaced => return .Err(.Unbound),
+        .Connecting | .Lost => return .Err(.Offline),
+        .Ready => {},
+    }
+    if camera.held && !camera.yours { return .Err(.Busy) }
+    let target = camera.target(status.run)
+    match action {
+        .Nudge { pan, tilt, zoom, focus, .. } =>
+            .Ok(.Drive { target, serial: camera.serial.saturating_add(1), pan, tilt, zoom, focus, hold_ms: PTZ_NUDGE_MS }),
+        .Recall { slot, .. } => if slot < camera.presets { .Ok(.Recall { target, slot }) } else { .Err(.Slot) },
+        .Focus { auto, .. } => .Ok(.Focus { target, auto }),
+        _ => .Err(.Invalid),
+    }
+}
+
+/// The whole answer to `ptz status`.
+pub fn ptz_board_text(status: freemix.protocol.PtzDeskStatus) -> str {
+    if status.cameras.is_empty() { return "No PTZ camera was granted at launch\n" }
+    let out = if status.closing { "PTZ closing\n" } else { "" }
+    for c in status.cameras {
+        out.push("ptz input ${c.input.value} ${c.state.token()}")
+        if c.recalling is .Some(slot) { out.push(" recalling=${slot}") }
+        else if c.resting { out.push(" resting") }
+        else if c.held { out.push(" moving") }
+        // Nothing drives it here, but the camera has not confirmed that.
+        else { out.push(" unconfirmed") }
+        if c.held { out.push(if c.yours { " by=you" } else { " by=another" }) }
+        if c.presets > 0 { out.push(" presets=0-${c.presets - 1}") }
+        if c.position is .Some(p) { out.push(" pan=${p.pan} tilt=${p.tilt}") }
+        if c.last is .Some(why) { out.push(" last=${why}") }
+        out.push("\n")
+    }
+    out
+}

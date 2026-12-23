@@ -25,6 +25,8 @@ priv struct MonitorDeck {
     owner: u64 = 0
     generation: u64 = 0
     blank: bool = false
+    /// Cleared with this deck's generation on a seek, new cue or reopen.
+    was_playing: bool = false
     extra: Vec<f32> = []
 }
 
@@ -267,6 +269,15 @@ pub fn ReplaySession.frame(
     }
 }
 
+/// Sample the worker's end edge exactly once, even if automatic return
+/// later retries. A stopped, paused or re-cued deck did not finish.
+priv fn observe_deck_end(mut core: freemix.control.ControlCore, mut deck: MonitorDeck, position: DeckPosition) {
+    if deck.was_playing && !position.playing && position.ended && deck.input is .Some(id) {
+        core.recorded_deck_ended(id, deck.owner)
+    }
+    deck.was_playing = position.playing
+}
+
 /// Arm only while the deck is playing on Program. A still taken to air
 /// after an off-air finish never fires an old return. While a transport
 /// command is in flight, let its result settle before changing Program.
@@ -274,6 +285,8 @@ pub fn ReplaySession.return_if_due(mut s: ReplaySession, mut core: freemix.contr
     -> freemix.control.ReturnOutcome needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let previous = s.media.air.take()
     if core.server != s.server { return .Cancelled }
+    observe_deck_end(mut core, mut s.media.a, s.media.state.a)
+    observe_deck_end(mut core, mut s.media.b, s.media.state.b)
     let show = freemix.engine.authority_show_view(core.engine)
     let .Some(input) = show.current_program() else { return .Cancelled }
     let (position, cue) = if s.media.a.input == .Some(input) { (s.media.state.a, s.media.a.generation) }

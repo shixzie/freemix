@@ -2,7 +2,7 @@ namespace freemixd_main
 
 priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
     caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>)
-    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver }
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.ptz.PtzDesk }
     fails { freemix.ingress.AuthorityError } {
     let scoped = freemix.control.peer_command(caller, cmd, original)
     state.with_try { mut core =>
@@ -13,6 +13,9 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
         let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
         if core.revision() != before {
             let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
+            // An edit can retire a camera between two video frames. Stop it
+            // before acquisition work on the replacement can begin.
+            if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { ptz_bind_show(core, now) }
             if changed { update_inputs(media, mut core) }
             if changed || cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } { update_holds(media, core) }
             // A generator or resident clip may fire on the very next command.

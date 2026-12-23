@@ -1,0 +1,13 @@
+namespace freemixd_main
+
+test "ptz control: the auth gate lets operators move cameras and everyone look" {
+    provide { freemix.auth.AuthGate.Memory } {
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 2, role }
+            assert ptz_denied(caller, "r", false, 4) is .None
+            assert ptz_denied(caller, "r", true, 4).is_none() == role.allows_transition()
+        }
+        let viewer = freemix.ingress.CallerContext { principal_id: 1, session_id: 2, role: .Viewer }
+        assert ptz_denied(viewer, "r", true, 4) is .Some(.Rejected { id: "r", code: "forbidden", current_revision: 4, retryable: false, .. })
+    }
+}

@@ -148,6 +148,9 @@ pub struct ControlCore {
     /// Grants never survive a restart. Held runs require a fresh decision.
     priv script_grants: freemix.engine.ScriptGrants = freemix.engine.ScriptGrants {}
     priv script_held: freemix.engine.ScriptHeld = freemix.engine.ScriptHeld {}
+    /// Armed by this launch, outside of the editable project and history.
+    priv input_watch: freemix.engine.InputTriggerWatch = freemix.engine.InputTriggerWatch.off()
+    priv input_triggers: InputTriggers = InputTriggers.off()
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
@@ -342,6 +345,7 @@ pub fn ControlCore.tick(
     // Automatic takes must follow the same append-before-publication rule
     // as peer commands. tick_control commits both clocks on this frame.
     let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms, false, false)
+    core.input_watch.observe_tick(result.show, result.events, frame)
     observe_program(mut core)
     core.runtime = result.runtime.clone()
     core.now_frame = frame

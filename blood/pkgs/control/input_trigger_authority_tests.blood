@@ -1,0 +1,85 @@
+namespace freemix.control
+
+test "trigger authority: a failed or repeated transition cannot fire, and an unsaved action waits" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "trigger.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Go to 3",
+            action: .Actions { actions: [.Take { input: .Fixed { input: it_in(3) } }] } }]
+        let core = ControlCore.from_project(cfg, project)?
+        let _ = save_control_project(mut core)?
+        let rules = freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 1)] }
+        assert core.arm_input_triggers(rules).is_ok()
+        let command = pc_cmd("cut", "cut", .Cut)
+        let caller = pc_caller(.Operator)
+        provide { NoReturnWrites } {
+            assert (try recovery_submit(mut core, caller, command)).is_err()
+        }
+        let _ = tick_control(mut core, 1, 33)
+        assert core.revision() == 0 && core.input_triggers.reports().is_empty()
+        assert pc_accepted_revision(recovery_submit(mut core, caller, command)?) == 1
+        assert pc_accepted_revision(recovery_submit(mut core, caller, command)?) == 1
+        provide { NoReturnWrites } {
+            let held = tick_control(mut core, 2, 66)
+            assert held.show.current_program() == .Some(it_in(2)) && held.diagnostics.len() == 1
+        }
+        assert core.journal_sequence == 1 && core.input_triggers.pending_len() == 1
+        let shown = tick_control(mut core, 3, 99)
+        assert shown.show.current_program() == .Some(it_in(3)) && shown.show == core.show()
+        assert core.journal_sequence == 2 && core.input_triggers.reports() ==
+            [InputTriggerReport { rule: 1, frame: 3, outcome: .Fired { revision: 2 } }].to_vec()
+        assert pc_accepted_revision(recovery_submit(mut core, caller, command)?) == 1
+        let _ = tick_control(mut core, 4, 132)
+        assert core.revision() == 2 && core.input_triggers.reports().len() == 1
+        let back = recover_control_core(cfg, root)?
+        assert back.show().current_program() == .Some(it_in(3)) && back.input_watch.is_off()
+        assert back.input_triggers.pending_len() == 0
+    }
+}
+
+test "trigger authority: timer expiry fires in the arriving picture and chained actions wait for the next frame" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.new(it_show(), pc_new_project()?, ControlConfig.demo())
+        let definition = pj_def(1, "Closing", .CountDown { preset_ms: 1_000 })
+        let fingerprint = definition.fingerprint()
+        let add = clock_order("timer", .Create { definition })?
+        let start = clock_order("start", .Operate { clock: 1, fingerprint, operation: .Start })?
+        assert recovery_submit(mut core, pc_caller(.Admin), add)? is .Accepted { .. }
+        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+            it_rule(1, 1, .CountdownCompleted { clock: "Closing" }, 3),
+            it_rule(2, 3, .TransitionIn, 4), it_rule(3, 4, .TransitionIn, 6),
+        ] }).is_ok()
+        assert recovery_submit(mut core, pc_caller(.Operator), start)? is .Accepted { .. }
+        assert tick_control(mut core, 1, 33).show.current_program() == .Some(it_in(1))
+        assert tick_control(mut core, 60, 2_000).show.current_program() == .Some(it_in(3))
+        assert core.revision() == 3 && core.input_triggers.pending_len() == 1
+        assert tick_control(mut core, 61, 2_033).show.current_program() == .Some(it_in(4))
+        let denied = tick_control(mut core, 62, 2_066)
+        assert denied.diagnostics.len() == 1 && core.revision() == 4
+        assert core.input_triggers.reports()[2].outcome == .Refused { code: "forbidden" }
+    }
+}
+
+test "trigger authority: overflow cancels delayed work instead of losing a trailing cancellation" {
+    let show = it_show()
+    let keep = it_rule(1, 2, .TransitionIn, 3, 5)
+    keep.while_active = true
+    let watch = it_watch(show, [keep])
+    let queue = InputTriggers.new(watch)
+    let enter = freemix.engine.step(show, .Cut)
+    let exit = freemix.engine.step(enter.show, .Cut)
+    watch.observe(enter.show, enter.events, 1)
+    queue.ingest(watch.drain(), 1)
+    assert queue.pending_len() == 1
+    for _ in 0..=freemix.engine.MAX_INPUT_TRIGGER_SIGNALS {
+        watch.observe(exit.show, exit.events, 2)
+        watch.observe(enter.show, enter.events, 2)
+    }
+    watch.observe(exit.show, exit.events, 2)
+    queue.ingest(watch.drain(), 2)
+    assert queue.pending_len() == 0 && watch.dropped() > 0
+    watch.observe(enter.show, enter.events, 3)
+    queue.ingest(watch.drain(), 3)
+    assert queue.pending_len() == 1
+}

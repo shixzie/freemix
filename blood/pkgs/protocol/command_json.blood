@@ -36,6 +36,7 @@ priv enum DeskCommandJson {
     Scene { edit: SceneEdit }
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
+    MicAutomix { operation: MicDeskCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
     AddInput { input: WireInputId, name: str, source: LiveInputSource }
@@ -86,6 +87,7 @@ priv fn desk_command(move value: DeskCommandJson) -> CommandPayload {
         .Scene { edit } => .Scene { edit },
         .Title { operation } => .Title { operation },
         .Mixer { operation } => .Mixer { operation },
+        .MicAutomix { operation } => .MicAutomix { operation },
         .ReorderInputs { inputs } => .ReorderInputs { inputs },
         .RenameInput { input, name } => .RenameInput { input, name },
         .AddInput { input, name, source } => .AddInput { input, name, source },
@@ -135,6 +137,7 @@ impl std.Json for CommandPayload {
                     .Scene { edit } => .Scene { edit: edit.clone() },
                     .Title { operation } => .Title { operation: operation.clone() },
                     .Mixer { operation } => .Mixer { operation: operation.clone() },
+                    .MicAutomix { operation } => .MicAutomix { operation: operation.clone() },
                     .ReorderInputs { inputs } => .ReorderInputs { inputs: inputs.clone() },
                     .RenameInput { input, name } => .RenameInput { input, name: name.clone() },
                     .AddInput { input, name, source } => .AddInput { input, name: name.clone(), source: source.clone() },

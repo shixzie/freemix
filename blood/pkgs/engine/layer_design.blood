@@ -344,6 +344,7 @@ priv fn replay_history(mut show: ShowState, command: EngineCommand, mut events: 
             check_locked_inputs(show, command.clone())?
             replace_layer(mut show, scene, layer, true, mut events)?
         },
+        .SetMicAutomix { config } => replay_microphones(mut show, config, mut events)?,
         _ => { let _ = reduce_command(mut show, command, mut events, false)? },
     }
     .Ok(())

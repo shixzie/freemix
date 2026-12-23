@@ -228,7 +228,7 @@ pub fn tick_control(
     mut core: ControlCore,
     frame: u64,
     now_ms: u64,
-) -> freemix.engine.TickResult needs { freemix.persistence.ProjectPersistence } {
+) -> freemix.engine.TickResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let result = ControlCore.tick(mut core, frame, now_ms)
     commit_playlist_boundary(mut core, mut result)
     if !result.show.cues.is_empty() || !core.cue_retries.lists.is_empty() || core.cue_retries.journal.is_some() {
@@ -240,6 +240,7 @@ pub fn tick_control(
         core.cue_retries = move retries
     }
     commit_script_clock(mut core, mut result)
+    commit_input_triggers(mut core, mut result)
     move result
 }
 
@@ -428,6 +429,7 @@ priv enum Origin {
     CueClock { list: u64, frame: u64 }
     ScriptClock(str)
     DataFeed { input: u64, batch: u64 }
+    MicLaunch
 }
 
 priv struct Submission {
@@ -532,6 +534,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.Title { operation }) =>
                                     "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
                                 .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
+                                .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
                                 .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
                                 .Peer(.ScriptRecovery { operation }) =>
                                     "{\"operation\":\"${operation.token()}\",\"script\":${operation.script()}}",
@@ -545,6 +548,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
                                 .ScriptClock(summary) => summary.clone(),
                                 .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
+                                .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
                             }
                             let base_revision = new_revision - 1
                             let mutation = try {
@@ -587,6 +591,10 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         }
                     }
                     observe_program(mut core)
+                    if !core.input_watch.is_off() {
+                        let payloads = committed.events.map { e => e.payload.clone() }
+                        core.input_watch.observe(freemix.engine.authority_show_view(core.engine), payloads, core.now_frame)
+                    }
                     core.script_held.prune(freemix.engine.authority_show_view(core.engine))
                     let committed_receipt = committed.receipt.clone()
                     let accepted_id = match committed_receipt.clone() {

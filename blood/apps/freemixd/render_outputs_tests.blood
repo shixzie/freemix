@@ -1,0 +1,51 @@
+namespace freemixd_main
+
+test "render outputs: the launch selects linear video and exactly one complete key and fill grant" {
+    let base = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    let defaults = opt_serve(base)?
+    assert !defaults.linear_video && defaults.key_fill == (KeyFillLaunch {})
+    base.push("--linear-video")
+    assert opt_serve(base)?.linear_video
+    let duplicate = base.clone()
+    duplicate.push("--linear-video")
+    assert opt_error(duplicate).contains("--linear-video")
+    assert opt_error(["serve", "show.freemix", "--port", "8123", "--linear-video=no"]).contains("--linear-video")
+    base.push("--key-fill-input=1")
+    base.push("--key-fill-fill")
+    base.push("stream:5")
+    assert !opt_error(base).is_empty()
+    base.push("--key-fill-key=stream:6")
+    assert opt_error(base).contains("--native-media")
+    base.push("--native-media")
+    let options = opt_serve(base)?
+    assert options.linear_video && options.key_fill.input == .Some(1)
+    assert options.key_fill.fill == .Some(.Stream(5)) && options.key_fill.key == .Some(.Stream(6))
+    assert !describe_runtime_options(options).contains("stream:")
+}
+
+test "render outputs: a pair without other encoders is pumped, reported and drained" {
+    provide { std.sys.Clock.Fixed, KfCalls(KfTrouble { dying: 2 }), KeyFillPictures.Cpu, freemix.live_sink.Volume.Unavailable,
+        freemix.process.Processes.Unavailable,
+        freemix.presenter.Presenter.Off, DisplayProbe.Off, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let live = new_media()
+        live.key_fill = kf_desk(p, kf_streams(p))?
+        live.video.linear.enabled = true
+        live.frames.push(kf_picture(p.inputs[0].id.value, 200, 128))
+        let sound: Vec<f32> = Vec.filled(3200, 0.5f32)
+        feed_key_fill(mut live.key_fill, mut live.video, show, p, live.frames, sound, 20)
+        output_tick(mut live, show, p, 20)
+        let report = describe_media(live)
+        let .Some(pair) = report.key_fill else { assert false; return }
+        assert report.destinations.is_empty() && report.iso.is_none() && report.linear_video.enabled
+        assert pair.state == "waiting_to_reconnect" && pair.plane == .Some("key") && pair.pairs == 1
+        assert !std.json.encode(report).contains("secret")
+        show.current_frame += 1
+        feed_key_fill(mut live.key_fill, mut live.video, show, p, live.frames, sound, 800)
+        output_tick(mut live, show, p, 800)
+        assert kf_report(live.key_fill).state == "live"
+        assert service_outputs(mut live, true)
+        assert live.key_fill.sink.is_none() && kf_report(live.key_fill).state == "finished"
+    }
+}

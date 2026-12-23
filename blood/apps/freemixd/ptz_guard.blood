@@ -1,0 +1,25 @@
+namespace freemixd_main
+
+// The permission check in front of the PTZ desk, through the same `AuthGate`
+// as every other command. The desk checks the caller's role again itself.
+
+/// `None` lets the request through. Moving a camera, which can be on air,
+/// needs what a transition needs. Looking needs what the status needs.
+priv fn ptz_denied(caller: freemix.ingress.CallerContext, request_id: str, moves: bool, revision: u64)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let allowed = try {
+        let user = freemix.auth.UserId.new("user-${caller.principal_id}")?
+        let session = freemix.auth.SessionId.new("session-${caller.session_id}")?
+        let role: freemix.auth.Role = match caller.role {
+            .Viewer => .Viewer, .Graphics => .Graphics, .Audio => .Audio,
+            .Replay => .Replay, .Operator => .Operator, .Admin => .Admin,
+        }
+        freemix.auth.AuthGate.authorize(freemix.auth.Principal.for_role(user, session, role), if moves { .Transition } else { .ViewStatus })?
+        true
+    } catch { _ => false }
+    if allowed { return .None }
+    .Some(.Rejected {
+        id: request_id.clone(), code: "forbidden", message: "caller role is not authorized for this command", fields: [],
+        current_revision: revision, retryable: false, reason: .Some(.PermissionDenied),
+    })
+}

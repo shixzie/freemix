@@ -1,0 +1,251 @@
+namespace freemixd_main
+
+priv fn port_args(rows: Vec<(str, str)>) -> freemix.devices.BridgeGrants fails { freemix.daemon_arguments.ArgError } {
+    let g = freemix.devices.BridgeGrants {}
+    device_port_option(mut g, "--device-adapter", "sim=/adapter")?
+    for row in rows { device_port_option(mut g, row.0, row.1)? }
+    move g
+}
+
+/// MemFs has no executable bit, so the lanes skip the bridge's trust check,
+/// which its own tests cover. Everything else is the launch path.
+priv fn port_desk(g: freemix.devices.BridgeGrants, show: freemix.engine.ShowState, p: freemix.model.Project)
+    -> DevicePorts needs { std.sys.Fs } fails { MediaError, std.sys.IoError } {
+    std.sys.Fs.write_atomic("/adapter", b"fixture")?
+    let (desk, plain) = plan_device_ports(g, show, p, iso_config(p))?
+    for grant in plain.grants {
+        let (output, id) = match grant.target { .Input(n) => (false, n), .Output(n) => (true, n) }
+        let config = freemix.io.bridge_config(grant.settings) catch { _ => fail MediaError { message: "fixture" } }
+        desk.bridge.lanes.push(BridgeLane {
+            output, id, key: grant.key(), config, sync: lane_sync(config, show.frame_rate),
+            program: HelperProgram { path: "/adapter", stamp: std.sys.Fs.lstat("/adapter")? },
+        })
+    }
+    move desk
+}
+
+priv fn port_red(frames: [freemix.render.SourceFrame], id: freemix.types.InputId) -> i64 {
+    for f in frames { if f.input == id.value { return f.frame.data[0].to_i64() } }
+    -1
+}
+
+priv fn port_map(channels: u64, left: u64, right: u64) -> Option<freemix.model.InputAudioStrip> {
+    let strip = freemix.model.InputAudioStrip {}
+    strip.state.channel_map = .Some(freemix.model.InputChannelMap { channels, routes: [
+        freemix.model.ChannelCrosspoint { source: left, side: .Left }, freemix.model.ChannelCrosspoint { source: right, side: .Right },
+    ] })
+    .Some(move strip)
+}
+
+test "device ports: options need every identity and never repeat one in an error" {
+    let g = port_args([("--device-input", "1=sim/SN-SECRET/in1,16x8@30:bgra:audio=8"),
+        ("--device-output", "2=sim/SN-SECRET/out1,16x8@30:bgra,program")])?
+    check_device_ports(g, true)?
+    assert (try check_device_ports(g, false)).is_err()
+    check_device_ports(freemix.devices.BridgeGrants {}, false)?
+    assert (try check_device_ports(port_args([])?, true)).is_err()
+    for row in [
+        ("--device-output", "3=sim/SN-SECRET/out2,16x8@30:bgra"), ("--device-output", "3=sim/SN-SECRET/out2,16x8@30:bgra,preview"),
+        ("--device-output", "3=sim/SN-SECRET/out2,16x8@30:bgra,output:0"), ("--device-output", "5=sim/SN-SECRET/out2,16x8@30:bgra,program"),
+        ("--device-output", "3=sim/SN-SECRET/out1,16x8@30:bgra,program"), ("--device-output", "3=sim/default/out2,16x8@30:bgra,program"),
+        ("--device-input", "4=sim/SN-SECRET/in2,16x8@30:bgra,program"), ("--device-input", "1=sim/SN-SECRET/in2,16x8@30:bgra"),
+        ("--device-adapter", "two=/adapter"),
+    ] {
+        let copy = g.clone()
+        assert (try device_port_option(mut copy, row.0, row.1)) is .Err(e) && !e.message.contains("SECRET") &&
+            !e.message.contains("/adapter") && e.message.starts_with(row.0)
+    }
+    assert is_device_port_option("--device-input") && !is_device_port_option("--device")
+}
+
+test "device ports: grants must match the project before anything opens" {
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    let camera = p.inputs[0].id.value
+    let network = p.inputs[2].id.value
+    for row in [
+        ("--device-input", "${network}=sim/SN/in1,16x8@30:bgra"), ("--device-input", "99=sim/SN/in1,16x8@30:bgra"),
+        ("--device-output", "1=sim/SN/out1,16x8@30:bgra,output:99"), ("--device-output", "1=sim/SN/out1,16x16@30:bgra,graphic:${camera}"),
+        ("--device-output", "1=sim/SN/out1,16x16@30:bgra:alpha=straight,program"),
+        ("--device-output", "1=sim/SN/out1,16x8@30:bgra:alpha=straight,graphic:${camera}"),
+        ("--device-output", "1=sim/SN/out1,16x16@30:bgra:alpha=straight,graphic:99"),
+    ] { assert (try plan_device_ports(port_args([row.clone()])?, show, p, iso_config(p))).is_err() }
+    let g = port_args([("--device-input", "${camera}=sim/SN/in1,16x8@30:bgra")])?
+    let bare = iso_config(p)
+    bare.capture_inputs = []
+    assert (try plan_device_ports(g, show, p, bare)).is_err()
+    let shut = show.clone()
+    shut.inputs[0].lifecycle.closed = true
+    assert (try plan_device_ports(g, shut, p, iso_config(p))).is_err()
+    let mic = p.clone()
+    mic.inputs[0].kind = .Device { stable_key: "cam0", capture: freemix.model.CaptureConfig { audio_device: .Some("mic") } }
+    assert (try plan_device_ports(g, show, mic, iso_config(p))).is_err()
+    let (desk, plain) = plan_device_ports(g, show, p, iso_config(p))?
+    assert desk.inputs.len() == 1 && plain == g
+    // Only the granted camera loses its normal reader.
+    assert names_device_port(desk, p.inputs[0].id) && !names_device_port(desk, p.inputs[1].id)
+    assert skip_device_source(desk, input_ticket(show.inputs[0]))? && !skip_device_source(desk, input_ticket(show.inputs[1]))?
+    provide { std.sys.MemFs } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let none = prepare_device_ports(freemix.devices.BridgeGrants {}, show, p, iso_config(p), mut frames)?
+        assert none.bridge.lanes.is_empty() && frames.is_empty()
+        std.sys.Fs.write_atomic("/adapter", b"fixture")?
+        assert (try prepare_device_ports(g, show, p, iso_config(p), mut frames)).is_err() && frames.is_empty()
+    }
+}
+
+test "device ports: a capture feeds its input and aliases through delay, pause, loss and replacement" {
+    let rate = freemix.types.FPS_30
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let g = port_args([("--device-input", "${id.value}=sim/SN-SECRET/in1,16x8@30:rgba:audio=8")])?
+        let desk = port_desk(g, show, p)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        show.inputs[0].saved_strip = port_map(8, 2, 3)
+        let mixer = freemix.live_audio.LiveAudio.new_patched(p, show, sound_patches(show, []))?
+        pump_device_ports(mut desk, 0)
+        let shown: Vec<i64> = []
+        let heard = 0u64
+        for n in 0..24 {
+            show.current_frame += 1
+            if n == 10 { show.inputs[0].video_delay_frames = 2 }
+            // An alias keeps the device delivering for a held target.
+            if n == 16 { add_alias(mut show, 30, id.value); show.inputs[0].lifecycle.paused = true }
+            if n == 20 { show.inputs[row_at(show, 30)].lifecycle.paused = true }
+            BridgeRig.tick(1)
+            pump_device_ports(mut desk, n * 33)
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            device_ports_tick(mut desk, show, p, mut frames, mut blocks, 1600, n * 33)
+            for b in blocks {
+                assert b.input == id && b.channels == 8 && b.samples.len() == 12_800 && n < 20
+                if n < 16 { mixer.check_block(b)? }
+                heard += 1
+            }
+            shown.push(port_red(frames, id))
+        }
+        assert heard >= 14
+        // One new picture per tick, then two ticks of the last one, then on.
+        assert shown[9] == shown[8] + 1 && shown[10] == shown[9] && shown[11] == shown[9] && shown[12] == shown[9] + 1
+        assert shown[19] == shown[12] + 7 && shown[23] == shown[19]
+        assert device_port_inputs(desk)[0].state == "paused"
+        show.inputs[0].lifecycle.paused = false
+        show.inputs[0].video_delay_frames = 0
+
+        // A map of another width gets exactly that; two different maps get none.
+        for (own, other, width) in [(4u64, 4u64, 4u64), (16, 16, 16), (8, 4, 0)] {
+            show.current_frame += 1
+            show.inputs[0].saved_strip = port_map(own, 0, 1)
+            show.inputs[row_at(show, 30)].saved_strip = port_map(other, 0, 1)
+            BridgeRig.tick(1)
+            pump_device_ports(mut desk, 900)
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            device_ports_tick(mut desk, show, p, mut frames, mut blocks, 1600, 900)
+            if width == 0 {
+                assert blocks.is_empty() && device_port_inputs(desk)[0].sound_fault == .Some("ChannelMapMismatch")
+            } else { assert blocks.len() == 1 && blocks[0].channels == width && blocks[0].samples.len() == width * 1600 }
+        }
+
+        // Loss shows black, once the device says so.
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        pump_device_ports(mut desk, 950)
+        let quiet: Vec<freemix.live_audio.SourceBlock> = []
+        device_ports_tick(mut desk, show, p, mut frames, mut quiet, 1600, 950)
+        assert quiet.is_empty() && port_red(frames, id) == 0 && frames.len() == 1 && frames[0].frame.data.len() == 4
+        let row = device_port_inputs(desk)[0].clone()
+        assert row.state == "recovering" && row.fault == .Some("signal_lost")
+        assert !std.json.encode(row).contains("SECRET") && !std.json.encode(describe_device_ports(desk)).contains("SECRET")
+
+        // A successor under the same ID gets no picture, device or reader.
+        BridgeRig.signal(1, true)
+        show.inputs[0].generation += 100
+        reconcile_device_ports(mut desk, show, p, mut frames, 960)
+        assert frames.is_empty() && device_port_inputs(desk).is_empty()
+        assert (try skip_device_source(desk, input_ticket(show.inputs[0]))).is_err() && names_device_port(desk, id)
+        for n in 0..4 {
+            pump_device_ports(mut desk, 60_000 + n)
+            device_ports_tick(mut desk, show, p, mut frames, mut quiet, 1600, 60_000 + n)
+        }
+        assert frames.is_empty() && quiet.is_empty() && BridgeRig.count() == 1
+        assert describe_device_ports(desk)[0].source_fault == .Some("input_ended")
+        assert close_device_ports(mut desk) && BridgeRig.live() == 0
+    }
+}
+
+test "device ports: four outputs show their own sources with sound, key and an empty key after revocation" {
+    let rate = freemix.types.FPS_30
+    let ports = rig_ports(rate)
+    for port in mut ports { port.modes.push(freemix.io.BridgeMode { width: 16, height: 16, rate }) }
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(move ports), freemix.metal.MetalCompositor.Unavailable } {
+        provide { PictureRenderer.Local, KeyFillPictures.Cpu } {
+            let p = iso_project()?
+            let show = freemix.engine.from_project(p)?
+            p.outputs = [freemix.model.Output {}]
+            p.logical_outputs = [freemix.model.LogicalOutputConfig {
+                slot: freemix.model.LogicalOutputSlot(1), source: .Program, overlays: .Clean,
+            }]
+            show.switcher.mixes[0].program = .Input(p.inputs[1].id)
+            let graphic = p.inputs[0].id
+            let out = p.outputs[0].id
+            let g = port_args([
+                ("--device-output", "1=sim/SN-SECRET/out1,16x16@30:rgba:audio=2,program"),
+                ("--device-output", "2=sim/SN-SECRET/out2,16x16@30:bgra:audio=8,program"),
+                ("--device-output", "3=sim/SN-SECRET/out3,16x16@30:rgba:alpha=premultiplied,graphic:${graphic.value}"),
+                ("--device-output", "4=sim/SN-SECRET/out4,16x16@30:rgba,output:${out.value}"),
+            ])?
+            let desk = port_desk(g, show, p)?
+            let key = iso_picture(16, 200)
+            for i in 0..256 { key.data[i * 4 + 3] = 128 }
+            let frames = [freemix.render.SourceFrame { input: p.inputs[1].id.value, frame: iso_picture(16, 90) },
+                freemix.render.SourceFrame { input: graphic.value, frame: move key }].to_vec()
+            let video = freemix.live_video.Cache.new()
+            let mixer = Option.Some(freemix.live_audio.LiveAudio.new_patched(p, show, [])?)
+            for n in 0..5 {
+                show.current_frame += 1
+                // The graphic's input is replaced while on air.
+                if n == 2 { show.inputs[0].generation += 100 }
+                reconcile_device_ports(mut desk, show, p, mut frames.clone(), n * 33)
+                pump_device_ports(mut desk, n * 33)
+                render_device_ports(mut desk, mut video, show, p, frames, mixer, n * 33)
+                // The same tick again adds nothing.
+                render_device_ports(mut desk, mut video, show, p, frames, mixer, n * 33)
+                pump_device_ports(mut desk, n * 33)
+                for id in 1..5 { BridgeRig.tick(id) }
+                pump_device_ports(mut desk, n * 33)
+            }
+            for id in 1..5 { assert BridgeRig.fault(id).is_none() && BridgeRig.shown(id).len() == 5 }
+            let one = BridgeRig.shown(1)[0].clone()
+            let two = BridgeRig.shown(2)[0].clone()
+            assert one.picture.len() == 1024 && one.picture[0] >= 89 && one.picture[0] <= 91 && one.picture[3] == 255
+            assert two.picture[2] == one.picture[0] && two.sound.len() == one.sound.len() * 4 && one.frame == two.frame
+            assert BridgeRig.shown(4)[0].picture == one.picture
+            let shaped = BridgeRig.shown(3)
+            assert shaped[1].picture[3] == 128 && shaped[1].picture[0] > 90 && shaped[1].picture[0] <= 128
+            assert shaped[2].picture[0..4].to_vec() == [0u8, 0, 0, 0].to_vec() && shaped[4].picture[3] == 0
+            let rows = describe_device_ports(desk)
+            assert rows[2].source_fault == .Some("graphic_ended") && rows[2].gaps == 3 && rows[0].gaps == 0
+            assert rows[0].source == .Some("program") && rows[3].source == .Some("output") && rows[0].refused == 0
+
+            // A missing source is black on that output, never an old picture.
+            show.current_frame += 1
+            show.switcher.mixes[0].program = .Input(freemix.types.InputId { value: 9999 })
+            render_device_ports(mut desk, mut video, show, p, frames, .None, 200)
+            pump_device_ports(mut desk, 200)
+            for id in 1..5 { BridgeRig.tick(id) }
+            assert BridgeRig.shown(1)[5].picture[0..4].to_vec() == [0u8, 0, 0, 255].to_vec()
+
+            // Removing the project output darkens its connector for good.
+            let less = p.clone()
+            less.outputs.retain { o => o.id != out }
+            reconcile_device_ports(mut desk, show, less, mut frames, 210)
+            pump_device_ports(mut desk, 210)
+            pump_device_ports(mut desk, 60_000)
+            reconcile_device_ports(mut desk, show, p, mut frames, 60_000)
+            let last = describe_device_ports(desk)[3].clone()
+            assert last.device.state == "off" && last.source_fault == .Some("output_removed") && BridgeRig.count() >= 4
+            assert close_device_ports(mut desk) && BridgeRig.live() == 0 && close_device_ports(mut desk)
+        }
+    }
+}

@@ -1,0 +1,74 @@
+namespace freemixd_main
+
+// Launch options for vendor devices. The grants hold paths and serial numbers,
+// so no error here repeats a value.
+
+/// What a physical output shows. Kept as the last part of the grant's settings
+/// until launch.
+@derive(Copy, Eq, Show)
+priv enum DevicePortSource { Program, Output(u64), Graphic(u64) }
+
+priv const DEVICE_PORT_HELP: str = "  --device-adapter NAME=FILE     trust this absolute adapter executable (needs --native-media)\n  --device-input ID=NAME/DEVICE/CONNECTOR,SETTINGS\n                                capture this connector for one camera input, instead of its own\n                                camera; also needs --allow-capture ID\n  --device-output N=NAME/DEVICE/CONNECTOR,SETTINGS,SOURCE\n                                physical output 1 to 4. SOURCE is program, output:ID or\n                                graphic:ID, which sends that input with its key as alpha\n                                SETTINGS: WIDTHxHEIGHT@RATE:bgra|rgba|nv12, then any of :audio=N,\n                                :timecode, :ref=external and :alpha=straight|premultiplied\n                                An output's RATE must be the show's. Nothing is chosen by default.\n"
+
+priv fn is_device_port_option(name: str) -> bool {
+    name == "--device-adapter" || name == "--device-input" || name == "--device-output"
+}
+
+priv fn port_source(text: str) -> Option<DevicePortSource> {
+    if text == "program" { return .Some(.Program) }
+    let parts = std.text.split(text, ":")
+    if parts.len() != 2 { return .None }
+    let n = std.num.parse_u64(parts[1]) ?? 0
+    if n == 0 || parts[1] != "${n}" { return .None }
+    if parts[0] == "output" { return .Some(.Output(n)) }
+    if parts[0] == "graphic" { return .Some(.Graphic(n)) }
+    .None
+}
+
+/// The bridge's own settings and the picture source after them.
+priv fn split_port_source(settings: str) -> Option<(str, DevicePortSource)> {
+    let parts = std.text.split(settings, ",")
+    if parts.len() != 2 { return .None }
+    let .Some(source) = port_source(parts[1]) else { return .None }
+    .Some((parts[0].clone(), source))
+}
+
+priv fn port_grant_reason(error: freemix.devices.BridgeGrantError) -> str {
+    match error {
+        .Malformed => "has the wrong form; see --help",
+        .DuplicateAdapter => "repeats an adapter name or file",
+        .UnknownAdapter => "needs a matching --device-adapter, and every adapter needs a use",
+        .DuplicateTarget => "names an input or output twice",
+        .ConnectorInUse => "names a connector that is already in use",
+        .OutputRange => "accepts outputs 1 to 4",
+        .TooMany => "was given too often",
+    }
+}
+
+/// One `is_device_port_option` with its value.
+priv fn device_port_option(mut grants: freemix.devices.BridgeGrants, name: str, value: str)
+    fails { freemix.daemon_arguments.ArgError } {
+    let result = if name == "--device-adapter" { try grants.add_adapter(value) }
+        else { try grants.allow(name == "--device-output", value) }
+    if result is .Err(error) { fail freemix.daemon_arguments.ArgError { message: "${name} ${port_grant_reason(error)}" } }
+    if name == "--device-adapter" { return }
+    let settings = grants.grants[grants.grants.len() - 1].settings.clone()
+    if name == "--device-output" {
+        let .Some((own, _)) = split_port_source(settings) else {
+            fail freemix.daemon_arguments.ArgError { message: "${name} must end in program, output:ID or graphic:ID" }
+        }
+        settings = move own
+    }
+    if (try freemix.io.bridge_config(settings)).is_err() {
+        fail freemix.daemon_arguments.ArgError { message: "${name} has invalid settings; see --help" }
+    }
+}
+
+/// After the last option. `native` is whether --native-media was given.
+priv fn check_device_ports(grants: freemix.devices.BridgeGrants, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if grants.adapters.is_empty() && grants.grants.is_empty() { return }
+    if !native { fail freemix.daemon_arguments.ArgError { message: "device options require --native-media" } }
+    grants.check() catch {
+        error => fail freemix.daemon_arguments.ArgError { message: "--device-input or --device-output ${port_grant_reason(error)}" }
+    }
+}

@@ -45,8 +45,15 @@ pub struct DaemonRuntimeOptions {
     import_files: Vec<str> = []
     /// The operator's data feed file. One launch only, like `import_files`.
     data_feeds: Option<str> = .None
+    input_triggers: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
+    key_fill: KeyFillLaunch = KeyFillLaunch {}
+    linear_video: bool = false
+    mic_automix: Option<MicLaunch> = .None
+    virtual_cameras: VirtualLaunch = VirtualLaunch {}
+    ptz: Vec<freemix.ptz.PtzGrant> = []
+    device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
     headphones: HeadphoneGrant = HeadphoneGrant {}
     pub headless: bool
     pub once: bool
@@ -84,7 +91,12 @@ priv struct Credentials {
     admin: Option<str> = .None
     imports: Vec<str> = []
     data_feeds: Option<str> = .None
+    input_triggers: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
+    key_fill: KeyFillLaunch = KeyFillLaunch {}
+    linear_video: bool = false
+    virtual_cameras: VirtualLaunch = VirtualLaunch {}
+    device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
     headphones: HeadphoneGrant = HeadphoneGrant {}
 }
 
@@ -108,8 +120,16 @@ priv fn extract_extra_tokens(
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
+        if name == "--linear-video" {
+            if secrets.linear_video || raw != name {
+                fail freemix.daemon_arguments.ArgError { message: "use --linear-video once without a value" }
+            }
+            secrets.linear_video = true
+            continue
+        }
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" && !is_iso_option(name) && !is_headphone_option(name) {
+            name != "--data-feeds" && name != "--input-triggers" && !is_iso_option(name) && !is_headphone_option(name) &&
+            !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -131,12 +151,27 @@ priv fn extract_extra_tokens(
             iso_option(mut secrets.iso, name, value)?
             continue
         }
-        if name == "--data-feeds" {
-            if secrets.data_feeds.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--data-feeds`" } }
-            if !valid_data_feeds_path(value) {
-                fail freemix.daemon_arguments.ArgError { message: "--data-feeds needs an absolute file path outside any .freemix project" }
+        if is_key_fill_option(name) {
+            key_fill_option(mut secrets.key_fill, name, value)?
+            continue
+        }
+        if is_virtual_device_option(name) {
+            virtual_device_option(mut secrets.virtual_cameras, name, value)?
+            continue
+        }
+        if is_device_port_option(name) {
+            device_port_option(mut secrets.device_ports, name, value)?
+            continue
+        }
+        if name == "--data-feeds" || name == "--input-triggers" {
+            let feeds = name == "--data-feeds"
+            if (feeds && secrets.data_feeds.is_some()) || (!feeds && secrets.input_triggers.is_some()) {
+                fail freemix.daemon_arguments.ArgError { message: "duplicate option `${name}`" }
             }
-            secrets.data_feeds = .Some(move value)
+            if !valid_data_feeds_path(value) {
+                fail freemix.daemon_arguments.ArgError { message: "${name} needs an absolute file path outside any .freemix project" }
+            }
+            if feeds { secrets.data_feeds = .Some(move value) } else { secrets.input_triggers = .Some(move value) }
             continue
         }
         if name == "--allow-import" {
@@ -173,12 +208,23 @@ pub fn daemon_help_text() -> str {
     out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
     out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
     out.push(OSC_HELP)
+    out.push(freemix.ptz.PTZ_HELP)
+    out.push("                                requires --native-media, a 32+ byte operator token and a\n")
+    out.push("                                trusted camera network (VISCA does not authenticate peers)\n")
     out.push("  --allow-import FILE            grant one absolute media file to local Admin\n")
     out.push("                                input import/replace (repeat up to 64; requires --native-media)\n")
     out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
     out.push("                                (requires --native-media). Keep it outside projects and\n")
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
+    out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
+    out.push("                                (absolute path to a protected JSON file outside projects)\n")
     out.push(ISO_HELP)
+    out.push(KEY_FILL_HELP)
+    out.push(MIC_AUTOMIX_HELP)
+    out.push(VIRTUAL_DEVICE_HELP)
+    out.push(DEVICE_PORT_HELP)
+    out.push("  --linear-video                 blend in linear BT.2020 float; output full-range RGBA8\n")
+    out.push("                                (CPU; unsupported effects use standard compositing)\n")
     out.push(HEADPHONE_OUTPUT_HELP)
     out.push("  --headphone-source SOURCE      master (default), program, aux:A..G, mix:1..16 or output:ID\n")
     out.push("  --headphone-dim on|off         lower this listener by 20 dB (default off)\n")
@@ -408,8 +454,12 @@ pub fn resolve_options(
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    let (rest, osc) = take_osc_option(args)?
-    let (filtered, secrets) = extract_extra_tokens(rest)?
+    let (remaining, osc) = take_osc_option(args)?
+    let (rest, mic) = take_mic_option(remaining)?
+    let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
+        error => fail freemix.daemon_arguments.ArgError { message: error.message.clone() }
+    }
+    let (filtered, secrets) = extract_extra_tokens(extras)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
         .Help => DaemonCliCommand.Help,
@@ -424,6 +474,13 @@ priv fn resolve_options_with_tokens(
                 fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
             }
             options.osc_listen = osc
+            options.mic_automix = move mic
+            if !ptz.is_empty() {
+                if options.native.is_none() || (secrets.operator ?? "").len() < 32 {
+                    fail freemix.daemon_arguments.ArgError { message: "--ptz requires --native-media and an operator token of at least 32 bytes" }
+                }
+                options.ptz = move ptz
+            }
             if !secrets.imports.is_empty() {
                 if options.native.is_none() || options.keys.admin.is_none() {
                     fail freemix.daemon_arguments.ArgError {
@@ -441,8 +498,21 @@ priv fn resolve_options_with_tokens(
                 }
                 options.data_feeds = .Some(file.clone())
             }
+            if secrets.input_triggers is .Some(file) {
+                if options.import_files.contains(file) || options.data_feeds == .Some(file.clone()) {
+                    fail freemix.daemon_arguments.ArgError { message: "--input-triggers needs a separate file" }
+                }
+                options.input_triggers = .Some(file.clone())
+            }
             check_iso_launch(secrets.iso, options.native)?
             options.iso = move secrets.iso
+            check_key_fill_launch(secrets.key_fill, options.native)?
+            options.key_fill = move secrets.key_fill
+            options.linear_video = secrets.linear_video
+            check_virtual_launch(secrets.virtual_cameras, options.native.is_some())?
+            options.virtual_cameras = move secrets.virtual_cameras
+            check_device_ports(secrets.device_ports, options.native.is_some())?
+            options.device_ports = move secrets.device_ports
             check_headphone_grant(secrets.headphones)?
             if secrets.headphones.device.is_some() && options.native.is_none() {
                 fail freemix.daemon_arguments.ArgError { message: "--headphone-output requires --native-media" }

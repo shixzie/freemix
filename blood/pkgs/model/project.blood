@@ -219,6 +219,8 @@ pub struct Project {
     pub multiviews: Vec<MultiviewSlot> = []
     /// Live mixer settings that differ from a fresh show. Absent when none do.
     @std.Json(omit_empty: true) pub mixer_state: Option<MixerState> = Option.None
+    /// Microphone gain sharing. `automix` above is audio-follow-video.
+    @std.Json(omit_empty: true) pub mic_automix: Option<MicAutomix> = Option.None
 }
 
 /// The journal watermark is published atomically with the corresponding project.
@@ -472,6 +474,10 @@ pub fn Project.remove_input(mut project: Project, id: freemix.types.InputId) -> 
         fail ModelError.Locked { what: "input_referenced" }
     }
     project.set_input_video_delay(id, 0)?
+    if project.mic_automix is .Some(saved) {
+        let config = saved.clone()
+        if config.remove_input(id) { project.mic_automix = .Some(move config) }
+    }
     let m = 0
     while m < project.media_lists.len() {
         if project.media_lists[m].input == id { let _ = project.media_lists.try_remove(m) }

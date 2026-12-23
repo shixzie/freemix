@@ -96,12 +96,15 @@ priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus:
 
 // `gate` is the strip's audio-follow-video gain on the buses. Lanes follow
 // their own picture, so they take the strip before that gate and, like the
-// aux sends, are not affected by somebody listening to a solo.
+// aux sends, are not affected by somebody listening to a solo. A microphone
+// that shares its gain arrives with its delay and DSP already applied.
 priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, mut block: [f32], mut scratch: [f32],
     mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut buses: BusAudio, mut phones: Vec<Headphones>, mut monitor: [f32],
-    mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp) fails { RenderError } {
-    delayed(mut ch.alignment, mut block, mut scratch)?
-    process(mut ch.processor, mut block, mut scratch)?
+    mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp, auto: AutoStrip) fails { RenderError } {
+    if !auto.ready {
+        delayed(mut ch.alignment, mut block, mut scratch)?
+        process(mut ch.processor, mut block, mut scratch)?
+    }
     let fader = ch.group_gain * linear(strip.gain_millidb)
     let (pl, pr) = freemix.audio.pan_coefficients(strip.pan_bp / 10)
     let (bl, br) = freemix.audio.balance_coefficients(strip.balance_bp / 10)
@@ -130,6 +133,23 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     }
     apply_ramp(mut block, gate)
     apply_ramp(mut scratch, gate)
+    // Solo in place gives Master other shares than the aux buses.
+    let split = !same_glide(auto.views[AUX_VIEW].glide, auto.views[MASTER_VIEW].glide)
+    if split {
+        apply_glide(mut scratch, auto.views[AUX_VIEW].glide)
+        for j in 0..strip.aux_sends.len() {
+            let s = strip.aux_sends[j]
+            if !s.enabled || s.pre_fader { continue }
+            let g = linear(s.level_millidb)
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+        }
+        for f in 0..block.len() / 2 {
+            scratch[2*f] = block[2*f] * l
+            scratch[2*f+1] = block[2*f+1] * r
+        }
+    }
+    apply_glide(mut scratch, auto.views[MASTER_VIEW].glide)
     let peaks = stereo_peaks(scratch)
     let audible = !solo || selected || !(mode is .InPlace)
     if audible { ch.stereo = peaks }
@@ -145,11 +165,62 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
         if s.pre_fader {
             send(mut mixes, ch.heard, ch.patch.reads, j+1, block, g, g)
             send(mut buses.dry, ch.heard, ch.patch.reads, j+1, block, g, g)
-        } else {
+        } else if !split {
             send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g)
             send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, g, g)
         }
     }
+}
+
+/// The gain of audio-follow-video on the buses.
+priv fn strip_gate(a: LiveAudio, show: freemix.engine.ShowState, k: u64, main: Option<u64>) -> Ramp {
+    if !a.afv || !show.inputs[k].strip.follow_video { return Ramp {} }
+    if main is .Some(row) { a.bank.rows[row * STRIPS + k] } else { NOTHING }
+}
+
+/// One strip's sound before its delay. `at` is 64 without a supplied block.
+priv fn load_strip(ch: Channel, sources: [SourceBlock], at: u64, first: u64, mut block: [f32]) {
+    if at == 64 {
+        synth(mut block, ch.tone, first)
+    } else if ch.patch.channels == 0 && sources[at].channels == 2 {
+        for i in 0..block.len() { block[i] = sources[at].samples[i] }
+    } else {
+        let points = block_gains(ch.patch, sources[at])
+        patch_block(points, sources[at].samples, sources[at].channels, mut block)
+    }
+}
+
+/// Process every shared microphone into the stage, then plan the gains from
+/// these very samples. Call after the gates are resolved, before any strip.
+priv fn share_microphones(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock], indices: [u64; 64],
+    main: Option<u64>, solo: bool, n: u64) fails { RenderError } {
+    if automix_idle(a.automix) {
+        a.automix.primed = true
+        return
+    }
+    for k in 0..a.channels.len() {
+        if a.automix.strips[k].group.is_none() { continue }
+        if !sounding(show, k) || strip_feed(show, a.channels[k].source).is_some() {
+            rest_strip(mut a.automix.strips[k])
+            continue
+        }
+        load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n])
+        delayed(mut a.channels[k].alignment, mut a.block[0..n], mut a.scratch[0..n])?
+        process(mut a.channels[k].processor, mut a.block[0..n], mut a.scratch[0..n])?
+        let base = a.automix.strips[k].slot * n
+        for i in 0..n { a.automix.stage[base + i] = a.block[i] }
+        let strip = show.inputs[k].strip
+        let gate = strip_gate(a, show, k, main)
+        if strip.muted || a.channels[k].group_mute || gate.to <= 0.0 || a.channels[k].group_gain * linear(strip.gain_millidb) <= 0.0 {
+            rest_strip(mut a.automix.strips[k])
+        } else {
+            let audible = !solo || strip.soloed || a.channels[k].group_solo || !(a.solo is .InPlace)
+            let power = freemix.audio.sum_squares_simd(a.block[0..n]).to_f64() / n.to_f64()
+            hear_strip(mut a.automix.strips[k], power, gate.to.to_f64(), n / 2, strip.master_send && audible)
+        }
+        a.automix.strips[k].ready = true
+    }
+    plan_automix(mut a.automix, n / 2)
 }
 
 priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix.audio.BusReturnRoute],
@@ -221,6 +292,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     route_buses(mut a.buses, mut a.bank, show, a.mixes, a.channels, n)
     let main = freemix.switcher.mix_index(show.switcher, 1)
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
+    share_microphones(mut a, show, sources, indices, main, solo, n)?
     for k in 0..a.channels.len() {
         // Hold the delay and DSP cursors as well as the decoder. Neither
         // delayed audio nor pre-fader monitor sends escape a paused strip.
@@ -229,27 +301,18 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
             a.channels[k].meter = a.channels[k].meter.observed(0.0, 0.0, 0.9, 15)
             continue
         }
-        let gate = Ramp {}
-        if a.afv && show.inputs[k].strip.follow_video {
-            gate = if main is .Some(row) { a.bank.rows[row * STRIPS + k] } else { NOTHING }
-        }
+        let gate = strip_gate(a, show, k, main)
         // A block supplied for a feed input never replaces the bus.
         if strip_feed(show, a.channels[k].source) is .Some(feed) {
             route_feed(mut a.buses, feed, mut a.channels[k], k, show.inputs[k].strip, mut a.block[0..n], mut a.scratch[0..n],
                 mut a.mixes, mut a.lanes, mut phones, mut a.monitor[0..n], a.solo, solo, gate)?
             continue
         }
-        let block = indices[a.channels[k].source]
-        if block == 64 {
-            synth(mut a.block[0..n], a.channels[k].tone, a.position)
-        } else if a.channels[k].patch.channels == 0 && sources[block].channels == 2 {
-            for i in 0..n { a.block[i] = sources[block].samples[i] }
-        } else {
-            let points = block_gains(a.channels[k].patch, sources[block])
-            patch_block(points, sources[block].samples, sources[block].channels, mut a.block[0..n])
-        }
+        let auto = a.automix.strips[k]
+        if auto.ready { for i in 0..n { a.block[i] = a.automix.stage[auto.slot * n + i] } }
+        else { load_strip(a.channels[k], sources, indices[a.channels[k].source], a.position, mut a.block[0..n]) }
         route_strip(mut a.channels[k], k, show.inputs[k].strip, mut a.block[0..n], mut a.scratch[0..n],
-            mut a.mixes, mut a.lanes, mut a.buses, mut phones, mut a.monitor[0..n], a.solo, solo, gate)?
+            mut a.mixes, mut a.lanes, mut a.buses, mut phones, mut a.monitor[0..n], a.solo, solo, gate, auto)?
     }
     for mix in mut a.mixes {
         finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?

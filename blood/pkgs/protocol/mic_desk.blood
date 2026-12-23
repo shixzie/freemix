@@ -1,0 +1,295 @@
+namespace freemix.protocol
+
+// Microphone gain sharing on the operator's desk (AU-007): read the groups
+// with their live shares, and edit them. Every command carries the fingerprint
+// of the groups it was made from, so it never acts on somebody else's edit.
+
+pub const MAX_MIC_DESK_GROUPS: u64 = 8
+/// Over all groups.
+pub const MAX_MIC_DESK_MEMBERS: u64 = 64
+pub const MAX_MIC_DESK_NAME_BYTES: u64 = 32
+pub const MAX_MIC_DESK_WEIGHT_MILLI: u64 = 16_000
+pub const MAX_MIC_DESK_PRIORITY: u64 = 255
+pub const MIN_MIC_DESK_RESPONSE_US: u64 = 1_000
+pub const MAX_MIC_DESK_RESPONSE_US: u64 = 2_000_000
+pub const MAX_MIC_DESK_HOLD_US: u64 = 5_000_000
+pub const MIN_MIC_DESK_MILLIDB: i64 = -96_000
+pub const MAX_MIC_DESK_CONFIG_BYTES: u64 = 65_536
+/// 64 times full scale; a louder level reads as this.
+pub const MAX_MIC_DESK_LEVEL_MILLIONTHS: u32 = 64_000_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MicDeskMember {
+    pub input: WireInputId
+    /// 1000 is neutral.
+    pub weight_milli: u64 = 1_000
+    /// While a higher one is open, lower ones are ducked.
+    pub priority: u64 = 0
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicDeskGroup {
+    /// 1 through 8.
+    pub number: u64 = 1
+    pub name: str = "Microphones"
+    pub enabled: bool = true
+    pub response_us: u64 = 30_000
+    pub hold_us: u64 = 300_000
+    pub threshold_millidb: i64 = -50_000
+    pub priority_duck_millidb: i64 = -20_000
+    pub hold_last: bool = true
+    pub members: Vec<MicDeskMember> = []
+}
+
+/// Also the daemon's launch setting, as JSON.
+@derive(Eq, Show, std.Json)
+pub struct MicDeskConfig {
+    pub groups: Vec<MicDeskGroup> = []
+}
+
+priv fn bad_mic_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid microphone group value" }
+}
+
+pub fn MicDeskMember.validate(m: MicDeskMember) fails { WireError } {
+    if m.input.value == 0 { fail bad_mic_desk("input") }
+    if m.weight_milli == 0 || m.weight_milli > MAX_MIC_DESK_WEIGHT_MILLI { fail bad_mic_desk("weight_milli") }
+    if m.priority > MAX_MIC_DESK_PRIORITY { fail bad_mic_desk("priority") }
+}
+
+priv fn check_mic_number(number: u64) fails { WireError } {
+    if number == 0 || number > MAX_MIC_DESK_GROUPS { fail bad_mic_desk("number") }
+}
+
+pub fn MicDeskGroup.validate(g: MicDeskGroup) fails { WireError } {
+    check_mic_number(g.number)?
+    if !valid_label(g.name, MAX_MIC_DESK_NAME_BYTES) { fail bad_mic_desk("name") }
+    if g.response_us < MIN_MIC_DESK_RESPONSE_US || g.response_us > MAX_MIC_DESK_RESPONSE_US { fail bad_mic_desk("response_us") }
+    if g.hold_us > MAX_MIC_DESK_HOLD_US { fail bad_mic_desk("hold_us") }
+    if g.threshold_millidb < MIN_MIC_DESK_MILLIDB || g.threshold_millidb > 0 { fail bad_mic_desk("threshold_millidb") }
+    if g.priority_duck_millidb < MIN_MIC_DESK_MILLIDB || g.priority_duck_millidb > 0 { fail bad_mic_desk("priority_duck_millidb") }
+    if g.members.len() > MAX_MIC_DESK_MEMBERS {
+        fail WireError.TooManyItems { field: "members", count: g.members.len(), maximum: MAX_MIC_DESK_MEMBERS }
+    }
+    for i in 0..g.members.len() {
+        g.members[i].validate()?
+        for j in 0..i { if g.members[j].input == g.members[i].input { fail bad_mic_desk("members") } }
+    }
+}
+
+pub fn MicDeskConfig.validate(c: MicDeskConfig) fails { WireError } {
+    if c.groups.len() > MAX_MIC_DESK_GROUPS {
+        fail WireError.TooManyItems { field: "groups", count: c.groups.len(), maximum: MAX_MIC_DESK_GROUPS }
+    }
+    let seen: Vec<WireInputId> = []
+    for i in 0..c.groups.len() {
+        c.groups[i].validate()?
+        for j in 0..i { if c.groups[j].number == c.groups[i].number { fail bad_mic_desk("number") } }
+        for m in c.groups[i].members {
+            if seen.contains(m.input) { fail bad_mic_desk("members") }
+            seen.push(m.input)
+        }
+    }
+    if seen.len() > MAX_MIC_DESK_MEMBERS {
+        fail WireError.TooManyItems { field: "members", count: seen.len(), maximum: MAX_MIC_DESK_MEMBERS }
+    }
+}
+
+/// Changes with any setting, never with a level. No groups have one too.
+pub fn MicDeskConfig.fingerprint(c: MicDeskConfig) -> u32 {
+    let text = std.json.encode(c)
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(std.text.byte(text, i)) }
+    (std.hash.xxh64(bytes, 0) & 0xffff_ffff).to_u32()
+}
+
+pub fn MicDeskConfig.group(c: MicDeskConfig, number: u64) -> Option<MicDeskGroup> {
+    for g in c.groups { if g.number == number { return .Some(g.clone()) } }
+    .None
+}
+
+/// The group number and settings of a member.
+pub fn MicDeskConfig.member(c: MicDeskConfig, input: WireInputId) -> Option<(u64, MicDeskMember)> {
+    for g in c.groups { for m in g.members { if m.input == input { return .Some((g.number, m)) } } }
+    .None
+}
+
+/// Reads `{"groups":[{"number":1,"members":[{"input":3}]}]}`. Absent settings
+/// take their defaults. An error never repeats the text.
+pub fn parse_mic_desk_config(text: str) -> MicDeskConfig fails { WireError } {
+    if text.len() > MAX_MIC_DESK_CONFIG_BYTES {
+        fail WireError.FieldValueTooLong { field: "mic_automix", bytes: text.len(), maximum: MAX_MIC_DESK_CONFIG_BYTES }
+    }
+    let c = try { std.json.decode<MicDeskConfig>(text)? } catch { _ => fail bad_mic_desk("mic_automix") }
+    c.validate()?
+    move c
+}
+
+// ------------------------------- commands -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum MicDeskOperation {
+    /// Adds a group, or replaces the one with this number, members included.
+    SetGroup { group: MicDeskGroup }
+    EnableGroup { number: u64, enabled: bool }
+    RemoveGroup { number: u64 }
+    /// Adds or changes a member. One of another group moves here.
+    SetMember { number: u64, member: MicDeskMember }
+    RemoveMember { input: WireInputId }
+    /// Every strip plays at its own fader again.
+    Clear
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicDeskCommand {
+    /// `MicDeskConfig.fingerprint` of the groups the operator saw.
+    pub fingerprint: u32
+    pub operation: MicDeskOperation
+}
+
+pub fn MicDeskCommand.token(cmd: MicDeskCommand) -> str {
+    match cmd.operation {
+        .SetGroup { .. } => "mic_automix_set_group", .EnableGroup { .. } => "mic_automix_enable_group",
+        .RemoveGroup { .. } => "mic_automix_remove_group", .SetMember { .. } => "mic_automix_set_member",
+        .RemoveMember { .. } => "mic_automix_remove_member", .Clear => "mic_automix_clear",
+    }
+}
+
+pub fn MicDeskCommand.validate(cmd: MicDeskCommand) fails { WireError } {
+    match cmd.operation {
+        .SetGroup { group } => group.validate()?,
+        .EnableGroup { number, .. } | .RemoveGroup { number } => check_mic_number(number)?,
+        .SetMember { number, member } => {
+            check_mic_number(number)?
+            member.validate()?
+        },
+        .RemoveMember { input } => if input.value == 0 { fail bad_mic_desk("input") },
+        .Clear => {},
+    }
+}
+
+// -------------------------------- status --------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct MicDeskRequest {
+    pub request_id: str
+}
+
+pub fn MicDeskRequest.validate(req: MicDeskRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MicDeskGroupStatus {
+    pub number: u64
+    /// Members that can be heard on Master, and those above the threshold.
+    pub eligible: u32
+    pub open: u32
+    /// Nobody is open and the last shares are kept.
+    pub held: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MicDeskStripStatus {
+    pub input: WireInputId
+    pub number: u64
+    /// RMS after DSP and before the fader; a million is full scale.
+    pub level_millionths: u32
+    pub eligible: bool
+    pub open: bool
+    pub ducked: bool
+    /// Target share of the group's power, and the gain now applied.
+    pub share_millionths: u32
+    pub gain_millionths: u32
+}
+
+/// What the mixer did in its last block, with the groups it was using.
+@derive(Eq, Show, std.Json)
+pub struct MicDeskStatus {
+    pub fingerprint: u32
+    pub frame: u64
+    /// Only enabled groups, and enabled members that are in the show.
+    pub groups: Vec<MicDeskGroupStatus> = []
+    pub strips: Vec<MicDeskStripStatus> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MicDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub config: MicDeskConfig
+    /// `None` until the mixer runs with exactly `config`.
+    @std.Json(omit_empty: true) pub live: Option<MicDeskStatus> = Option.None
+}
+
+priv fn check_mic_status(live: MicDeskStatus, config: MicDeskConfig) fails { WireError } {
+    if live.fingerprint != config.fingerprint() { fail bad_mic_desk("fingerprint") }
+    for i in 0..live.groups.len() {
+        let row = live.groups[i]
+        let .Some(group) = config.group(row.number) else { fail bad_mic_desk("groups") }
+        if !group.enabled || row.open > row.eligible || row.eligible.to_u64() > group.members.len() { fail bad_mic_desk("groups") }
+        for j in 0..i { if live.groups[j].number == row.number { fail bad_mic_desk("groups") } }
+    }
+    for i in 0..live.strips.len() {
+        let row = live.strips[i]
+        if !(config.member(row.input) is .Some((number, member)) && number == row.number && member.enabled) { fail bad_mic_desk("strips") }
+        if !(live.groups.any { g => g.number == row.number }) { fail bad_mic_desk("strips") }
+        if row.level_millionths > MAX_MIC_DESK_LEVEL_MILLIONTHS || row.share_millionths > 1_000_000 || row.gain_millionths > 1_000_000 ||
+            (row.open && !row.eligible) { fail bad_mic_desk("strips") }
+        for j in 0..i { if live.strips[j].input == row.input { fail bad_mic_desk("strips") } }
+    }
+}
+
+pub fn MicDeskMessage.validate(msg: MicDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    msg.config.validate()?
+    if msg.live is .Some(live) { check_mic_status(live, msg.config)? }
+}
+
+/// The durable event. It reaches every role, so it says only that the groups
+/// changed; those with the audio permission read them again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MicDeskChange {
+    pub fingerprint: u32
+}
+
+/// A client's copy. Older answers and answers of another server are dropped.
+@derive(Eq, Show)
+pub struct MicDeskView {
+    pub server: ServerIdentity
+    pub revision: u64
+    priv message: Option<MicDeskMessage> = .None
+}
+
+/// Start one when the desk opens, and again after every new snapshot.
+pub fn MicDeskView.new(server: ServerIdentity, revision: u64) -> MicDeskView { MicDeskView { server: server.clone(), revision } }
+
+/// The last answer while it is current; `None` means ask again.
+pub fn MicDeskView.current(view: MicDeskView) -> Option<MicDeskMessage> { view.message.clone() }
+
+/// Returns whether the answer was news.
+pub fn MicDeskView.install(mut view: MicDeskView, message: MicDeskMessage) -> bool fails { WireError } {
+    if message.server != view.server || message.revision < view.revision { return false }
+    message.validate()?
+    if view.message is .Some(old) && old.live is .Some(before) && message.live is .Some(now) && now.frame < before.frame { return false }
+    view.revision = message.revision
+    view.message = .Some(message.clone())
+    true
+}
+
+/// Call it for every durable revision, also without a change. A skipped
+/// revision, or groups other than those held, forgets the answer.
+pub fn MicDeskView.observe(mut view: MicDeskView, server: ServerIdentity, revision: u64, change: Option<MicDeskChange>) -> bool {
+    if server != view.server || revision <= view.revision { return false }
+    let kept = revision - view.revision == 1
+    if change is .Some(c) && !(view.message is .Some(m) && m.config.fingerprint() == c.fingerprint) { kept = false }
+    view.revision = revision
+    if !kept { view.message = .None }
+    true
+}
+
+/// A command from what is on the screen, or `None` when that is out of date.
+pub fn MicDeskView.command(view: MicDeskView, operation: MicDeskOperation) -> Option<MicDeskCommand> {
+    let message = view.message.clone()?
+    .Some(MicDeskCommand { fingerprint: message.config.fingerprint(), operation: operation.clone() })
+}

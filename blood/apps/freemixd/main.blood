@@ -70,21 +70,21 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
 } {
     if !options.sim_mode && std.os.target() is .MacOs {
         let accelerated = try {
-            provide { freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}), PictureRenderer.Local } {
+            provide { freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}), PictureRenderer.Local, KeyFillPictures.Local } {
                 run_with_devices(options)
             }
         }
         if accelerated is .Ok(code) { return code }
         std.sys.Stdio.eprintln("freemixd: Metal unavailable; compositing on the CPU")
     }
-    provide { freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } { run_with_devices(options) }
+    provide { freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local, KeyFillPictures.Cpu } { run_with_devices(options) }
 }
 
 priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
     std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     if options.native is .Some(c) && c.display_inventory is .Some(path) {
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live } {
@@ -98,7 +98,7 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
     std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     if options.keys.admin is .None {
         provide { freemix.web_access.WebAccess.Off } { return run_serve(options) }
@@ -132,7 +132,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
-    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     let listeners = viewer_listeners(options, std.sys.Env.var("FREEMIXD_HLS_TOKEN")) catch {
         e => {
@@ -164,7 +164,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
-    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     if options.recover_to_checkpoint &&
         (try std.sys.Fs.exists(freemix.persistence.manifest_path(options.bundle))) != .Ok(true) {
@@ -222,7 +222,7 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
-    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
     let import_files = grant_files(options.import_files) catch {
         fault => {
@@ -283,6 +283,23 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             return 1u8
         },
     }
+    if options.input_triggers is .Some(file) {
+        load_input_triggers(mut core, file, ready.root) catch {
+            fault => {
+                std.sys.Stdio.eprintln("freemixd: ${fault.message}")
+                return 1u8
+            }
+        }
+    }
+    let wanted_mics: Option<freemix.model.MicAutomix> = if options.mic_automix.is_some() {
+        let current = freemix.engine.authority_show_view(core.engine)
+        mic_launch_config(options.mic_automix, current.mic_automix, current) catch {
+            error => {
+                std.sys.Stdio.eprintln("freemixd: ${error.message}")
+                return 1u8
+            }
+        }
+    } else { .None }
     let rate = core.project_template.settings.frame_rate
     let timebase = try { timeline.Timebase.new(rate.num, rate.den)? } catch {
         _ => {
@@ -340,6 +357,13 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             return 1
         }
     }
+    let ptz_run = if options.ptz.is_empty() { 0 } else { new_desk_run() ?? 0 }
+    let ptz = ptz_boot(options.ptz, freemix.engine.authority_show_view(core.engine), ptz_run) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: ${error.message}")
+            return 1
+        }
+    }
     let initial = prepare_media(mut core, options, delivery) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
@@ -348,10 +372,18 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     }
     track_displays(mut initial, options, core.project_template, displays)
     initial.iso.run = iso_run
+    initial.ptz_granted = !options.ptz.is_empty()
     initial.replay = move session
     if DataFeeds.enabled() { bind_feed_titles(core) }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live,
-        TitlePreviewQueue.Live } {
+        TitlePreviewQueue.Live, freemix.ptz.PtzDesk.Live(ptz) } {
+        if options.mic_automix.is_some() && (try freemix.control.apply_mic_launch(mut core, wanted_mics)) != .Ok(true) {
+            std.sys.Stdio.eprintln("freemixd: could not commit the microphone groups")
+            return 1
+        }
+        // Bind grants to the recovered input generations before the first
+        // session can edit the catalogue. Sockets open inside the reactor.
+        if initial.ptz_granted { ptz_bind_show(core, ptz_now()) }
         if recording is .Some(c) {
             provide { freemix.live_replay.ReplayDesk.Live(c.clone()), MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
                 // Only the worker moves off the main thread. All display,
@@ -390,15 +422,19 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, TitlePreviewQueue, DataFeeds, freemix.live_sink.VolumeSys,
-        freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost,
+        freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, freemix.ptz.PtzDesk,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
     let root = options.bundle.clone()
     let enabled = !files.is_empty()
     let native = options.native.is_some()
+    let cameras = !options.ptz.is_empty()
+    if cameras { ptz_start() catch { fault => return .Err(fault.message.clone()) } }
+    let ending = std.sync.Atomic.new(false)
     provide { ProgressQueue.Live, ImportQueue.Live, ImportDesk(files) } {
         scope {
+            let motion = fork { if cameras { ptz_worker(ending) } }
             let writer = fork { progress_worker(root) }
             let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
             let pictures = fork { if native { timed_image_worker() } }
@@ -408,11 +444,17 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
                 else { true }
             }
             let result = serve_sessions(options, server, timebase, gateway, delivery, displays)
+            if cameras { ptz_end(ending) }
             ImportQueue.close()
             InputQueue.close()
             TimedImageQueue.close()
             TitlePreviewQueue.close()
             ProgressQueue.close()
+            if std.tasks.Task.join(move motion).is_err() {
+                // A lost worker cannot leave its last drive running.
+                freemix.ptz.PtzDesk.close(ptz_now())
+                if result.is_ok() { result = .Err("PTZ worker failed; check that all cameras stopped") }
+            }
             if std.tasks.Task.join(move previews) is .Err(_) && result.is_ok() { result = .Err("title preview worker failed") }
             let _ = std.tasks.Task.join(move pictures)
             let _ = std.tasks.Task.join(move loader)
@@ -430,6 +472,7 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
         ProgressQueue, DataFeeds, freemix.server.ImportHost, freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost,
+        freemix.server.PtzHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
@@ -447,7 +490,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
         ProgressQueue, DataFeeds, freemix.server.ImportHost, SecureSockets, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
-        freemix.server.ProductionHost,
+        freemix.server.ProductionHost, freemix.server.PtzHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,

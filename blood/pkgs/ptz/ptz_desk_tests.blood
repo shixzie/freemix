@@ -1,0 +1,356 @@
+namespace freemix.ptz
+
+test "ptz control: a grant is one numeric host and one input" {
+    let grant = parse_ptz_grant("3=192.0.2.7:52381,presets=16")?
+    assert grant.input == 3 && grant.presets == 16 && grant.endpoint.text() == "192.0.2.7:52381"
+    assert parse_ptz_grant("3=192.0.2.7:52381")?.presets == 0
+    for bad in ["", "3", "0=192.0.2.7:1", "03=192.0.2.7:1", "=192.0.2.7:1", "3=camera.local:52381", "3=192.0.2.7", "3=192.0.2.7:0", "3=0.0.0.0:1",
+        "3=224.0.0.1:1", "3=255.255.255.255:1", "3=[::1]:1", "3=192.0.2.07:1", "3=192.0.2.7:052381", "3=192.0.2.7:1,presets=0",
+        "3=192.0.2.7:1,presets=256", "3=192.0.2.7:1,store", "3=192.0.2.7:1,presets=1,presets=2", "4294967296=192.0.2.7:1"] {
+        let .Err(e) = (try parse_ptz_grant(bad)) else { assert false; return }
+        assert !e.message.contains("192.0") && !e.message.contains("camera.local")
+    }
+    let (rest, grants) = take_ptz_options(["serve", "--ptz", "3=192.0.2.7:1", "--once", "--ptz=4=192.0.2.8:1"].to_vec())?
+    assert rest == ["serve", "--once"].to_vec() && grants.len() == 2 && grants[1].input == 4
+    for bad in [["--ptz"].to_vec(), ["--ptz="].to_vec(), ["--ptz", "--once"].to_vec(), ["--ptz=3=192.0.2.7:1", "--ptz=3=192.0.2.8:1"].to_vec(),
+        ["--ptz=3=192.0.2.7:1", "--ptz=4=192.0.2.7:1"].to_vec()] { assert (try take_ptz_options(bad.clone())).is_err() }
+    check_ptz_inputs(grants.view_of(), [3, 4, 5])?
+    assert (try check_ptz_inputs(grants.view_of(), [3])).is_err()
+}
+
+// ---- cameras on a network in memory
+
+priv struct PdMail { fd: i32, from: std.sys.SocketAddr, bytes: Vec<u8> }
+
+priv struct PdState {
+    cameras: Vec<(std.sys.SocketAddr, SimViscaIpCamera)> = []
+    mail: Vec<PdMail> = []
+    opened: i32 = 0
+    closed: u64 = 0
+    polling: u64 = 0
+    /// Sends that went to no known camera.
+    astray: u64 = 0
+    deaf: bool = false
+    commands: Vec<ViscaCommand> = []
+}
+
+priv shareable service PdWire {
+    fn plug(at: std.sys.SocketAddr)
+    fn deaf(on: bool)
+    fn inject(from: std.sys.SocketAddr, bytes: [u8])
+    fn open() -> i32
+    fn close()
+    fn polling()
+    fn sent(fd: i32, to: std.sys.SocketAddr, bytes: [u8])
+    fn next(fd: i32) -> Option<PdMail>
+    fn pan(at: std.sys.SocketAddr) -> i32
+    fn slots(at: std.sys.SocketAddr) -> u64
+    fn said() -> Vec<ViscaCommand>
+    /// Opened, set nonblocking, closed, sent astray.
+    fn view() -> (i32, u64, u64, u64)
+}
+
+priv layer PdWire.Memory: PdWire {
+    let state: std.sync.Mutex<PdState> = std.sync.Mutex.new(PdState {})
+    fn plug(at: std.sys.SocketAddr) {
+        state.with { mut s =>
+            let camera = SimViscaIpCamera.new(SimViscaCamera.new())
+            camera.camera.presets.insert(1, CameraPosition { pan: 77, tilt: 0, zoom: .Some(0), focus: .Some(0) })
+            s.cameras.push((at, move camera))
+        }
+    }
+    fn deaf(on: bool) { state.with { mut s => s.deaf = on } }
+    fn inject(from: std.sys.SocketAddr, bytes: [u8]) { state.with { mut s => s.mail.push(PdMail { fd: 900, from, bytes: bytes.to_vec() }) } }
+    fn open() -> i32 {
+        state.with { mut s =>
+            s.opened += 1
+            899 + s.opened
+        }
+    }
+    fn close() { state.with { mut s => s.closed += 1 } }
+    fn polling() { state.with { mut s => s.polling += 1 } }
+    fn sent(fd: i32, to: std.sys.SocketAddr, bytes: [u8]) {
+        state.with { mut s =>
+            let packet: Result<ViscaIpPacket, ViscaIpError> = try ViscaIpPacket.decode(bytes)
+            if packet is .Ok(p) {
+                let frame: Result<ParsedViscaFrame, ViscaParseError> = try parse_visca_frame(p.payload.view_of())
+                if frame is .Ok(f) && f.kind is .Command(command) { s.commands.push(command) }
+            }
+            if s.deaf { return }
+            for i in 0..s.cameras.len() {
+                if s.cameras[i].0 != to { continue }
+                for reply in s.cameras[i].1.receive(bytes) { s.mail.push(PdMail { fd, from: to, bytes: reply.clone() }) }
+                return
+            }
+            s.astray += 1
+        }
+    }
+    fn next(fd: i32) -> Option<PdMail> {
+        state.with { mut s =>
+            let at: Option<u64> = .None
+            for i in 0..s.mail.len() { if at.is_none() && s.mail[i].fd == fd { at = .Some(i) } }
+            match at { .Some(i) => s.mail.try_remove(i), .None => Option<PdMail>.None }
+        }
+    }
+    fn pan(at: std.sys.SocketAddr) -> i32 {
+        state.with { s =>
+            let speed: i32 = 99
+            for i in 0..s.cameras.len() { if s.cameras[i].0 == at { speed = s.cameras[i].1.camera.pan_velocity } }
+            speed
+        }
+    }
+    fn slots(at: std.sys.SocketAddr) -> u64 {
+        state.with { s =>
+            let count: u64 = 99
+            for i in 0..s.cameras.len() { if s.cameras[i].0 == at { count = s.cameras[i].1.camera.presets.len() } }
+            count
+        }
+    }
+    fn said() -> Vec<ViscaCommand> { state.with { s => s.commands.clone() } }
+    fn view() -> (i32, u64, u64, u64) { state.with { s => (s.opened, s.polling, s.closed, s.astray) } }
+}
+
+priv fn pd_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+priv layer PdNet: std.sys.Net needs { PdWire } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if !(kind is .Datagram) { fail pd_io(.Invalid) }
+        std.os.from_raw(PdWire.open())
+    }
+    fn bind(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { if addr.port() != 0 { fail pd_io(.Invalid) } }
+    fn set_nonblocking(_fd: std.os.Fd, on: bool) fails { std.sys.IoError } { if on { PdWire.polling() } }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 4000 }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let .Some(mail) = PdWire.next(fd.borrow().raw_fd()) else { fail pd_io(.WouldBlock) }
+        if mail.bytes.len() > max { fail pd_io(.Other { code: 40 }) }
+        into.push_bytes(mail.bytes.view_of())
+        std.sys.DatagramInfo { addr: mail.from, len: mail.bytes.len() }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        PdWire.close()
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        PdWire.sent(fd.borrow().raw_fd(), addr, bytes)
+        bytes.len()
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail pd_io(.Invalid) }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+}
+
+priv const PD_OP: freemix.ingress.CallerContext = freemix.ingress.CallerContext { principal_id: 1, session_id: 11, role: .Operator, web: false }
+priv const PD_OTHER: freemix.ingress.CallerContext = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator, web: true }
+priv const PD_VIEWER: freemix.ingress.CallerContext = freemix.ingress.CallerContext { principal_id: 2, session_id: 13, role: .Viewer, web: false }
+
+priv fn pd_at(last: u8) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, last]), 52_381) }
+
+priv fn pd_config() -> PtzConfig {
+    PtzConfig { run: 5, grants: [PtzGrant { input: 3, endpoint: pd_at(7), presets: 2 }, PtzGrant { input: 4, endpoint: pd_at(8), presets: 0 }].to_vec() }
+}
+
+priv fn pd_look(caller: freemix.ingress.CallerContext) -> freemix.protocol.PtzDeskStatus needs { PtzDesk } {
+    PtzDesk.status(caller, "s", freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, 8)
+}
+
+priv fn pd_ask(caller: freemix.ingress.CallerContext, command: freemix.protocol.PtzCommand, now: u64) -> str needs { PtzDesk } {
+    let req = freemix.protocol.PtzControlRequest { request_id: "r", expected_revision: .None, deadline_ms: .None, command }
+    match PtzDesk.submit(caller, req, 8, now) {
+        .Accepted { revision, .. } => if revision == 8 { "ok" } else { "moved the revision" },
+        .Rejected { message, .. } => message,
+    }
+}
+
+priv fn pd_drive(target: freemix.protocol.PtzTarget, serial: u64, pan: i32) -> freemix.protocol.PtzCommand {
+    .Drive { target, serial, pan, tilt: 0, zoom: 0, focus: 0, hold_ms: 200 }
+}
+
+priv const PD_SHOW: [PtzInput; 3] = [PtzInput { input: 1, generation: 1 }, PtzInput { input: 3, generation: 6 }, PtzInput { input: 4, generation: 2 }]
+
+/// What the host does on each turn.
+priv fn pd_turns(roster: [PtzInput], from: u64, to: u64) needs { PtzDesk } {
+    let now = from
+    while now <= to {
+        PtzDesk.bind(roster, now)
+        PtzDesk.poll_once(now)
+        now += 10
+    }
+}
+
+test "ptz control: operators drive a granted camera until they let go" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                assert PtzDesk.open()? == 2 && PtzDesk.open()? == 2
+                PtzDesk.poll_once(0)
+                // Nothing is sent before the show names the input.
+                assert PdWire.said().is_empty() && pd_look(PD_OP).cameras[0].state == .Unbound
+                pd_turns(PD_SHOW, 0, 100)
+                let seen = pd_look(PD_VIEWER)
+                seen.validate()?
+                assert seen.run == 5 && seen.cameras[0].state == .Ready && seen.cameras[0].resting && seen.cameras[0].generation == 6
+                assert !std.json.encode(seen).contains("192.0") && !std.json.encode(seen).contains("52381")
+                let target = seen.cameras[0].target(seen.run)
+
+                assert pd_ask(PD_VIEWER, pd_drive(target, 1, 500), 110).contains("role") && PdWire.pan(pd_at(7)) == 0
+                assert pd_ask(PD_VIEWER, .Stop { input: target.input }, 110).contains("role")
+                assert pd_ask(PD_OP, pd_drive(target, 1, 1000), 110) == "ok" && PdWire.pan(pd_at(7)) == 24 && PdWire.pan(pd_at(8)) == 0
+                // Repeated or reordered, it does not extend the motion.
+                assert pd_ask(PD_OP, pd_drive(target, 1, 1000), 200) == freemix.protocol.PtzFault.Stale.message()
+                assert pd_ask(PD_OTHER, pd_drive(target, 2, -1000), 200) == freemix.protocol.PtzFault.Busy.message()
+                assert pd_look(PD_OP).cameras[0].yours && !pd_look(PD_OTHER).cameras[0].yours && pd_look(PD_OTHER).cameras[0].held
+                pd_turns(PD_SHOW, 210, 300)
+                assert PdWire.pan(pd_at(7)) == 24
+                assert pd_ask(PD_OP, pd_drive(target, 2, 1000), 300) == "ok"
+                pd_turns(PD_SHOW, 310, 490)
+                assert PdWire.pan(pd_at(7)) == 24
+                // Not repeated for 200 ms.
+                pd_turns(PD_SHOW, 500, 520)
+                let after = pd_look(PD_OP).cameras[0]
+                assert PdWire.pan(pd_at(7)) == 0 && after.resting && !after.held && after.epoch == target.epoch + 1
+                assert pd_ask(PD_OP, pd_drive(target, 3, 1000), 530) == freemix.protocol.PtzFault.Stale.message()
+
+                // Anyone who may move it may stop it, at any revision and time.
+                assert pd_ask(PD_OP, pd_drive(after.target(5), 1, -1000), 540) == "ok" && PdWire.pan(pd_at(7)) == -24
+                pd_turns(PD_SHOW, 550, 560)
+                let stop = freemix.protocol.PtzControlRequest { request_id: "x", expected_revision: .Some(1), deadline_ms: .Some(1),
+                    command: .Stop { input: target.input } }
+                assert PtzDesk.submit(PD_OTHER, stop, 8, 570) is .Accepted { .. } && PdWire.pan(pd_at(7)) == 0
+                assert pd_ask(PD_OP, pd_drive(after.target(5), 2, -1000), 571) == freemix.protocol.PtzFault.Stale.message()
+                let late = freemix.protocol.PtzControlRequest { command: pd_drive(after.target(5), 9, 1), ..stop.clone() }
+                assert PtzDesk.submit(PD_OP, late, 8, 572) is .Rejected { code: "deadline_exceeded", .. }
+                assert pd_ask(PD_OP, .Stop { input: freemix.protocol.WireInputId { value: 1 } }, 573) == freemix.protocol.PtzFault.NotGranted.message()
+                assert PdWire.view().3 == 0
+            }
+        }
+    }
+}
+
+test "ptz control: presets are bounded, run once and are never changed" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                let _ = PtzDesk.open()?
+                pd_turns(PD_SHOW, 0, 100)
+                let target = pd_look(PD_OP).cameras[0].target(5)
+                assert pd_ask(PD_OP, .Recall { target, slot: 1 }, 110) == "ok"
+                assert pd_look(PD_OP).cameras[0].recalling == .Some(1)
+                assert pd_ask(PD_OP, .Recall { target, slot: 1 }, 111) == freemix.protocol.PtzFault.Stale.message()
+                pd_turns(PD_SHOW, 120, 200)
+                let done = pd_look(PD_OP).cameras[0]
+                assert done.recalling is .None && done.last == .Some("recalled") && done.resting && !done.held
+                let next = done.target(5)
+                assert pd_ask(PD_OP, .Recall { target: next, slot: 2 }, 210) == freemix.protocol.PtzFault.Slot.message()
+                assert pd_ask(PD_OP, .Recall { target: pd_look(PD_OP).cameras[1].target(5), slot: 0 }, 210) == freemix.protocol.PtzFault.Slot.message()
+                assert pd_ask(PD_OP, .Store { target: next, slot: 1 }, 210) == freemix.protocol.PtzFault.Destructive.message()
+                assert pd_ask(PD_OP, .Clear { target: next, slot: 1 }, 210) == freemix.protocol.PtzFault.Destructive.message()
+                let recalls: u64 = 0
+                for command in PdWire.said() {
+                    if command is .Preset { action, .. } {
+                        assert action == .Recall
+                        recalls += 1
+                    }
+                }
+                assert recalls == 1 && PdWire.slots(pd_at(7)) == 1
+            }
+        }
+    }
+}
+
+test "ptz control: a replaced input ends the grant and a strange sender is not heard" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                let _ = PtzDesk.open()?
+                // An acknowledged reset from elsewhere does not make it ready.
+                let forged = ViscaIpPacket { payload_type: .ControlReply, sequence: 0, payload: ViscaIpControl.ResetAck.payload() }.encode()?
+                PdWire.deaf(true)
+                pd_turns(PD_SHOW, 0, 10)
+                PdWire.inject(pd_at(9), forged.view_of())
+                PdWire.inject(pd_at(7).with_port(9), forged.view_of())
+                PdWire.inject(pd_at(7), std.text.repeat("x", 99))
+                pd_turns(PD_SHOW, 20, 30)
+                assert pd_look(PD_OP).cameras[0].state == .Connecting
+                PdWire.deaf(false)
+                pd_turns(PD_SHOW, 1000, 1200)
+                let target = pd_look(PD_OP).cameras[0].target(5)
+                assert pd_ask(PD_OP, pd_drive(target, 1, 1000), 1200) == "ok" && PdWire.pan(pd_at(7)) == 24
+                // Closed, and opened again by an undo.
+                pd_turns([PD_SHOW[0], PD_SHOW[2]], 1210, 1250)
+                assert PdWire.pan(pd_at(7)) == 0 && pd_look(PD_OP).cameras[0].state == .Unbound
+                assert pd_ask(PD_OP, pd_drive(target, 2, 1000), 1250) == freemix.protocol.PtzFault.Unbound.message()
+                pd_turns(PD_SHOW, 1260, 1300)
+                target = pd_look(PD_OP).cameras[0].target(5)
+                assert pd_ask(PD_OP, pd_drive(target, 1, 1000), 1300) == "ok"
+                pd_turns([PtzInput { input: 3, generation: 7 }], 1310, 1350)
+                assert PdWire.pan(pd_at(7)) == 0 && pd_look(PD_OP).cameras[0].state == .Replaced
+                pd_turns(PD_SHOW, 1360, 1400)
+                assert pd_ask(PD_OP, pd_drive(pd_look(PD_OP).cameras[0].target(5), 1, 1000), 1400) == freemix.protocol.PtzFault.Unbound.message()
+                assert pd_ask(PD_OP, .Stop { input: target.input }, 1400) == "ok"
+            }
+        }
+    }
+}
+
+test "ptz control: shutdown stops every camera and closes every socket" {
+    provide { PdWire.Memory } {
+        provide { PdNet } {
+            provide { PtzDesk.Live(pd_config()) } {
+                PdWire.plug(pd_at(7))
+                PdWire.plug(pd_at(8))
+                let _ = PtzDesk.open()?
+                assert PtzDesk.settled()
+                pd_turns(PD_SHOW, 0, 100)
+                let target = pd_look(PD_OP).cameras[0].target(5)
+                assert pd_ask(PD_OP, pd_drive(target, 1, 1000), 110) == "ok" && !PtzDesk.settled()
+                PtzDesk.halt(120)
+                assert PdWire.pan(pd_at(7)) == 0 && !PtzDesk.settled()
+                assert pd_ask(PD_OP, pd_drive(pd_look(PD_OP).cameras[0].target(5), 1, 1000), 121) == freemix.protocol.PtzFault.Closing.message()
+                pd_turns(PD_SHOW, 130, 140)
+                assert PtzDesk.settled()
+                let before = PdWire.said().len()
+                PtzDesk.close(150)
+                assert PdWire.said().len() == before
+                PtzDesk.close(160)
+                PtzDesk.poll_once(170)
+                let (opened, polling, closed, _) = PdWire.view()
+                assert opened == 2 && polling == 2 && closed == 2
+            }
+            // Never answered, so it gets the stops once more on the way out.
+            provide { PtzDesk.Live(pd_config()) } {
+                let _ = PtzDesk.open()?
+                PdWire.deaf(true)
+                pd_turns(PD_SHOW, 0, 10)
+                PtzDesk.halt(20)
+                assert !PtzDesk.settled()
+                let before = PdWire.said().len()
+                PtzDesk.close(30)
+                assert PdWire.said().len() == before + 6
+            }
+            let twice = pd_config()
+            twice.grants[1].endpoint = pd_at(7)
+            provide { PtzDesk.Live(twice) } { assert (try PtzDesk.open()) == .Err(.Grants) }
+            provide { PtzDesk.Off } {
+                assert PtzDesk.open()? == 0 && PtzDesk.settled() && pd_look(PD_OP).cameras.is_empty()
+                assert pd_ask(PD_OP, .Stop { input: freemix.protocol.WireInputId { value: 3 } }, 1) == freemix.protocol.PtzFault.NotGranted.message()
+            }
+        }
+    }
+}

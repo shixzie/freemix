@@ -1,0 +1,103 @@
+namespace freemix.engine
+
+// The rules of a microphone gain-sharing edit (AU-007). The saved groups are
+// passed in and the new ones returned, so the reducer owns the state.
+
+@derive(Eq, Show)
+pub struct MicAutomixEdit {
+    /// `None` when no group is left.
+    pub config: Option<freemix.model.MicAutomix>
+    /// False for an edit that says what is already so.
+    pub changed: bool
+}
+
+priv fn mic_groups(config: Option<freemix.model.MicAutomix>) -> freemix.model.MicAutomix {
+    config.clone() ?? freemix.model.MicAutomix {}
+}
+
+/// The saved settings of a member and its group number.
+priv fn mic_row(config: freemix.model.MicAutomix, input: freemix.types.InputId) -> Option<(u64, freemix.model.MicAutomixMember)> {
+    for g in config.groups { for m in g.members { if m.input == input { return .Some((g.number, m)) } } }
+    .None
+}
+
+/// Everything that decides how `input` shares, or `None` if it does not.
+priv fn mic_sharing(config: freemix.model.MicAutomix, input: freemix.types.InputId) -> Option<freemix.model.MicAutomixGroup> {
+    for g in config.groups {
+        if !g.enabled || !(g.members.any { m => m.input == input && m.enabled }) { continue }
+        let group = g.clone()
+        group.name = ""
+        group.members = g.members.filter { m => m.enabled }
+        return .Some(group)
+    }
+    .None
+}
+
+/// Program and Preview feeds, and aliases of them, never share.
+priv fn hears_feed(show: ShowState, input: freemix.types.InputId) -> bool {
+    let at = input
+    for _ in 0..=show.inputs.len() {
+        let .Some(row) = show.input_by_id(at) else { return false }
+        match row.saved_kind {
+            .Some(.MixFeed(_)) => return true,
+            .Some(.Alias { target, .. }) => at = target,
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn reject_mic(why: freemix.model.ModelError) -> freemix.command.Rejection {
+    match why {
+        .TooMany { .. } => rejection_with(.ResourceExhausted, "mic_automix", "too_many_microphones", "too many microphone groups or members"),
+        .DuplicateId { .. } => reject_conflict("mic_automix", "duplicate_microphone", "a group number or member is repeated"),
+        .OutOfRange { field } => reject_invalid(field, "out_of_range", "the microphone group value is out of range"),
+        _ => reject_invalid("mic_automix", "invalid_mic_automix", "the microphone groups are invalid"),
+    }
+}
+
+/// Checks a whole replacement and changes nothing. The project padlock holds
+/// every edit. An input's padlock holds each edit that would change how that
+/// input shares, also one of its group or of another member; a new group name
+/// passes. Members that were already saved may be missing from the show.
+pub fn check_mic_automix(show: ShowState, current: Option<freemix.model.MicAutomix>, next: Option<freemix.model.MicAutomix>)
+    -> Result<MicAutomixEdit, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let old = mic_groups(current)
+    let new = mic_groups(next)
+    if (try new.validate()) is .Err(why) { return .Err(reject_mic(why)) }
+    for g in new.groups {
+        for m in g.members {
+            if mic_row(old, m.input).is_some() { continue }
+            if show.input_index(m.input).is_none() { return .Err(reject_unknown_input(m.input)) }
+            if hears_feed(show, m.input) {
+                return .Err(reject_conflict("input", "not_a_microphone", "a Program or Preview feed cannot share gain"))
+            }
+        }
+    }
+    for row in show.inputs {
+        if row.locked && (mic_row(old, row.id) != mic_row(new, row.id) || mic_sharing(old, row.id) != mic_sharing(new, row.id)) {
+            return .Err(reject_input_locked(row.id))
+        }
+    }
+    .Ok(MicAutomixEdit { changed: old != new, config: if new.groups.is_empty() { .None } else { .Some(new) } })
+}
+
+/// The config that takes any edit back: what was saved before it. `None`
+/// clears the groups, so the first group ever made can be undone.
+pub fn mic_automix_inverse(current: Option<freemix.model.MicAutomix>) -> Option<freemix.model.MicAutomix> {
+    let old = mic_groups(current)
+    if old.groups.is_empty() { .None } else { .Some(old) }
+}
+
+/// The groups after an input was removed from the show. An emptied group stays.
+pub fn mic_automix_without(current: Option<freemix.model.MicAutomix>, input: freemix.types.InputId) -> Option<freemix.model.MicAutomix> {
+    let config = mic_groups(current)
+    let _ = config.remove_input(input)
+    if config.groups.is_empty() { .None } else { .Some(config) }
+}
+
+/// Whether a saved edit names `input`, for pruning the undo history.
+pub fn mic_automix_names(config: Option<freemix.model.MicAutomix>, input: freemix.types.InputId) -> bool {
+    mic_row(mic_groups(config), input).is_some()
+}

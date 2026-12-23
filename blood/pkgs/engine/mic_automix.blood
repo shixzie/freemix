@@ -1,0 +1,60 @@
+namespace freemix.engine
+
+// Microphone groups when an input leaves the show. Replacing an input's source
+// keeps its place, as it keeps its strip; one that now hears a Program or
+// Preview feed is left out by the mixer until a microphone is back.
+
+/// The groups once `input` is gone. The padlock of any other input that would
+/// share differently then holds the removal.
+priv fn microphones_after_removal(show: ShowState, input: freemix.types.InputId)
+    -> Result<Option<freemix.model.MicAutomix>, freemix.command.Rejection> {
+    if !mic_automix_names(show.mic_automix, input) { return .Ok(show.mic_automix.clone()) }
+    let next = mic_automix_without(show.mic_automix, input)
+    let old = mic_groups(show.mic_automix)
+    let new = mic_groups(next)
+    for row in show.inputs {
+        if row.locked && row.id != input && mic_sharing(old, row.id) != mic_sharing(new, row.id) {
+            return .Err(reject_input_locked(row.id))
+        }
+    }
+    .Ok(next)
+}
+
+/// Each entry holds the whole set of groups, so dropping one would make the
+/// next undo take back two edits. Forget only the input, and an entry only if
+/// nothing else is left of it.
+priv fn without_microphone(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for entry in entries {
+        if entry.forward is .SetMicAutomix { config: after } && entry.inverse is .SetMicAutomix { config: before } &&
+            (mic_automix_names(after, input) || mic_automix_names(before, input)) {
+            let forward = mic_automix_without(after, input)
+            let inverse = mic_automix_without(before, input)
+            if forward != inverse {
+                out.push(HistoryEntry {
+                    forward: .SetMicAutomix { config: forward }, inverse: .SetMicAutomix { config: inverse }, ..entry.clone()
+                })
+            }
+            continue
+        }
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// Undo and redo give a member its place back even if its source has become a
+/// feed since, as replacing the source would have kept it. A refusal here would
+/// also hold every older entry. Padlocks and missing inputs still refuse.
+priv fn replay_microphones(mut show: ShowState, config: Option<freemix.model.MicAutomix>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let view = show.clone()
+    for i in 0..view.inputs.len() {
+        if view.inputs[i].saved_kind is .Some(.MixFeed(_)) { view.inputs[i].saved_kind = .None }
+    }
+    let edit = check_mic_automix(view, show.mic_automix, config)?
+    if edit.changed {
+        show.mic_automix = edit.config.clone()
+        events.push(.MicAutomixChanged)
+    }
+    .Ok(())
+}

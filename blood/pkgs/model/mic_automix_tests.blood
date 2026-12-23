@@ -1,0 +1,32 @@
+namespace freemix.model
+
+priv fn mp_project() -> Project {
+    let p = Project {}
+    for id in 1..=3 { p.inputs.push(Input { id: mic(id).input, name: "Mic ${id}" }) }
+    p.mic_automix = .Some(MicAutomix { groups: [MicAutomixGroup { members: [mic(1), mic(2)] }] })
+    p
+}
+
+priv fn mp_errors(p: Project) -> Vec<ValidationError> { validate_project(p.clone()).errors.filter { e => e.field.starts_with("mic_automix") } }
+
+test "mic authority: a project saves its groups, and older ones have none" {
+    let p = mp_project()
+    let text = std.json.encode(p)
+    assert std.json.decode<Project>(text)? == p && std.json.decode<Project>("{}")?.mic_automix.is_none()
+    assert !std.json.encode(Project {}).contains("mic_automix")
+}
+
+test "mic authority: project validation reports bad values and missing inputs" {
+    let p = mp_project()
+    assert mp_errors(p).is_empty()
+    p.mic_automix = .Some(MicAutomix { groups: [MicAutomixGroup { members: [mic(9)] }] })
+    assert mp_errors(p) == [ValidationError { entity: .None, field: "mic_automix", kind: .MissingReference { target: .Input { id: 9 } } }].to_vec()
+    p.mic_automix = .Some(MicAutomix { groups: [MicAutomixGroup { response_us: 0 }] })
+    assert mp_errors(p).len() == 1
+}
+
+test "mic authority: removing a project input takes it out of its group" {
+    let p = mp_project()
+    p.remove_input(mic(2).input)?
+    assert p.mic_automix == .Some(MicAutomix { groups: [MicAutomixGroup { members: [mic(1)] }] }) && mp_errors(p).is_empty()
+}

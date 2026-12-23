@@ -71,6 +71,7 @@ impl std.Json for ServerMessage {
             .SceneLayout(m) => server_json("SceneLayout", m, mut out, mut at),
             .TitleDesk(m) => server_json("TitleDesk", m, mut out, mut at),
             .MixerDesk(m) => server_json("MixerDesk", m, mut out, mut at),
+            .MicDesk(m) => server_json("MicDesk", m, mut out, mut at),
             .CueDesk(m) => server_json("CueDesk", m, mut out, mut at),
             .ScriptDesk(m) => server_json("ScriptDesk", m, mut out, mut at),
             .FeedDesk(m) => server_json("FeedDesk", m, mut out, mut at),
@@ -86,6 +87,7 @@ impl std.Json for ServerMessage {
             .MultiviewFrame(m) => server_json("MultiviewFrame", m, mut out, mut at),
             .LiveLanStatus(m) => server_json("LiveLanStatus", m, mut out, mut at),
             .PtzPresetsResponse(m) => server_json("PtzPresetsResponse", m, mut out, mut at),
+            .PtzDesk(m) => server_json("PtzDesk", m, mut out, mut at),
             .Error(m) => server_json("Error", m, mut out, mut at),
         }
     }
@@ -133,6 +135,7 @@ impl std.Json for ServerMessage {
             "SceneLayout" => .SceneLayout(server_item<SceneLayoutMessage>(bytes, mut at, inner)?),
             "TitleDesk" => .TitleDesk(server_item<TitleDeskMessage>(bytes, mut at, inner)?),
             "MixerDesk" => .MixerDesk(server_item<MixerDeskMessage>(bytes, mut at, inner)?),
+            "MicDesk" => .MicDesk(server_item<MicDeskMessage>(bytes, mut at, inner)?),
             "CueDesk" => .CueDesk(server_item<CueDeskMessage>(bytes, mut at, inner)?),
             "ScriptDesk" => .ScriptDesk(server_item<ScriptDeskMessage>(bytes, mut at, inner)?),
             "FeedDesk" => .FeedDesk(server_item<FeedDeskMessage>(bytes, mut at, inner)?),
@@ -148,6 +151,7 @@ impl std.Json for ServerMessage {
             "MultiviewFrame" => .MultiviewFrame(server_item<MultiviewFrameMessage>(bytes, mut at, inner)?),
             "LiveLanStatus" => .LiveLanStatus(server_item<LiveLanStatus>(bytes, mut at, inner)?),
             "PtzPresetsResponse" => .PtzPresetsResponse(server_item<PtzPresetsResponse>(bytes, mut at, inner)?),
+            "PtzDesk" => .PtzDesk(server_item<PtzDeskStatus>(bytes, mut at, inner)?),
             "Error" => .Error(server_item<ErrorMessage>(bytes, mut at, inner)?),
             _ => fail std.json.Bad { at, field: .None, expected: "server message tag", found: .Str },
         }

@@ -1,0 +1,35 @@
+namespace freemix.live_replay
+
+// Just two position samples. No replay worker or storage is involved.
+test "trigger authority: a recorded deck end belongs to that deck and input generation, once" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let project = session_project()?
+        project.shortcuts = [freemix.model.Shortcut { id: 1,
+            action: .Actions { actions: [.Take { input: .Selected }] } }]
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), project)?
+        let a = show_camera(11)
+        let b = show_camera(12)
+        let owner = core.show().inputs[4].generation
+        assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+            freemix.model.InputTriggerRule { id: 1, input: a, event: .ReplayCompleted, shortcut: 1 },
+            freemix.model.InputTriggerRule { id: 2, input: b, event: .ReplayCompleted, shortcut: 1 },
+        ] }).is_ok()
+        let deck = MonitorDeck { input: .Some(b), owner: owner + 1 }
+        let playing = DeckPosition { playing: true }
+        let ended = DeckPosition { ended: true }
+        observe_deck_end(mut core, mut deck, playing)
+        observe_deck_end(mut core, mut deck, ended)
+        assert freemix.control.tick_control(mut core, 1, 100).show.current_program() == .Some(show_camera(1))
+        deck.owner = owner
+        observe_deck_end(mut core, mut deck, playing)
+        observe_deck_end(mut core, mut deck, DeckPosition {})
+        observe_deck_end(mut core, mut deck, ended)
+        let _ = freemix.control.tick_control(mut core, 2, 200)
+        assert core.revision() == 0
+        observe_deck_end(mut core, mut deck, playing)
+        observe_deck_end(mut core, mut deck, ended)
+        observe_deck_end(mut core, mut deck, ended)
+        assert freemix.control.tick_control(mut core, 3, 300).show.current_program() == .Some(b)
+        assert core.revision() == 1
+    }
+}

@@ -60,6 +60,8 @@ pub struct MediaState {
     stingers: StingerPool = StingerPool {}
     sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}
+    device_ports: DevicePorts = DevicePorts {}
+    ptz_granted: bool = false
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0
     presenting: bool = false
@@ -70,6 +72,8 @@ pub struct MediaState {
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
     iso: IsoDesk = IsoDesk {}
+    key_fill: KeyFillDesk = KeyFillDesk {}
+    virtual_cameras: VirtualDesk = VirtualDesk {}
     replay: Option<freemix.live_replay.ReplaySession> = .None
 }
 
@@ -134,6 +138,12 @@ priv fn media_image(
     move image
 }
 
+priv fn sync_automix(mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState)
+    fails { freemix.live_audio.RenderError } {
+    if show.mic_automix is .Some(config) { mixer.set_automix(config)? }
+    else { mixer.set_automix(freemix.model.MicAutomix {})? }
+}
+
 priv fn render_audio(
     mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.live_audio.SourceBlock],
@@ -147,10 +157,12 @@ priv fn render_audio(
     let report = try {
         if !live.native { mixer.reconcile_patches(sound_patches(show, live.feeds))? }
         mixer.reconcile_outputs(project)?
+        sync_automix(mut mixer, show)?
         mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
             mixer = mixer.rebuild_patched(project, show, sound_patches(show, live.feeds))?
+            sync_automix(mut mixer, show)?
             mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
         },
         error => fail error,

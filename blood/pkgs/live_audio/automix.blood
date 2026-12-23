@@ -1,0 +1,332 @@
+namespace freemix.live_audio
+
+// Microphone gain sharing (AU-007), after Dugan. Each group shares one unit of
+// power: a member gets weight * level / sum(weight * level), and its gain is
+// the square root of that share. However many microphones are open, the group
+// adds up to one open microphone.
+//
+// Levels are measured after the strip's delay and DSP, on the block about to
+// be mixed, so there is no look-back and no added delay. Members are processed
+// first and kept in a stage; then shares are planned; then strips are mixed.
+//
+// Shares move in the power domain with one time constant per group. If the
+// powers of a group sum to one they do so at every sample of the change, and
+// the result does not depend on the block length.
+//
+// The gain acts like an automatic fader on Master and post-fader aux sends.
+// Pre-fader sends, PFL, AFL and headphone cues hear the strip as it is, so a
+// closed microphone can be checked. FollowVideo lanes and Preview captures
+// show other pictures than Program and also take the strip unshared.
+//
+// Only microphones that can be heard take a share: not one that is muted,
+// held, closed, faded to silence, or gated off by audio-follow-video. Solo in
+// place narrows this for Master alone, which has its own shares, so listening
+// never changes an aux. Program and Preview feed strips are never shared.
+
+/// Shares this close to their target land on it (-100 dB).
+priv const SETTLED: f64 = 0.0000000001
+
+priv const AUX_VIEW: u64 = 0
+priv const MASTER_VIEW: u64 = 1
+
+/// Power gain over one block: exponential from `from` towards `target`.
+@derive(Copy)
+priv struct Glide {
+    from: f64 = 1.0
+    target: f64 = 1.0
+    to: f64 = 1.0
+    /// Time constants per sample.
+    rate: f64 = 0.0
+}
+
+/// One strip's shares, as sent to the aux buses or to Master.
+@derive(Copy)
+priv struct AutoView {
+    glide: Glide = Glide {}
+    eligible: bool = false
+    ducked: bool = false
+    share: f64 = 0.0
+    /// The share it had when somebody in the group was last open.
+    last: f64 = 0.0
+}
+
+/// One per mixer strip, in the same order.
+@derive(Copy)
+priv struct AutoStrip {
+    /// Position in `Automix.groups`, and that group's number.
+    group: Option<u64> = .None
+    number: u64 = 0
+    /// Block of the stage, and whether it holds this tick's sound.
+    slot: u64 = 0
+    ready: bool = false
+    weight: f64 = 1.0
+    priority: u64 = 0
+    hold: u64 = 0
+    /// Mean square, held for `left` more samples.
+    level: f64 = 0.0
+    left: u64 = 0
+    /// Audio-follow-video power, so a crossfade hands over gradually.
+    gate: f64 = 0.0
+    views: [AutoView; 2] = [AutoView {}; 2]
+}
+
+@derive(Copy)
+priv struct AutoGroup {
+    number: u64
+    threshold: f64
+    duck: f64
+    hold_last: bool
+    status: AutomixGroupStatus
+}
+
+priv struct Automix {
+    config: freemix.model.MicAutomix = freemix.model.MicAutomix {}
+    groups: Vec<AutoGroup> = []
+    strips: Vec<AutoStrip> = []
+    stage: Vec<f32> = []
+    /// False until the first block, which starts on its targets.
+    primed: bool = false
+}
+
+/// One microphone in the last block, as heard on Master.
+@derive(Copy, Show)
+pub struct AutomixStripStatus {
+    pub input: freemix.types.InputId
+    pub group: u64
+    /// RMS after DSP, before the fader, with the group's hold. Zero for a
+    /// microphone that takes no share.
+    pub level: f32
+    /// Allowed a share of Master.
+    pub eligible: bool
+    /// Eligible and at or above the threshold.
+    pub open: bool
+    /// Held back by a higher priority.
+    pub ducked: bool
+    /// Target share of the group's power. Eligible shares sum to one.
+    pub share: f32
+    /// Applied amplitude gain at the end of the block.
+    pub gain: f32
+}
+
+@derive(Copy, Show)
+pub struct AutomixGroupStatus {
+    pub group: u64
+    pub eligible: u64 = 0
+    pub open: u64 = 0
+    /// Nobody is open and the last shares are kept.
+    pub held: bool = false
+}
+
+priv fn power_of(millidb: i64) -> f64 {
+    if millidb <= -96_000 { 0.0 } else { std.f64.pow(10.0, millidb.to_f64() / 10_000.0) }
+}
+
+/// All storage is allocated here. `capacity` is the mixer's block length.
+priv fn make_automix(config: freemix.model.MicAutomix, channels: [Channel], capacity: u64, primed: bool) -> Automix {
+    let m = Automix { config: config.clone(), primed }
+    for _ in 0..channels.len() { m.strips.push(AutoStrip {}) }
+    let slots = 0u64
+    for g in config.groups {
+        if !g.enabled { continue }
+        let at = m.groups.len()
+        m.groups.push(AutoGroup {
+            number: g.number, threshold: std.f64.pow(10.0, g.threshold_millidb.to_f64() / 10_000.0),
+            duck: power_of(g.priority_duck_millidb), hold_last: g.hold_last, status: AutomixGroupStatus { group: g.number },
+        })
+        for member in g.members {
+            if !member.enabled { continue }
+            for k in 0..channels.len() {
+                if channels[k].id != member.input || channels[k].feed { continue }
+                // A new microphone fades in; `keep_share` overrides this.
+                let glide = Glide { from: 0.0, target: 0.0, to: 0.0, rate: 1_000_000.0 / (g.response_us.to_f64() * RATE.to_f64()) }
+                m.strips[k] = AutoStrip {
+                    group: .Some(at), number: g.number, slot: slots, weight: member.weight_milli.to_f64() / 1000.0,
+                    priority: member.priority, hold: g.hold_us * RATE / 1_000_000, views: [AutoView { glide }; 2],
+                }
+                slots += 1
+            }
+        }
+    }
+    m.stage = zeros(slots * capacity)
+    move m
+}
+
+/// The same take carries on from the gain it was playing at, also when it
+/// joins or leaves a group.
+priv fn keep_share(mut next: AutoStrip, old: AutoStrip) {
+    for v in 0..2 {
+        let rate = if next.group.is_some() { next.views[v].glide.rate } else { old.views[v].glide.rate }
+        next.views[v].glide = old.views[v].glide
+        next.views[v].glide.rate = rate
+        if next.number == old.number { next.views[v].last = old.views[v].last }
+    }
+    if next.number == old.number {
+        next.level = old.level
+        next.left = std.num.min(old.left, next.hold)
+    }
+}
+
+/// Rebuilt for new strips at the same frame rate.
+priv fn carry_automix(mut next: Automix, channels: [Channel], old: Automix, before: [Channel]) {
+    for k in 0..channels.len() {
+        for j in 0..before.len() {
+            if channels[k].id != before[j].id || channels[k].generation != before[j].generation ||
+                channels[k].heard != before[j].heard || channels[k].source_generation != before[j].source_generation { continue }
+            keep_share(mut next.strips[k], old.strips[j])
+            break
+        }
+    }
+}
+
+/// Nothing is shared, and nothing is still returning to its own level.
+priv fn automix_idle(m: Automix) -> bool {
+    for s in m.strips {
+        if s.group.is_some() { return false }
+        for v in s.views { if v.glide.from != 1.0 || v.glide.to != 1.0 { return false } }
+    }
+    true
+}
+
+/// A strip that cannot be heard. Its level does not outlast this.
+priv fn rest_strip(mut s: AutoStrip) {
+    s.ready = false
+    s.level = 0.0
+    s.left = 0
+    for v in 0..2 { s.views[v].eligible = false }
+}
+
+priv fn hear_strip(mut s: AutoStrip, power: f64, gate: f64, frames: u64, master: bool) {
+    let p = if std.f64.is_finite(power) { power } else { 0.0 }
+    if p >= s.level || s.left == 0 {
+        s.level = p
+        s.left = s.hold
+    } else { s.left -= std.num.min(s.left, frames) }
+    s.gate = gate * gate
+    s.views[AUX_VIEW].eligible = true
+    s.views[MASTER_VIEW].eligible = master
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plan_automix(mut m: Automix, frames: u64) {
+    for s in mut m.strips {
+        for v in 0..2 {
+            s.views[v].glide.from = s.views[v].glide.to
+            // A group nobody can be heard in stays where it is.
+            s.views[v].glide.target = if s.group.is_some() { s.views[v].glide.to } else { 1.0 }
+        }
+    }
+    for g in 0..m.groups.len() {
+        for v in 0..2 { share_group(mut m, g, v) }
+    }
+    for s in mut m.strips {
+        for v in 0..2 {
+            let glide = s.views[v].glide
+            if !m.primed && s.group.is_some() { glide.from = glide.target }
+            let rest = glide.from - glide.target
+            glide.to = glide.target + rest * std.f64.exp(-glide.rate * frames.to_f64())
+            if std.f64.abs(glide.to - glide.target) < SETTLED { glide.to = glide.target }
+            s.views[v].glide = glide
+        }
+    }
+    m.primed = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn share_group(mut m: Automix, g: u64, v: u64) {
+    let group = m.groups[g]
+    let count = 0u64
+    let open = 0u64
+    let top = 0u64
+    for s in m.strips {
+        if s.group != .Some(g) || !s.views[v].eligible { continue }
+        count += 1
+        if s.level < group.threshold { continue }
+        open += 1
+        if s.priority > top { top = s.priority }
+    }
+    let total: f64 = 0.0
+    let last: f64 = 0.0
+    for s in mut m.strips {
+        if s.group != .Some(g) { continue }
+        s.views[v].share = 0.0
+        s.views[v].ducked = false
+        if !s.views[v].eligible { continue }
+        s.views[v].ducked = open > 0 && s.priority < top
+        let duck = if s.views[v].ducked { group.duck } else { 1.0 }
+        s.views[v].share = s.weight * s.level * s.gate * duck
+        total += s.views[v].share
+        last += s.views[v].last
+    }
+    let held = open == 0 && group.hold_last && last > 0.0
+    if v == MASTER_VIEW {
+        m.groups[g].status = AutomixGroupStatus { group: group.number, eligible: count, open, held: held && count > 0 }
+    }
+    if count == 0 { return }
+    for s in mut m.strips {
+        if s.group != .Some(g) { continue }
+        if s.views[v].eligible {
+            // An open strip has a positive share, so `total` is not zero.
+            s.views[v].share = if open > 0 && total > 0.0 { s.views[v].share / total }
+                else if held { s.views[v].last / last }
+                else { 1.0 / count.to_f64() }
+        }
+        if open > 0 { s.views[v].last = s.views[v].share }
+        s.views[v].glide.target = s.views[v].share
+    }
+}
+
+priv fn same_glide(a: Glide, b: Glide) -> bool { a.from == b.from && a.target == b.target && a.rate == b.rate }
+
+@budget(max_heap_allocs: 0)
+priv fn apply_glide(mut block: [f32], g: Glide) {
+    if g.from == g.target {
+        if g.target != 1.0 { freemix.audio.apply_gain_simd(mut block, std.f64.sqrt(g.target).to_f32()) }
+        return
+    }
+    let decay = std.f64.exp(-g.rate)
+    let rest = g.from - g.target
+    for f in 0..block.len() / 2 {
+        rest *= decay
+        let gain = std.f64.sqrt(std.f64.max(0.0, g.target + rest)).to_f32()
+        block[2*f] *= gain
+        block[2*f+1] *= gain
+    }
+}
+
+/// Share gains between microphones. Heard from the next block, and gliding
+/// from the present levels if the mixer is already running. An unchanged
+/// config allocates nothing, so this may be called before every `render`.
+/// Refuses with Controls, changing nothing, what `MicAutomix.validate` does.
+/// `rebuild` and `rebuild_patched` keep the config and the running shares.
+/// A member that is not in the show waits for it.
+pub fn LiveAudio.set_automix(mut a: LiveAudio, config: freemix.model.MicAutomix) fails { RenderError } {
+    if a.automix.config == config { return }
+    if (try config.validate()).is_err() { fail RenderError.Controls }
+    let next = make_automix(config, a.channels, a.block.len(), a.automix.primed)
+    if a.automix.primed { carry_automix(mut next, a.channels, a.automix, a.channels) }
+    a.automix = move next
+}
+
+pub fn LiveAudio.automix_config(a: LiveAudio) -> freemix.model.MicAutomix { a.automix.config.clone() }
+
+/// None for a strip that is not an enabled member of an enabled group.
+pub fn LiveAudio.automix_strip(a: LiveAudio, input: freemix.types.InputId) -> Option<AutomixStripStatus> {
+    for k in 0..a.channels.len() {
+        if a.channels[k].id != input { continue }
+        let s = a.automix.strips[k]
+        let .Some(g) = s.group else { return .None }
+        let v = s.views[MASTER_VIEW]
+        return .Some(AutomixStripStatus {
+            input, group: s.number, level: std.f64.sqrt(s.level).to_f32(), eligible: v.eligible,
+            open: v.eligible && s.level >= a.automix.groups[g].threshold, ducked: v.ducked,
+            share: v.share.to_f32(), gain: std.f64.sqrt(std.f64.max(0.0, v.glide.to)).to_f32(),
+        })
+    }
+    .None
+}
+
+/// By group number. None for a group that is absent or disabled.
+pub fn LiveAudio.automix_group(a: LiveAudio, number: u64) -> Option<AutomixGroupStatus> {
+    for g in a.automix.groups { if g.number == number { return .Some(g.status) } }
+    .None
+}

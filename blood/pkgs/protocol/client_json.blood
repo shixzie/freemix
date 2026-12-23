@@ -1,0 +1,98 @@
+namespace freemix.protocol
+
+// Both directions use the same one-tag, one-tuple envelope. Read the tag
+// once so increasing the number of desks does not expand a derived parser
+// past the compiler's expression limit. Validation stays in codec.blood.
+impl std.Json for ClientMessage {
+    fn to_json(message: Self, mut out: [u8], mut at: u64) {
+        match message {
+            .Handshake(m) => server_json("Handshake", m, mut out, mut at),
+            .Command(m) => server_json("Command", m, mut out, mut at),
+            .HeartbeatAcknowledgement(m) => server_json("HeartbeatAcknowledgement", m, mut out, mut at),
+            .InputThumbnailSubscription(m) => server_json("InputThumbnailSubscription", m, mut out, mut at),
+            .PagedPageRequest(m) => server_json("PagedPageRequest", m, mut out, mut at),
+            .SlideshowSlidesRequest(m) => server_json("SlideshowSlidesRequest", m, mut out, mut at),
+            .ReplayStatusRequest(m) => server_json("ReplayStatusRequest", m, mut out, mut at),
+            .ReelStatusRequest(m) => server_json("ReelStatusRequest", m, mut out, mut at),
+            .DiagnosticsRequest(m) => server_json("DiagnosticsRequest", m, mut out, mut at),
+            .HealthAlertRequest(m) => server_json("HealthAlertRequest", m, mut out, mut at),
+            .TitleRowSourceRequest(m) => server_json("TitleRowSourceRequest", m, mut out, mut at),
+            .SystemAudioDevicesRequest(m) => server_json("SystemAudioDevicesRequest", m, mut out, mut at),
+            .AudioOutputDevicesRequest(m) => server_json("AudioOutputDevicesRequest", m, mut out, mut at),
+            .DisplayInventoryRequest(m) => server_json("DisplayInventoryRequest", m, mut out, mut at),
+            .SceneLayoutRequest(m) => server_json("SceneLayoutRequest", m, mut out, mut at),
+            .TitleDeskRequest(m) => server_json("TitleDeskRequest", m, mut out, mut at),
+            .MixerDeskRequest(m) => server_json("MixerDeskRequest", m, mut out, mut at),
+            .MicDeskRequest(m) => server_json("MicDeskRequest", m, mut out, mut at),
+            .CueDeskRequest(m) => server_json("CueDeskRequest", m, mut out, mut at),
+            .ScriptDeskRequest(m) => server_json("ScriptDeskRequest", m, mut out, mut at),
+            .FeedDeskRequest(m) => server_json("FeedDeskRequest", m, mut out, mut at),
+            .ClockDeskRequest(m) => server_json("ClockDeskRequest", m, mut out, mut at),
+            .IsoDeskRequest(m) => server_json("IsoDeskRequest", m, mut out, mut at),
+            .IsoControlRequest(m) => server_json("IsoControlRequest", m, mut out, mut at),
+            .TitlePreviewRequest(m) => server_json("TitlePreviewRequest", m, mut out, mut at),
+            .ScreenCaptureTargetsRequest(m) => server_json("ScreenCaptureTargetsRequest", m, mut out, mut at),
+            .WebAccessRequest(m) => server_json("WebAccessRequest", m, mut out, mut at),
+            .MultiviewRequest(m) => server_json("MultiviewRequest", m, mut out, mut at),
+            .MultiviewFrameRequest(m) => server_json("MultiviewFrameRequest", m, mut out, mut at),
+            .PtzPresetsRequest(m) => server_json("PtzPresetsRequest", m, mut out, mut at),
+            .PtzDeskRequest(m) => server_json("PtzDeskRequest", m, mut out, mut at),
+            .PtzControlRequest(m) => server_json("PtzControlRequest", m, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<ClientMessage>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        if depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at, field: .None, expected: "shallower message", found: .Other }
+        }
+        server_delimiter(bytes, mut at, '{')?
+        let inner = depth + 1
+        let tag = std.Json.from_json_at<str>(bytes, mut at, inner)?
+        server_delimiter(bytes, mut at, ':')?
+        let message: ClientMessage = match tag {
+            "Handshake" => .Handshake(server_item<HandshakeRequest>(bytes, mut at, inner)?),
+            "Command" => .Command(server_item<CommandMessage>(bytes, mut at, inner)?),
+            "HeartbeatAcknowledgement" => .HeartbeatAcknowledgement(server_item<HeartbeatAcknowledgementMessage>(bytes, mut at, inner)?),
+            "InputThumbnailSubscription" => .InputThumbnailSubscription(server_item<InputThumbnailSubscription>(bytes, mut at, inner)?),
+            "PagedPageRequest" => .PagedPageRequest(server_item<PagedPageRequest>(bytes, mut at, inner)?),
+            "SlideshowSlidesRequest" => .SlideshowSlidesRequest(server_item<SlideshowSlidesRequest>(bytes, mut at, inner)?),
+            "ReplayStatusRequest" => .ReplayStatusRequest(server_item<ReplayStatusRequest>(bytes, mut at, inner)?),
+            "ReelStatusRequest" => .ReelStatusRequest(server_item<ReelStatusRequest>(bytes, mut at, inner)?),
+            "DiagnosticsRequest" => .DiagnosticsRequest(server_item<DiagnosticsRequest>(bytes, mut at, inner)?),
+            "HealthAlertRequest" => .HealthAlertRequest(server_item<HealthAlertRequest>(bytes, mut at, inner)?),
+            "TitleRowSourceRequest" => .TitleRowSourceRequest(server_item<TitleRowSourceRequest>(bytes, mut at, inner)?),
+            "SystemAudioDevicesRequest" => .SystemAudioDevicesRequest(server_item<SystemAudioDevicesRequest>(bytes, mut at, inner)?),
+            "AudioOutputDevicesRequest" => .AudioOutputDevicesRequest(server_item<AudioOutputDevicesRequest>(bytes, mut at, inner)?),
+            "DisplayInventoryRequest" => .DisplayInventoryRequest(server_item<DisplayInventoryRequest>(bytes, mut at, inner)?),
+            "SceneLayoutRequest" => .SceneLayoutRequest(server_item<SceneLayoutRequest>(bytes, mut at, inner)?),
+            "TitleDeskRequest" => .TitleDeskRequest(server_item<TitleDeskRequest>(bytes, mut at, inner)?),
+            "MixerDeskRequest" => .MixerDeskRequest(server_item<MixerDeskRequest>(bytes, mut at, inner)?),
+            "MicDeskRequest" => .MicDeskRequest(server_item<MicDeskRequest>(bytes, mut at, inner)?),
+            "CueDeskRequest" => .CueDeskRequest(server_item<CueDeskRequest>(bytes, mut at, inner)?),
+            "ScriptDeskRequest" => .ScriptDeskRequest(server_item<ScriptDeskRequest>(bytes, mut at, inner)?),
+            "FeedDeskRequest" => .FeedDeskRequest(server_item<FeedDeskRequest>(bytes, mut at, inner)?),
+            "ClockDeskRequest" => .ClockDeskRequest(server_item<ClockDeskRequest>(bytes, mut at, inner)?),
+            "IsoDeskRequest" => .IsoDeskRequest(server_item<IsoDeskRequest>(bytes, mut at, inner)?),
+            "IsoControlRequest" => .IsoControlRequest(server_item<IsoControlRequest>(bytes, mut at, inner)?),
+            "TitlePreviewRequest" => .TitlePreviewRequest(server_item<TitlePreviewRequest>(bytes, mut at, inner)?),
+            "ScreenCaptureTargetsRequest" => .ScreenCaptureTargetsRequest(server_item<ScreenCaptureTargetsRequest>(bytes, mut at, inner)?),
+            "WebAccessRequest" => .WebAccessRequest(server_item<WebAccessRequest>(bytes, mut at, inner)?),
+            "MultiviewRequest" => .MultiviewRequest(server_item<MultiviewRequest>(bytes, mut at, inner)?),
+            "MultiviewFrameRequest" => .MultiviewFrameRequest(server_item<MultiviewFrameRequest>(bytes, mut at, inner)?),
+            "PtzPresetsRequest" => .PtzPresetsRequest(server_item<PtzPresetsRequest>(bytes, mut at, inner)?),
+            "PtzDeskRequest" => .PtzDeskRequest(server_item<PtzDeskRequest>(bytes, mut at, inner)?),
+            "PtzControlRequest" => .PtzControlRequest(server_item<PtzControlRequest>(bytes, mut at, inner)?),
+            _ => fail std.json.Bad { at, field: .None, expected: "client message tag", found: .Str },
+        }
+        server_delimiter(bytes, mut at, '}')?
+        move message
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ClientMessage", found: .Missing }
+    }
+}

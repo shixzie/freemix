@@ -1058,6 +1058,7 @@ pub enum CommandPayload {
     Scene { edit: SceneEdit }
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
+    MicAutomix { operation: MicDeskCommand }
     Cue { operation: CueDeskCommand }
     ProductionClock { operation: ClockDeskCommand }
     Shortcut { operation: ShortcutCommand }
@@ -1108,6 +1109,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Scene { edit } => edit.token(),
         .Title { operation } => operation.token(),
         .Mixer { operation } => operation.token(),
+        .MicAutomix { operation } => operation.token(),
         .Cue { operation } => operation.token(),
         .ProductionClock { operation } => operation.token(),
         .Shortcut { operation } => operation.token(),
@@ -1181,6 +1183,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Scene { edit } => edit.validate()?,
         .Title { operation } => operation.validate()?,
         .Mixer { operation } => operation.validate()?,
+        .MicAutomix { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
         .ProductionClock { operation } => operation.validate()?,
         .ScriptRecovery { operation } => operation.validate()?,
@@ -1338,6 +1341,7 @@ pub enum EventPayload {
     SceneLayoutChanged { change: SceneLayoutChange, history: EditHistoryStatus }
     TitleChanged { change: TitleChange, history: EditHistoryStatus }
     MixerChanged { change: MixerChange, history: EditHistoryStatus }
+    MicAutomixChanged { change: MicDeskChange, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
     CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
@@ -1381,6 +1385,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .SceneLayoutChanged { .. } => "scene_layout_changed",
         .TitleChanged { .. } => "title_changed",
         .MixerChanged { .. } => "mixer_changed",
+        .MicAutomixChanged { .. } => "mic_automix_changed",
         .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
@@ -1447,7 +1452,8 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
         }
         let kind = batch.events[i].event_type
-        if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" || kind == "cue_changed" {
+        if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" ||
+            kind == "mic_automix_changed" || kind == "cue_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
                 fail WireError.InvalidStructure { detail: "invalid editor event" }
             }
@@ -1764,7 +1770,7 @@ pub fn DiagnosticsResponse.validate(resp: DiagnosticsResponse) -> () fails { Wir
 }
 
 /// Client-to-server messages.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show)
 pub enum ClientMessage {
     Handshake(HandshakeRequest)
     Command(CommandMessage)
@@ -1783,6 +1789,7 @@ pub enum ClientMessage {
     SceneLayoutRequest(SceneLayoutRequest)
     TitleDeskRequest(TitleDeskRequest)
     MixerDeskRequest(MixerDeskRequest)
+    MicDeskRequest(MicDeskRequest)
     CueDeskRequest(CueDeskRequest)
     ScriptDeskRequest(ScriptDeskRequest)
     FeedDeskRequest(FeedDeskRequest)
@@ -1795,6 +1802,8 @@ pub enum ClientMessage {
     MultiviewRequest(MultiviewRequest)
     MultiviewFrameRequest(MultiviewFrameRequest)
     PtzPresetsRequest(PtzPresetsRequest)
+    PtzDeskRequest(PtzDeskRequest)
+    PtzControlRequest(PtzControlRequest)
 }
 
 /// Server-to-client messages.
@@ -1830,6 +1839,7 @@ pub enum ServerMessage {
     SceneLayout(SceneLayoutMessage)
     TitleDesk(TitleDeskMessage)
     MixerDesk(MixerDeskMessage)
+    MicDesk(MicDeskMessage)
     CueDesk(CueDeskMessage)
     ScriptDesk(ScriptDeskMessage)
     FeedDesk(FeedDeskMessage)
@@ -1845,6 +1855,7 @@ pub enum ServerMessage {
     MultiviewFrame(MultiviewFrameMessage)
     LiveLanStatus(LiveLanStatus)
     PtzPresetsResponse(PtzPresetsResponse)
+    PtzDesk(PtzDeskStatus)
     Error(ErrorMessage)
 }
 

@@ -1,0 +1,36 @@
+namespace freemix.live_video
+
+test "linear live: renderers, output routes and monitor taps share an opt-in blend" {
+    let (show, project) = out_rig([(.Program, .All), (.Program, .Clean)])
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    show.current_frame = 7
+    let cache = Cache.new()
+    let old = render(mut cache, show, project, [], .Program, W, H)?
+    assert cache.linear == (LinearVideoStatus {}) && old.data[0] == 100
+    cache.linear.enabled = true
+    let picture = render(mut cache, show, project, [], .Program, W, H)?
+    assert picture.data[0] > old.data[0] && picture.data[3] == 255 && picture.pts_ns == old.pts_ns
+    assert picture == render_output(mut cache, show, project, [], oid(1), W, H)?
+    let secondary = Cache.new()
+    cache.swap_rasters(mut secondary)
+    provide { freemix.metal.MetalCompositor.Unavailable } {
+        assert picture == render_local(mut cache, show, project, [], .Program, W, H)?
+        assert picture == render_output_local(mut cache, show, project, [], oid(2), W, H)?
+    }
+    cache.swap_rasters(mut secondary)
+    assert monitor_png(mut cache, show, project, [], .Program)? != monitor_png(mut secondary, show, project, [], .Program)?
+    assert cache.linear.pictures == 5 && cache.linear.fallbacks == 0 && !secondary.linear.enabled
+    let no_input = freemix.switcher.input(404)
+    assert (try render(mut cache, show, project, [], .Input(no_input), W, H)) is .Err(.MissingInput(404))
+    assert cache.linear.pictures == 5 && cache.linear.fallbacks == 0
+}
+
+test "linear live: bounded fallback does not hide ordinary rendering errors" {
+    let stats = LinearVideoStatus { enabled: true }
+    linear_fallback(mut stats, .UnsupportedTransition(.Cube))?
+    linear_fallback(mut stats, .GraphLimit)?
+    assert (try linear_fallback(mut stats, .InvalidFrame(4))) is .Err(.InvalidFrame(4))
+    assert stats.fallbacks == 2 && stats.pictures == 0
+}

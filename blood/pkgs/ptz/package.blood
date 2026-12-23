@@ -1,5 +1,9 @@
 Package {
     name: "freemix.ptz"
+    deps: [
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+    ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]

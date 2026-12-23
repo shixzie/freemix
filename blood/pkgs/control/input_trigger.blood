@@ -1,0 +1,302 @@
+namespace freemix.control
+
+// Fires saved shortcuts for the matches of `freemix.engine.InputTriggerWatch`
+// (IN-027). Every action is an ordinary shortcut command from a fixed
+// Operator identity. The authority checks its rights, journals it and
+// publishes it like any other, so a rule can never do more than an operator
+// pressing that key. Nothing fires inside a commit: matches wait here until
+// the host calls `run_input_triggers` at the end of a tick.
+
+pub const MAX_INPUT_TRIGGER_PENDING: u64 = 128
+/// Submissions in one frame, refused ones included. The rest stay due.
+pub const MAX_INPUT_TRIGGER_FIRES_PER_FRAME: u64 = 8
+/// Longest chain of rules that directly fire each other.
+pub const MAX_INPUT_TRIGGER_DEPTH: u64 = 4
+/// A rule that matches more often than this is stopped until a new launch.
+/// It ends loops that hide behind a cue or script timer.
+pub const MAX_INPUT_TRIGGER_HITS_PER_WINDOW: u64 = 32
+pub const INPUT_TRIGGER_WINDOW_FRAMES: u64 = 300
+/// A match this late no longer belongs to what is on air.
+pub const MAX_INPUT_TRIGGER_LATE_FRAMES: u64 = 250
+pub const MAX_INPUT_TRIGGER_REPORTS: u64 = 64
+priv const INPUT_TRIGGER_QUICK_RETRIES: u64 = 4
+priv const INPUT_TRIGGER_SLOW_RETRY_FRAMES: u64 = 25
+priv const INPUT_TRIGGER_MAX_REFUSALS: u64 = 4
+priv const INPUT_TRIGGER_PRINCIPAL: u64 = 0xFFFF_FFFF
+
+/// Who every trigger acts as. The role is fixed here and no saved document
+/// or launch file can name another. It has a browser's restrictions, like
+/// every other automatic run: hidden title fields do not exist for it.
+pub fn input_trigger_caller() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: INPUT_TRIGGER_PRINCIPAL, session_id: INPUT_TRIGGER_PRINCIPAL, role: .Operator, web: true,
+    }
+}
+
+@derive(Eq, Show)
+pub enum InputTriggerOutcome {
+    Fired { revision: u64 }
+    /// Refused for good, with the authority's code.
+    Refused { code: str }
+    /// The input was closed, replaced or removed, left the air, or the
+    /// project changed.
+    Cancelled
+    Cooldown
+    ChainLimit
+    /// Too many matches. The rule is off until a new launch.
+    Runaway
+    QueueFull
+    Expired
+}
+
+@derive(Eq, Show)
+pub struct InputTriggerReport {
+    pub rule: u64
+    pub frame: u64
+    pub outcome: InputTriggerOutcome
+}
+
+@derive(Copy, Eq, Show)
+priv struct InputTriggerPending {
+    seq: u64
+    rule: u64
+    shortcut: u64
+    input: freemix.types.InputId
+    generation: u64
+    due_frame: u64
+    next_frame: u64
+    depth: u64
+    refusals: u64
+}
+
+@derive(Eq, Show)
+priv struct InputTriggerRow {
+    rule: freemix.model.InputTriggerRule
+    last: Option<u64> = .None
+    window: u64 = 0
+    hits: u64 = 0
+    stopped: bool = false
+}
+
+pub struct InputTriggers {
+    priv rows: Vec<InputTriggerRow>
+    priv pending: Vec<InputTriggerPending>
+    priv reports: Vec<InputTriggerReport>
+    priv next_seq: u64
+    priv journal_failures: u64
+    priv journal_next: u64
+}
+
+/// What the authority said, and what its commit made the watch match.
+pub struct InputTriggerReply {
+    pub result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+    pub signals: Vec<freemix.engine.InputTriggerSignal>
+}
+
+/// The scheduler for a launched watch. One for `InputTriggerWatch.off()`
+/// never fires. Waiting actions are not saved: a restart drops them.
+pub fn InputTriggers.new(watch: freemix.engine.InputTriggerWatch) -> InputTriggers {
+    InputTriggers {
+        rows: watch.rules().map { rule => InputTriggerRow { rule: rule.clone() } },
+        pending: [], reports: [], next_seq: 1, journal_failures: 0, journal_next: 0,
+    }
+}
+
+pub fn InputTriggers.off() -> InputTriggers { InputTriggers.new(freemix.engine.InputTriggerWatch.off()) }
+
+/// Binding is all or nothing. A project never supplies or restores rules.
+pub fn ControlCore.arm_input_triggers(mut core: ControlCore, config: freemix.model.InputTriggerConfig)
+    -> Result<(), freemix.engine.InputTriggerLaunchIssue> {
+    let watch = freemix.engine.InputTriggerWatch.launch(config, freemix.engine.authority_show_view(core.engine))?
+    core.input_triggers = InputTriggers.new(watch)
+    core.input_watch = move watch
+    .Ok(())
+}
+
+pub fn ControlCore.recorded_deck_ended(mut core: ControlCore, input: freemix.types.InputId, generation: u64) {
+    core.input_watch.replay_ended(freemix.engine.authority_show_view(core.engine), input, generation, core.now_frame)
+}
+
+/// The authority owns the watch during submission. Actions caused by that
+/// submission go back to the scheduler as children, even when their rule
+/// has no delay. This keeps cycles bounded across frames.
+priv fn commit_input_triggers(mut core: ControlCore, mut result: freemix.engine.TickResult)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    if core.input_watch.is_off() { return }
+    let triggers = std.mem.replace(mut core.input_triggers, InputTriggers.off())
+    triggers.ingest(core.input_watch.drain(), core.now_frame)
+    run_input_triggers(mut core, mut triggers, mut result, { mut c, cmd =>
+        let now = c.now_ms
+        let answer = try control_submit_at(mut c, input_trigger_caller(), cmd, now)
+        InputTriggerReply { result: answer, signals: c.input_watch.drain() }
+    })
+    core.input_triggers = move triggers
+}
+
+pub fn InputTriggers.pending_len(triggers: InputTriggers) -> u64 { triggers.pending.len() }
+
+/// The latest outcomes, oldest first.
+pub fn InputTriggers.reports(triggers: InputTriggers) -> Vec<InputTriggerReport> { triggers.reports.clone() }
+
+priv fn InputTriggers.note(mut triggers: InputTriggers, rule: u64, frame: u64, outcome: InputTriggerOutcome) {
+    if triggers.reports.len() >= MAX_INPUT_TRIGGER_REPORTS { triggers.reports.drop_front(1) }
+    triggers.reports.push(InputTriggerReport { rule, frame, outcome: outcome.clone() })
+}
+
+/// Drops the waiting actions of one rule, or of all of them.
+pub fn InputTriggers.cancel(mut triggers: InputTriggers, rule: Option<u64>, frame: u64) -> u64 {
+    let kept: Vec<InputTriggerPending> = []
+    let gone: Vec<u64> = []
+    for item in triggers.pending {
+        if rule.is_none() || rule == .Some(item.rule) { gone.push(item.rule) } else { kept.push(item) }
+    }
+    triggers.pending = move kept
+    for id in gone { triggers.note(id, frame, .Cancelled) }
+    gone.len()
+}
+
+priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemix.types.InputId, generation: u64, hit: u64,
+    now: u64, depth: u64) -> Option<InputTriggerOutcome> {
+    if triggers.rows[at].stopped { return .None }
+    let rule = triggers.rows[at].rule.clone()
+    if hit.saturating_sub(triggers.rows[at].window) >= INPUT_TRIGGER_WINDOW_FRAMES {
+        triggers.rows[at].window = hit
+        triggers.rows[at].hits = 0
+    }
+    if triggers.rows[at].last is .Some(last) && hit.saturating_sub(last) < rule.cooldown_frames.to_u64() { return .Some(.Cooldown) }
+    if depth > MAX_INPUT_TRIGGER_DEPTH { return .Some(.ChainLimit) }
+    triggers.rows[at].hits += 1
+    if triggers.rows[at].hits > MAX_INPUT_TRIGGER_HITS_PER_WINDOW {
+        triggers.rows[at].stopped = true
+        let _ = triggers.cancel(.Some(rule.id), now)
+        return .Some(.Runaway)
+    }
+    if triggers.pending.len() >= MAX_INPUT_TRIGGER_PENDING { return .Some(.QueueFull) }
+    triggers.rows[at].last = .Some(hit)
+    let due = hit.saturating_add(rule.delay_frames.to_u64())
+    // What a trigger caused never fires in the frame that caused it.
+    if depth > 0 { due = std.num.max(due, now.saturating_add(1)) }
+    let seq = triggers.next_seq
+    triggers.next_seq += 1
+    triggers.pending.push(InputTriggerPending {
+        seq, rule: rule.id, shortcut: rule.shortcut, input, generation, due_frame: due, next_frame: due, depth, refusals: 0,
+    })
+    .None
+}
+
+priv fn InputTriggers.take_signals(mut triggers: InputTriggers, signals: Vec<freemix.engine.InputTriggerSignal>, now: u64, depth: u64) {
+    for signal in signals {
+        match signal {
+            .Reset => { let _ = triggers.cancel(.None, now) },
+            .Ended { rule } => { let _ = triggers.cancel(.Some(rule), now) },
+            .Hit { rule, input, generation, frame } => for at in 0..triggers.rows.len() {
+                if triggers.rows[at].rule.id != rule { continue }
+                if triggers.accept(at, input, generation, frame, now, depth) is .Some(outcome) { triggers.note(rule, now, outcome) }
+                break
+            },
+        }
+    }
+}
+
+/// Takes the matches the watch collected since the last frame.
+pub fn InputTriggers.ingest(mut triggers: InputTriggers, signals: Vec<freemix.engine.InputTriggerSignal>, frame: u64) {
+    triggers.take_signals(signals, frame, 0)
+}
+
+/// An action belongs to the opening of the input that caused it.
+priv fn input_trigger_prune(mut triggers: InputTriggers, show: freemix.engine.ShowState, frame: u64) {
+    let kept: Vec<InputTriggerPending> = []
+    let gone: Vec<(u64, InputTriggerOutcome)> = []
+    for item in triggers.pending {
+        let same = show.input_index(item.input) is .Some(i) && show.inputs[i].generation == item.generation &&
+            !show.inputs[i].lifecycle.closed
+        if !same { gone.push((item.rule, .Cancelled)) }
+        else if frame.saturating_sub(item.due_frame) > MAX_INPUT_TRIGGER_LATE_FRAMES { gone.push((item.rule, .Expired)) }
+        else { kept.push(item) }
+    }
+    triggers.pending = move kept
+    for (rule, outcome) in gone { triggers.note(rule, frame, outcome) }
+}
+
+/// Earliest due first, and in the order of their events within a frame.
+priv fn InputTriggers.next_due(triggers: InputTriggers, frame: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..triggers.pending.len() {
+        let item = triggers.pending[i]
+        if item.next_frame > frame { continue }
+        let first = match best {
+            .None => true,
+            .Some(b) => item.due_frame < triggers.pending[b].due_frame ||
+                (item.due_frame == triggers.pending[b].due_frame && item.seq < triggers.pending[b].seq),
+        }
+        if first { best = .Some(i) }
+    }
+    best
+}
+
+priv fn input_trigger_command(item: InputTriggerPending, frame: u64, revision: u64) -> freemix.protocol.CommandMessage {
+    // An accepted command moves the revision, so a key from before a restart
+    // cannot come back. A refused one needs a new key for its next attempt.
+    let key = "input-trigger-${revision}-${frame}-${item.rule}-${item.seq}"
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: key.clone(), idempotency_key: key,
+        expected_revision: .Some(revision), deadline_ms: .None,
+        // `.Selected` in the shortcut means the input that caused this.
+        payload: .Shortcut { operation: .Invoke {
+            shortcut: item.shortcut, selected: .Some(freemix.protocol.WireInputId { value: item.input.value }),
+        } },
+    }
+}
+
+/// Fires what is due on `core.now_frame`. Call it last in the tick, after
+/// `ingest`. `submit` must send the command through `control_submit_at` for
+/// `input_trigger_caller()` and return the matches of its commit; those wait
+/// at least until the next frame. `tick` only changes once a command is
+/// accepted. After a failed append nothing overtakes the unsaved action.
+pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.TickResult,
+    submit: (mut ControlCore, freemix.protocol.CommandMessage) -> InputTriggerReply) {
+    if triggers.pending.is_empty() { return }
+    let frame = core.now_frame
+    let tried: u64 = 0
+    while tried < MAX_INPUT_TRIGGER_FIRES_PER_FRAME {
+        // An earlier action may have closed the input of a later one.
+        input_trigger_prune(mut triggers, freemix.engine.authority_show_view(core.engine), frame)
+        if triggers.journal_failures > 0 && frame < triggers.journal_next { return }
+        let .Some(at) = triggers.next_due(frame) else { return }
+        tried += 1
+        let item = triggers.pending[at]
+        let revision = core.revision()
+        let reply = submit(mut core, input_trigger_command(item, frame, revision))
+        let signals = reply.signals.clone()
+        match reply.result {
+            .Ok(.Accepted { revision: saved, .. }) => {
+                triggers.journal_failures = 0
+                let _ = triggers.pending.try_remove(at)
+                triggers.note(item.rule, frame, .Fired { revision: saved })
+                tick.show = core.show()
+                tick.runtime = core.runtime.clone()
+            },
+            .Ok(.Rejected { code, retryable, .. }) => {
+                triggers.journal_failures = 0
+                let again = (retryable || code == "conflict" || code == "resource_exhausted") &&
+                    item.refusals + 1 < INPUT_TRIGGER_MAX_REFUSALS
+                if again {
+                    triggers.pending[at].refusals += 1
+                    triggers.pending[at].next_frame = frame.saturating_add(1)
+                } else {
+                    let _ = triggers.pending.try_remove(at)
+                    triggers.note(item.rule, frame, .Refused { code: code.clone() })
+                    tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}" })
+                }
+            },
+            .Err(_) => {
+                triggers.journal_failures = triggers.journal_failures.saturating_add(1)
+                let wait = if triggers.journal_failures <= INPUT_TRIGGER_QUICK_RETRIES { 1u64 } else { INPUT_TRIGGER_SLOW_RETRY_FRAMES }
+                triggers.journal_next = frame.saturating_add(wait)
+                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger journal append failed" })
+                return
+            },
+        }
+        triggers.take_signals(signals, frame, item.depth + 1)
+    }
+}

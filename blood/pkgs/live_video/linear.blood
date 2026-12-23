@@ -1,0 +1,22 @@
+namespace freemix.live_video
+
+/// A count of successful linear-light draws and requests that needed
+/// the standard renderer. These count pictures, including monitor taps.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LinearVideoStatus {
+    pub enabled: bool = false
+    pub pictures: u64 = 0
+    pub fallbacks: u64 = 0
+}
+
+/// Fall back only for a known limitation of the linear renderer. A broken
+/// frame, unavailable source or invalid route still fails the request.
+priv fn linear_fallback(mut stats: LinearVideoStatus, error: VideoError) fails { VideoError } {
+    match error {
+        .UnsupportedTransition(_) | .UnsupportedOverlay(_) | .GraphLimit
+        | .Composite(.UnsupportedPixelFormat { .. }) => {
+            stats.fallbacks = stats.fallbacks.saturating_add(1)
+        }
+        _ => fail error.clone()
+    }
+}

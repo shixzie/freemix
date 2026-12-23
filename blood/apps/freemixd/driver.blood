@@ -10,6 +10,7 @@ pub struct MediaStatus {
     pub title_diagnostics: u64
     pub audio_error: Option<str>
     pub gpu_composites: u64
+    pub linear_video: freemix.live_video.LinearVideoStatus = freemix.live_video.LinearVideoStatus {}
     pub displays: Vec<ScreenStatus>
     pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = []
     pub live_lan: freemix.protocol.LiveLanStatus
@@ -19,6 +20,9 @@ pub struct MediaStatus {
     pub disk_free_bytes: Option<u64>
     pub replay: Option<freemix.live_replay.ReplayDiagnostics> = .None
     pub iso: Option<IsoReport> = .None
+    pub key_fill: Option<KeyFillReport> = .None
+    pub virtual_cameras: Vec<VirtualCameraReport> = []
+    pub device_ports: Vec<DevicePortReport> = []
     pub headphones: Option<HeadphoneOutputStatus> = .None
 }
 
@@ -28,6 +32,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     let inputs = live.feeds.map { feed => feed.status.clone() }
     for status in live.inactive_inputs { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
+    for status in move device_port_inputs(live.device_ports) { inputs.push(move status) }
     for item in live.images.inputs { inputs.push(item.status.clone()) }
     alias_statuses(live.roster.aliases, mut inputs)
     let buffers = live.stingers.loads.map { item => item.report.clone() }
@@ -40,6 +45,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
+        linear_video: live.video.linear,
         displays: live.displays.clone(),
         display_output_status: live.signals.clone(),
         live_lan: live.delivery.status.clone(),
@@ -48,6 +54,9 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         disk_alert: disk_level(live.disk),
         disk_free_bytes: live.disk.available,
         iso: describe_iso(live.iso),
+        key_fill: describe_key_fill(live.key_fill),
+        virtual_cameras: describe_virtual(live.virtual_cameras),
+        device_ports: describe_device_ports(live.device_ports),
         headphones: headphone_status(live),
     }
 }
@@ -128,6 +137,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays,
         std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
+    live.video.linear.enabled = options.linear_video
     live.meters.frame = core.now_frame
     live.delivery = delivery.clone()
     if core.project_template.live_lan.enabled { live.delivery.status.state = .Unavailable }
@@ -141,9 +151,12 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
     validate_grants(config, project)?
+    live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
+    live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
     prepare_destinations(mut live, mut prepared, project, config, cwd)?
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
+    live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
     prepare_inputs(mut live, mut prepared, project, config)?
     if !core.bind_native_inputs(config.capture_inputs.view_of(), config.network_inputs.view_of()) {
         fail MediaError { message: "capture and network grants must match the loaded sources" }
@@ -386,6 +399,7 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
     stinger_changes(live, show, project, mut delivered)
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
     helper_tick(mut live.cameras, show, project.settings.video, mut live.frames, mut blocks, samples, now_ms)
+    device_ports_tick(mut live.device_ports, show, project, mut live.frames, mut blocks, samples, now_ms)
     for feed in mut live.feeds {
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })
@@ -418,12 +432,16 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
-    freemix.live_replay.ReplayDesk, freemix.process.Processes,
+    freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
         // Before the roster can admit a new source under a recorded ID.
         revoke_iso(mut live.iso, show)
+        if !live.device_ports.bridge.lanes.is_empty() {
+            reconcile_device_ports(mut live.device_ports, show, project, mut live.frames, std.sys.Clock.now() / 1_000_000)
+        }
+        if live.key_fill.plan.is_some() { revoke_key_fill(mut live.key_fill, show, std.sys.Clock.now() / 1_000_000) }
         reconcile_inputs(mut live, show, project)
     }
     fn display_change(mut live: MediaState, project: freemix.model.Project) {
@@ -457,6 +475,22 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         }
         monitor_storage(mut live, now_ms)
         reconcile_displays(mut live, project)
+        if live.key_fill.plan.is_some() {
+            if live.audio is .Some(mixer) && live.meters.error.is_none() {
+                feed_key_fill(mut live.key_fill, mut live.video, show, project, live.frames, mixer.program(), now_ms)
+            } else {
+                feed_key_fill(mut live.key_fill, mut live.video, show, project, live.frames, [], now_ms)
+            }
+        }
+        sync_virtual(mut live.virtual_cameras, project.settings.video.dims, show.frame_rate, now_ms)
+        if !live.device_ports.outputs.is_empty() {
+            if live.meters.error.is_none() {
+                render_device_ports(mut live.device_ports, mut live.video, show, project, live.frames, live.audio, now_ms)
+            } else {
+                render_device_ports(mut live.device_ports, mut live.video, show, project, live.frames, .None, now_ms)
+            }
+            pump_device_ports(mut live.device_ports, now_ms)
+        }
         output_tick(mut live, show, project, now_ms)
         update_publications(mut live, now_ms)
         move delivered
@@ -468,6 +502,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             withdraw_publications(mut live.delivery)
             close_timed_images(mut live.images)
             let ok = live.meters.error is .None
+            if !close_device_ports(mut live.device_ports) { ok = false }
+            if !stop_virtual(mut live.virtual_cameras) { ok = false }
             if !stop_helpers(mut live.cameras) { ok = false }
             if !close_headphones(mut live) { ok = false }
             close_sting_images(mut live.sting_images, mut live.stingers, mut live.video)
@@ -480,6 +516,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         service_timed_images(mut live.images)
         service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
         poll_helpers(mut live.cameras)
+        if !live.device_ports.bridge.lanes.is_empty() { pump_device_ports(mut live.device_ports, std.sys.Clock.now() / 1_000_000) }
+        if !live.virtual_cameras.lanes.is_empty() { pump_virtual(mut live.virtual_cameras, std.sys.Clock.now() / 1_000_000) }
         if live.headphone_output.is_some() { service_headphones(mut live, std.sys.Clock.now() / 1_000_000) }
         if !live.feeds.is_empty() {
             freemix.live_source.Sources.poll(2)

@@ -274,6 +274,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .DisplayInventory(_)
         | .TitleDesk(_)
         | .MixerDesk(_)
+        | .MicDesk(_)
         | .CueDesk(_)
         | .ScriptDesk(_)
         | .FeedDesk(_)
@@ -285,6 +286,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .WebAccess(_)
         | .MultiviewResponse(_)
         | .PtzPresetsResponse(_)
+        | .PtzDesk(_)
         | .Error(_) => .Durable,
     }
 }

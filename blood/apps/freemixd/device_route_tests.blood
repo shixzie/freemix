@@ -1,0 +1,51 @@
+namespace freemixd_main
+
+test "device routing: the same connector cannot be opened for both directions and details stay private" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123", "--device-adapter=studio=/private/helper",
+        "--device-input", "1=studio/SN-SECRET/in1,16x8@30:rgba", "--device-output", "2=studio/SN-SECRET/out2,16x8@30:rgba,program"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    args.push("--allow-capture")
+    args.push("1")
+    let options = opt_serve(args)?
+    assert options.device_ports.grants.len() == 2 && options.device_ports.adapters.len() == 1
+    let printed = describe_runtime_options(options)
+    assert !printed.contains("SN-SECRET") && !printed.contains("/private/helper")
+    args.push("--device-output=3=studio/SN-SECRET/in1,16x8@30:rgba,program")
+    let fault = opt_error(args)
+    assert !fault.is_empty() && !fault.contains("SN-SECRET")
+}
+
+test "device routing: a granted input reaches the shared pre-fader blocks once and stops on replacement" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(freemix.types.FPS_30)),
+        CountedReader, TimedImageQueue.Off, freemix.live_replay.ReplayDesk.Off } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        show.inputs[0].saved_strip = port_map(8, 2, 3)
+        let live = new_media()
+        let grants = port_args([("--device-input", "${id.value}=sim/SN-SECRET/in1,16x8@30:rgba:audio=8")])?
+        live.device_ports = port_desk(grants, show, p)?
+        pump_device_ports(mut live.device_ports, 0)
+        let heard = 0u64
+        for n in 1..=10 {
+            show.current_frame = n
+            BridgeRig.tick(1)
+            pump_device_ports(mut live.device_ports, n * 33)
+            let (samples, blocks, _) = gather_sources(mut live, show, p, n * 33)
+            assert samples == 1600 && blocks.len() <= 1
+            if blocks.len() == 1 {
+                assert blocks[0].input == id && blocks[0].channels == 8 && blocks[0].samples.len() == 12_800
+                heard += 1
+            }
+        }
+        let status = describe_media(live)
+        assert heard > 0 && ReaderLog.opened() == 0 && live.frames.len() == 1
+        assert status.inputs.len() == 1 && status.inputs[0].kind == "device_input" && status.device_ports.len() == 1
+        assert !std.json.encode(status).contains("SN-SECRET")
+        show.inputs[0].generation += 1
+        let (_, blocks, _) = gather_sources(mut live, show, p, 370)
+        assert blocks.is_empty() && live.frames.is_empty() && describe_media(live).inputs.is_empty()
+        assert close_device_ports(mut live.device_ports) && BridgeRig.live() == 0
+    }
+}

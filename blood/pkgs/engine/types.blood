@@ -662,6 +662,9 @@ pub enum EngineCommand {
     SetBusMute { bus: freemix.types.BusId, muted: bool }
     /// Aux A to G is 1 through 7. Not a project bus.
     SetAuxBus { aux: u8, change: AuxBusChange }
+    /// All microphone groups; `None` clears them. A padlocked, undoable
+    /// project edit, though an audio operator's.
+    SetMicAutomix { config: Option<freemix.model.MicAutomix> }
     SetMasterGain { gain_millidb: i64 }
     SetMasterMute { muted: bool }
 
@@ -753,6 +756,8 @@ pub enum EngineEvent {
     /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
     BusChanged { bus: freemix.types.BusId, aux: bool = false }
     MasterChanged
+    /// Also when an input leaves its group because it was removed.
+    MicAutomixChanged
     /// `edit` is absent only for a whole-layer replacement.
     SceneLayerChanged {
         scene: freemix.types.SceneId
@@ -859,6 +864,8 @@ pub struct ShowState {
     pub aux_buses: Vec<ShowAuxBus> = default_show_aux_buses()
     pub master_gain_millidb: i64
     pub master_muted: bool
+    /// Never an empty record. Every member is an input of the show.
+    pub mic_automix: Option<freemix.model.MicAutomix> = .None
     pub scenes: Vec<freemix.model.Scene>
     pub scene_flatten: Vec<freemix.model.SceneFlattenEntry>
     pub grading: freemix.model.ProjectGrading

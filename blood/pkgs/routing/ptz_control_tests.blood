@@ -1,0 +1,47 @@
+namespace freemix.routing
+
+priv fn pb_status() -> freemix.protocol.PtzDeskStatus {
+    let camera = freemix.protocol.PtzDeskCamera { input: freemix.protocol.WireInputId { value: 3 }, generation: 2, epoch: 5, serial: 7,
+        state: .Ready, resting: true, held: false, yours: false, recalling: .None, presets: 4,
+        position: .Some(freemix.protocol.PtzDeskPosition { pan: -5, tilt: 6 }), last: .Some("recalled") }
+    freemix.protocol.PtzDeskStatus { request_id: "a", revision: 3, run: 9, closing: false,
+        server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, cameras: [camera] }
+}
+
+test "ptz control: the grammar names inputs, never addresses" {
+    let good: Vec<(str, PtzBoardAction)> = [("ptz", .Status), ("ptz status", .Status), ("ptz help", .Help), ("ptz stop 3", .Stop { input: 3 }),
+        ("ptz nudge 3 -1000 20", .Nudge { input: 3, pan: -1000, tilt: 20, zoom: 0, focus: 0 }),
+        ("ptz nudge 3 0 0 5 -6", .Nudge { input: 3, pan: 0, tilt: 0, zoom: 5, focus: -6 }),
+        ("ptz recall 3 0", .Recall { input: 3, slot: 0 }), ("ptz focus 3 manual", .Focus { input: 3, auto: false })]
+    for row in good {
+        assert parse_ptz_board(std.text.split_whitespace(row.0))? == row.1
+        assert (row.1.role() == .Viewer) == (row.1 is .Status | .Help)
+    }
+    for bad in ["ptzx", "ptz stop", "ptz stop 0", "ptz stop SECRET", "ptz nudge 3 1", "ptz nudge 3 1001 0", "ptz nudge 3 0 -1001", "ptz nudge 3 1.5 0",
+        "ptz recall 3 255", "ptz recall 3 -1", "ptz focus 3 SECRET", "ptz store 3 1", "ptz SECRET", "ptz nudge 3 0 0 0 0 0"] {
+        let .Err(e) = (try parse_ptz_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+}
+
+test "ptz control: commands are bound to the state that was seen and a stop to nothing" {
+    let status = pb_status()
+    let target = status.cameras[0].target(9)
+    let nudge: PtzBoardAction = .Nudge { input: 3, pan: 9, tilt: 0, zoom: 0, focus: 0 }
+    assert bind_ptz_board(status, nudge) == .Ok(.Drive { target, serial: 8, pan: 9, tilt: 0, zoom: 0, focus: 0, hold_ms: PTZ_NUDGE_MS })
+    assert bind_ptz_board(status, .Recall { input: 3, slot: 3 }) == .Ok(.Recall { target, slot: 3 })
+    assert bind_ptz_board(status, .Recall { input: 3, slot: 4 }) == .Err(.Slot)
+    assert bind_ptz_board(status, .Recall { input: 4, slot: 0 }) == .Err(.NotGranted) && bind_ptz_board(status, .Status) == .Err(.Invalid)
+    assert ptz_board_text(status) == "ptz input 3 ready resting presets=0-3 pan=-5 tilt=6 last=recalled\n"
+    status.cameras[0].held = true
+    assert bind_ptz_board(status, nudge) == .Err(.Busy)
+    status.cameras[0].state = .Lost
+    assert bind_ptz_board(status, nudge) == .Err(.Offline)
+    status.closing = true
+    assert bind_ptz_board(status, nudge) == .Err(.Closing)
+    let stop: freemix.protocol.PtzCommand = .Stop { input: freemix.protocol.WireInputId { value: 3 } }
+    assert bind_ptz_board(status, .Stop { input: 3 }) == .Ok(stop) && ptz_stop_now(.Stop { input: 3 }) == .Some(stop)
+    assert ptz_stop_now(nudge) is .None
+    status.cameras = []
+    assert ptz_board_text(status).contains("No PTZ camera")
+}

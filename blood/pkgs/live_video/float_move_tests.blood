@@ -1,0 +1,164 @@
+namespace freemix.live_video
+
+priv fn mv_byte(i: u64) -> u8 { ((i.wrapping_mul(11_400_714_819_323_198_485u64)) >> 40 & 255).to_u8() }
+
+// Premultiplied noise in blocks: hard edges and partial cover.
+priv fn mv_noise(w: u64, h: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..w * h {
+        let a = (mv_byte(i * 5 + salt).to_u64() % 4) * 85
+        for k in 1..4u64 { out.push((mv_byte(i * 5 + k + salt).to_u64() * a / 255).to_u8()) }
+        out.push(a.to_u8())
+    }
+    out
+}
+
+priv fn mv_light(bytes: [u8], w: u64, h: u64) -> freemix.compositor.FloatPicture {
+    let data: Vec<f32> = []
+    for b in bytes { data.push(b.to_f32() / 255.0) }
+    freemix.compositor.FloatPicture { width: w, height: h, data: move data }
+}
+
+// Black and white tiles read the same in light and in code values, so the
+// 8-bit renderer is the reference for coverage as well as for position.
+priv fn mv_tiles(input: u64, size: u64, clear: bool) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = []
+    for y in 0..H {
+        for x in 0..W {
+            let on = (x / size + y / size) % 2 == 0
+            let v: u8 = if on { 255 } else { 0 }
+            for _ in 0..3u64 { data.push(v) }
+            data.push(if clear { v } else { 255 })
+        }
+    }
+    fl_frame(input, .Rgba8, W, H, FULL_709, move data)
+}
+
+priv fn mv_show() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([])
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    show.inputs[1].source = .Device { stable_key: "left" }
+    show.inputs[2].source = .Device { stable_key: "right" }
+    (show, project)
+}
+
+// Largest difference, in 8-bit codes.
+priv fn mv_gap(light: freemix.compositor.FloatPicture, old: freemix.types.RawVideo) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..light.data.len() { worst = std.f32.max(worst, (light.data[i] * 255.0 - old.data[i].to_f32()).abs()) }
+    worst
+}
+
+test "float motion: every shape lands where the reference renderer lands it" {
+    let shapes: [freemix.video.TransitionShape; 6] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
+    let sizes: [(u64, u64); 4] = [(1, 1), (7, 5), (16, 9), (3, 12)]
+    let steps: [(u32, u32); 7] = [(0, 5), (1, 65535), (1, 4), (1, 2), (13, 17), (65534, 65535), (5, 5)]
+    let run = float_run(FloatOptions {})
+    for size in sizes {
+        let (w, h) = size
+        let dims = freemix.types.VideoDimensions { width: w, height: h }
+        let c = Canvas { width: w, height: h, design: dims, rate: freemix.types.FPS_30, frame: 0 }
+        let a = mv_noise(w, h, 3)
+        let b = mv_noise(w, h, 90_001)
+        for shape in shapes {
+            for step in steps {
+                let old = geometric_frame(c, shape, a.clone(), b.clone(), step.0, step.1)?
+                let new = float_moving(run, c, shape, mv_light(a, w, h), mv_light(b, w, h), step.0, step.1)?
+                // The reference steps by 1/256 pixel on two axes, then rounds;
+                // a fly does so for both its colour and its cover.
+                let tolerance: f32 = match shape {
+                    .Merge => 0.001
+                    .Fly | .FlyRotate => 5.6
+                    _ => 3.1
+                }
+                assert new.data.len() == old.len()
+                for i in 0..old.len() { assert (new.data[i] * 255.0 - old[i].to_f32()).abs() <= tolerance }
+            }
+        }
+    }
+}
+
+test "float motion: bus moves cover the same pixels as render, for takes and the T-bar" {
+    let (show, project) = mv_show()
+    let sources = [mv_tiles(2, 8, false), mv_tiles(3, 5, false)]
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(3))
+    let kinds: [freemix.switcher.TransitionKind; 6] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
+    for kind in kinds {
+        let run = freemix.switcher.TransitionRun.for_mix(kind, a, b, 30)
+        for step in [0u32, 1, 8, 15, 29] {
+            run.elapsed_frames = step
+            show.switcher.mixes[0].transition = .Some(run)
+            let old = render(mut Cache.new(), show, project, sources, .Program, W, H)?
+            let new = render_light(mut Cache.new(), show, project, sources, .Program, W, H, FloatOptions {})?
+            assert mv_gap(new, old) <= 5.6
+            for i in 0..W * H { assert new.data[i * 4 + 3] == 1.0 }
+            // Not vacuous: halfway, the picture is neither end.
+            if step == 15 { assert old.data != sources[0].frame.data && old.data != sources[1].frame.data }
+        }
+    }
+}
+
+test "float motion: overlays enter and leave as render moves them, bordered, placed and faint" {
+    let (show, project) = mv_show()
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(1))
+    let sources = [mv_tiles(3, 5, true)]
+    let kinds: [freemix.switcher.OverlayTransitionKind; 6] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge]
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    for kind in kinds {
+        for entering in [true, false] {
+            for step in [0u32, 1, 4, 6, 7] {
+                for look in 0..2 {
+                    show.switcher.overlays[0].position = if look == 0 { .FullFrame } else { .TopLeft }
+                    show.switcher.overlays[0].border = if look == 0 { .None } else { .ThickWhite }
+                    show.switcher.overlays[0].opacity = if look == 0 { 255 } else { 128 }
+                    show.switcher.overlays[0].automatic = .Some(freemix.switcher.AutomaticOverlayTransition {
+                        start_opacity: 255, target_opacity: 255, target_active: entering, duration_frames: 7, elapsed_frames: step,
+                        hold: false, motion: .Some(kind) })
+                    let old = render(mut Cache.new(), show, project, sources, .Program, W, H)?
+                    let new = render_light(mut Cache.new(), show, project, sources, .Program, W, H, FloatOptions {})?
+                    assert mv_gap(new, old) <= 6.1
+                    let lit = false
+                    for i in 0..W * H {
+                        assert (new.data[i * 4 + 3] - 1.0).abs() < 1.0e-5
+                        if new.data[i * 4] > 0.4 { lit = true }
+                    }
+                    // Gone at the ends where nothing shows, there at the others.
+                    if step == 0 { assert lit == !entering }
+                    if step == 7 { assert lit == entering }
+                }
+            }
+        }
+    }
+}
+
+test "float motion: faint light survives a move that rounds to nothing in codes" {
+    let (show, project) = mv_show()
+    show.inputs[1].source = .Color { r: 1, g: 1, b: 1, a: 255 }
+    show.inputs[2].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    let run = freemix.switcher.TransitionRun.for_mix(.CrossZoom, .Input(freemix.switcher.input(2)), .Input(freemix.switcher.input(3)), 4)
+    run.elapsed_frames = 3
+    show.switcher.mixes[0].transition = .Some(run)
+    assert render(mut Cache.new(), show, project, [], .Program, W, H)?.data[(9 * W + 9) * 4] == 0
+    // A quarter of code 1 on the BT.709 toe.
+    let light = render_light(mut Cache.new(), show, project, [], .Program, W, H, FloatOptions {})?.data[(9 * W + 9) * 4]
+    assert (light * 255.0 * 4.5 * 4.0 - 1.0).abs() < 1.0e-3
+}
+
+test "float motion: bad progress, other shapes and oversized work are refused by name" {
+    let (show, project) = mv_show()
+    let run = float_run(FloatOptions {})
+    let c = begin(mut Cache.new(), show, project, 2, 1)?
+    let p = freemix.compositor.FloatPicture.solid(2, 1, [1.0, 1.0, 1.0, 1.0])
+    assert (try float_moving(run, c, .Cube, p.clone(), p, 1, 0)) is .Err(.InvalidTime)
+    assert (try float_moving(run, c, .Merge, p.clone(), p, 3, 2)) is .Err(.InvalidTime)
+    assert (try float_moving(run, c, .DiagonalWipe, p.clone(), p, 1, 2)) is .Err(.Composite(.UnsupportedPixelFormat { .. }))
+    run.held = 8
+    let large = begin(mut Cache.new(), show, project, 3840, 2160)?
+    assert (try float_moving(run, large, .Fly, p.clone(), p, 1, 2)) is .Err(.GraphLimit)
+    // A Stinger with no clip is still the caller's to handle.
+    let sting = freemix.switcher.TransitionRun.for_mix(.Stinger { slot: 1 }, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(1)), 30)
+    sting.elapsed_frames = 7
+    show.switcher.mixes[0].transition = .Some(sting)
+    assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Stinger { .. }))
+}

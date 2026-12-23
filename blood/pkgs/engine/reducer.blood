@@ -88,12 +88,15 @@ pub fn reduce_command(
         .None
     }
     let old_count = show.inputs.len()
+    let old_events = events.len()
     let scheduled = apply_command_body(mut show, command.clone(), mut events)?
     if record_history && class == .ProjectEdit {
         if command is .Catalogue { edit } && show.inputs.len() > old_count {
             record_appended(mut show, edit, old_count)
         } else if command is .EditSceneLayer { edit } {
             record_layer_edit(mut show, edit, inverse)
+        } else if command is .SetMicAutomix { .. } && events.len() == old_events {
+            // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
         }
@@ -356,6 +359,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.aux_buses = source.aux_buses.clone()
     target.master_gain_millidb = source.master_gain_millidb
     target.master_muted = source.master_muted
+    target.mic_automix = source.mic_automix.clone()
     target.scenes = source.scenes.clone()
     target.scene_flatten = source.scene_flatten.clone()
     target.grading = source.grading.clone()
@@ -774,11 +778,16 @@ fn apply_command_body(
                     return .Err(reject_invalid("input", "multiview_reference", "input is used by multiview ${entry.slot}"))
                 }
             }
+            let microphones = microphones_after_removal(show, input)?
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveInput { input }, mut events)?
             let _ = show.inputs.try_remove(index)
             show.input_generation = show.input_generation.wrapping_add(1)
             remove_auxiliary_input_state(mut show, input)
             events.push(EngineEvent.InputRemoved { input })
+            if microphones != show.mic_automix {
+                show.mic_automix = move microphones
+                events.push(.MicAutomixChanged)
+            }
             .Ok(.None)
         }
         .RenameInput { input, name } => {
@@ -1288,6 +1297,14 @@ fn apply_command_body(
         }
         .ControlClock { name, operation } => {
             apply_clock_operation(mut show, name, operation, mut events)?
+            .Ok(.None)
+        }
+        .SetMicAutomix { config } => {
+            let edit = check_mic_automix(show, show.mic_automix, config)?
+            if edit.changed {
+                show.mic_automix = edit.config.clone()
+                events.push(.MicAutomixChanged)
+            }
             .Ok(.None)
         }
         .EditProductionClock { edit } => {

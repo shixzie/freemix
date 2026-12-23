@@ -1,0 +1,62 @@
+namespace freemix.model
+
+priv fn mic(id: u64) -> MicAutomixMember { MicAutomixMember { input: freemix.types.InputId { value: id } } }
+
+priv fn mic_config() -> MicAutomix {
+    MicAutomix { groups: [
+        MicAutomixGroup { members: [mic(1), mic(2)] },
+        MicAutomixGroup { number: 2, name: "Audience", members: [mic(3)] },
+    ] }
+}
+
+test "mic automix: a record round-trips, fills defaults and is empty by default" {
+    let c = mic_config()
+    c.groups[0].members[1].priority = 9
+    c.groups[1].threshold_millidb = -40_000
+    c.validate()?
+    assert parse_mic_automix(std.json.encode(c))? == c
+    assert parse_mic_automix("{}")? == MicAutomix {}
+    let short = parse_mic_automix("{\"groups\":[{\"members\":[{\"input\":${std.json.encode(mic(4).input)}}]}]}")?
+    assert short.groups[0] == MicAutomixGroup { members: [mic(4)] }
+    assert (try parse_mic_automix("[")) is .Err(.Invalid { .. })
+    assert (try parse_mic_automix("{\"groups\":[{\"response_us\":0}]}")) is .Err(.OutOfRange { .. })
+}
+
+test "mic automix: every limit is refused by its own error" {
+    let c = mic_config()
+    c.groups[1].number = 1
+    assert (try c.validate()) is .Err(.DuplicateId { .. })
+    c = mic_config()
+    c.groups[1].members[0] = mic(1)
+    assert (try c.validate()) is .Err(.DuplicateId { .. })
+    c = mic_config()
+    c.groups[0].members[1] = mic(1)
+    assert (try c.validate()) is .Err(.DuplicateId { .. })
+    c = mic_config()
+    c.groups[0].members[0].weight_milli = 0
+    assert (try c.validate()) is .Err(.OutOfRange { .. })
+    c = mic_config()
+    c.groups[0].members[0] = mic(0)
+    assert (try c.validate()) is .Err(.InvalidId { .. })
+    c = mic_config()
+    c.groups[0].threshold_millidb = 1
+    assert (try c.validate()) is .Err(.OutOfRange { .. })
+    c = mic_config()
+    c.groups[0].priority_duck_millidb = -96_001
+    assert (try c.validate()) is .Err(.OutOfRange { .. })
+    c = mic_config()
+    c.groups[0].name = " "
+    assert (try c.validate()) is .Err(.EmptyName { .. })
+    c = mic_config()
+    for id in 10..73 { c.groups[1].members.push(mic(id)) }
+    assert (try c.validate()) is .Err(.TooMany { .. })
+}
+
+test "mic automix: project inputs are checked and a removed input is forgotten" {
+    let c = mic_config()
+    let ids = [mic(1).input, mic(2).input]
+    assert (try c.validate_inputs(ids)) is .Err(.UnknownInput { id }) && id == 3
+    assert c.remove_input(mic(3).input) && !c.remove_input(mic(3).input)
+    c.validate_inputs(ids)?
+    assert c.groups[1].members.is_empty() && c.groups[0].members.len() == 2
+}

@@ -130,6 +130,7 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
             "screen"
         },
         .Device { .. } => {
+            if skip_device_source(live.device_ports, ticket)? { return false }
             for track in mut live.cameras.tracks {
                 if track.id == id {
                     track.status.state = if paused { "paused" } else { "buffering" }

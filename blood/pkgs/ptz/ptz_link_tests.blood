@@ -1,0 +1,220 @@
+namespace freemix.ptz
+
+/// Carries datagrams both ways until neither side has more to say.
+priv fn pl_talk(mut link: PtzLink, mut camera: SimViscaIpCamera, now: u64) {
+    for _ in 0..12 {
+        link.advance(now)
+        let out = link.take_out()
+        if out.is_empty() { return }
+        for bytes in out {
+            for reply in camera.receive(bytes.view_of()) { link.receive(reply.view_of(), now) }
+        }
+    }
+}
+
+/// The commands in these datagrams, without inquiries and sequence resets.
+priv fn pl_said(out: Vec<Vec<u8>>) -> Vec<ViscaCommand> {
+    let said: Vec<ViscaCommand> = []
+    for bytes in out {
+        let packet = ViscaIpPacket.decode(bytes.view_of()) catch { _ => continue }
+        let frame = parse_visca_frame(packet.payload.view_of()) catch { _ => continue }
+        if frame.kind is .Command(command) { said.push(command) }
+    }
+    said
+}
+
+priv fn pl_sequence(out: Vec<Vec<u8>>, wanted: ViscaCommand) -> Option<u32> {
+    for bytes in out {
+        let packet = ViscaIpPacket.decode(bytes.view_of()) catch { _ => continue }
+        let frame = parse_visca_frame(packet.payload.view_of()) catch { _ => continue }
+        if frame.kind == .Command(wanted) { return .Some(packet.sequence) }
+    }
+    .None
+}
+
+priv fn pl_reply(mut link: PtzLink, sequence: u32, reply: ViscaReply, now: u64) {
+    let packet = ViscaIpPacket { payload_type: .Reply, sequence, payload: encode_visca_reply(1, reply) }
+    let bytes = packet.encode() catch { _ => return }
+    link.receive(bytes.view_of(), now)
+}
+
+priv fn pl_ready() -> (PtzLink, SimViscaIpCamera) {
+    let link = PtzLink.new()
+    let camera = SimViscaIpCamera.new(SimViscaCamera.new())
+    pl_talk(mut link, mut camera, 0)
+    (move link, move camera)
+}
+
+priv const PL_STOPS: [ViscaCommand; 3] = [.PanTiltDrive { pan: 0, tilt: 0 }, .ZoomDrive { speed: 0 }, .FocusDrive { speed: 0 }]
+
+test "ptz control: first contact stops a camera that was left moving" {
+    let link = PtzLink.new()
+    let camera = SimViscaIpCamera.new(SimViscaCamera.new())
+    camera.camera.pan_velocity = 9
+    camera.camera.zoom_velocity = -3
+    link.advance(0)
+    let first = link.take_out()
+    // One reset and three stops, before any answer.
+    assert first.len() == 4 && pl_said(first) == PL_STOPS.to_vec()
+    assert !link.resting()
+    link.advance(50)
+    assert link.take_out().is_empty()
+    for bytes in first { for reply in camera.receive(bytes.view_of()) { link.receive(reply.view_of(), 60) } }
+    assert camera.camera.pan_velocity == 0 && link.state == .Ready && !link.resting()
+    pl_talk(mut link, mut camera, 60)
+    assert link.resting() && link.position == .Some((0, 0)) && link.losses == 0
+}
+
+test "ptz control: speeds are latest wins and a stop waits for nothing" {
+    let (link, camera) = pl_ready()
+    link.drive(PtzSpeeds { pan: 5 }, 100)
+    let lost = link.take_out()
+    assert pl_said(lost) == [ViscaCommand.PanTiltDrive { pan: 5, tilt: 0 }].to_vec()
+    // Unanswered, so newer speeds wait, and only the last one will be sent.
+    link.drive(PtzSpeeds { pan: 6 }, 110)
+    link.drive(PtzSpeeds { pan: 7 }, 120)
+    assert link.take_out().is_empty()
+    link.stop(130)
+    let stops = link.take_out()
+    assert pl_said(stops) == PL_STOPS.to_vec()
+    // Asking again right away sends nothing more; a repeat comes by itself.
+    link.stop(140)
+    assert link.take_out().is_empty()
+    link.advance(230)
+    assert pl_said(link.take_out()) == PL_STOPS.to_vec() && link.counters.repeated == 3
+    // The withdrawn drive is not repeated any more.
+    link.advance(320)
+    assert link.take_out().is_empty() && !link.resting()
+
+    let (link, camera) = pl_ready()
+    link.drive(PtzSpeeds { pan: 5, focus: -2 }, 100)
+    pl_talk(mut link, mut camera, 100)
+    assert camera.camera.pan_velocity == 5 && camera.camera.focus_velocity == -2 && !link.idle()
+    link.drive(PtzSpeeds { pan: 5, focus: -2 }, 200)
+    assert link.take_out().is_empty()
+    link.stop(210)
+    pl_talk(mut link, mut camera, 210)
+    assert camera.camera.pan_velocity == 0 && camera.camera.focus_velocity == 0 && link.resting()
+    assert PtzSpeeds.from_permille(1000, -1000, 1, 0) == (PtzSpeeds { pan: 24, tilt: -20, zoom: 1, focus: 0 })
+}
+
+test "ptz control: a stop cancels a running preset, also one accepted afterwards" {
+    let recall: ViscaCommand = .Preset { action: .Recall, slot: 2 }
+    for late in [false, true] {
+        let (link, camera) = pl_ready()
+        link.recall_preset(2, 100)
+        let out = link.take_out()
+        assert pl_said(out) == [recall].to_vec() && link.recalling() == .Some(2)
+        let sequence = pl_sequence(out, recall) ?? 0
+        if !late { pl_reply(mut link, sequence, .Ack { address: 1, socket: 2 }, 110) }
+        link.stop(120)
+        let said = pl_said(link.take_out())
+        if late {
+            assert said == PL_STOPS.to_vec()
+            pl_reply(mut link, sequence, .Ack { address: 1, socket: 2 }, 130)
+            link.advance(130)
+            said = pl_said(link.take_out())
+        }
+        assert said.len() == 4 && said[0] == ViscaCommand.CommandCancel { socket: 2 } && said[1..4].to_vec() == PL_STOPS.to_vec()
+        assert link.recalling() is .None && link.idle()
+        // The cancelled preset's own answer changes nothing.
+        pl_reply(mut link, sequence, .Error { address: 1, socket: 2, code: .CommandCancelled }, 140)
+        assert link.note is .None && !link.resting()
+    }
+}
+
+test "ptz control: a preset runs from standstill until its completion or its time limit" {
+    let (link, camera) = pl_ready()
+    camera.camera.presets.insert(2, CameraPosition { pan: 40, tilt: 9, zoom: .Some(1), focus: .Some(0) })
+    link.drive(PtzSpeeds { pan: 5 }, 100)
+    pl_talk(mut link, mut camera, 100)
+    link.recall_preset(2, 200)
+    // The stop goes first and has to be answered.
+    assert pl_said(link.take_out()) == [ViscaCommand.PanTiltDrive { pan: 0, tilt: 0 }].to_vec()
+    pl_talk(mut link, mut camera, 300)
+    assert camera.camera.position.pan == 40 && link.recalling() is .None && link.note == .Some(.Recalled) && link.resting()
+    link.recall_preset(3, 400)
+    pl_talk(mut link, mut camera, 400)
+    assert link.note == .Some(.Refused(.CommandNotExecutable)) && link.idle() && link.state == .Ready
+
+    link.recall_preset(2, 1000)
+    let out = link.take_out()
+    // The camera counts the datagram, but only its acknowledgement arrives.
+    for bytes in out { let _ = camera.receive(bytes.view_of()) }
+    pl_reply(mut link, pl_sequence(out, .Preset { action: .Recall, slot: 2 }) ?? 0, .Ack { address: 1, socket: 1 }, 1000)
+    for i in 1..30 { pl_talk(mut link, mut camera, 1000 + i * 1000) }
+    assert link.recalling() == .Some(2)
+    link.advance(31_000)
+    assert link.recalling() is .None && link.note == .Some(.RecallTimeout) && pl_said(link.take_out()).len() == 4
+}
+
+test "ptz control: silence loses the camera and stops it on return" {
+    let (link, camera) = pl_ready()
+    link.drive(PtzSpeeds { pan: 5 }, 100)
+    pl_talk(mut link, mut camera, 100)
+    link.drive(PtzSpeeds { pan: 9 }, 200)
+    for at in [200u64, 400, 600, 800, 1000] { link.advance(at) }
+    assert link.state == .Lost && link.losses == 1 && link.idle() && !link.resting()
+    let out = link.take_out()
+    // Four sends of the drive, then a reset with blind stops.
+    assert pl_said(out).len() == 7 && pl_said(out)[4..7].to_vec() == PL_STOPS.to_vec()
+    link.advance(1900)
+    assert link.take_out().is_empty()
+    link.stop(1950)
+    assert pl_said(link.take_out()) == PL_STOPS.to_vec()
+    pl_talk(mut link, mut camera, 2950)
+    assert link.state == .Ready && link.resting() && camera.camera.pan_velocity == 0 && link.losses == 1
+}
+
+test "ptz control: a sequence fault starts over and keeps the motion" {
+    let (link, camera) = pl_ready()
+    let restarted = SimViscaIpCamera.new(SimViscaCamera.new())
+    link.drive(PtzSpeeds { pan: 5 }, 100)
+    pl_talk(mut link, mut restarted, 100)
+    assert link.state == .Ready && restarted.camera.pan_velocity == 5 && link.losses == 0
+    // A camera that never accepts a number is given up.
+    for _ in 0..4 {
+        link.drive(PtzSpeeds { pan: 6 }, 200)
+        link.drive(PtzSpeeds { pan: 7 }, 200)
+        link.advance(200)
+        for bytes in link.take_out() {
+            let packet = ViscaIpPacket.decode(bytes.view_of())?
+            let control: ViscaIpControl = if packet.payload_type == .ControlCommand { .ResetAck } else { .SequenceNumberError }
+            let answer = ViscaIpPacket { payload_type: .ControlReply, sequence: packet.sequence, payload: control.payload() }
+            link.receive(answer.encode()?.view_of(), 200)
+        }
+        link.advance(200)
+        for bytes in link.take_out() {
+            let packet = ViscaIpPacket.decode(bytes.view_of())?
+            if packet.payload_type != .ControlCommand { continue }
+            let answer = ViscaIpPacket { payload_type: .ControlReply, sequence: packet.sequence, payload: ViscaIpControl.ResetAck.payload() }
+            link.receive(answer.encode()?.view_of(), 200)
+        }
+        if link.state == .Lost { break }
+    }
+    assert link.losses == 1
+}
+
+test "ptz control: refusals and junk never leave an axis moving or count as rest" {
+    let (link, camera) = pl_ready()
+    link.drive(PtzSpeeds { pan: 5, focus: 2 }, 100)
+    let sequence = pl_sequence(link.take_out(), .FocusDrive { speed: 2 }) ?? 0
+    pl_reply(mut link, sequence, .Error { address: 1, socket: 0, code: .CommandNotExecutable }, 110)
+    link.advance(110)
+    let out = link.take_out()
+    assert pl_said(out) == [ViscaCommand.FocusDrive { speed: 0 }].to_vec() && link.note == .Some(.Refused(.CommandNotExecutable))
+
+    let (link, camera) = pl_ready()
+    link.stop(500)
+    let out = link.take_out()
+    pl_reply(mut link, pl_sequence(out, PL_STOPS[0]) ?? 0, .Error { address: 1, socket: 0, code: .CommandNotExecutable }, 510)
+    for k in 1..3 { pl_reply(mut link, pl_sequence(out, PL_STOPS[k]) ?? 0, .Error { address: 1, socket: 0, code: .Syntax }, 510) }
+    // The lenses have nothing to stop, but the head may still move.
+    assert link.idle() && !link.resting() && link.state == .Ready
+    link.receive(b"junk", 520)
+    pl_reply(mut link, 4_000, .Ack { address: 1, socket: 1 }, 520)
+    assert link.counters.malformed == 1 && link.counters.unmatched > 0
+    link.stop(700)
+    pl_talk(mut link, mut camera, 700)
+    assert link.resting()
+}

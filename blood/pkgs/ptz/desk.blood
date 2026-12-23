@@ -1,0 +1,205 @@
+namespace freemix.ptz
+
+// The operator side of every granted camera: which input it belongs to, who is
+// moving it, until when, and what a late or repeated command may still do.
+
+/// One input of the running show. Leave closed inputs out.
+@derive(Copy, Eq, Show)
+pub struct PtzInput { pub input: u64, pub generation: u64 }
+
+@derive(Copy, Eq)
+priv struct PtzHolder { principal: u64, session: u64 }
+
+priv struct PtzCamera {
+    grant: PtzGrant
+    link: PtzLink
+    /// Sealed by the first input seen. Until then nothing is sent.
+    generation: Option<u64> = .None
+    live: bool = false
+    replaced: bool = false
+    /// Every camera starts a run at 1.
+    epoch: u64 = 1
+    serial: u64 = 0
+    holder: Option<PtzHolder> = .None
+    /// When the current drive ends unless it is repeated.
+    until_ms: Option<u64> = .None
+    losses: u64 = 0
+}
+
+pub struct PtzDeskState {
+    priv run: u64
+    priv closing: bool
+    priv cameras: Vec<PtzCamera>
+}
+
+/// `run` must differ between daemon runs and not be zero.
+pub fn PtzDeskState.new(run: u64, grants: [PtzGrant]) -> PtzDeskState {
+    let cameras: Vec<PtzCamera> = []
+    for grant in grants { cameras.push(PtzCamera { grant, link: PtzLink.new() }) }
+    PtzDeskState { run, closing: false, cameras: move cameras }
+}
+
+priv fn ptz_release(mut camera: PtzCamera) {
+    camera.epoch = camera.epoch.saturating_add(1)
+    camera.serial = 0
+    camera.holder = .None
+    camera.until_ms = .None
+}
+
+/// Stops the camera and voids every command already on its way.
+priv fn ptz_halt(mut camera: PtzCamera, now: u64) {
+    ptz_release(mut camera)
+    if camera.generation.is_some() { camera.link.stop(now) }
+}
+
+/// Matches the grants with the show's inputs. The first generation seen is
+/// the granted one. Another one is another source, so it ends the grant.
+priv fn ptz_bind(mut desk: PtzDeskState, roster: [PtzInput], now: u64) {
+    for i in 0..desk.cameras.len() {
+        if desk.cameras[i].replaced { continue }
+        let found: Option<u64> = .None
+        for row in roster { if row.input == desk.cameras[i].grant.input { found = .Some(row.generation) } }
+        let was = desk.cameras[i].live
+        let live = false
+        if found is .Some(generation) {
+            if desk.cameras[i].generation is .None { desk.cameras[i].generation = .Some(generation) }
+            live = desk.cameras[i].generation == .Some(generation)
+            desk.cameras[i].replaced = !live
+        }
+        desk.cameras[i].live = live
+        if was && !live { ptz_halt(mut desk.cameras[i], now) }
+    }
+}
+
+/// Whether there is anything to say to or hear from this camera.
+priv fn ptz_wanted(camera: PtzCamera) -> bool {
+    camera.generation.is_some() && (camera.live || !camera.link.resting())
+}
+
+/// The time limits, then the link. Call after the waiting answers were taken.
+priv fn ptz_step(mut camera: PtzCamera, now: u64) {
+    if camera.until_ms is .Some(until) && now >= until { ptz_halt(mut camera, now) }
+    if !ptz_wanted(camera) { return }
+    camera.link.advance(now)
+    if camera.link.losses != camera.losses {
+        camera.losses = camera.link.losses
+        ptz_release(mut camera)
+    }
+    // A finished or refused preset.
+    if camera.until_ms is .None && camera.link.idle() { camera.holder = .None }
+}
+
+priv fn ptz_find(desk: PtzDeskState, input: u64) -> Option<u64> {
+    for i in 0..desk.cameras.len() { if desk.cameras[i].grant.input == input { return .Some(i) } }
+    .None
+}
+
+priv fn ptz_target_fault(desk: PtzDeskState, camera: PtzCamera, target: freemix.protocol.PtzTarget, who: PtzHolder)
+    -> Option<freemix.protocol.PtzFault> {
+    if desk.closing { return .Some(.Closing) }
+    if !camera.live { return .Some(.Unbound) }
+    if target.run != desk.run || target.generation != (camera.generation ?? 0) || target.epoch != camera.epoch { return .Some(.Stale) }
+    if camera.link.state != .Ready { return .Some(.Offline) }
+    if camera.holder is .Some(holder) && holder != who { return .Some(.Busy) }
+    .None
+}
+
+/// Checks and carries out one order, or does nothing. What has to be sent is
+/// in the camera's link on return.
+priv fn ptz_order(mut desk: PtzDeskState, cmd: freemix.protocol.PtzCommand, who: PtzHolder, now: u64)
+    -> Option<freemix.protocol.PtzFault> {
+    if (try cmd.validate()).is_err() { return .Some(.Invalid) }
+    let .Some(i) = ptz_find(desk, cmd.input().value) else { return .Some(.NotGranted) }
+    // An order may come before the next poll notices that the last one ended.
+    if desk.cameras[i].until_ms is .Some(until) && now >= until { ptz_halt(mut desk.cameras[i], now) }
+    match cmd {
+        .Stop { .. } => ptz_halt(mut desk.cameras[i], now),
+        .Drive { target, serial, pan, tilt, zoom, focus, hold_ms } => {
+            if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
+            if serial <= desk.cameras[i].serial { return .Some(.Stale) }
+            desk.cameras[i].serial = serial
+            desk.cameras[i].holder = .Some(who)
+            desk.cameras[i].until_ms = .Some(now.saturating_add(hold_ms))
+            desk.cameras[i].link.drive(PtzSpeeds.from_permille(pan, tilt, zoom, focus), now)
+        },
+        .Recall { target, slot } => {
+            if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
+            if slot >= desk.cameras[i].grant.presets { return .Some(.Slot) }
+            // The same order again finds another epoch.
+            ptz_release(mut desk.cameras[i])
+            desk.cameras[i].holder = .Some(who)
+            desk.cameras[i].link.recall_preset(slot, now)
+        },
+        .Focus { target, auto } => {
+            if ptz_target_fault(desk, desk.cameras[i], target, who) is .Some(why) { return .Some(why) }
+            desk.cameras[i].link.focus_mode(auto, now)
+        },
+        .Store { .. } | .Clear { .. } => return .Some(.Destructive),
+    }
+    .None
+}
+
+priv fn ptz_camera_status(camera: PtzCamera, who: PtzHolder) -> freemix.protocol.PtzDeskCamera {
+    let state: freemix.protocol.PtzCameraState = if camera.replaced { .Replaced } else if !camera.live { .Unbound } else {
+        match camera.link.state { .Connecting => .Connecting, .Ready => .Ready, .Lost => .Lost }
+    }
+    let position: Option<freemix.protocol.PtzDeskPosition> = .None
+    if state == .Ready && camera.link.position is .Some((pan, tilt)) {
+        position = .Some(freemix.protocol.PtzDeskPosition { pan, tilt })
+    }
+    let last: Option<str> = .None
+    if camera.link.note is .Some(note) { last = .Some(note.token()) }
+    freemix.protocol.PtzDeskCamera {
+        input: freemix.protocol.WireInputId { value: camera.grant.input },
+        generation: camera.generation ?? 0, epoch: camera.epoch, serial: camera.serial, state,
+        resting: camera.link.resting(), held: camera.holder.is_some(), yours: camera.holder == .Some(who),
+        recalling: camera.link.recalling(), presets: camera.grant.presets, position, last,
+    }
+}
+
+// ---------------------------------------------------------------- requests
+
+priv fn ptz_rejected(id: str, code: str, why: freemix.protocol.RefusalCode, message: str, revision: u64, retryable: bool)
+    -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone(), code: code.clone(), message: message.clone(), fields: [], current_revision: revision, retryable, reason: .Some(why),
+    }
+}
+
+/// The caller's role comes from the session that accepted the request. Camera
+/// motion needs what a transition needs, as it can be on air.
+priv fn ptz_submit(
+    mut desk: PtzDeskState, caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now: u64,
+) -> freemix.protocol.CommandResult {
+    let id = req.request_id.clone()
+    if !caller.role.allows_transition() {
+        return ptz_rejected(id, "forbidden", .PermissionDenied, "caller role is not authorized for this command", revision, false)
+    }
+    // A stop is never too late and never about the wrong revision.
+    if !(req.command is .Stop { .. }) {
+        if req.deadline_ms is .Some(deadline) && now > deadline {
+            return ptz_rejected(id, "deadline_exceeded", .DeadlineExceeded, "command deadline exceeded", revision, true)
+        }
+        if req.expected_revision is .Some(expected) && expected != revision {
+            return ptz_rejected(id, "revision_conflict", .RevisionConflict, "expected revision does not match current revision", revision, true)
+        }
+    }
+    let fault: Option<freemix.protocol.PtzFault> = .Some(.Invalid)
+    if (try req.validate()).is_ok() {
+        fault = ptz_order(mut desk, req.command, PtzHolder { principal: caller.principal_id, session: caller.session_id }, now)
+    }
+    if fault is .Some(why) { return ptz_rejected(id, why.code().token(), why.code(), why.message(), revision, why.retryable()) }
+    .Accepted { id, revision, scheduled_frame: .None }
+}
+
+/// Any authenticated role may look.
+priv fn ptz_status(
+    desk: PtzDeskState, caller: freemix.ingress.CallerContext, request: str, server: freemix.protocol.ServerIdentity, revision: u64,
+) -> freemix.protocol.PtzDeskStatus {
+    let who = PtzHolder { principal: caller.principal_id, session: caller.session_id }
+    let cameras: Vec<freemix.protocol.PtzDeskCamera> = []
+    for camera in desk.cameras { cameras.push(ptz_camera_status(camera, who)) }
+    freemix.protocol.PtzDeskStatus {
+        request_id: request.clone(), server: server.clone(), revision, run: desk.run, closing: desk.closing, cameras: move cameras,
+    }
+}

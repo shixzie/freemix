@@ -1,0 +1,113 @@
+namespace freemixd_main
+
+// Microphone gain sharing in the daemon (AU-007): the launch setting, and the
+// mixer's telemetry for the desk.
+
+pub const MIC_AUTOMIX_HELP: str = "  --mic-automix JSON|off         save these microphone groups as one undoable launch edit\n                                (`mic config` prints the JSON)\n"
+
+priv const MIC_AUTOMIX_OPTION: str = "--mic-automix"
+
+@derive(Eq, Show)
+pub enum MicLaunch {
+    Off
+    Groups { config: freemix.model.MicAutomix }
+}
+
+priv fn mic_arg_error(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// Takes `--mic-automix` out of `args` and returns the rest with its value.
+/// `None` leaves the project's groups. Errors never repeat the value.
+pub fn take_mic_option(args: Vec<str>) -> (Vec<str>, Option<MicLaunch>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let launch: Option<MicLaunch> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${MIC_AUTOMIX_OPTION}=")
+        if raw != MIC_AUTOMIX_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if launch.is_some() { fail mic_arg_error("duplicate option `--mic-automix`") }
+        let value: str = ""
+        if joined {
+            value = raw[MIC_AUTOMIX_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail mic_arg_error("missing value for --mic-automix") }
+        if value == "off" {
+            launch = .Some(.Off)
+            continue
+        }
+        let config = freemix.protocol.parse_mic_desk_config(value) catch {
+            _ => fail mic_arg_error("--mic-automix requires `off` or valid microphone groups as JSON")
+        }
+        launch = .Some(match freemix.control.mic_desk_model(config) { .Some(groups) => .Groups { config: groups }, .None => .Off })
+    }
+    (rest, launch)
+}
+
+/// The groups to start with, before the first block. A launch setting is held
+/// to the rules of an operator's edit, padlocks and known inputs included, and
+/// a refusal must stop the launch.
+pub fn mic_launch_config(launch: Option<MicLaunch>, saved: Option<freemix.model.MicAutomix>, show: freemix.engine.ShowState)
+    -> Option<freemix.model.MicAutomix> fails { freemix.daemon_arguments.ArgError } {
+    let wanted: Option<freemix.model.MicAutomix> = match launch {
+        .None => return saved.clone(),
+        .Some(.Off) => .None,
+        .Some(.Groups { config }) => .Some(config.clone()),
+    }
+    match freemix.engine.check_mic_automix(show, saved, wanted) {
+        .Ok(edit) => edit.config.clone(),
+        .Err(why) => fail mic_arg_error("--mic-automix: ${why.message}"),
+    }
+}
+
+priv fn mic_millionths(value: f32, high: u32) -> u32 {
+    if !std.f32.is_finite(value) || value <= 0.0 { return 0 }
+    let scaled = value.to_f64() * 1_000_000.0
+    if scaled >= high.to_f64() { high } else { scaled.to_u64().to_u32() }
+}
+
+/// The mixer's last block, or `None` when nothing is shared. Allocates, so
+/// call it for a reader and not for every block.
+pub fn mic_desk_status(mixer: freemix.live_audio.LiveAudio, frame: u64) -> Option<freemix.protocol.MicDeskStatus> {
+    let config = mixer.automix_config()
+    let out = freemix.protocol.MicDeskStatus { fingerprint: freemix.control.mic_desk_change(.Some(config.clone())).fingerprint, frame }
+    for g in config.groups {
+        let .Some(group) = mixer.automix_group(g.number) else { continue }
+        out.groups.push(freemix.protocol.MicDeskGroupStatus {
+            number: g.number, eligible: group.eligible.to_u32(), open: group.open.to_u32(), held: group.held,
+        })
+        for m in g.members {
+            let .Some(s) = mixer.automix_strip(m.input) else { continue }
+            out.strips.push(freemix.protocol.MicDeskStripStatus {
+                input: freemix.protocol.WireInputId { value: m.input.value }, number: g.number,
+                level_millionths: mic_millionths(s.level, freemix.protocol.MAX_MIC_DESK_LEVEL_MILLIONTHS),
+                eligible: s.eligible, open: s.open, ducked: s.ducked,
+                share_millionths: mic_millionths(s.share, 1_000_000), gain_millionths: mic_millionths(s.gain, 1_000_000),
+            })
+        }
+    }
+    if out.groups.is_empty() { .None } else { .Some(move out) }
+}
+
+/// For the desk's reply. Without a mixer there is no telemetry.
+pub fn media_mic_status(live: MediaState, frame: u64) -> Option<freemix.protocol.MicDeskStatus> {
+    if live.audio is .Some(mixer) { mic_desk_status(mixer, frame) } else { .None }
+}
+
+/// An edit can invalidate a sample even without advancing the frame. Check
+/// the concrete roster and groups before copying any of the previous levels.
+priv fn current_mic_status(live: MediaState, show: freemix.engine.ShowState) -> Option<freemix.protocol.MicDeskStatus> {
+    if live.meters.error.is_some() || live.meters.frames == 0 || live.meters.frame != show.current_frame { return .None }
+    let .Some(mixer) = live.audio else { return .None }
+    let .Some(config) = show.mic_automix else { return .None }
+    if !mixer.matches_inputs(show) || mixer.automix_config() != config { return .None }
+    media_mic_status(live, show.current_frame)
+}

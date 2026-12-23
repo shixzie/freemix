@@ -430,6 +430,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         aux_buses: loaded_aux_buses(project.aux_buses)
         master_gain_millidb: 0
         master_muted: false
+        mic_automix: mic_automix_inverse(project.mic_automix)
         scenes: project.scenes.clone()
         scene_flatten
         grading: project.grading.clone()

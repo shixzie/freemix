@@ -1,0 +1,94 @@
+namespace freemix.server
+
+priv layer PtzSessionRig: PtzHost {
+    fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
+        -> freemix.protocol.CommandResult {
+        assert caller.role.allows_transition() && caller.session_id != 0 && now_ms >= 10
+        .Accepted { id: request.request_id.clone(), revision: 10, scheduled_frame: .None }
+    }
+    fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> {
+        let server = test_server_identity()
+        if request.request_id == "wrong" { server.log_id = "another" }
+        let camera = freemix.protocol.PtzDeskCamera {
+            input: freemix.protocol.WireInputId { value: 1 }, generation: 2, epoch: 3, serial: 0, state: .Ready, resting: true,
+            held: false, yours: false, recalling: .None, presets: 4, position: .None,
+            last: if request.request_id == "unsafe" { .Some("192.0.2.7:52381") } else { .None },
+        }
+        .Ok(freemix.protocol.PtzDeskStatus {
+            request_id: request.request_id.clone(), server, revision: 10, run: 9, closing: false, cameras: [camera],
+        })
+    }
+}
+
+priv fn ptz_desk_line(id: str) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.PtzDeskRequest(freemix.protocol.PtzDeskRequest { request_id: id.clone() }))?
+}
+
+priv fn ptz_order_line(stop: bool) -> str fails { freemix.protocol.WireError } {
+    let input = freemix.protocol.WireInputId { value: 1 }
+    let command: freemix.protocol.PtzCommand = if stop { .Stop { input } } else {
+        .Recall { target: freemix.protocol.PtzTarget { input, run: 9, generation: 2, epoch: 3 }, slot: 1 }
+    }
+    freemix.protocol.encode_client_line(.PtzControlRequest(freemix.protocol.PtzControlRequest {
+        request_id: "move", expected_revision: .None, deadline_ms: .None, command,
+    }))?
+}
+
+test "ptz sessions: everyone may look, only operators reach the desk, and no cursor moves" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PtzSessionRig } {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Viewer, .Audio, .Graphics, .Replay] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                assert dispatch_managed_line(mut core, id, ptz_desk_line("read")?, 9).authority_invoked
+                let .PtzDesk(page) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+                assert page.request_id == "read" && page.revision == 10 && page.cameras.len() == 1
+                for stop in [false, true] {
+                    assert dispatch_managed_line(mut core, id, ptz_order_line(stop)?, 10).authority_invoked == role.allows_transition()
+                    let answer = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                    if role.allows_transition() { assert answer is .Accepted { id: "move", revision: 10, .. } }
+                    else { assert answer is .Rejected { id: "move", code: "forbidden", .. } }
+                }
+                assert core.sessions[0].current_revision == 7
+                for bad in ["wrong", "unsafe"] {
+                    assert dispatch_managed_line(mut core, id, ptz_desk_line(bad)?, 11).outcome == .Refused { code: "internal" }
+                    for line in take_outbound(mut core, id).lines { assert !line.contains("192.0") }
+                }
+            }
+        }
+    }
+}
+
+test "ptz sessions: an empty rate limit holds back motion but never an operator's stop" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PtzSessionRig } {
+            for role in [freemix.protocol.Role.Operator, .Viewer] {
+                let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 1 }, ..test_config() })?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = dispatch_managed_line(mut core, id, ptz_order_line(false)?, 10)
+                assert dispatch_managed_line(mut core, id, ptz_order_line(false)?, 11).outcome is .RateLimited { .. }
+                let _ = take_outbound(mut core, id)
+                let _ = dispatch_managed_line(mut core, id, ptz_order_line(true)?, 12)
+                let answer = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                if role == .Operator { assert answer is .Accepted { .. } }
+                else { assert answer is .Rejected { code: "resource_exhausted", .. } }
+            }
+        }
+    }
+}
+
+test "ptz sessions: without a desk both requests are refused" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PtzHost.Off } {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+            for line in [ptz_desk_line("move")?, ptz_order_line(true)?] {
+                let _ = take_outbound(mut core, id)
+                let _ = dispatch_managed_line(mut core, id, line, 1)
+                assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { id: "move", code: "unavailable", .. }
+            }
+        }
+    }
+}

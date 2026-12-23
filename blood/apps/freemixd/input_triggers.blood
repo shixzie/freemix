@@ -1,0 +1,28 @@
+namespace freemixd_main
+
+priv fn trigger_error(detail: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: "--input-triggers: ${detail}" }
+}
+
+priv fn arm_input_triggers(mut core: freemix.control.ControlCore, text: str) fails { freemix.daemon_arguments.ArgError } {
+    if text.len() > freemix.model.MAX_INPUT_TRIGGER_JSON_BYTES { fail trigger_error("file exceeds 64 KiB") }
+    let raw = std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 8) catch { _ => fail trigger_error("invalid trigger list") }
+    if feed_repeats_name(raw) { fail trigger_error("repeated field") }
+    let config = freemix.model.input_triggers_from_json(text) catch { _ => fail trigger_error("invalid trigger list") }
+    if core.arm_input_triggers(config) is .Err(issue) {
+        fail trigger_error("cannot bind the rules to this show: ${std.text.show(issue)}")
+    }
+}
+
+priv fn load_input_triggers(mut core: freemix.control.ControlCore, path: str, bundle: str)
+    needs { std.sys.Fs } fails { freemix.daemon_arguments.ArgError } {
+    let project = feed_project_root(bundle) catch { _ => fail trigger_error("cannot resolve project") }
+    let bytes = read_feed_file(path, project, freemix.model.MAX_INPUT_TRIGGER_JSON_BYTES) catch {
+        FeedManifestError.TooLarge => fail trigger_error("file exceeds 64 KiB")
+        FeedManifestError.Unprotected => fail trigger_error("protect both the file and its parent from other writers")
+        FeedManifestError.InsideProject => fail trigger_error("keep this file outside projects")
+        _ => fail trigger_error("cannot open the trigger list")
+    }
+    let text = bytes.to_str() catch { _ => fail trigger_error("expected UTF-8") }
+    arm_input_triggers(mut core, text)?
+}

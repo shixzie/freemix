@@ -48,9 +48,9 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, DataFeeds } {
+        TitlePreviewQueue, DataFeeds, freemix.ptz.PtzDesk } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
@@ -105,6 +105,26 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
         -> Option<freemix.protocol.MixerDeskMessage> {
         state.with { core => freemix.control.editor_mixer(core, caller, request) }
+    }
+
+    fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
+        -> Option<freemix.protocol.MicDeskMessage> {
+        if !caller.role.allows_audio() { return .None }
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            let sample = media.with { live => current_mic_status(live, show) }
+            freemix.control.editor_mic(core, caller, show.mic_automix, request, sample)
+        }
+    }
+
+    fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
+        -> freemix.protocol.CommandResult {
+        state.with { core => ptz_control_show(core, caller, request, now_ms) }
+    }
+
+    fn ptz_read(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> {
+        state.with { core => ptz_read_show(core, caller, request, now_ms) }
     }
 
     fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
@@ -202,6 +222,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { mut core =>
             update_inputs(media, mut core)
             let result = freemix.control.tick_control(mut core, frame, now_ms)
+            if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
             let failures = tick_feeds(mut core, now_ms)
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
             failures += commit_media_steps(mut core, media, delivered.view_of())

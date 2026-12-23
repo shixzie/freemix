@@ -10,10 +10,10 @@ namespace freemix.live_video
 // edges are brighter than in the code-value blend of `render`. Grades, keys
 // and effects are still authored on the BT.709 signal and run on it, in float.
 //
-// Refused, so the caller can fall back to `render`: Fly, Cube, CubeZoom,
-// FlyRotate and CrossZoom moves (and Merge on overlays), and MultiViews. Pictures other parts of the
-// cache keep as RGBA8 enter at 8 bits: titles, holds, mix and bus feeds, and
-// Stinger clips.
+// Every bus and overlay move is drawn here; the geometric ones are in
+// float_move.blood. MultiViews are refused, so the caller can fall back to
+// `render`. Pictures other parts of the cache keep as RGBA8 enter at 8 bits:
+// titles, holds, mix and bus feeds, and Stinger clips.
 
 @derive(Copy)
 pub struct FloatOptions {
@@ -484,8 +484,17 @@ priv fn float_switched(
         return move base
     }
     if num == 0 { return float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)? }
-    // Perspective moves fail here, before either side is drawn.
-    if geometric(kind) is .Some(_) { fail VideoError.UnsupportedTransition(kind) }
+    if geometric(kind) is .Some(shape) {
+        let left = float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)?
+        run.held += 1
+        let right = float_bus_source(mut cache, mut run, c, show, project, sources, to, depth + 1)?
+        run.held -= 1
+        let moved = float_moving(run, c, shape, move left, right, num, den)?
+        // Premultiplied over black: only coverage changes.
+        moved.over_black()
+        return move moved
+    }
+    // Kinds with no picture of their own fail here, before a side is drawn.
     let effect = transition(kind)?
     let left = float_bus_source(mut cache, mut run, c, show, project, sources, from, depth + 1)?
     run.held += 1
@@ -539,7 +548,13 @@ priv fn float_keyed(
             inset_border_width: freemix.render.overlay_border_px(border, w, h)
         }
         if ch.motion() is .Some(m) {
-            if overlay_geometric(m.kind) is .Some(_) { fail VideoError.UnsupportedOverlay(m.kind) }
+            if overlay_geometric(m.kind) is .Some(shape) {
+                if m.denominator == 0 || m.numerator > m.denominator { fail VideoError.InvalidTime }
+                let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
+                let moved = float_overlay_move(run, c, shape, m, float_placed(run, c, layer, move p)?)?
+                float_paint(c, mut base, full_layer(c), moved, ch.opacity.to_f32() / 255.0)?
+                continue
+            }
             layer = overlay_motion(c, layer, m)?
             if layer.scale_width == 0 || layer.scale_height == 0 { continue }
             if layer.mask is .Some(mask) && (mask.width == 0 || mask.height == 0) {
@@ -547,10 +562,10 @@ priv fn float_keyed(
             }
             // As `paint_overlay`: the wipe also hides the border it has not reached.
             if layer.mask is .Some(mask) && layer.inset_border_width > 0 {
-                let placed = float_solid(run, c, 0, 0, 0, 0)?
                 let whole = layer
                 whole.mask = .None
-                float_paint(c, mut placed, whole, float_source(mut cache, mut run, c, show, project, sources, id, 0)?, 1.0)?
+                let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
+                let placed = float_placed(run, c, whole, move p)?
                 overlay_reveal(c, mut placed, layer, mask)
                 float_paint(c, mut base, full_layer(c), placed, ch.opacity.to_f32() / 255.0)?
                 continue

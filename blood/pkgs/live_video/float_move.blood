@@ -1,0 +1,46 @@
+namespace freemix.live_video
+
+// Geometric bus and overlay moves for the float path, sharing the kinds and
+// the picture order of switch.blood.
+
+/// One step of `shape` between two canvases of premultiplied light. The
+/// caller holds both; this makes one more.
+priv fn float_moving(
+    run: FloatRun, c: Canvas, shape: freemix.video.TransitionShape, move from: freemix.compositor.FloatPicture,
+    to: freemix.compositor.FloatPicture, num: u32, den: u32,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    if den == 0 || num > den { fail VideoError.InvalidTime }
+    float_room(run, c)?
+    let kind: freemix.compositor.FloatMove = match shape {
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .Cube => .Cube
+        .CubeZoom => .CubeZoom
+        .CrossZoom => .CrossZoom
+        .Merge => {
+            let plan = freemix.compositor.TransitionPlan.compile(.Merge, num.to_u64(), den.to_u64()) catch { e => fail VideoError.Transition(e) }
+            return freemix.compositor.float_transition(plan, move from, to) catch { e => fail float_failure(e) }
+        }
+        _ => fail float_unsupported("this transition shape in float")
+    }
+    freemix.compositor.float_move(kind, from, to, num, den) catch { e => fail float_failure(e) }
+}
+
+/// An overlay alone on a transparent canvas. Its source is freed on return.
+priv fn float_placed(
+    run: FloatRun, c: Canvas, layer: freemix.compositor.LayerSpec, move p: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let placed = float_solid(run, c, 0, 0, 0, 0)?
+    float_paint(c, mut placed, layer, p, 1.0)?
+    move placed
+}
+
+/// The placed overlay partway through entering from, or leaving to, nothing.
+priv fn float_overlay_move(
+    run: FloatRun, c: Canvas, shape: freemix.video.TransitionShape, motion: freemix.switcher.OverlayMotion,
+    move placed: freemix.compositor.FloatPicture,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let clear = float_solid(run, c, 0, 0, 0, 0)?
+    if motion.entering { return float_moving(run, c, shape, move clear, placed, motion.numerator, motion.denominator)? }
+    float_moving(run, c, shape, move placed, clear, motion.numerator, motion.denominator)?
+}

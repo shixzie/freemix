@@ -1,0 +1,266 @@
+namespace freemix.live_audio
+
+priv fn mic(id: u64, priority: u64 = 0) -> freemix.model.MicAutomixMember {
+    freemix.model.MicAutomixMember { input: iid(id), priority }
+}
+
+/// 1 ms response and no hold: 12 blocks of four frames per time constant.
+priv fn mics(members: [freemix.model.MicAutomixMember]) -> freemix.model.MicAutomix {
+    freemix.model.MicAutomix { groups: [freemix.model.MicAutomixGroup { response_us: 1_000, hold_us: 0, members: members.to_vec() }] }
+}
+
+priv fn share_of(a: LiveAudio, id: u64) -> f32 { if a.automix_strip(iid(id)) is .Some(s) { s.share } else { -1.0 } }
+
+priv fn gain_of(a: LiveAudio, id: u64) -> f32 { if a.automix_strip(iid(id)) is .Some(s) { s.gain } else { -1.0 } }
+
+priv fn run(mut a: LiveAudio, show: freemix.engine.ShowState, blocks: [SourceBlock], count: u64) fails { RenderError } {
+    for _ in 0..count { let _ = a.render(show, blocks)? }
+}
+
+test "live automix: without a config, or with only disabled ones, every sample is unchanged" {
+    let show = left_show()
+    let plain = LiveAudio.new(freemix.model.Project {}, show)?
+    let off = LiveAudio.new(freemix.model.Project {}, show)?
+    let c = mics([mic(1), mic(2)])
+    c.groups[0].enabled = false
+    c.groups.push(freemix.model.MicAutomixGroup { number: 2, members: [mic(3), mic(77)] })
+    c.groups[1].members[0].enabled = false
+    off.set_automix(c)?
+    assert off.automix_config() == c && plain.automix_config() == freemix.model.MicAutomix {}
+    for i in 0..5 {
+        let v = i.to_f32() / 7.0
+        let blocks = [constant(1, v), constant(2, 0.3), constant(3, -0.2)]
+        let _ = plain.render(show, blocks)?
+        let _ = off.render(show, blocks)?
+        assert plain.master().to_vec() == off.master().to_vec()
+    }
+    assert off.automix_strip(iid(1)) is .None && off.automix_strip(iid(3)) is .None && off.automix_group(1) is .None
+}
+
+test "live automix: shares follow measured power and other strips stay isolated" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    a.set_automix(mics([mic(1), mic(2)]))?
+    let _ = a.render(show, [constant(1, 0.4), constant(2, 0.2), constant(3, 0.125)])?
+    assert near(share_of(a, 1), 0.8) && near(share_of(a, 2), 0.2) && a.automix_strip(iid(3)) is .None
+    let want = 0.4 * std.f32.sqrt(0.8) + 0.2 * std.f32.sqrt(0.2) + 0.125
+    assert near(a.master()[0], want) && near(a.master()[6], want)
+    assert near(peak_of(a, 1), 0.4 * std.f32.sqrt(0.8)) && near(peak_of(a, 3), 0.125)
+    assert a.automix_strip(iid(1)) is .Some(s) && near(s.level, 0.4) && s.open && !s.ducked
+    assert a.automix_group(1) is .Some(g) && g.open == 2 && g.eligible == 2 && !g.held
+    // Weight acts on power: four times the weight evens out half the level.
+    let c = mics([mic(1), mic(2)])
+    c.groups[0].members[1].weight_milli = 4000
+    a.set_automix(c)?
+    run(mut a, show, [constant(1, 0.4), constant(2, 0.2)], 400)?
+    assert near(share_of(a, 1), 0.5) && near(gain_of(a, 2), std.f32.sqrt(0.5))
+}
+
+test "live automix: gains glide with constant power and do not depend on block length" {
+    let at_end = [0.0f32; 2]
+    for (i, rate) in [(0u64, 12000u64), (1u64, 6000u64)] {
+        let show = left_show()
+        show.frame_rate = freemix.types.FrameRate { num: rate, den: 1 }
+        let n = 96_000 / rate
+        let loud = Vec.filled(n, 0.5f32)
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        a.set_automix(mics([mic(1), mic(2)]))?
+        let _ = a.render(show, [SourceBlock { input: iid(1), samples: loud.clone() }])?
+        assert near(gain_of(a, 1), 1.0) && near(gain_of(a, 2), 0.0)
+        // Microphone 2 takes over; 48 samples are one time constant.
+        let before = 0.0f32
+        for _ in 0..96 / n {
+            let _ = a.render(show, [SourceBlock { input: iid(2), samples: loud.clone() }])?
+            let x = gain_of(a, 1)
+            let y = gain_of(a, 2)
+            assert near(x * x + y * y, 1.0)
+            for f in 0..n / 2 {
+                assert a.master()[2*f] > before && a.master()[2*f] - before < 0.1
+                before = a.master()[2*f]
+            }
+            assert near(before, 0.5 * y)
+        }
+        at_end[i] = gain_of(a, 2)
+    }
+    assert near(at_end[0], std.f32.sqrt(1.0 - std.f32.exp(-1.0))) && near(at_end[0], at_end[1])
+}
+
+test "live automix: an open priority ducks the rest, through its hold, and then lets go" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let c = mics([mic(1, 5), mic(2)])
+    c.groups[0].hold_us = 1_000
+    a.set_automix(c)?
+    let both = [constant(1, 0.25), constant(2, 0.25)]
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0 / 1.01) && a.automix_strip(iid(2)) is .Some(s) && s.ducked && s.open
+    // A pause of 1 ms, twelve blocks, does not end the priority.
+    run(mut a, show, [constant(2, 0.25)], 12)?
+    assert near(share_of(a, 1), 1.0 / 1.01)
+    let _ = a.render(show, [constant(2, 0.25)])?
+    assert share_of(a, 1) == 0.0 && near(share_of(a, 2), 1.0)
+    assert a.automix_strip(iid(2)) is .Some(free) && !free.ducked
+    c.groups[0].priority_duck_millidb = -96_000
+    a.set_automix(c)?
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0) && share_of(a, 2) == 0.0
+}
+
+test "live automix: silence holds the last shares or evens them out" {
+    let show = left_show()
+    let c = mics([mic(1), mic(2)])
+    for hold in [true, false] {
+        c.groups[0].hold_last = hold
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        a.set_automix(c)?
+        run(mut a, show, [constant(1, 0.5)], 2)?
+        run(mut a, show, [constant(1, 0.0001), constant(2, 0.0001)], 400)?
+        assert near(share_of(a, 1), if hold { 1.0 } else { 0.5 })
+        assert a.automix_group(1) is .Some(g) && g.open == 0 && g.held == hold
+    }
+}
+
+test "live automix: muted, faded, closed and gated microphones take no share" {
+    let show = left_show()
+    let p = freemix.model.Project {}
+    p.automix.enabled = true
+    let a = LiveAudio.new(p, show)?
+    a.set_automix(mics([mic(1), mic(2)]))?
+    for row in mut show.inputs { row.strip.follow_video = false }
+    let both = [constant(1, 0.5), constant(2, 0.5)]
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 0.5) && near(share_of(a, 2), 0.5)
+    show.inputs[1].strip.muted = true
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0) && share_of(a, 2) == 0.0
+    show.inputs[1].strip.muted = false
+    show.inputs[1].strip.gain_millidb = -96_000
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0)
+    show.inputs[1].strip.gain_millidb = 0
+    show.inputs[1].lifecycle.paused = true
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0)
+    show.inputs[1].lifecycle.paused = false
+    show.inputs[1].strip.follow_video = true
+    show.switcher.mixes[0].program = .Input(iid(1))
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 1.0) && share_of(a, 2) == 0.0
+    show.switcher.mixes[0].program = .Input(iid(2))
+    let _ = a.render(show, both)?
+    assert near(share_of(a, 1), 0.5) && near(share_of(a, 2), 0.5)
+    // With nobody left to hear, the gains stay where they are.
+    run(mut a, show, both, 400)?
+    show.inputs[0].strip.muted = true
+    show.inputs[1].lifecycle.closed = true
+    run(mut a, show, both, 50)?
+    assert near(gain_of(a, 1), std.f32.sqrt(0.5)) && share_of(a, 1) == 0.0
+    assert a.automix_group(1) is .Some(g) && g.eligible == 0 && !g.held
+}
+
+test "live automix: solo in place frees Master only, and PFL and pre-fader sends hear the raw strip" {
+    let show = left_show()
+    for i in 0..2 {
+        show.inputs[i].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+        show.inputs[i].strip.aux_sends[1] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    }
+    let p = freemix.model.Project {}
+    p.audio_solo_mode = .InPlace
+    let both = [constant(1, 0.5), constant(2, 0.5)]
+    let a = LiveAudio.new(p, show)?
+    a.set_automix(mics([mic(1), mic(2)]))?
+    let _ = a.render(show, both)?
+    let shared = std.f32.sqrt(0.5)
+    assert near(a.master()[0], shared)
+    show.inputs[1].strip.soloed = true
+    run(mut a, show, both, 400)?
+    assert near(a.master()[0], 0.5) && near(share_of(a, 2), 1.0)
+    assert a.aux(1) is .Some(post) && near(post[0], shared)
+    assert a.aux(2) is .Some(pre) && near(pre[0], 1.0)
+    p.audio_solo_mode = .Pfl
+    let b = LiveAudio.new(p, show)?
+    b.set_automix(mics([mic(1), mic(2)]))?
+    let _ = b.render(show, both)?
+    assert near(b.monitor()[0], 0.5) && near(b.master()[0], shared)
+}
+
+test "live automix: levels are taken after DSP and strip delay, once per tick" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 4
+    let p = freemix.model.Project {}
+    let strip = freemix.model.InputAudioStrip {}
+    strip.dsp.limiter.enabled = true
+    strip.dsp.limiter.ceiling_millidb = -20_000
+    p.input_audio_strips.push(strip)
+    let a = LiveAudio.new(p, show)?
+    a.set_automix(mics([mic(1), mic(2)]))?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.1)])?
+    assert share_of(a, 1) == 0.0 && near(share_of(a, 2), 1.0)
+    let _ = a.render(show, [constant(2, 0.1)])?
+    assert a.automix_strip(iid(1)) is .Some(s) && s.open && s.level < 0.11
+    let _ = a.render(show, [constant(2, 0.1)])?
+    assert share_of(a, 1) == 0.0
+}
+
+test "live automix: a rebuild keeps the config and running gains, but a new take starts closed" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FPS_2997
+    let p = freemix.model.Project {}
+    let a = LiveAudio.new(p, show)?
+    let c = mics([mic(1), mic(2)])
+    c.groups[0].response_us = 200_000
+    a.set_automix(c)?
+    for id in [1u64, 2, 2] {
+        let _ = a.render(show, [SourceBlock { input: iid(id), samples: Vec.filled(2 * a.next_frames(), 0.5f32) }])?
+    }
+    let one = gain_of(a, 1)
+    let two = gain_of(a, 2)
+    assert one > 0.5 && one < 0.95 && two > 0.3
+    show.inputs.swap(0, 1)
+    show.inputs[2].generation += 1
+    let b = a.rebuild(p, show)?
+    assert b.automix_config() == c && gain_of(b, 1) == one && gain_of(b, 2) == two
+    let block = SourceBlock { input: iid(2), samples: Vec.filled(2 * a.next_frames(), 0.5f32) }
+    let x = a.next_frames()
+    assert b.next_frames() == x && b.render(show, [block])?.frames == x
+    assert gain_of(b, 2) > two && b.master()[0] < 0.5 * two + 0.01
+    show.inputs[0].generation += 1
+    let fresh = b.rebuild(p, show)?
+    assert gain_of(fresh, 2) == 0.0 && gain_of(fresh, 1) == gain_of(b, 1)
+}
+
+test "live automix: joining and leaving a running group glides, and a bad config changes nothing" {
+    let show = left_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let both = [constant(1, 0.25), constant(2, 0.25)]
+    let _ = a.render(show, both)?
+    let open = a.master()[0]
+    assert near(open, 0.5)
+    let c = mics([mic(1), mic(2)])
+    a.set_automix(c)?
+    let _ = a.render(show, both)?
+    assert a.master()[0] < 0.5 && a.master()[0] > 0.49
+    run(mut a, show, both, 400)?
+    let settled = 0.5 * std.f32.sqrt(0.5)
+    assert near(a.master()[0], settled)
+    let bad = c.clone()
+    bad.groups[0].response_us = 0
+    assert (try a.set_automix(bad)) is .Err(.Controls)
+    assert a.automix_config() == c
+    a.set_automix(freemix.model.MicAutomix {})?
+    let _ = a.render(show, both)?
+    assert a.master()[0] > settled && a.master()[0] < settled + 0.01
+    run(mut a, show, both, 400)?
+    assert a.master()[0] == open && automix_idle(a.automix)
+}
+
+test "live automix: mix-minus outputs keep the shares of the full group" {
+    let show = left_show()
+    let p = routed([(.Program, .Master), (.Program, .Master)])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(2), input: iid(1) }]
+    let a = LiveAudio.new(p, show)?
+    a.set_automix(mics([mic(1), mic(2)]))?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.5)])?
+    let one = 0.5 * std.f32.sqrt(0.5)
+    assert all_near(left(a, 1), [2.0 * one; 4]) && all_near(left(a, 2), [one; 4])
+}

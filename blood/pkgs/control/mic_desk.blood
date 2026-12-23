@@ -1,0 +1,158 @@
+namespace freemix.control
+
+// Microphone gain sharing between the wire and the engine (AU-007).
+
+/// Every edit is audio work. `ControlAudio` covers it.
+pub fn mic_desk_action(command: freemix.protocol.MicDeskCommand) -> freemix.auth.Action { .AudioMixer }
+
+/// The saved groups for the wire. No groups give an empty record.
+pub fn mic_desk_config(config: Option<freemix.model.MicAutomix>) -> freemix.protocol.MicDeskConfig {
+    let out = freemix.protocol.MicDeskConfig {}
+    let .Some(saved) = config else { return move out }
+    for g in saved.groups {
+        let group = freemix.protocol.MicDeskGroup {
+            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last,
+        }
+        for m in g.members {
+            group.members.push(freemix.protocol.MicDeskMember {
+                input: snapshot_wire_input(m.input), weight_milli: m.weight_milli, priority: m.priority, enabled: m.enabled,
+            })
+        }
+        out.groups.push(move group)
+    }
+    move out
+}
+
+/// `None` for an empty record. Validates nothing: the engine does.
+pub fn mic_desk_model(config: freemix.protocol.MicDeskConfig) -> Option<freemix.model.MicAutomix> {
+    if config.groups.is_empty() { return .None }
+    let out = freemix.model.MicAutomix {}
+    for g in config.groups {
+        let group = freemix.model.MicAutomixGroup {
+            number: g.number, name: g.name.clone(), enabled: g.enabled, response_us: g.response_us, hold_us: g.hold_us,
+            threshold_millidb: g.threshold_millidb, priority_duck_millidb: g.priority_duck_millidb, hold_last: g.hold_last,
+        }
+        for m in g.members {
+            group.members.push(freemix.model.MicAutomixMember {
+                input: freemix.types.InputId { value: m.input.value }, weight_milli: m.weight_milli, priority: m.priority, enabled: m.enabled,
+            })
+        }
+        out.groups.push(move group)
+    }
+    .Some(move out)
+}
+
+priv fn mic_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+priv fn mic_group_at(config: freemix.protocol.MicDeskConfig, number: u64) -> Result<u64, ControlRefusal> {
+    for i in 0..config.groups.len() { if config.groups[i].number == number { return .Ok(i) } }
+    .Err(mic_refusal(.NotFound, "number", "unknown_mic_group", "the show has no such microphone group"))
+}
+
+/// The whole config for `SetMicAutomix`, from the one saved now. Padlocks and
+/// whether an input may join are the engine's to refuse.
+pub fn mic_desk_plan(command: freemix.protocol.MicDeskCommand, current: Option<freemix.model.MicAutomix>)
+    -> Result<Option<freemix.model.MicAutomix>, ControlRefusal> {
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "mic_automix" }
+        return .Err(ControlRefusal.invalid(field, "invalid_mic_automix", "the microphone group command has an invalid ${field}"))
+    }
+    let config = mic_desk_config(current)
+    if config.fingerprint() != command.fingerprint {
+        return .Err(mic_refusal(.Conflict, "fingerprint", "mic_automix_changed", "the microphone groups were changed; read them again"))
+    }
+    match command.operation {
+        .SetGroup { group } => match mic_group_at(config, group.number) {
+            .Ok(at) => config.groups[at] = group.clone(),
+            .Err(_) => config.groups.push(group.clone()),
+        },
+        .EnableGroup { number, enabled } => {
+            let at = mic_group_at(config, number)?
+            config.groups[at].enabled = enabled
+        },
+        .RemoveGroup { number } => {
+            let _ = mic_group_at(config, number)?
+            config.groups = config.groups.filter { g => g.number != number }
+        },
+        .SetMember { number, member } => {
+            let at = mic_group_at(config, number)?
+            let found = false
+            for i in 0..config.groups.len() {
+                if i != at {
+                    config.groups[i].members = config.groups[i].members.filter { m => m.input != member.input }
+                    continue
+                }
+                for m in mut config.groups[i].members {
+                    if m.input == member.input {
+                        m = member
+                        found = true
+                    }
+                }
+            }
+            if !found { config.groups[at].members.push(member) }
+        },
+        .RemoveMember { input } => {
+            if config.member(input).is_none() {
+                return .Err(mic_refusal(.NotFound, "input", "not_a_member", "the input is in no microphone group"))
+            }
+            for i in 0..config.groups.len() {
+                let kept = config.groups[i].members.filter { m => m.input != input }
+                config.groups[i].members = move kept
+            }
+        },
+        .Clear => config.groups.clear(),
+    }
+    // One command can be valid and still not fit beside the other groups.
+    if (try config.validate()) is .Err(why) {
+        if why is .TooManyItems { .. } {
+            return .Err(mic_refusal(.ResourceExhausted, "mic_automix", "too_many_microphones", "too many microphone groups or members"))
+        }
+        return .Err(mic_refusal(.Conflict, "members", "already_a_member", "a member of this group is in another one"))
+    }
+    .Ok(mic_desk_model(config))
+}
+
+/// For the durable event of `MicAutomixChanged`, from the committed groups.
+pub fn mic_desk_change(current: Option<freemix.model.MicAutomix>) -> freemix.protocol.MicDeskChange {
+    freemix.protocol.MicDeskChange { fingerprint: mic_desk_config(current).fingerprint() }
+}
+
+/// Answers a read, or `None` without the audio permission. `current` and
+/// `revision` must be of one authority state. Telemetry of a mixer that still
+/// runs with other groups is left out, never shown beside these.
+pub fn mic_desk_reply(current: Option<freemix.model.MicAutomix>, server: freemix.protocol.ServerIdentity, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest, live: Option<freemix.protocol.MicDeskStatus>)
+    -> Option<freemix.protocol.MicDeskMessage> {
+    if !caller.role.allows_audio() || (try request.validate()).is_err() { return .None }
+    let config = mic_desk_config(current)
+    let message = freemix.protocol.MicDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, config, live: live.clone() }
+    if (try message.validate()).is_err() { message.live = .None }
+    if (try message.validate()).is_err() { return .None }
+    .Some(move message)
+}
+
+/// `mic_desk_reply` while holding the authority lock.
+pub fn editor_mic(core: ControlCore, caller: freemix.ingress.CallerContext, current: Option<freemix.model.MicAutomix>,
+    request: freemix.protocol.MicDeskRequest, live: Option<freemix.protocol.MicDeskStatus>) -> Option<freemix.protocol.MicDeskMessage> {
+    mic_desk_reply(current, core.server, core.revision(), caller, request, live)
+}
+
+/// A local launch override is a single, undoable configuration edit. Never
+/// change the recovered journal base in place, even before serving clients.
+pub fn apply_mic_launch(mut core: ControlCore, config: Option<freemix.model.MicAutomix>) -> bool
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    if show.mic_automix == config { return true }
+    let revision = core.revision()
+    let key = "mic launch ${freemix.persistence.sha256_text(core.server.log_id)} ${revision}"
+    let now = core.now_ms
+    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision), origin: .MicLaunch }
+    let plan = ControlCommandPlan { commands: [.SetMicAutomix { config: config.clone() }] }
+    submit_plan(mut core, intent, plan, now)? is .Accepted { .. }
+}

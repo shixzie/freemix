@@ -183,17 +183,13 @@ test "float pipeline: grade, key, matte and effects agree with the 8-bit rendere
     assert fl_near(fl_draw(show, project, sources, fl_scene1(), FloatOptions {})?, old, 1)
 }
 
-test "float pipeline: unsupported moves are refused by name and bad frames are refused" {
+test "float pipeline: bad frames and oversized graphs are refused by name" {
     let (show, project) = fl_rig(box(0, 0, 64, 32))
     let bad = fl_frame(2, .Nv12, 2, 2, freemix.types.BT709_LIMITED, [0u8, 0, 0, 0, 0])
     assert (try fl_draw(show, project, [bad], .Preview, FloatOptions {})) is .Err(.InvalidFrame(2))
     let twice = [fl_frame(2, .Gray8, 1, 1, FULL_709, [9u8]), fl_frame(2, .Gray8, 1, 1, FULL_709, [9u8])]
     assert (try fl_draw(show, project, twice, .Preview, FloatOptions {})) is .Err(.DuplicateFrame(2))
     assert (try fl_draw(show, project, [], .Preview, FloatOptions {})) is .Err(.ProviderRequired(2))
-    let run = freemix.switcher.TransitionRun.for_mix(.Cube, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(3)), 30)
-    run.elapsed_frames = 7
-    show.switcher.mixes[0].transition = .Some(run)
-    assert (try fl_draw(show, project, [], .Program, FloatOptions {})) is .Err(.UnsupportedTransition(.Cube))
     // Memory is refused before it is taken.
     let packed = float_run(FloatOptions {})
     packed.held = 8

@@ -1,7 +1,7 @@
 namespace freemix.control
 
 priv fn sp_tick(mut core: ControlCore, frame: u64) -> freemix.engine.TickResult
-    needs { freemix.persistence.ProjectPersistence, std.test.Asserts } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts } {
     let tick = tick_control(mut core, frame, frame * 33)
     assert tick.script_work.is_empty()
     tick

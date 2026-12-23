@@ -1,0 +1,190 @@
+namespace freemix.ptz
+
+// The desk on real sockets. Each camera has its own nonblocking UDP socket on
+// a port the system picks. Nothing here waits: the host calls `poll_once` from
+// its reactor, and one call does a bounded amount of work.
+
+/// Larger than any VISCA-over-IP datagram.
+priv const PTZ_MAX_DATAGRAM: u64 = 32
+priv const PTZ_DATAGRAMS_PER_TURN: u64 = 16
+
+/// `run` must differ between daemon runs and not be zero.
+pub struct PtzConfig { pub run: u64, pub grants: Vec<PtzGrant> }
+
+@derive(Copy, Eq, Show)
+pub enum PtzOpenError { Grants, Socket }
+
+pub fn PtzOpenError.message(e: PtzOpenError) -> str {
+    match e {
+        .Grants => "the PTZ camera grants are not valid"
+        .Socket => "could not open a UDP socket for a PTZ camera"
+    }
+}
+
+/// All times are milliseconds of one monotonic clock.
+pub service PtzDesk default PtzDesk.Off {
+    /// Opens one socket for each grant and sends nothing. Returns their number.
+    fn open() -> u64 fails { PtzOpenError }
+    /// Give it the show's open inputs before every poll. A camera is first
+    /// contacted, and stopped, once its input is seen.
+    fn bind(roster: [PtzInput], now_ms: u64)
+    fn poll_once(now_ms: u64)
+    /// Sends before it returns. `Accepted` means the order was taken; whether
+    /// the camera obeyed is in the status.
+    fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
+        -> freemix.protocol.CommandResult
+    fn status(caller: freemix.ingress.CallerContext, request_id: str, server: freemix.protocol.ServerIdentity, revision: u64)
+        -> freemix.protocol.PtzDeskStatus
+    /// Stops every camera and refuses further motion. Then poll until `settled`,
+    /// for a limited time, and `close`.
+    fn halt(now_ms: u64)
+    /// Every camera that was ever contacted has confirmed that it rests.
+    fn settled() -> bool
+    /// Sends one last stop to each camera that has not confirmed one.
+    fn close(now_ms: u64)
+}
+
+/// Without grants: no camera, and no socket.
+pub layer PtzDesk.Off: PtzDesk {
+    fn open() -> u64 fails { PtzOpenError } { 0 }
+    fn bind(roster: [PtzInput], now_ms: u64) { () }
+    fn poll_once(now_ms: u64) { () }
+    fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
+        -> freemix.protocol.CommandResult {
+        let desk = PtzDeskState.new(0, [])
+        ptz_submit(mut desk, caller, req, revision, now_ms)
+    }
+    fn status(caller: freemix.ingress.CallerContext, request_id: str, server: freemix.protocol.ServerIdentity, revision: u64)
+        -> freemix.protocol.PtzDeskStatus { ptz_status(PtzDeskState.new(0, []), caller, request_id, server, revision) }
+    fn halt(now_ms: u64) { () }
+    fn settled() -> bool { true }
+    fn close(now_ms: u64) { () }
+}
+
+priv struct PtzRig {
+    desk: PtzDeskState
+    /// One for each camera, in the same order. Empty while closed.
+    sockets: Vec<i32> = []
+}
+
+priv fn ptz_rig(config: PtzConfig) -> std.sync.Mutex<PtzRig> {
+    std.sync.Mutex.new(PtzRig { desk: PtzDeskState.new(config.run, config.grants.view_of()) })
+}
+
+priv fn ptz_open_socket(endpoint: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { PtzOpenError } {
+    let local = std.sys.SocketAddr.unspecified(0)
+    // A simulator on this machine needs no socket that others can reach.
+    if endpoint.ip() == std.sys.SocketAddr.localhost(0).ip() { local = std.sys.SocketAddr.localhost(0) }
+    let fd = std.sys.bind_udp(local) catch { _ => fail PtzOpenError.Socket }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail PtzOpenError.Socket
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn ptz_close_sockets(mut sockets: Vec<i32>) needs { std.sys.Net } {
+    for raw in sockets { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    sockets.clear()
+}
+
+priv fn ptz_open(mut rig: PtzRig, run: u64) -> u64 needs { std.sys.Net } fails { PtzOpenError } {
+    if !rig.sockets.is_empty() { return rig.sockets.len() }
+    let grants: Vec<PtzGrant> = []
+    for camera in rig.desk.cameras { grants.push(camera.grant) }
+    if (run == 0 && !grants.is_empty()) || (try check_ptz_grants(grants.view_of())).is_err() { fail PtzOpenError.Grants }
+    for grant in grants {
+        match (try ptz_open_socket(grant.endpoint)) {
+            .Ok(raw) => rig.sockets.push(raw),
+            .Err(why) => {
+                ptz_close_sockets(mut rig.sockets)
+                fail why
+            },
+        }
+    }
+    rig.sockets.len()
+}
+
+/// A datagram that cannot be sent now is not kept: the link repeats it.
+priv fn ptz_flush(mut rig: PtzRig, i: u64) needs { std.sys.Net } {
+    let out = rig.desk.cameras[i].link.take_out()
+    if i >= rig.sockets.len() { return }
+    let fd = std.os.from_raw(rig.sockets[i])
+    for bytes in out { let _ = try std.sys.Net.send_to(fd, rig.desk.cameras[i].grant.endpoint, bytes.view_of()) }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Only what the granted address and port sent is looked at.
+priv fn ptz_listen(mut rig: PtzRig, i: u64, now: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(rig.sockets[i])
+    for _ in 0..PTZ_DATAGRAMS_PER_TURN {
+        let buffer = std.bytes.Bytes.with_capacity(PTZ_MAX_DATAGRAM)
+        match (try std.sys.Net.recv_from(fd, mut buffer, PTZ_MAX_DATAGRAM)) {
+            .Err(std.sys.IoError { kind, .. }) => if kind is .WouldBlock { break },
+            .Ok(from) => if from.addr == rig.desk.cameras[i].grant.endpoint { rig.desk.cameras[i].link.receive(buffer.view_of(), now) },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn ptz_poll(mut rig: PtzRig, now: u64) needs { std.sys.Net } {
+    for i in 0..rig.sockets.len() {
+        ptz_listen(mut rig, i, now)
+        ptz_step(mut rig.desk.cameras[i], now)
+        ptz_flush(mut rig, i)
+    }
+}
+
+pub layer PtzDesk.Live(config: PtzConfig): PtzDesk needs { std.sys.Net } {
+    let state: std.sync.Mutex<PtzRig> = ptz_rig(config)
+
+    fn open() -> u64 fails { PtzOpenError } { state.with_try { mut rig => ptz_open(mut rig, config.run)? } }
+
+    fn bind(roster: [PtzInput], now_ms: u64) {
+        state.with { mut rig =>
+            ptz_bind(mut rig.desk, roster, now_ms)
+            for i in 0..rig.sockets.len() { ptz_flush(mut rig, i) }
+        }
+    }
+
+    fn poll_once(now_ms: u64) { state.with { mut rig => ptz_poll(mut rig, now_ms) } }
+
+    fn submit(caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, revision: u64, now_ms: u64)
+        -> freemix.protocol.CommandResult {
+        state.with { mut rig =>
+            let answer = ptz_submit(mut rig.desk, caller, req, revision, now_ms)
+            if ptz_find(rig.desk, req.command.input().value) is .Some(i) { ptz_flush(mut rig, i) }
+            answer
+        }
+    }
+
+    fn status(caller: freemix.ingress.CallerContext, request_id: str, server: freemix.protocol.ServerIdentity, revision: u64)
+        -> freemix.protocol.PtzDeskStatus {
+        state.with { rig => ptz_status(rig.desk, caller, request_id, server, revision) }
+    }
+
+    fn halt(now_ms: u64) {
+        state.with { mut rig =>
+            rig.desk.closing = true
+            for i in 0..rig.sockets.len() {
+                ptz_halt(mut rig.desk.cameras[i], now_ms)
+                ptz_flush(mut rig, i)
+            }
+        }
+    }
+
+    fn settled() -> bool {
+        state.with { rig => !(rig.desk.cameras.any { c => c.generation.is_some() && !c.link.resting() }) }
+    }
+
+    fn close(now_ms: u64) {
+        state.with { mut rig =>
+            rig.desk.closing = true
+            for i in 0..rig.sockets.len() {
+                if rig.desk.cameras[i].generation.is_some() { rig.desk.cameras[i].link.farewell(now_ms) }
+                ptz_flush(mut rig, i)
+            }
+            ptz_close_sockets(mut rig.sockets)
+        }
+    }
+}

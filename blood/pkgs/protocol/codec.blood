@@ -112,6 +112,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .SceneLayoutRequest(req) => req.validate()?,
         .TitleDeskRequest(req) => req.validate()?,
         .MixerDeskRequest(req) => req.validate()?,
+        .MicDeskRequest(req) => req.validate()?,
         .CueDeskRequest(req) => req.validate()?,
         .ScriptDeskRequest(req) => req.validate()?,
         .FeedDeskRequest(req) => req.validate()?,
@@ -123,6 +124,8 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .WebAccessRequest(req) => validate_web_access_request(req)?,
         .MultiviewRequest(req) => validate_multiview_request(req)?,
         .MultiviewFrameRequest(req) => validate_multiview_frame_request(req)?,
+        .PtzDeskRequest(req) => req.validate()?,
+        .PtzControlRequest(req) => req.validate()?,
         .PtzPresetsRequest(req) => {
             check_protocol_version(req.protocol)?
             validate_request_id(req.request_id)?
@@ -137,7 +140,7 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
     match payload {
         .InputLifecycleChanged { history, .. } | .ShortcutChanged { history, .. } |
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } |
-        .MixerChanged { history, .. } => .Some(history),
+        .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -147,6 +150,7 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .SceneLayoutChanged { change, .. } => change.validate()?,
         .TitleChanged { change, .. } => change.validate()?,
         .MixerChanged { change, .. } => change.validate()?,
+        .MicAutomixChanged { .. } => (),
         .CueChanged { status: .Some(row), .. } => row.validate()?,
         _ => return,
     }
@@ -199,6 +203,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .SceneLayout(msg) => msg.validate()?,
         .TitleDesk(msg) => msg.validate()?,
         .MixerDesk(msg) => msg.validate()?,
+        .MicDesk(msg) => msg.validate()?,
         .CueDesk(msg) => msg.validate()?,
         .ScriptDesk(msg) => msg.validate()?,
         .FeedDesk(msg) => msg.validate()?,
@@ -229,6 +234,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
                 }
             }
         },
+        .PtzDesk(msg) => msg.validate()?,
         .PtzPresetsResponse(response) => {
             check_protocol_version(response.protocol)?
             validate_request_id(response.request_id)?

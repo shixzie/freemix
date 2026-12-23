@@ -91,6 +91,7 @@ pub fn engine_event_to_payload(
         | .StripChanged { .. }
         | .BusChanged { .. }
         | .MasterChanged
+        | .MicAutomixChanged
         | .SceneLayerChanged { .. }
         | .SceneFlattenChanged { .. }
         | .GradeChanged { .. }
@@ -151,6 +152,9 @@ pub fn engine_event_to_payload_in(
             playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
         }),
         .CueStateChanged { list } => .Some(.CueChanged { status: cue_desk_status(show, list), frame: show.current_frame }),
+        .MicAutomixChanged => .Some(.MicAutomixChanged {
+            change: mic_desk_change(show.mic_automix), history: edit_history_from_show(show, revision),
+        }),
         .SecondaryMixChanged { number } => .Some(bank_change(show, number)),
         .Switcher(.StingerConfigured { .. }) | .Switcher(.StingerRemoved { .. }) | .Switcher(.StingerPreloadChanged { .. }) =>
             .Some(.StingerSlotsChanged { stingers: stinger_statuses(show), states: secondary_states(show) }),
@@ -261,6 +265,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .StripChanged { .. } => "strip_changed".clone(),
         .BusChanged { .. } => "bus_changed".clone(),
         .MasterChanged => "master_changed".clone(),
+        .MicAutomixChanged => "mic_automix_changed".clone(),
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
         .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
         .GradeChanged { .. } => "grade_changed".clone(),

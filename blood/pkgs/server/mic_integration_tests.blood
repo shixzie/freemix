@@ -1,0 +1,42 @@
+namespace freemix.server
+
+priv layer MicTestHost: ProductionHost needs { ProductionHost } {
+    fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
+        -> Option<freemix.protocol.MicDeskMessage> {
+        assert caller.role.allows_audio()
+        let group = freemix.protocol.MicDeskGroup { name: "Table mics" }
+        let identity = test_server_identity()
+        if request.request_id == "wrong" { identity.log_id = "other" }
+        .Some(freemix.protocol.MicDeskMessage { request_id: request.request_id.clone(), server: identity, revision: 15,
+            config: freemix.protocol.MicDeskConfig { groups: [group] }, live: .None })
+    }
+    ..
+}
+
+test "mic integration: private group reads require audio access and never advance the durable cursor" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { MicTestHost } {
+            for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Replay, .Admin, .Operator] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                let _ = take_outbound(mut core, id)
+                for name in ["read", "wrong"] {
+                    let line = freemix.protocol.encode_client_line(.MicDeskRequest(freemix.protocol.MicDeskRequest { request_id: name.clone() }))?
+                    let result = dispatch_managed_line(mut core, id, line, 1)
+                    let lines = take_outbound(mut core, id).lines
+                    assert lines.len() == 1 && core.sessions[0].current_revision == 7
+                    if role.allows_audio() && name == "read" {
+                        assert result.authority_invoked && lines[0].contains("Table mics")
+                        let reply = freemix.protocol.decode_server_line(lines[0])?
+                        assert reply is .MicDesk(page) && page.revision == 15
+                        assert (try session_record(reply, .Viewer, false)).is_err()
+                    } else {
+                        assert !lines[0].contains("Table mics")
+                        if !role.allows_audio() { assert result.outcome == .Refused { code: "permission_denied" } }
+                        else { assert result.outcome == .Refused { code: "internal" } }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace freemix.control
+
+priv fn md_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn md_member(id: u64) -> freemix.protocol.MicDeskMember { freemix.protocol.MicDeskMember { input: md_wire(id) } }
+
+/// Applies one operation as a client that is up to date.
+priv fn md_do(current: Option<freemix.model.MicAutomix>, operation: freemix.protocol.MicDeskOperation)
+    -> Result<Option<freemix.model.MicAutomix>, ControlRefusal> {
+    mic_desk_plan(freemix.protocol.MicDeskCommand { fingerprint: mic_desk_change(current).fingerprint, operation: operation.clone() }, current)
+}
+
+priv fn md_issue(result: Result<Option<freemix.model.MicAutomix>, ControlRefusal>) -> str {
+    match result { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn md_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 7, session_id: 9, role }
+}
+
+test "mic desk: wire limits and defaults are the model's" {
+    assert freemix.protocol.MAX_MIC_DESK_GROUPS == freemix.model.MAX_MIC_AUTOMIX_GROUPS
+    assert freemix.protocol.MAX_MIC_DESK_MEMBERS == freemix.model.MAX_MIC_AUTOMIX_MEMBERS
+    assert freemix.protocol.MAX_MIC_DESK_WEIGHT_MILLI == freemix.model.MAX_MIC_AUTOMIX_WEIGHT_MILLI
+    assert freemix.protocol.MAX_MIC_DESK_PRIORITY == freemix.model.MAX_MIC_AUTOMIX_PRIORITY
+    assert freemix.protocol.MIN_MIC_DESK_RESPONSE_US == freemix.model.MIN_MIC_AUTOMIX_RESPONSE_US
+    assert freemix.protocol.MAX_MIC_DESK_RESPONSE_US == freemix.model.MAX_MIC_AUTOMIX_RESPONSE_US
+    assert freemix.protocol.MAX_MIC_DESK_HOLD_US == freemix.model.MAX_MIC_AUTOMIX_HOLD_US
+    assert freemix.protocol.MAX_MIC_DESK_NAME_BYTES == freemix.model.MAX_AUDIO_LABEL_BYTES
+    let plain = freemix.protocol.MicDeskConfig { groups: [freemix.protocol.MicDeskGroup { members: [md_member(1)] }] }
+    let model = freemix.model.MicAutomixGroup { members: [freemix.model.MicAutomixMember { input: freemix.types.InputId { value: 1 } }] }
+    assert mic_desk_model(plain) == .Some(freemix.model.MicAutomix { groups: [model] }) && mic_desk_config(mic_desk_model(plain)) == plain
+}
+
+test "mic desk: groups and members are made, moved, switched and removed" {
+    let none: Option<freemix.model.MicAutomix> = .None
+    let .Ok(one) = md_do(none, .SetGroup { group: freemix.protocol.MicDeskGroup { members: [md_member(1), md_member(2)] } }) else { assert false; return }
+    let .Ok(two) = md_do(one, .SetGroup { group: freemix.protocol.MicDeskGroup { number: 2, name: "Panel" } }) else { assert false; return }
+    let loud = md_member(2)
+    loud.priority = 9
+    let .Ok(moved) = md_do(two, .SetMember { number: 2, member: loud }) else { assert false; return }
+    let wire = mic_desk_config(moved)
+    assert wire.member(md_wire(2)) == .Some((2, loud)) && wire.groups[0].members == [md_member(1)].to_vec()
+    loud.priority = 1
+    let .Ok(again) = md_do(moved, .SetMember { number: 2, member: loud }) else { assert false; return }
+    assert mic_desk_config(again).groups[1].members == [loud].to_vec()
+    let .Ok(off) = md_do(again, .EnableGroup { number: 2, enabled: false }) else { assert false; return }
+    assert off is .Some(c) && !c.groups[1].enabled
+    let .Ok(dropped) = md_do(off, .RemoveMember { input: md_wire(1) }) else { assert false; return }
+    let .Ok(last) = md_do(dropped, .RemoveGroup { number: 1 }) else { assert false; return }
+    assert mic_desk_config(last).groups.len() == 1
+    assert md_do(last, .RemoveGroup { number: 2 }) is .Ok(.None) && md_do(last, .Clear) is .Ok(.None) && md_do(none, .Clear) is .Ok(.None)
+}
+
+test "mic desk: stale, unknown, repeated and invalid edits are refused" {
+    let none: Option<freemix.model.MicAutomix> = .None
+    let group = freemix.protocol.MicDeskGroup { members: [md_member(1)] }
+    let .Ok(one) = md_do(none, .SetGroup { group: group.clone() }) else { assert false; return }
+    let stale = freemix.protocol.MicDeskCommand { fingerprint: mic_desk_change(none).fingerprint, operation: .Clear }
+    assert md_issue(mic_desk_plan(stale, one)) == "mic_automix_changed"
+    assert md_issue(md_do(none, .EnableGroup { number: 1, enabled: true })) == "unknown_mic_group"
+    assert md_issue(md_do(one, .RemoveGroup { number: 3 })) == "unknown_mic_group"
+    assert md_issue(md_do(one, .SetMember { number: 3, member: md_member(1) })) == "unknown_mic_group"
+    assert md_issue(md_do(one, .RemoveMember { input: md_wire(4) })) == "not_a_member"
+    group.number = 2
+    assert md_issue(md_do(one, .SetGroup { group: group.clone() })) == "already_a_member"
+    group.response_us = 0
+    assert md_issue(md_do(one, .SetGroup { group })) == "invalid_mic_automix"
+    let full = freemix.protocol.MicDeskGroup { number: 2 }
+    for id in 2..=65 { full.members.push(md_member(id)) }
+    assert md_issue(md_do(one, .SetGroup { group: full })) == "too_many_microphones"
+}
+
+test "mic desk: only audio roles read it, and telemetry of other groups is left out" {
+    let none: Option<freemix.model.MicAutomix> = .None
+    let .Ok(one) = md_do(none, .SetGroup { group: freemix.protocol.MicDeskGroup { members: [md_member(1)] } }) else { assert false; return }
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }
+    let request = freemix.protocol.MicDeskRequest { request_id: "mic-1" }
+    let live = freemix.protocol.MicDeskStatus {
+        fingerprint: mic_desk_change(one).fingerprint, frame: 5,
+        groups: [freemix.protocol.MicDeskGroupStatus { number: 1, eligible: 1, open: 0, held: true }],
+    }
+    for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
+        assert mic_desk_reply(one, server, 3, md_caller(role), request, .Some(live.clone())).is_none()
+    }
+    for role in [freemix.protocol.Role.Audio, .Operator, .Admin] {
+        assert mic_desk_reply(one, server, 3, md_caller(role), request, .Some(live.clone())) is .Some(m) && m.live == .Some(live.clone()) && m.revision == 3
+    }
+    assert mic_desk_reply(none, server, 4, md_caller(.Audio), request, .Some(live)) is .Some(m) && m.live.is_none() && m.config.groups.is_empty()
+    let clear = freemix.protocol.MicDeskCommand { fingerprint: 0, operation: .Clear }
+    assert mic_desk_action(clear) == .AudioMixer
+    provide { freemix.auth.AuthGate.Memory } {
+        assert authorize_action(md_caller(.Audio), mic_desk_action(clear)) is .Ok(_)
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] { assert authorize_action(md_caller(role), mic_desk_action(clear)) is .Err(_) }
+    }
+}

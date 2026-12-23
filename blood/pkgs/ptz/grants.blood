@@ -1,0 +1,101 @@
+namespace freemix.ptz
+
+// Launch grants. The command line is the only place that names a camera's
+// address, and only as numbers: `--ptz INPUT=IPV4:PORT[,presets=N]`.
+
+pub const PTZ_OPTION: str = "--ptz"
+pub const PTZ_HELP: str = "  --ptz ID=IPV4:PORT[,presets=N] let operators move the VISCA-over-IP camera behind this input\n                                (usually port 52381; repeat up to 8; N allows recalling slots 0 to N-1,\n                                default none). The camera is stopped when the daemon starts and ends.\n"
+/// Slots 0 to 254.
+pub const PTZ_MAX_PRESETS: u64 = 255
+
+/// No `Show`: it holds an address, which must not reach a log or an answer.
+@derive(Copy, Eq)
+pub struct PtzGrant {
+    pub input: u64
+    pub endpoint: std.sys.SocketAddr
+    pub presets: u16
+}
+
+/// Fixed text that never repeats the option's value.
+@derive(Eq, Show)
+pub struct PtzOptionError { pub message: str }
+
+priv fn ptz_option_error(message: str) -> PtzOptionError { PtzOptionError { message: message.clone() } }
+
+/// One host: not a name, any-address, multicast, broadcast or reserved range.
+priv fn ptz_endpoint(text: str) -> Option<std.sys.SocketAddr> {
+    let found: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse(text)?) } catch { _ => Option.None }
+    let .Some(addr) = found else { return .None }
+    let .V4(ip) = addr.ip() else { return .None }
+    let first = ip.octets()[0]
+    // Printing it back refuses every second way to write the same address.
+    if first == 0 || first >= 224 || addr.port() == 0 || addr.text() != text { return .None }
+    .Some(addr)
+}
+
+pub fn parse_ptz_grant(text: str) -> PtzGrant fails { PtzOptionError } {
+    let form = "--ptz needs INPUT=IPV4:PORT[,presets=N] with a numeric unicast address"
+    let at = std.text.find(text, "=") ?? 0
+    if at == 0 { fail ptz_option_error(form) }
+    let .Some(input) = freemix.protocol.parse_canonical_u64(text[0..at].clone()) else { fail ptz_option_error(form) }
+    if input == 0 || input > std.u32.MAX.to_u64() { fail ptz_option_error("the --ptz input is not a number in range") }
+    let value: str = text[at + 1..].clone()
+    let parts = std.text.split(value, ",")
+    if parts.len() > 2 { fail ptz_option_error(form) }
+    let .Some(endpoint) = ptz_endpoint(parts[0].clone()) else { fail ptz_option_error(form) }
+    let presets: u64 = 0
+    if parts.len() == 2 {
+        if !parts[1].starts_with("presets=") { fail ptz_option_error(form) }
+        presets = freemix.protocol.parse_canonical_u64(parts[1][8..].clone()) ?? 0
+        if presets == 0 || presets > PTZ_MAX_PRESETS { fail ptz_option_error("--ptz presets must be 1 to 255") }
+    }
+    PtzGrant { input, endpoint, presets: presets.to_u16() }
+}
+
+/// Takes every `--ptz` out of `args` and returns the rest with the grants.
+pub fn take_ptz_options(args: Vec<str>) -> (Vec<str>, Vec<PtzGrant>) fails { PtzOptionError } {
+    let rest: Vec<str> = []
+    let grants: Vec<PtzGrant> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${PTZ_OPTION}=")
+        if raw != PTZ_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        let value: str = ""
+        if joined {
+            value = raw[PTZ_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail ptz_option_error("missing value for --ptz") }
+        grants.push(parse_ptz_grant(value)?)
+    }
+    check_ptz_grants(grants.view_of())?
+    (rest, grants)
+}
+
+/// One camera for each input and one input for each camera: two would fight
+/// over the camera's sequence numbers.
+pub fn check_ptz_grants(grants: [PtzGrant]) fails { PtzOptionError } {
+    if grants.len() > freemix.protocol.MAX_PTZ_CAMERAS { fail ptz_option_error("--ptz accepts up to 8 cameras") }
+    for i in 0..grants.len() {
+        for j in 0..i {
+            if grants[i].input == grants[j].input { fail ptz_option_error("input ${grants[i].input} already has a --ptz camera") }
+            if grants[i].endpoint == grants[j].endpoint { fail ptz_option_error("two --ptz inputs name the same camera") }
+        }
+    }
+}
+
+/// After the project is loaded: every grant must name one of its inputs.
+pub fn check_ptz_inputs(grants: [PtzGrant], inputs: [u64]) fails { PtzOptionError } {
+    for grant in grants {
+        let known = false
+        for input in inputs { if input == grant.input { known = true } }
+        if !known { fail ptz_option_error("--ptz input ${grant.input} is not in the project") }
+    }
+}

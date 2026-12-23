@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+test "virtual route: a camera-only show renders once per route and drains every granted component" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test, KfCalls(KfTrouble {}), freemix.live_sink.Volume.Unavailable,
+        freemix.presenter.Presenter.Off, DisplayProbe.Off, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let show = freemix.engine.from_project(p)?
+        let live = new_media()
+        live.native = true
+        live.video.linear.enabled = true
+        live.virtual_cameras = vd_desk(p, ["1=program", "2=program", "3=preview"])?
+        vd_open(mut live.virtual_cameras, 0)
+        assert live.destinations.is_empty() && !live.presenting
+        for frame in 1..=3 {
+            show.current_frame = frame
+            render_audio(mut live, show, p, [])?
+            let at = 100 + frame * 33
+            output_tick(mut live, show, p, at)
+            vd_pumps(mut live.virtual_cameras, at, 4)
+            VdRoom.tick()
+            vd_pumps(mut live.virtual_cameras, at + 4, 8)
+        }
+        let status = describe_media(live)
+        assert status.virtual_cameras.len() == 3 && status.linear_video.pictures == 6
+        assert VdRoom.last(1) == VdRoom.last(2) && VdRoom.shown(3) == 3
+        for row in status.virtual_cameras { assert row.sent == 3 && row.state == "live" }
+        assert !std.json.encode(status).contains("/component") && stop_virtual(mut live.virtual_cameras)
+        assert VdRoom.live() == 0
+    }
+}
+
+test "virtual route: the daemon requires native media and keeps every component path private" {
+    let args = opt_strings(["serve", "demo.freemix", "--port", "8123", "--virtual-camera", "1=program",
+        "--virtual-camera=2=preview", "--virtual-camera-component", "/opt/private-camera"])
+    let diagnostic = opt_error(args)
+    assert !diagnostic.is_empty() && !diagnostic.contains("private-camera")
+    args.push("--native-media")
+    let options = opt_serve(args)?
+    assert options.virtual_cameras.grants.len() == 2 && !describe_runtime_options(options).contains("private-camera")
+}

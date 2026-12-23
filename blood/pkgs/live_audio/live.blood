@@ -50,6 +50,8 @@ priv struct Channel {
     heard: freemix.types.InputId
     source: u64
     source_generation: u64
+    /// Hears Program or Preview; never a microphone.
+    feed: bool
     patch: Patch
     tone: u64
     group_gain: f32
@@ -125,6 +127,8 @@ pub struct LiveAudio {
     bank: Bank
     /// Program and Preview as inputs; empty without feed inputs.
     buses: BusAudio
+    /// Microphone gain sharing; empty until `set_automix`.
+    automix: Automix
     /// Program's Fade to Black over the last block.
     fade: Ramp
     program: Vec<f32>
@@ -219,7 +223,7 @@ priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, p
     let processor = prepare(effective(dsp, controls), plugins)?
     Channel {
         id: row.id, generation: row.generation, heard, source: tap.row,
-        source_generation: show.inputs[tap.row].generation,
+        source_generation: show.inputs[tap.row].generation, feed: strip_feed(show, tap.row).is_some(),
         patch: patch_for(patches, row.id, heard, tone), tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
         alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
     }
@@ -329,12 +333,13 @@ pub fn LiveAudio.new_patched(p: freemix.model.Project, show: freemix.engine.Show
     }
     let (destinations, lanes) = output_plan(p, project, mixes, channels, n)?
     let buses = make_bus_audio(p, show, channels, mixes, n)?
+    let automix = make_automix(freemix.model.MicAutomix {}, channels, n, false)
     let output_lanes = lanes.len()
     sync_lanes(mut lanes, output_lanes, show, mixes, n)
     let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
     LiveAudio {
         rate, remainder: 0, position: 0, length: 0, channels, patches: patches.to_vec(), mixes, destinations, lanes, output_lanes,
-        layout: layout(p), project, bank: make_bank(show), buses, fade: Ramp {}, program: zeros(n), order,
+        layout: layout(p), project, bank: make_bank(show), buses, automix, fade: Ramp {}, program: zeros(n), order,
         routes: graph.routes(), meters: [freemix.audio.MeterState.new(); 8], loudness,
         solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
         monitor_gain: if p.audio_monitor_output.muted { 0.0 } else { linear(p.audio_monitor_output.gain) },
@@ -455,6 +460,7 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
     let next = LiveAudio.new_patched(p, show, patches)?
     next.order = a.order.clone()
     next.routes = a.routes.clone()
+    next.automix = make_automix(a.automix.config, next.channels, next.block.len(), a.rate == next.rate && a.automix.primed)
     if a.rate == next.rate {
         next.remainder = a.remainder
         next.position = a.position
@@ -462,6 +468,7 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
         next.meters = a.meters
         next.loudness = a.loudness.clone()
         carry_bus_audio(mut next.buses, next.channels, a.buses, a.channels)
+        carry_automix(mut next.automix, next.channels, a.automix, a.channels)
         for ch in mut next.channels {
             for old in a.channels {
                 if ch.id != old.id || ch.generation != old.generation { continue }

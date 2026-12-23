@@ -1,0 +1,110 @@
+namespace freemixd_main
+
+// Joins the PTZ desk to the show. Locks are only ever taken in one order: the
+// authority, then the desk. The worker, the shutdown and the desk itself know
+// nothing of the authority, so a slow frame cannot hold up a stop or a time
+// limit.
+
+/// Between two turns of the worker.
+priv const PTZ_TURN_MS: u64 = 10
+/// How long shutdown waits for every camera to confirm its stop.
+priv const PTZ_SHUTDOWN_MS: u64 = 500
+
+/// The open inputs. A closed one releases its camera until an undo.
+pub fn ptz_roster(show: freemix.engine.ShowState) -> Vec<freemix.ptz.PtzInput> {
+    let out: Vec<freemix.ptz.PtzInput> = []
+    for input in show.inputs {
+        if !input.lifecycle.closed { out.push(freemix.ptz.PtzInput { input: input.id.value, generation: input.generation }) }
+    }
+    out
+}
+
+/// Checks the grants against the show that was loaded. `run` must be fresh
+/// and nonzero. No error contains an address.
+pub fn ptz_boot(grants: Vec<freemix.ptz.PtzGrant>, show: freemix.engine.ShowState, run: u64)
+    -> freemix.ptz.PtzConfig fails { freemix.daemon_arguments.ArgError } {
+    if run == 0 && !grants.is_empty() { fail freemix.daemon_arguments.ArgError { message: "cannot establish a PTZ run identity" } }
+    let inputs = ptz_roster(show).map { row => row.input }
+    let checked = try {
+        freemix.ptz.check_ptz_grants(grants.view_of())?
+        freemix.ptz.check_ptz_inputs(grants.view_of(), inputs.view_of())?
+    }
+    if checked is .Err(freemix.ptz.PtzOptionError { message }) { fail freemix.daemon_arguments.ArgError { message: message.clone() } }
+    freemix.ptz.PtzConfig { run, grants: grants.clone() }
+}
+
+// ---------------------------------------------------------------- under the authority lock
+
+/// Tells the desk which inputs are open. Call after every frame, and before
+/// anything that may act on a camera. It does not wait for a camera.
+priv fn ptz_bind_show(core: freemix.control.ControlCore, now_ms: u64) needs { freemix.ptz.PtzDesk } {
+    let roster = ptz_roster(freemix.engine.authority_show_view(core.engine))
+    freemix.ptz.PtzDesk.bind(roster.view_of(), now_ms)
+}
+
+/// Neither the journal nor the revision moves: camera motion is not saved.
+priv fn ptz_control_show(
+    core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzControlRequest, now_ms: u64,
+) -> freemix.protocol.CommandResult needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    let revision = core.revision()
+    if ptz_denied(caller, req.request_id, true, revision) is .Some(answer) { return answer }
+    ptz_bind_show(core, now_ms)
+    freemix.ptz.PtzDesk.submit(caller, req, revision, now_ms)
+}
+
+/// `Err` is the refusal to send.
+priv fn ptz_read_show(
+    core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, req: freemix.protocol.PtzDeskRequest, now_ms: u64,
+) -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    let revision = core.revision()
+    if ptz_denied(caller, req.request_id, false, revision) is .Some(answer) { return .Err(answer) }
+    ptz_bind_show(core, now_ms)
+    .Ok(freemix.ptz.PtzDesk.status(caller, req.request_id, core.server, revision))
+}
+
+// ---------------------------------------------------------------- outside every lock
+
+priv fn ptz_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Opens the sockets before the worker starts. Sends nothing.
+priv fn ptz_start() needs { freemix.ptz.PtzDesk, std.sys.Stdio } fails { freemix.daemon_arguments.ArgError } {
+    let count = freemix.ptz.PtzDesk.open() catch { why => fail freemix.daemon_arguments.ArgError { message: why.message() } }
+    if count > 0 { std.sys.Stdio.eprintln("freemixd: ${count} PTZ camera(s) granted to operators") }
+}
+
+/// Fork this beside the reactor. It carries the cameras' traffic and ends
+/// drives that are not repeated, also while a frame is late. Once `ending` is
+/// set it stops every camera and closes the sockets.
+priv fn ptz_worker(ending: std.sync.Atomic<bool>) needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
+    let running = true
+    while running && !ending.load(.Acquire) {
+        freemix.ptz.PtzDesk.poll_once(ptz_now())
+        std.tasks.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) catch { _ => running = false }
+    }
+    let _ = ptz_shutdown()
+}
+
+/// Call as soon as the reactor returns, then join the worker. The first stop
+/// leaves here, before the worker's next turn.
+priv fn ptz_end(ending: std.sync.Atomic<bool>) needs { freemix.ptz.PtzDesk, std.sys.Clock } {
+    freemix.ptz.PtzDesk.halt(ptz_now())
+    ending.store(true, .Release)
+}
+
+/// Repeats the stops until every camera has confirmed, for 500 ms at most,
+/// then closes. False if one never confirmed: it was sent a last stop.
+priv fn ptz_shutdown() -> bool needs { freemix.ptz.PtzDesk, std.sys.Clock, std.tasks.Tasks } {
+    let started = ptz_now()
+    freemix.ptz.PtzDesk.halt(started)
+    let rested = false
+    // The count also ends it should the clock stand still.
+    for _ in 0..PTZ_SHUTDOWN_MS / PTZ_TURN_MS {
+        let now = ptz_now()
+        freemix.ptz.PtzDesk.poll_once(now)
+        rested = freemix.ptz.PtzDesk.settled()
+        if rested || now.saturating_sub(started) >= PTZ_SHUTDOWN_MS { break }
+        std.tasks.sleep(std.time.millis(PTZ_TURN_MS.to_i64())) catch { _ => break }
+    }
+    freemix.ptz.PtzDesk.close(ptz_now())
+    rested
+}

@@ -1,0 +1,119 @@
+namespace freemix.engine
+
+priv fn ma_set(groups: [freemix.model.MicAutomixGroup]) -> EngineCommand { .SetMicAutomix { config: md_set(groups) } }
+
+priv fn ma_issue(show: ShowState, command: EngineCommand) -> str {
+    let out = step(show, command)
+    if out.accepted() { return "" }
+    assert out.show == show && out.events.is_empty()
+    let .Some(why) = out.rejection else { return "none" }
+    if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() }
+}
+
+priv fn ma_undo(show: ShowState) -> ShowState { ok(show, .Undo { expected_edit: .None }).show }
+
+priv fn ma_redo(show: ShowState) -> ShowState { ok(show, .Redo { expected_edit: .None }).show }
+
+test "mic authority: an edit is one undoable step from no group, and a repeat is none" {
+    let show = ShowState.demo()
+    let command = ma_set([md_group([1, 2])])
+    let made = ok(show, command)
+    assert made.events == [EngineEvent.MicAutomixChanged].to_vec() && made.show.mic_automix == md_set([md_group([1, 2])])
+    assert made.show.history.undo.len() == 1 && scheduled_domains(command) == [EngineDomain.Audio].to_vec()
+    let back = ma_undo(made.show)
+    assert back.mic_automix.is_none() && back.history.redo.len() == 1
+    // Clearing nothing is accepted and keeps the redo.
+    let same = ok(back, ma_set([]))
+    assert same.events.is_empty() && same.show.mic_automix.is_none() && same.show.history.redo.len() == 1
+    let again = ma_redo(same.show)
+    assert again.mic_automix == made.show.mic_automix
+    assert ok(again, command).show.history.undo.len() == 1
+    let cleared = ok(again, .SetMicAutomix { config: .None }).show
+    assert cleared.mic_automix.is_none() && ma_undo(cleared).mic_automix == made.show.mic_automix
+}
+
+test "mic authority: padlocks hold edits, undo and the removal of a neighbour" {
+    let show = ok(ShowState.demo(), ma_set([md_group([1, 3]), md_group([2], 2)])).show
+    show.inputs[0].locked = true
+    assert ma_issue(show, .SetMicAutomix { config: .None }) == "input_locked"
+    assert ma_issue(show, .Undo { expected_edit: .None }) == "input_locked"
+    assert ma_issue(show, .RemoveInput { input: md_in(3) }) == "input_locked"
+    assert ma_issue(show, .Catalogue { edit: .Remove { inputs: [md_in(3)] } }) == "input_locked"
+    assert ma_issue(show, ma_set([md_group([1, 3])])) == ""
+    show.inputs[0].locked = false
+    show.project_locked = true
+    assert ma_issue(show, .SetMicAutomix { config: .None }) == "project_locked"
+    assert ma_issue(ShowState.demo(), ma_set([md_group([77])])) == "unknown_input"
+}
+
+test "mic authority: removing an input prunes the groups and rewrites history step by step" {
+    let show = ok(ShowState.demo(), ma_set([md_group([1])])).show
+    show = ok(show, ma_set([md_group([1, 3])])).show
+    show = ok(show, ma_set([md_group([1, 3, 2])])).show
+    let out = ok(show, .RemoveInput { input: md_in(3) })
+    assert (out.events.any { e => e is .MicAutomixChanged }) && out.show.mic_automix == md_set([md_group([1, 2])])
+    // The step that only added input 3 is gone; the others remain apart.
+    assert out.show.history.undo.len() == 2
+    let one = ma_undo(out.show)
+    assert one.mic_automix == md_set([md_group([1])])
+    let none = ma_undo(one)
+    assert none.mic_automix.is_none() && ma_redo(ma_redo(none)).mic_automix == out.show.mic_automix
+    let batch = ok(show, .Catalogue { edit: .Remove { inputs: [md_in(3), md_in(4)] } })
+    assert batch.events.len() == 2 && batch.events[1] == .MicAutomixChanged && batch.show.mic_automix == out.show.mic_automix
+    // An input in no group says nothing about microphones.
+    assert !(ok(show, .RemoveInput { input: md_in(4) }).events.any { e => e is .MicAutomixChanged })
+}
+
+test "mic authority: undoing a new input and redoing its membership stay in step" {
+    let show = ok(ShowState.demo(), .AddInput { input: md_in(9), name: "Lapel", source: .Bars }).show
+    let shared = ok(show, ma_set([md_group([1, 9])])).show
+    let gone = ma_undo(ma_undo(shared))
+    assert gone.mic_automix.is_none() && !gone.has_input(md_in(9))
+    let back = ma_redo(ma_redo(gone))
+    assert back.has_input(md_in(9)) && back.mic_automix == shared.mic_automix
+}
+
+test "mic authority: replacing a source is a new take in the same place, and feeds and alias cycles cannot join" {
+    let show = ok(ShowState.demo(), ma_set([md_group([3, 4])])).show
+    let before = show.inputs[2].generation
+    let feed = ok(show, .Catalogue { edit: .Replace { input: md_in(3), source: .MixFeed { feed: .Program } } }).show
+    assert feed.inputs[2].generation != before && feed.mic_automix == show.mic_automix
+    // It keeps its place, but another feed or a lost place is not given one.
+    assert ma_issue(feed, ma_set([md_group([3, 4, 1])])) == ""
+    let left = ok(feed, ma_set([md_group([4])])).show
+    assert ma_issue(left, ma_set([md_group([4, 3])])) == "not_a_microphone"
+    // Undo restores it, so older entries stay within reach.
+    let restored = ma_undo(left)
+    assert restored.mic_automix == show.mic_automix && ma_redo(restored).mic_automix == left.mic_automix
+    // A damaged alias loop ends, and does not count as a feed.
+    let loop_show = ShowState.demo()
+    loop_show.inputs[2].saved_kind = .Some(.Alias { target: md_in(4), crop: .None, effects: [], opacity: 255, mask: .None })
+    loop_show.inputs[3].saved_kind = .Some(.Alias { target: md_in(3), crop: .None, effects: [], opacity: 255, mask: .None })
+    assert ma_issue(loop_show, ma_set([md_group([3])])) == ""
+}
+
+test "mic authority: a copy of a member is not a member" {
+    let show = ok(ShowState.demo(), ma_set([md_group([1, 2])])).show
+    let copied = ok(show, .Catalogue { edit: .Duplicate { source: md_in(1), input: md_in(9), name: .None } }).show
+    assert copied.has_input(md_in(9)) && copied.mic_automix == show.mic_automix
+}
+
+test "mic authority: a project activates its groups, and replacing the project replaces them" {
+    let p = freemix.model.Project {}
+    for id in 1..=3u64 {
+        p.inputs.push(freemix.model.Input { id: md_in(id), name: "Mic ${id}", kind: .Color, required_capabilities: [] })
+        p.input_audio_strips.push(freemix.model.InputAudioStrip { input: md_in(id) })
+    }
+    p.mic_automix = md_set([md_group([1, 2])])
+    p.locked_inputs.push(md_in(1))
+    let show = from_project(p)?
+    assert show.mic_automix == p.mic_automix && show.history.undo.is_empty()
+    let old = ok(ShowState.demo(), ma_set([md_group([4])])).show
+    let next = ok(old, .ReplaceProject { project: p.clone() }).show
+    assert next.mic_automix == p.mic_automix && next.history.undo.is_empty()
+    p.mic_automix = md_set([])
+    assert from_project(p)?.mic_automix.is_none()
+    assert ok(old, .ReplaceProject { project: p.clone() }).show.mic_automix.is_none()
+    p.mic_automix = md_set([md_group([8])])
+    assert (try from_project(p)) is .Err(.InvalidProject { .. })
+}

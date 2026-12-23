@@ -1,0 +1,220 @@
+namespace freemix.protocol
+
+// Operator control of the PTZ cameras granted when the daemon was launched.
+// Cameras are named by their input. No message can carry a network address,
+// and no answer contains one.
+
+pub const MAX_PTZ_CAMERAS: u64 = 8
+/// Full speed on any axis. A drive is a signed share of this.
+pub const PTZ_FULL_SPEED: i32 = 1_000
+/// A drive ends by itself unless it is repeated within this time.
+pub const PTZ_MIN_HOLD_MS: u64 = 100
+pub const PTZ_MAX_HOLD_MS: u64 = 1_000
+pub const MAX_PTZ_REASON_BYTES: u64 = 32
+
+/// What a status said about a camera. `epoch` moves on at every stop, preset,
+/// lost connection and input change, so a command that arrives late, or is
+/// sent again, finds another epoch and moves nothing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PtzTarget {
+    pub input: WireInputId
+    pub run: u64
+    pub generation: u64
+    pub epoch: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PtzCommand {
+    /// Always first, and needs nothing from a status.
+    Stop { input: WireInputId }
+    /// Speeds are -1000 to 1000: right, up, tele and far are positive.
+    /// `serial` must grow within one epoch.
+    Drive { target: PtzTarget, serial: u64, pan: i32, tilt: i32, zoom: i32, focus: i32, hold_ms: u64 }
+    Recall { target: PtzTarget, slot: u16 }
+    Focus { target: PtzTarget, auto: bool }
+    /// Always refused: a camera cannot say what a slot holds before it is lost.
+    Store { target: PtzTarget, slot: u16 }
+    Clear { target: PtzTarget, slot: u16 }
+}
+
+pub fn PtzCommand.token(cmd: PtzCommand) -> str {
+    match cmd {
+        .Stop { .. } => "ptz_stop", .Drive { .. } => "ptz_drive", .Recall { .. } => "ptz_recall",
+        .Focus { .. } => "ptz_focus", .Store { .. } => "ptz_store", .Clear { .. } => "ptz_clear",
+    }
+}
+
+pub fn PtzCommand.input(cmd: PtzCommand) -> WireInputId {
+    match cmd {
+        .Stop { input } => input,
+        .Drive { target, .. } => target.input,
+        .Recall { target, .. } => target.input,
+        .Focus { target, .. } => target.input,
+        .Store { target, .. } => target.input,
+        .Clear { target, .. } => target.input,
+    }
+}
+
+/// Why a command did nothing. Each has one fixed text.
+@derive(Copy, Eq, Show)
+pub enum PtzFault {
+    Invalid
+    NotGranted
+    Unbound
+    Stale
+    Busy
+    Offline
+    Slot
+    Destructive
+    Closing
+}
+
+pub fn PtzFault.code(f: PtzFault) -> RefusalCode {
+    match f {
+        .Invalid | .Slot | .Destructive => .InvalidCommand,
+        .Stale | .Busy => .Conflict,
+        .NotGranted | .Unbound | .Offline | .Closing => .Unavailable,
+    }
+}
+
+pub fn PtzFault.message(f: PtzFault) -> str {
+    match f {
+        .Invalid => "the PTZ command is invalid",
+        .NotGranted => "this input was not granted a PTZ camera at launch",
+        .Unbound => "the input this PTZ camera was granted to is closed or was replaced",
+        .Stale => "the PTZ camera has stopped or changed; read the status again",
+        .Busy => "another operator is moving this PTZ camera",
+        .Offline => "the PTZ camera is not answering",
+        .Slot => "this preset was not granted at launch",
+        .Destructive => "FreeMix does not change presets stored in a PTZ camera",
+        .Closing => "the daemon is closing its PTZ cameras",
+    }
+}
+
+/// Whether the same command may succeed a little later.
+pub fn PtzFault.retryable(f: PtzFault) -> bool { f == .Offline || f == .Busy }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PtzCameraState {
+    /// The input is not in the project yet, or is closed.
+    Unbound
+    /// Another input took its place. The grant is void until a restart.
+    Replaced
+    Connecting
+    Ready
+    Lost
+}
+
+pub fn PtzCameraState.token(s: PtzCameraState) -> str {
+    match s {
+        .Unbound => "unbound", .Replaced => "replaced", .Connecting => "connecting", .Ready => "ready", .Lost => "lost",
+    }
+}
+
+/// After a lost answer, read the status instead of sending again. Only a stop
+/// may be repeated, and it ignores the revision and the deadline.
+@derive(Eq, Show, std.Json)
+pub struct PtzControlRequest {
+    pub request_id: str
+    pub expected_revision: Option<u64>
+    pub deadline_ms: Option<u64>
+    pub command: PtzCommand
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtzDeskRequest { pub request_id: str }
+
+/// In the camera's own units.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PtzDeskPosition { pub pan: i32, pub tilt: i32 }
+
+@derive(Eq, Show, std.Json)
+pub struct PtzDeskCamera {
+    pub input: WireInputId
+    pub generation: u64
+    pub epoch: u64
+    /// The last drive accepted in this epoch.
+    pub serial: u64
+    pub state: PtzCameraState
+    /// The camera has confirmed that it is not driven and no preset is running.
+    pub resting: bool
+    /// An operator is moving it, and whether that is this session.
+    pub held: bool
+    pub yours: bool
+    pub recalling: Option<u16>
+    /// Slots 0 up to this one may be recalled.
+    pub presets: u16
+    pub position: Option<PtzDeskPosition>
+    /// The latest problem or finished preset, as a fixed token.
+    pub last: Option<str>
+}
+
+pub fn PtzDeskCamera.target(c: PtzDeskCamera, run: u64) -> PtzTarget {
+    PtzTarget { input: c.input, run, generation: c.generation, epoch: c.epoch }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtzDeskStatus {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    /// Changes when the daemon restarts, because epochs then start again.
+    pub run: u64
+    pub closing: bool
+    /// One for each camera granted at launch. Empty if there are none.
+    pub cameras: Vec<PtzDeskCamera>
+}
+
+priv fn bad_ptz(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid PTZ control" } }
+
+priv fn ptz_target_valid(t: PtzTarget) fails { WireError } {
+    if t.input.value == 0 { fail bad_ptz("input") }
+    if t.run == 0 { fail bad_ptz("run") }
+}
+
+pub fn PtzCommand.validate(cmd: PtzCommand) fails { WireError } {
+    match cmd {
+        .Stop { input } => if input.value == 0 { fail bad_ptz("input") },
+        .Drive { target, serial, pan, tilt, zoom, focus, hold_ms } => {
+            ptz_target_valid(target)?
+            if serial == 0 { fail bad_ptz("serial") }
+            for speed in [pan, tilt, zoom, focus] {
+                if speed < -PTZ_FULL_SPEED || speed > PTZ_FULL_SPEED { fail bad_ptz("speed") }
+            }
+            if hold_ms < PTZ_MIN_HOLD_MS || hold_ms > PTZ_MAX_HOLD_MS { fail bad_ptz("hold_ms") }
+        },
+        .Recall { target, .. } => ptz_target_valid(target)?,
+        .Focus { target, .. } => ptz_target_valid(target)?,
+        .Store { target, .. } => ptz_target_valid(target)?,
+        .Clear { target, .. } => ptz_target_valid(target)?,
+    }
+}
+
+pub fn PtzControlRequest.validate(req: PtzControlRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    req.command.validate()?
+}
+
+pub fn PtzDeskRequest.validate(req: PtzDeskRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+priv fn ptz_reason_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_PTZ_REASON_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '_' && (b < 'a' || b > 'z') { return false }
+    }
+    true
+}
+
+pub fn PtzDeskStatus.validate(s: PtzDeskStatus) fails { WireError } {
+    validate_request_id(s.request_id)?
+    if s.run == 0 && !s.cameras.is_empty() { fail bad_ptz("run") }
+    if s.cameras.len() > MAX_PTZ_CAMERAS { fail bad_ptz("cameras") }
+    for i in 0..s.cameras.len() {
+        let camera = s.cameras[i]
+        if camera.input.value == 0 { fail bad_ptz("input") }
+        if camera.last is .Some(why) && !ptz_reason_valid(why) { fail bad_ptz("last") }
+        if camera.yours && !camera.held { fail bad_ptz("yours") }
+        for j in 0..i { if s.cameras[j].input == camera.input { fail bad_ptz("input") } }
+    }
+}

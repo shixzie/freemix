@@ -1,0 +1,162 @@
+namespace freemix.compositor
+
+// Moves that sample at a scale, a turn or in perspective, in premultiplied
+// light. The camera, faces and angles are those of `render_transition` in
+// freemix.video; only its 1/256 pixel steps and 8-bit rounding are gone.
+
+@derive(Copy, Eq, Show)
+pub enum FloatMove {
+    /// The incoming picture grows from half size, arriving from the right.
+    Fly
+    /// `Fly`, turning half a circle on the way.
+    FlyRotate
+    /// Two faces of a cube turning a quarter.
+    Cube
+    /// `Cube`, backing away from the camera and returning.
+    CubeZoom
+    /// A mix while the outgoing picture grows and the incoming one settles.
+    CrossZoom
+}
+
+// A frame edge that repeats its last column instead of fading out.
+@derive(Copy, Eq)
+priv enum MoveSeam { None, Left, Right }
+
+@derive(Copy)
+priv struct MoveSide {
+    center_x: f64
+    center_z: f64
+    axis_x: f64
+    axis_z: f64
+    normal_x: f64
+    normal_z: f64
+    camera: f64
+}
+
+// Where the ray through a screen point meets the face, from the face centre.
+@inline
+priv fn move_hit(s: MoveSide, x: f64, y: f64) -> Option<(f64, f64)> {
+    let facing = s.center_x * s.normal_x + (s.camera + s.center_z) * s.normal_z
+    let toward = x * s.normal_x + s.camera * s.normal_z
+    if !(facing < 0.0) || !(toward < 0.0) { return .None }
+    let along = facing / toward
+    .Some(((along * x - s.center_x) * s.axis_x + (along * s.camera - s.camera - s.center_z) * s.axis_z, along * y))
+}
+
+@inline
+priv fn move_tap(p: FloatPicture, x: i64, y: i64, seam: MoveSeam) -> simd<f32, 4> {
+    let column = match seam {
+        .None => x
+        .Left => std.num.max(x, 0)
+        .Right => std.num.min(x, p.width.to_i64() - 1)
+    }
+    if column < 0 || y < 0 || column >= p.width.to_i64() || y >= p.height.to_i64() { return std.simd.f32x4.splat(0.0) }
+    std.simd.f32x4.load_slice(p.data, (y.to_u64() * p.width + column.to_u64()) * 4)
+}
+
+// Bilinear light at a texel-centre position, transparent outside. The range
+// test comes first, so a far or undefined position never becomes an index.
+@inline
+priv fn move_sample(p: FloatPicture, u: f64, v: f64, seam: MoveSeam) -> simd<f32, 4> {
+    if !(u >= -1.0 && u < p.width.to_f64() && v >= -1.0 && v < p.height.to_f64()) { return std.simd.f32x4.splat(0.0) }
+    let left = std.f64.floor(u)
+    let top = std.f64.floor(v)
+    let x = left.to_i64()
+    let y = top.to_i64()
+    let tx = (u - left).to_f32()
+    let ty = (v - top).to_f32()
+    mix_float(mix_float(move_tap(p, x, y, seam), move_tap(p, x + 1, y, seam), tx),
+        mix_float(move_tap(p, x, y + 1, seam), move_tap(p, x + 1, y + 1, seam), tx), ty)
+}
+
+// Whole millidegrees, exact at right angles.
+priv fn move_angle(millidegrees: u64) -> (f64, f64) {
+    if millidegrees == 0 { return (0.0, 1.0) }
+    if millidegrees == 90_000 { return (1.0, 0.0) }
+    std.f64.sin_cos(millidegrees.to_f64() / 1000.0 * std.f64.PI / 180.0)
+}
+
+/// Lines `[row_start, row_start + n)` of a move from `from` to `to` at
+/// `numerator / denominator`. Bands may be drawn at the same time and meet
+/// without a seam. The ends are exact copies. Uncovered canvas is transparent.
+pub fn float_move_band(
+    kind: FloatMove, from: FloatPicture, to: FloatPicture, numerator: u32, denominator: u32, mut band: [f32], row_start: u64,
+) -> () fails { FloatError } {
+    check_float(from)?
+    check_float(to)?
+    if from.width != to.width || from.height != to.height {
+        fail FloatError.Layout { expected: from.data.len(), actual: to.data.len() }
+    }
+    if denominator == 0 || numerator > denominator {
+        fail FloatError.Unsupported { detail: "transition progress outside 0 to 1" }
+    }
+    let w = from.width
+    let h = from.height
+    let rows = band.len() / (w * 4)
+    if band.len() != rows * w * 4 || row_start > h || rows > h - row_start {
+        fail FloatError.Layout { expected: rows * w * 4, actual: band.len() }
+    }
+    if numerator == 0 || numerator == denominator {
+        let base = row_start * w * 4
+        for i in 0..band.len() { band[i] = if numerator == 0 { from.data[base + i] } else { to.data[base + i] } }
+        return
+    }
+    let n = numerator.to_u64()
+    let d = denominator.to_u64()
+    let share = (n.to_f64() / d.to_f64()).to_f32()
+    let half_w = w.to_f64() / 2.0
+    let half_h = h.to_f64() / 2.0
+    let center_x = (w - 1).to_f64() / 2.0
+    let center_y = (h - 1).to_f64() / 2.0
+    let (fly_sin, fly_cos) = move_angle(if kind == .FlyRotate { 180_000 * (d - n) / d } else { 0 })
+    let fly_scale = (d + n).to_f64() / (2 * d).to_f64()
+    let fly_offset = (w * (d - n)).to_f64() / d.to_f64()
+    let first_scale = (d + 2 * n).to_f64() / d.to_f64()
+    let second_scale = (3 * d - 2 * n).to_f64() / d.to_f64()
+    let (sin, cos) = move_angle(90_000 * n / d)
+    let away = if kind == .CubeZoom { (w * (if 2 * n >= d { 2 * (d - n) } else { 2 * n })).to_f64() / d.to_f64() } else { 0.0 }
+    let depth = half_w + away
+    let camera = 2.0 * w.to_f64()
+    let front = MoveSide { center_x: 0.0 - half_w * sin, center_z: depth - half_w * cos, axis_x: cos, axis_z: 0.0 - sin,
+        normal_x: 0.0 - sin, normal_z: 0.0 - cos, camera }
+    let side = MoveSide { center_x: half_w * cos, center_z: depth - half_w * sin, axis_x: sin, axis_z: cos,
+        normal_x: cos, normal_z: 0.0 - sin, camera }
+    let one = std.simd.f32x4.splat(1.0)
+    for line in 0..rows {
+        let y = row_start + line
+        let sy = y.to_f64() + 0.5 - half_h
+        for x in 0..w {
+            let sx = x.to_f64() + 0.5 - half_w
+            let v = match kind {
+                .Fly | .FlyRotate => {
+                    let dx = sx - fly_offset
+                    let over = move_sample(to, (fly_cos * dx + fly_sin * sy) / fly_scale + center_x,
+                        (fly_cos * sy - fly_sin * dx) / fly_scale + center_y, .None)
+                    over + std.simd.f32x4.load_slice(from.data, (y * w + x) * 4) * (one - std.simd.f32x4.splat(over.lane(3)))
+                }
+                .CrossZoom => mix_float(
+                    move_sample(from, sx / first_scale + center_x, sy / first_scale + center_y, .None),
+                    move_sample(to, sx / second_scale + center_x, sy / second_scale + center_y, .None), share)
+                .Cube | .CubeZoom => match (move_hit(front, sx, sy), move_hit(side, sx, sy)) {
+                    // Both faces are in view: the shared edge must not fade.
+                    (.Some(a), .Some(b)) => if a.0 < half_w { move_sample(from, a.0 + center_x, a.1 + center_y, .Right) }
+                        else { move_sample(to, b.0 + center_x, b.1 + center_y, .Left) }
+                    (.Some(a), .None) => move_sample(from, a.0 + center_x, a.1 + center_y, .None)
+                    (.None, .Some(b)) => move_sample(to, b.0 + center_x, b.1 + center_y, .None)
+                    (.None, .None) => std.simd.f32x4.splat(0.0)
+                }
+            }
+            v.store_slice(mut band, (line * w + x) * 4)
+        }
+    }
+}
+
+/// A whole `float_move_band` picture. Holds one picture besides its inputs.
+pub fn float_move(
+    kind: FloatMove, from: FloatPicture, to: FloatPicture, numerator: u32, denominator: u32,
+) -> FloatPicture fails { FloatError } {
+    check_float(from)?
+    let out = FloatPicture.solid(from.width, from.height, [0.0, 0.0, 0.0, 0.0])
+    float_move_band(kind, from, to, numerator, denominator, mut out.data, 0)?
+    move out
+}

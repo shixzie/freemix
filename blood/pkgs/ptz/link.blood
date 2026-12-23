@@ -1,0 +1,556 @@
+namespace freemix.ptz
+
+// One VISCA-over-IP camera as the operator desk drives it. This is a pure
+// state machine: it is given datagrams and the time, and leaves datagrams to
+// send in `out`.
+//
+// `ViscaCommandQueue` sends one command after another, so a stop would wait
+// behind a preset that takes seconds. Here each axis has its own lane that
+// converges on the wanted speed. A new speed waits for the answer to the last
+// one. A stop waits for nothing and withdraws whatever its lane still repeats.
+
+/// Without an answer, a stop is sent again after this long, others later.
+pub const PTZ_STOP_RETRY_MS: u64 = 100
+pub const PTZ_RETRY_MS: u64 = 200
+/// Sends of one datagram before the camera counts as lost.
+pub const PTZ_ATTEMPTS: u32 = 4
+/// Between attempts to reach a lost camera.
+pub const PTZ_KNOCK_MS: u64 = 1_000
+/// A quiet camera is asked for its position this often.
+pub const PTZ_PROBE_MS: u64 = 2_000
+/// Longest preset move.
+pub const PTZ_RECALL_MS: u64 = 30_000
+/// Sequence faults in a row before the camera counts as lost.
+priv const PTZ_RESYNCS: u32 = 3
+
+/// Speeds in VISCA units.
+@derive(Copy, Eq, Show)
+pub struct PtzSpeeds { pub pan: i8 = 0, pub tilt: i8 = 0, pub zoom: i8 = 0, pub focus: i8 = 0 }
+
+/// From shares of full speed, -1000 to 1000. Any nonzero share moves.
+pub fn PtzSpeeds.from_permille(pan: i32, tilt: i32, zoom: i32, focus: i32) -> PtzSpeeds {
+    let map = SpeedMapping.default()
+    PtzSpeeds {
+        pan: map.map_axis(pan.to_f64() / 1000.0, VISCA_MAX_PAN_SPEED.to_i32()).to_i8(),
+        tilt: map.map_axis(tilt.to_f64() / 1000.0, VISCA_MAX_TILT_SPEED.to_i32()).to_i8(),
+        zoom: map.map_axis(zoom.to_f64() / 1000.0, VISCA_MAX_LENS_SPEED.to_i32()).to_i8(),
+        focus: map.map_axis(focus.to_f64() / 1000.0, VISCA_MAX_LENS_SPEED.to_i32()).to_i8(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PtzJob {
+    PanTilt { pan: i8, tilt: i8 }
+    Zoom { speed: i8 }
+    Focus { speed: i8 }
+    Recall { slot: u16 }
+    Mode { auto: bool }
+    Position
+}
+
+priv const PTZ_LANES: u64 = 3
+priv const PTZ_RECALL_LANE: u64 = 3
+priv const PTZ_MODE_LANE: u64 = 4
+priv const PTZ_POSITION_LANE: u64 = 5
+
+priv fn PtzJob.lane(job: PtzJob) -> u64 {
+    match job {
+        .PanTilt { .. } => 0, .Zoom { .. } => 1, .Focus { .. } => 2,
+        .Recall { .. } => PTZ_RECALL_LANE, .Mode { .. } => PTZ_MODE_LANE, .Position => PTZ_POSITION_LANE,
+    }
+}
+
+priv fn PtzJob.is_stop(job: PtzJob) -> bool {
+    match job {
+        .PanTilt { pan, tilt } => pan == 0 && tilt == 0,
+        .Zoom { speed } => speed == 0,
+        .Focus { speed } => speed == 0,
+        _ => false,
+    }
+}
+
+priv fn ptz_lane_job(speeds: PtzSpeeds, lane: u64) -> PtzJob {
+    match lane {
+        0 => .PanTilt { pan: speeds.pan, tilt: speeds.tilt },
+        1 => .Zoom { speed: speeds.zoom },
+        _ => .Focus { speed: speeds.focus },
+    }
+}
+
+/// A datagram without its answer yet. There is at most one in each lane.
+@derive(Eq, Show)
+priv struct PtzFlight {
+    job: PtzJob
+    sequence: u32
+    bytes: Vec<u8>
+    sent_ms: u64
+    attempts: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct PtzRecallRun {
+    slot: u16
+    asked_ms: u64
+    sequence: Option<u32> = .None
+    /// The camera accepted it under this socket and is moving.
+    socket: Option<u8> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PtzLinkState { Connecting, Ready, Lost }
+
+/// The latest thing worth telling the operator.
+@derive(Copy, Eq, Show)
+pub enum PtzNote {
+    Recalled
+    RecallTimeout
+    /// The connection restarted and what the camera did with it is not known.
+    Unconfirmed
+    Silent
+    Sequence
+    Refused(ViscaErrorCode)
+}
+
+pub fn PtzNote.token(note: PtzNote) -> str {
+    match note {
+        .Recalled => "recalled", .RecallTimeout => "recall_timeout", .Unconfirmed => "unconfirmed",
+        .Silent => "no_answer", .Sequence => "sequence_fault",
+        .Refused(code) => match code {
+            .MessageLength => "refused_length", .Syntax => "refused_syntax", .CommandBufferFull => "refused_full",
+            .CommandCancelled => "cancelled", .NoSocket => "refused_socket",
+            .CommandNotExecutable => "refused_now", .Other(_) => "refused",
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PtzLinkCounters { pub sent: u64 = 0, pub repeated: u64 = 0, pub malformed: u64 = 0, pub unmatched: u64 = 0 }
+
+pub struct PtzLink {
+    pub state: PtzLinkState
+    pub position: Option<(i32, i32)>
+    pub note: Option<PtzNote>
+    pub counters: PtzLinkCounters
+    /// Times the camera was lost. Each time every wanted motion was dropped.
+    pub losses: u64
+    priv sequencer: ViscaIpSequencer
+    priv knocked_ms: Option<u64>
+    priv resyncs: u32
+    priv want: PtzSpeeds
+    /// What each lane was last told. `None` when that is not known.
+    priv told: Vec<Option<PtzJob>>
+    priv flights: Vec<PtzFlight>
+    priv recall: Option<PtzRecallRun>
+    /// A withdrawn preset that the camera may still accept.
+    priv orphan: Option<u32>
+    priv probed_ms: Option<u64>
+    /// The camera answered a pan and tilt stop with a refusal.
+    priv defied: bool
+    priv out: Vec<Vec<u8>>
+}
+
+pub fn PtzLink.new() -> PtzLink {
+    PtzLink {
+        state: .Connecting, position: .None, note: .None, counters: PtzLinkCounters {}, losses: 0,
+        sequencer: ViscaIpSequencer.new(), knocked_ms: .None, resyncs: 0, want: PtzSpeeds {},
+        told: ptz_unknown(), flights: [], recall: .None, orphan: .None, probed_ms: .None, defied: false, out: [],
+    }
+}
+
+priv fn ptz_unknown() -> Vec<Option<PtzJob>> {
+    let out: Vec<Option<PtzJob>> = []
+    for _ in 0..PTZ_LANES { out.push(.None) }
+    out
+}
+
+pub fn PtzLink.recalling(link: PtzLink) -> Option<u16> {
+    match link.recall { .Some(r) => .Some(r.slot), .None => .None }
+}
+
+/// Nothing is wanted of the camera, whether or not it has confirmed that.
+pub fn PtzLink.idle(link: PtzLink) -> bool { link.want == (PtzSpeeds {}) && link.recall.is_none() }
+
+/// The camera answered a stop on every axis, and was told nothing since.
+pub fn PtzLink.resting(link: PtzLink) -> bool { link.idle() && !link.defied && ptz_lanes_stopped(link) }
+
+priv fn ptz_lanes_stopped(link: PtzLink) -> bool {
+    if link.state != .Ready { return false }
+    for lane in 0..PTZ_LANES {
+        let .Some(job) = link.told[lane] else { return false }
+        if !job.is_stop() || ptz_flight_in(link, lane).is_some() { return false }
+    }
+    true
+}
+
+pub fn PtzLink.take_out(mut link: PtzLink) -> Vec<Vec<u8>> {
+    let out = link.out.clone()
+    link.out.clear()
+    out
+}
+
+priv fn ptz_flight_in(link: PtzLink, lane: u64) -> Option<u64> {
+    for i in 0..link.flights.len() { if link.flights[i].job.lane() == lane { return .Some(i) } }
+    .None
+}
+
+priv fn ptz_flight_numbered(link: PtzLink, sequence: u32) -> Option<u64> {
+    for i in 0..link.flights.len() { if link.flights[i].sequence == sequence { return .Some(i) } }
+    .None
+}
+
+priv fn ptz_drop_flight(mut link: PtzLink, lane: u64) {
+    if ptz_flight_in(link, lane) is .Some(i) { let _ = link.flights.try_remove(i) }
+}
+
+// ---------------------------------------------------------------- sending
+
+priv fn ptz_payload(job: PtzJob) -> Vec<u8> fails { ViscaEncodeError } {
+    let address = visca_default_address()
+    match job {
+        .PanTilt { pan, tilt } => ViscaCommand.PanTiltDrive { pan, tilt }.encode(address)?,
+        .Zoom { speed } => ViscaCommand.ZoomDrive { speed }.encode(address)?,
+        .Focus { speed } => ViscaCommand.FocusDrive { speed }.encode(address)?,
+        .Recall { slot } => ViscaCommand.Preset { action: .Recall, slot }.encode(address)?,
+        .Mode { auto } => ViscaCommand.FocusMode(if auto { .Auto } else { .Manual }).encode(address)?,
+        .Position => ViscaInquiry.PanTiltPosition.encode(address),
+    }
+}
+
+priv fn ptz_emit(mut link: PtzLink, packet: ViscaIpPacket) -> Vec<u8> {
+    // Every payload here is a complete VISCA message, so framing cannot fail.
+    let bytes = packet.encode() catch { _ => return [] }
+    link.out.push(bytes.clone())
+    link.counters.sent += 1
+    bytes
+}
+
+/// Puts a job on the wire. Returns its sequence number.
+priv fn ptz_send(mut link: PtzLink, job: PtzJob, now: u64, attempts: u32) -> Option<u32> {
+    // Speeds and slots were bounded before they got here.
+    let payload = ptz_payload(job) catch { _ => return .None }
+    let packet = link.sequencer.wrap(if job == .Position { .Inquiry } else { .Command }, payload)
+    let bytes = ptz_emit(mut link, packet)
+    link.flights.push(PtzFlight { job, sequence: packet.sequence, bytes, sent_ms: now, attempts })
+    .Some(packet.sequence)
+}
+
+/// Stops on every axis that are not repeated or matched with an answer.
+priv fn ptz_blind_stops(mut link: PtzLink) {
+    for lane in 0..PTZ_LANES {
+        let payload = ptz_payload(ptz_lane_job(PtzSpeeds {}, lane)) catch { _ => continue }
+        let _ = ptz_emit(mut link, link.sequencer.wrap(.Command, payload))
+    }
+}
+
+/// Cancels a move the camera has accepted. The stops that follow it are what
+/// gets confirmed.
+priv fn ptz_cancel(mut link: PtzLink, socket: u8) {
+    let payload = ViscaCommand.CommandCancel { socket }.encode(visca_default_address()) catch { _ => return }
+    let _ = ptz_emit(mut link, link.sequencer.wrap(.Command, payload))
+}
+
+/// Restarts the sequence numbers. Unless a motion is to go on, stops go along
+/// even though nothing is known to be listening: the answers may be what is
+/// lost, and a crash may have left the camera moving.
+priv fn ptz_knock(mut link: PtzLink, now: u64) {
+    if link.knocked_ms is .Some(at) {
+        if now.saturating_sub(at) < PTZ_KNOCK_MS { return }
+        ptz_lose(mut link, .Silent)
+    }
+    link.knocked_ms = .Some(now)
+    let packet = link.sequencer.reset()
+    let _ = ptz_emit(mut link, packet)
+    if link.idle() { ptz_blind_stops(mut link) }
+}
+
+priv fn ptz_forget(mut link: PtzLink) {
+    link.flights.clear()
+    link.told = ptz_unknown()
+    link.orphan = .None
+    link.knocked_ms = .None
+}
+
+priv fn ptz_lose(mut link: PtzLink, why: PtzNote) {
+    if link.state != .Lost { link.losses += 1 }
+    link.state = .Lost
+    link.want = PtzSpeeds {}
+    link.recall = .None
+    link.resyncs = 0
+    link.note = .Some(why)
+    ptz_forget(mut link)
+}
+
+/// The camera expects another sequence number. Start over, and then repeat
+/// what is still wanted: every job here may be done twice.
+priv fn ptz_resync(mut link: PtzLink) {
+    link.resyncs += 1
+    if link.resyncs > PTZ_RESYNCS {
+        ptz_lose(mut link, .Sequence)
+        return
+    }
+    if ptz_flight_in(link, PTZ_MODE_LANE).is_some() { link.note = .Some(.Unconfirmed) }
+    if link.recall is .Some(run) {
+        if run.socket.is_some() {
+            // Its completion can no longer be told from other answers.
+            link.recall = .None
+            link.note = .Some(.Unconfirmed)
+        } else {
+            link.recall = .Some(PtzRecallRun { sequence: .None, ..run })
+        }
+    }
+    ptz_forget(mut link)
+    link.state = .Connecting
+}
+
+// ---------------------------------------------------------------- orders
+
+/// Withdraws a preset. One that was already sent may be moving the camera, so
+/// every lane is told again.
+priv fn ptz_abandon(mut link: PtzLink) {
+    let .Some(run) = link.recall else { return }
+    link.recall = .None
+    ptz_drop_flight(mut link, PTZ_RECALL_LANE)
+    let .Some(sequence) = run.sequence else { return }
+    link.told = ptz_unknown()
+    if run.socket is .Some(socket) { ptz_cancel(mut link, socket) } else { link.orphan = .Some(sequence) }
+}
+
+/// Stops every axis and any preset. The datagrams are in `out` on return,
+/// ahead of everything unanswered, even if the camera seems to be gone.
+pub fn PtzLink.stop(mut link: PtzLink, now: u64) {
+    ptz_abandon(mut link)
+    link.want = PtzSpeeds {}
+    if link.state != .Ready {
+        // Not more often than a stop is repeated, however often it is asked for.
+        let recent = link.knocked_ms is .Some(at) && now.saturating_sub(at) < PTZ_STOP_RETRY_MS
+        if !recent { ptz_blind_stops_now(mut link, now) }
+        return
+    }
+    for lane in 0..PTZ_LANES {
+        if ptz_flight_in(link, lane) is .Some(i) {
+            let flight = link.flights[i].clone()
+            if flight.job.is_stop() && now.saturating_sub(flight.sent_ms) < PTZ_STOP_RETRY_MS { continue }
+        }
+        link.told[lane] = .None
+    }
+    ptz_converge(mut link, now)
+}
+
+priv fn ptz_blind_stops_now(mut link: PtzLink, now: u64) {
+    link.knocked_ms = .None
+    ptz_knock(mut link, now)
+}
+
+/// Wants these speeds until told otherwise. The caller owns the time limit.
+pub fn PtzLink.drive(mut link: PtzLink, speeds: PtzSpeeds, now: u64) {
+    ptz_abandon(mut link)
+    link.want = speeds
+    if link.state == .Ready { ptz_converge(mut link, now) }
+}
+
+/// Recalls a preset once the camera has confirmed that it stands still.
+pub fn PtzLink.recall_preset(mut link: PtzLink, slot: u16, now: u64) {
+    ptz_abandon(mut link)
+    link.want = PtzSpeeds {}
+    link.recall = .Some(PtzRecallRun { slot, asked_ms: now })
+    if link.state == .Ready { ptz_converge(mut link, now) }
+}
+
+pub fn PtzLink.focus_mode(mut link: PtzLink, auto: bool, now: u64) {
+    ptz_drop_flight(mut link, PTZ_MODE_LANE)
+    let _ = ptz_send(mut link, .Mode { auto }, now, 1)
+}
+
+/// Sends whatever brings the camera to what is wanted.
+priv fn ptz_converge(mut link: PtzLink, now: u64) {
+    for lane in 0..PTZ_LANES {
+        let job = ptz_lane_job(link.want, lane)
+        if link.told[lane] == .Some(job) { continue }
+        if ptz_flight_in(link, lane) is .Some(i) {
+            if !job.is_stop() { continue }
+            let _ = link.flights.try_remove(i)
+        }
+        link.told[lane] = .Some(job)
+        let _ = ptz_send(mut link, job, now, 1)
+    }
+    if link.recall is .Some(run) && run.sequence.is_none() && ptz_lanes_stopped(link) {
+        run.sequence = ptz_send(mut link, .Recall { slot: run.slot }, now, 1)
+        link.recall = .Some(run)
+    }
+}
+
+/// Repeats what was not answered. False once the camera is lost.
+priv fn ptz_repeat(mut link: PtzLink, now: u64) -> bool {
+    for i in 0..link.flights.len() {
+        let flight = link.flights[i].clone()
+        let wait = if flight.job.is_stop() { PTZ_STOP_RETRY_MS } else { PTZ_RETRY_MS }
+        if now.saturating_sub(flight.sent_ms) < wait { continue }
+        if flight.attempts >= PTZ_ATTEMPTS {
+            ptz_lose(mut link, .Silent)
+            return false
+        }
+        // The same datagram again, so that the camera can tell. A speed that
+        // has changed meanwhile goes out once this one is answered.
+        link.flights[i].attempts += 1
+        link.flights[i].sent_ms = now
+        link.out.push(flight.bytes)
+        link.counters.repeated += 1
+    }
+    true
+}
+
+/// Call often, after the waiting datagrams were given to `receive`.
+pub fn PtzLink.advance(mut link: PtzLink, now: u64) {
+    if link.recall is .Some(run) && now.saturating_sub(run.asked_ms) >= PTZ_RECALL_MS {
+        ptz_abandon(mut link)
+        link.note = .Some(.RecallTimeout)
+    }
+    if link.state != .Ready || !ptz_repeat(mut link, now) {
+        ptz_knock(mut link, now)
+        return
+    }
+    ptz_converge(mut link, now)
+    let due = link.probed_ms is .None || (link.probed_ms is .Some(at) && now.saturating_sub(at) >= PTZ_PROBE_MS)
+    if due && link.flights.is_empty() {
+        link.probed_ms = .Some(now)
+        let _ = ptz_send(mut link, .Position, now, 1)
+    }
+}
+
+/// The last words before the socket closes. Nothing will confirm them.
+pub fn PtzLink.farewell(mut link: PtzLink, now: u64) {
+    if link.resting() { return }
+    ptz_abandon(mut link)
+    link.want = PtzSpeeds {}
+    ptz_blind_stops_now(mut link, now)
+}
+
+// ---------------------------------------------------------------- answers
+
+/// Takes one datagram from the camera. Call `advance` afterwards.
+pub fn PtzLink.receive(mut link: PtzLink, bytes: [u8], now: u64) {
+    let packet = ViscaIpPacket.decode(bytes) catch {
+        _ => {
+            link.counters.malformed += 1
+            return
+        }
+    }
+    if packet.payload_type == .ControlReply {
+        ptz_control_reply(mut link, packet)
+        return
+    }
+    if packet.payload_type != .Reply {
+        link.counters.unmatched += 1
+        return
+    }
+    let reply = ViscaReply.parse(packet.payload.view_of()) catch {
+        _ => {
+            link.counters.malformed += 1
+            return
+        }
+    }
+    let ours = visca_default_address().get()
+    match reply {
+        .Ack { address, socket } if address == ours => ptz_acknowledged(mut link, packet.sequence, socket, now),
+        .Completion { address, data, .. } if address == ours => ptz_completed(mut link, packet.sequence, data),
+        .Error { address, code, .. } if address == ours => ptz_refused(mut link, packet.sequence, code),
+        _ => link.counters.unmatched += 1,
+    }
+}
+
+priv fn ptz_control_reply(mut link: PtzLink, packet: ViscaIpPacket) {
+    let known = ptz_flight_numbered(link, packet.sequence)
+    match ViscaIpControl.decode(packet.payload_type, packet.payload.view_of()) {
+        .Some(.ResetAck) => if link.state != .Ready && link.knocked_ms.is_some() {
+            link.state = .Ready
+            link.knocked_ms = .None
+            link.probed_ms = .None
+        },
+        // Only about something that is waiting: a late one says nothing new.
+        .Some(.SequenceNumberError) => if known.is_some() { ptz_resync(mut link) } else { link.counters.unmatched += 1 },
+        .Some(.MessageTypeError) => if known.is_some() { ptz_refused(mut link, packet.sequence, .Syntax) } else { link.counters.unmatched += 1 },
+        _ => link.counters.malformed += 1,
+    }
+}
+
+priv fn ptz_acknowledged(mut link: PtzLink, sequence: u32, socket: u8, now: u64) {
+    if link.orphan == .Some(sequence) {
+        // The withdrawn preset started after all, maybe after the stops.
+        link.orphan = .None
+        ptz_cancel(mut link, socket)
+        link.told = ptz_unknown()
+        return
+    }
+    let .Some(i) = ptz_flight_numbered(link, sequence) else {
+        link.counters.unmatched += 1
+        return
+    }
+    link.resyncs = 0
+    let job = link.flights[i].job
+    if job == .Position {
+        // The answer itself is still to come.
+        link.flights[i].sent_ms = now
+        return
+    }
+    let _ = link.flights.try_remove(i)
+    if job.lane() == 0 { link.defied = false }
+    if job is .Recall { .. } && link.recall is .Some(run) {
+        run.socket = .Some(socket)
+        link.recall = .Some(run)
+    }
+}
+
+priv fn ptz_completed(mut link: PtzLink, sequence: u32, data: Vec<u8>) {
+    if link.orphan == .Some(sequence) { link.orphan = .None }
+    if link.recall is .Some(run) && run.sequence == .Some(sequence) {
+        link.recall = .None
+        link.note = .Some(.Recalled)
+    }
+    // Drives are done when acknowledged, so most completions match nothing.
+    let .Some(i) = ptz_flight_numbered(link, sequence) else { return }
+    link.resyncs = 0
+    if link.flights[i].job == .Position {
+        let found: Option<(i32, i32)> = try { Option.Some(decode_pan_tilt_position(data.view_of())?) } catch { _ => Option.None }
+        if found.is_none() { link.counters.malformed += 1 }
+        link.position = found
+    }
+    if link.flights[i].job.lane() == 0 { link.defied = false }
+    let _ = link.flights.try_remove(i)
+}
+
+priv fn ptz_refused(mut link: PtzLink, sequence: u32, code: ViscaErrorCode) {
+    if link.orphan == .Some(sequence) { link.orphan = .None }
+    let at = ptz_flight_numbered(link, sequence)
+    if link.recall is .Some(run) && run.sequence == .Some(sequence) {
+        link.recall = .None
+        link.note = .Some(.Refused(code))
+        ptz_drop_flight(mut link, PTZ_RECALL_LANE)
+        return
+    }
+    let .Some(i) = at else { return }
+    let job = link.flights[i].job
+    // A full camera takes it when it is sent again.
+    if code == .CommandBufferFull && job.lane() < PTZ_LANES { return }
+    link.resyncs = 0
+    let _ = link.flights.try_remove(i)
+    let lens = job.lane() == 1 || job.lane() == 2
+    if job == .Position { return }
+    // A lens that cannot be driven, or is on autofocus, has nothing to stop.
+    if job.is_stop() && lens && (code == .CommandNotExecutable || code == .Syntax) { return }
+    link.note = .Some(.Refused(code))
+    if job.lane() >= PTZ_LANES { return }
+    if job.is_stop() {
+        link.defied = true
+        return
+    }
+    // The axis may still have an earlier speed, so stop it.
+    match job.lane() {
+        0 => {
+            link.want.pan = 0
+            link.want.tilt = 0
+        },
+        1 => link.want.zoom = 0,
+        _ => link.want.focus = 0,
+    }
+    link.told[job.lane()] = .None
+}

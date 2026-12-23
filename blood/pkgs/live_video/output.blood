@@ -106,6 +106,15 @@ priv fn output_frame(
             return output_grid(mut cache, show, project, sources, id, cells, below, width, height)?
         }
     }
+    if cache.linear.enabled {
+        match (try render_output_float(mut cache, show, project, sources, id, width, height, FloatOptions {})) {
+            .Ok(frame) => {
+                cache.linear.pictures = cache.linear.pictures.saturating_add(1)
+                return move frame
+            }
+            .Err(error) => linear_fallback(mut cache.linear, error)?
+        }
+    }
     let channels = output_channels(show, id, config.overlays)?
     feed_frame(mut cache, show, project, sources, id, output_bus(id.value, single)?, move channels, width, height)?
 }

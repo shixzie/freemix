@@ -25,6 +25,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetInputLifecycle { .. }
         | .SetInputVideoDelay { .. }
         | .SetInputChannelMap { .. }
+        | .SetMicAutomix { .. }
         | .SetMediaPlayback { .. }
         | .SetLiveLan { .. }
         | .SetMultiview { .. }
@@ -63,6 +64,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
 }
 
 /// Commands that name a removed input must be forgotten when it is removed.
+/// Not `SetMicAutomix`: it names many, and `without_microphone` rewrites it.
 pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
     match command {
         .AddInput { input: id, .. }
@@ -226,6 +228,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             let old = show.aux_bus(aux)?
             .Some(.SetAuxBus { aux, change: .Name { name: old.name.clone() } })
         }
+        .SetMicAutomix { .. } => .Some(.SetMicAutomix { config: mic_automix_inverse(show.mic_automix) }),
         .SetLiveLan { .. } => .Some(.SetLiveLan { config: show.live_lan.clone() }),
         .SetSecondaryMix { number, .. } => .Some(.SetSecondaryMix { number, config: configured_mix(show, number) }),
         .SetLogicalOutput { slot, .. } | .DisableLogicalOutput { slot }
@@ -399,7 +402,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
 /// Removes every undo/redo entry naming `input` (input removal forgets it).
 pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
     show.history = ShowHistory {
-        undo: without_input(show.history.undo, input), redo: without_input(show.history.redo, input),
+        undo: without_microphone(without_input(show.history.undo, input), input),
+        redo: without_microphone(without_input(show.history.redo, input), input),
     }
 }
 

@@ -491,7 +491,7 @@ test "authority: ControlDefault and ControlMemoryRig wiring work without bundle"
 }
 
 test "runtime: tick advances frame without bumping durable revision" {
-    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = ControlCore.demo(at_config())
         let first = tick_control(mut core, 12, 500)
         assert first.show.current_frame == 12

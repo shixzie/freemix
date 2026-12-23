@@ -1,0 +1,219 @@
+namespace freemix.routing
+
+pub const MIC_DESK_USAGE: str = "mic show | config | group NUMBER NAME [OPTION...] | set NUMBER OPTION... | on|off|delete NUMBER | assign INPUT NUMBER [weight=X] [priority=0..255] [on|off] | unassign INPUT | reset"
+pub const MIC_DESK_OPTION_USAGE: str = "OPTION = name=TEXT, response=MS (1..2000), hold=MS (0..5000), threshold=DB (-96..0), duck=DB (-96..0, -96 closes), silence=hold|even. Group numbers are 1..8 and weights 0.001..16"
+
+/// Settings that were typed; the others keep what the group has.
+@derive(Eq, Show)
+pub struct MicGroupOptions {
+    pub name: Option<str> = .None
+    pub response_us: Option<u64> = .None
+    pub hold_us: Option<u64> = .None
+    pub threshold_millidb: Option<i64> = .None
+    pub priority_duck_millidb: Option<i64> = .None
+    pub hold_last: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub enum MicDeskAction {
+    Show
+    /// Prints the groups as the daemon's launch setting.
+    Config
+    Create { number: u64, options: MicGroupOptions }
+    Set { number: u64, options: MicGroupOptions }
+    Enable { number: u64, enabled: bool }
+    Delete { number: u64 }
+    Assign { input: freemix.protocol.WireInputId, number: u64, weight_milli: Option<u64>, priority: Option<u64>, enabled: Option<bool> }
+    Unassign { input: freemix.protocol.WireInputId }
+    Reset
+}
+
+/// Reading takes the audio permission too.
+pub fn MicDeskAction.role(action: MicDeskAction) -> freemix.protocol.Role { .Audio }
+
+pub fn MicDeskAction.reads(action: MicDeskAction) -> bool { action is .Show | .Config }
+
+priv fn with_mic_options(group: freemix.protocol.MicDeskGroup, o: MicGroupOptions) -> freemix.protocol.MicDeskGroup {
+    freemix.protocol.MicDeskGroup {
+        name: if o.name is .Some(name) { name.clone() } else { group.name.clone() },
+        response_us: o.response_us ?? group.response_us, hold_us: o.hold_us ?? group.hold_us,
+        threshold_millidb: o.threshold_millidb ?? group.threshold_millidb,
+        priority_duck_millidb: o.priority_duck_millidb ?? group.priority_duck_millidb,
+        hold_last: o.hold_last ?? group.hold_last, ..group.clone()
+    }
+}
+
+/// What to send, from the groups just read, or `None` for a read. The
+/// authority refuses it when the groups change in between.
+pub fn MicDeskAction.command(action: MicDeskAction, seen: freemix.protocol.MicDeskConfig)
+    -> Option<freemix.protocol.MicDeskCommand> fails { Usage } {
+    let operation: freemix.protocol.MicDeskOperation = match action {
+        .Show | .Config => return .None,
+        .Create { number, options } => {
+            if seen.group(number).is_some() { fail problem("microphone group ${number} exists; use `mic set`") }
+            .SetGroup { group: with_mic_options(freemix.protocol.MicDeskGroup { number }, options) }
+        },
+        .Set { number, options } => .SetGroup { group: with_mic_options(mic_seen(seen, number)?, options) },
+        .Enable { number, enabled } => {
+            let _ = mic_seen(seen, number)?
+            .EnableGroup { number, enabled }
+        },
+        .Delete { number } => {
+            let _ = mic_seen(seen, number)?
+            .RemoveGroup { number }
+        },
+        .Assign { input, number, weight_milli, priority, enabled } => {
+            let _ = mic_seen(seen, number)?
+            let old = if seen.member(input) is .Some((_, m)) { m } else { freemix.protocol.MicDeskMember { input } }
+            .SetMember { number, member: freemix.protocol.MicDeskMember {
+                input, weight_milli: weight_milli ?? old.weight_milli, priority: priority ?? old.priority, enabled: enabled ?? old.enabled,
+            } }
+        },
+        .Unassign { input } => {
+            if seen.member(input).is_none() { fail problem("the input is in no microphone group; see `mic show`") }
+            .RemoveMember { input }
+        },
+        .Reset => .Clear,
+    }
+    .Some(freemix.protocol.MicDeskCommand { fingerprint: seen.fingerprint(), operation })
+}
+
+priv fn mic_seen(seen: freemix.protocol.MicDeskConfig, number: u64) -> freemix.protocol.MicDeskGroup fails { Usage } {
+    let .Some(group) = seen.group(number) else { fail problem("no such microphone group; see `mic show`") }
+    move group
+}
+
+/// Up to three decimals, in thousandths: dB, a weight, or ms as microseconds.
+priv fn mic_milli(text: str, field: str, low: i64, high: i64) -> i64 fails { Usage } {
+    let bad = problem("${field} must be ${low}..${high}, with up to three decimals")
+    let negative = text.starts_with("-")
+    let bare = if negative { text[1..].clone() } else { text.clone() }
+    let parts = bare.split(".")
+    if parts.len() > 2 || (parts.len() == 2 && (parts[1].is_empty() || parts[1].len() > 3)) { fail bad }
+    let whole = std.num.parse_u64(parts[0]) ?? 1_000_001
+    if whole > 1_000_000 { fail bad }
+    let value = whole.to_i64() * 1000
+    if parts.len() == 2 {
+        let rest = std.num.parse_u64(parts[1]) ?? 1_000
+        if rest >= 1_000 { fail bad }
+        for _ in parts[1].len()..3 { rest *= 10 }
+        value += rest.to_i64()
+    }
+    if negative { value = -value }
+    if value < low * 1000 || value > high * 1000 { fail bad }
+    value
+}
+
+priv fn mic_number(text: str) -> u64 fails { Usage } { bounded(text, "microphone group", 1, freemix.protocol.MAX_MIC_DESK_GROUPS)? }
+
+priv fn mic_options(args: [str]) -> MicGroupOptions fails { Usage } {
+    let o = MicGroupOptions {}
+    for word in args {
+        let pair = std.text.split_once(word, "=") catch { _ => fail problem(MIC_DESK_OPTION_USAGE) }
+        let value = pair.after.clone()
+        match pair.before {
+            "name" if o.name.is_none() => o.name = .Some(value),
+            "response" if o.response_us.is_none() => o.response_us = .Some(mic_milli(value, "response in ms", 1, 2000)?.to_u64()),
+            "hold" if o.hold_us.is_none() => o.hold_us = .Some(mic_milli(value, "hold in ms", 0, 5000)?.to_u64()),
+            "threshold" if o.threshold_millidb.is_none() => o.threshold_millidb = .Some(mic_milli(value, "threshold in dB", -96, 0)?),
+            "duck" if o.priority_duck_millidb.is_none() => o.priority_duck_millidb = .Some(mic_milli(value, "duck in dB", -96, 0)?),
+            "silence" if o.hold_last.is_none() && (value == "hold" || value == "even") => o.hold_last = .Some(value == "hold"),
+            _ => fail problem(MIC_DESK_OPTION_USAGE),
+        }
+    }
+    let whole = with_mic_options(freemix.protocol.MicDeskGroup {}, o)
+    if (try whole.validate()).is_err() { fail problem("a group name must be 1 to 32 bytes without control characters") }
+    move o
+}
+
+priv fn mic_assign(input: str, number: str, args: [str]) -> MicDeskAction fails { Usage } {
+    let weight: Option<u64> = .None
+    let priority: Option<u64> = .None
+    let enabled: Option<bool> = .None
+    for word in args {
+        if (word == "on" || word == "off") && enabled.is_none() {
+            enabled = .Some(word == "on")
+            continue
+        }
+        let pair = std.text.split_once(word, "=") catch { _ => fail problem(MIC_DESK_USAGE) }
+        match pair.before {
+            "weight" if weight.is_none() => {
+                let w = mic_milli(pair.after.clone(), "weight", 0, 16)?
+                if w == 0 { fail problem("weight must be 0.001..16") }
+                weight = .Some(w.to_u64())
+            },
+            "priority" if priority.is_none() => priority = .Some(bounded(pair.after.clone(), "priority", 0, freemix.protocol.MAX_MIC_DESK_PRIORITY)?),
+            _ => fail problem(MIC_DESK_USAGE),
+        }
+    }
+    .Assign { input: input_id(input)?, number: mic_number(number)?, weight_milli: weight, priority, enabled }
+}
+
+/// Parses a console or CLI command including its first word, `mic`.
+pub fn parse_mic_desk(words: [str]) -> MicDeskAction fails { Usage } {
+    let n = words.len()
+    if n < 2 || words[0] != "mic" { fail problem(MIC_DESK_USAGE) }
+    match words[1] {
+        "show" if n == 2 => .Show,
+        "config" if n == 2 => .Config,
+        "reset" if n == 2 => .Reset,
+        "group" if n >= 4 => {
+            let options = mic_options(words[4..])?
+            if options.name.is_some() { fail problem(MIC_DESK_USAGE) }
+            let named = mic_options(["name=${words[3]}"])?
+            options.name = named.name.clone()
+            .Create { number: mic_number(words[2])?, options }
+        },
+        "set" if n >= 4 => .Set { number: mic_number(words[2])?, options: mic_options(words[3..])? },
+        "on" | "off" if n == 3 => .Enable { number: mic_number(words[2])?, enabled: words[1] == "on" },
+        "delete" if n == 3 => .Delete { number: mic_number(words[2])? },
+        "assign" if n >= 4 => mic_assign(words[2], words[3], words[4..])?,
+        "unassign" if n == 3 => .Unassign { input: input_id(words[2])? },
+        _ => fail problem(MIC_DESK_USAGE),
+    }
+}
+
+// ------------------------------- readback -------------------------------
+
+/// One line, to pass to the daemon's `--mic-automix`.
+pub fn mic_launch_text(config: freemix.protocol.MicDeskConfig) -> str { std.json.encode(config) }
+
+priv fn mic_milli_text(value: i64) -> str {
+    let size = std.i64.unsigned_abs(value)
+    let out = "${if value < 0 { "-" } else { "" }}${size / 1000}"
+    let rest = size % 1000
+    if rest == 0 { return out }
+    let digits = "${1000 + rest}"
+    let end = digits.len()
+    while std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    "${out}.${digits[1..end]}"
+}
+
+pub fn mic_desk_text(message: freemix.protocol.MicDeskMessage) -> str {
+    if message.config.groups.is_empty() { return "No microphone groups\n" }
+    let out = ""
+    for g in message.config.groups {
+        out.push("mic group ${g.number} ${std.json.encode(g.name)} ${if g.enabled { "on" } else { "off" }}")
+        out.push(" response=${mic_milli_text(g.response_us.to_i64())} hold=${mic_milli_text(g.hold_us.to_i64())}")
+        out.push(" threshold=${mic_milli_text(g.threshold_millidb)} duck=${mic_milli_text(g.priority_duck_millidb)}")
+        out.push(" silence=${if g.hold_last { "hold" } else { "even" }}")
+        if message.live is .Some(live) {
+            for row in live.groups { if row.number == g.number { out.push(" open=${row.open}/${row.eligible}${if row.held { " held" } else { "" }}") } }
+        }
+        out.push("\n")
+        for m in g.members {
+            out.push("  input ${m.input.value} weight=${mic_milli_text(m.weight_milli.to_i64())} priority=${m.priority}")
+            if !m.enabled { out.push(" off") }
+            if message.live is .Some(live) {
+                for row in live.strips {
+                    if row.input != m.input { continue }
+                    let state = if !row.eligible { "not heard" } else if row.ducked { "ducked" } else if row.open { "open" } else { "quiet" }
+                    out.push(" share=${row.share_millionths / 10_000}% gain=${row.gain_millionths / 10_000}% ${state}")
+                }
+            }
+            out.push("\n")
+        }
+    }
+    if message.live.is_none() { out.push("The mixer is not running with these groups yet\n") }
+    out
+}

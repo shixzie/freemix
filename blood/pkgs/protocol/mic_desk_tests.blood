@@ -1,0 +1,97 @@
+namespace freemix.protocol
+
+priv fn md_id(id: u64) -> WireInputId { WireInputId { value: id } }
+
+priv fn md_server(epoch: u64 = 1) -> ServerIdentity {
+    ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: epoch, log_id: "log" }
+}
+
+priv fn md_config() -> MicDeskConfig {
+    MicDeskConfig { groups: [MicDeskGroup { members: [MicDeskMember { input: md_id(1), priority: 3 }, MicDeskMember { input: md_id(2) }] }] }
+}
+
+priv fn md_message(revision: u64, frame: u64) -> MicDeskMessage {
+    let config = md_config()
+    let live = MicDeskStatus {
+        fingerprint: config.fingerprint(), frame, groups: [MicDeskGroupStatus { number: 1, eligible: 2, open: 1, held: false }],
+        strips: [MicDeskStripStatus { input: md_id(1), number: 1, level_millionths: 250_000, eligible: true, open: true, ducked: false,
+            share_millionths: 990_000, gain_millionths: 994_987 }],
+    }
+    MicDeskMessage { request_id: "mic-1", server: md_server(), revision, config, live: .Some(live) }
+}
+
+test "mic desk: messages, commands and launch settings round-trip and are bounded" {
+    let m = md_message(4, 10)
+    m.validate()?
+    assert std.json.decode<MicDeskMessage>(std.json.encode(m))? == m
+    assert parse_mic_desk_config(std.json.encode(m.config))? == m.config
+    let short = parse_mic_desk_config("{\"groups\":[{\"members\":[{\"input\":3}]}]}")?
+    assert short.groups[0] == MicDeskGroup { members: [MicDeskMember { input: md_id(3) }] }
+    let .Err(why) = (try parse_mic_desk_config("{\"secret")) else { assert false; return }
+    assert why is .InvalidField { field, value } && !field.contains("secret") && !value.contains("secret")
+    for operation in [MicDeskOperation.SetGroup { group: m.config.groups[0].clone() }, .EnableGroup { number: 8, enabled: false },
+        .RemoveGroup { number: 1 }, .SetMember { number: 1, member: MicDeskMember { input: md_id(9) } },
+        .RemoveMember { input: md_id(9) }, .Clear].to_vec() {
+        let cmd = MicDeskCommand { fingerprint: 7, operation: operation.clone() }
+        cmd.validate()?
+        assert std.json.decode<MicDeskCommand>(std.json.encode(cmd))? == cmd && cmd.token().starts_with("mic_automix_")
+    }
+    // The largest desk still fits one record.
+    let full = MicDeskConfig {}
+    let next: u64 = 0
+    for n in 1..=8 {
+        let g = MicDeskGroup { number: n, name: "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"" }
+        for _ in 0..8 {
+            g.members.push(MicDeskMember { input: md_id(std.u64.MAX - next), weight_milli: 16_000, priority: 255 })
+            next += 1
+        }
+        full.groups.push(move g)
+    }
+    full.validate()?
+    assert std.json.encode(std.json.encode(full)).len() < 24 * 1024
+}
+
+test "mic desk: bad numbers, names, ranges and repeats are refused" {
+    for operation in [MicDeskOperation.EnableGroup { number: 0, enabled: true }, .RemoveGroup { number: 9 }, .RemoveMember { input: md_id(0) },
+        .SetMember { number: 1, member: MicDeskMember { input: md_id(1), weight_milli: 0 } },
+        .SetMember { number: 1, member: MicDeskMember { input: md_id(1), priority: 256 } },
+        .SetGroup { group: MicDeskGroup { name: "a\nb" } }, .SetGroup { group: MicDeskGroup { response_us: 999 } },
+        .SetGroup { group: MicDeskGroup { hold_us: 5_000_001 } }, .SetGroup { group: MicDeskGroup { threshold_millidb: 1 } },
+        .SetGroup { group: MicDeskGroup { priority_duck_millidb: -96_001 } }].to_vec() {
+        assert (try MicDeskCommand { fingerprint: 0, operation: operation.clone() }.validate()) is .Err(.InvalidField { .. })
+    }
+    let c = md_config()
+    c.groups.push(MicDeskGroup { number: 2, members: [MicDeskMember { input: md_id(2) }] })
+    assert (try c.validate()).is_err()
+    c.groups[1] = MicDeskGroup {}
+    assert (try c.validate()).is_err()
+}
+
+test "mic desk: telemetry must belong to the groups it comes with" {
+    let m = md_message(1, 1)
+    m.config.groups[0].hold_last = false
+    assert (try m.validate()).is_err()
+    m = md_message(1, 1)
+    if m.live is .Some(live) {
+        live.strips[0].input = md_id(7)
+        m.live = .Some(live.clone())
+    }
+    assert (try m.validate()).is_err()
+}
+
+test "mic desk: a view drops stale answers and forgets what an edit replaced" {
+    let view = MicDeskView.new(md_server(), 4)
+    assert view.command(.Clear).is_none()
+    assert !view.install(md_message(3, 9))? && view.install(md_message(4, 10))?
+    let other = md_message(9, 99)
+    other.server = md_server(2)
+    assert !view.install(other)? && !view.install(md_message(4, 9))? && view.install(md_message(4, 11))?
+    let seen = md_config().fingerprint()
+    assert view.command(.Clear) == .Some(MicDeskCommand { fingerprint: seen, operation: .Clear })
+    assert view.observe(md_server(), 5, .None) && view.current().is_some()
+    assert view.observe(md_server(), 6, .Some(MicDeskChange { fingerprint: seen })) && view.current().is_some()
+    assert !view.observe(md_server(), 6, .None)
+    assert view.observe(md_server(), 7, .Some(MicDeskChange { fingerprint: MicDeskConfig {}.fingerprint() })) && view.current().is_none()
+    assert !view.install(md_message(6, 20))? && view.install(md_message(7, 20))?
+    assert view.observe(md_server(), 9, .None) && view.current().is_none()
+}

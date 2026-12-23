@@ -1,5 +1,23 @@
 namespace freemix.protocol
 
+test "wire unions: client requests use a single validated external tag and tuple" {
+    let read: ClientMessage = .PtzDeskRequest(PtzDeskRequest { request_id: "status" })
+    let payload = "{\"0\":{\"request_id\":\"status\"}}"
+    let record = "{\"PtzDeskRequest\":${payload}}"
+    let line = "{\"Client\":{\"0\":${record}}}\n"
+    assert std.json.encode(read) == record
+    assert encode_client_line(read)? == line && decode_client_line(line)? == read
+    let embedded: WireMessage = .Client(read)
+    assert std.json.decode<WireMessage>(std.json.encode(embedded))? == embedded
+    for bad in [
+        "{\"PtzDeskRequest\":${payload},\"PtzDeskRequest\":${payload}}",
+        "{\"PtzDeskRequest\":${payload},\"MicDeskRequest\":${payload}}",
+        "{\"PtzDeskRequest\":{\"0\":{\"request_id\":\"x\"},\"0\":{\"request_id\":\"y\"}}}",
+        "{\"PtzDeskRequest\":{\"0\":{\"request_id\":\"\"}}}",
+        "{\"PtzDeskRequest\":{}}", "{\"Mystery\":${payload}}",
+    ] { assert (try decode_client_line("{\"Client\":{\"0\":${bad}}}\n")).is_err() }
+}
+
 // Keep the standalone unions interoperable with the framed message codec.
 // Journal fingerprints and retained event pages also use the bare variants.
 test "wire unions: command encoding keeps the external tag and specific field names" {

@@ -1,0 +1,61 @@
+namespace freemix.routing
+
+priv fn md_parse(line: str) -> MicDeskAction fails { Usage } { parse_mic_desk(std.text.split_whitespace(line))? }
+
+priv fn md_seen() -> freemix.protocol.MicDeskConfig {
+    freemix.protocol.MicDeskConfig { groups: [freemix.protocol.MicDeskGroup { number: 2, name: "Panel", hold_us: 1_500, members: [
+        freemix.protocol.MicDeskMember { input: freemix.protocol.WireInputId { value: 5 }, weight_milli: 2_500, priority: 4 }] }] }
+}
+
+test "mic desk: words become guarded commands that keep what was not typed" {
+    let seen = md_seen()
+    let made = parse_mic_desk(["mic", "group", "1", "Main desk", "response=12.5", "duck=-96", "silence=even"])?.command(seen)?
+    let .Some(cmd) = made else { assert false; return }
+    cmd.validate()?
+    assert cmd.fingerprint == seen.fingerprint() && cmd.operation == .SetGroup { group: freemix.protocol.MicDeskGroup {
+        number: 1, name: "Main desk", response_us: 12_500, priority_duck_millidb: -96_000, hold_last: false } }
+    let .Some(set) = md_parse("mic set 2 threshold=-42.25")?.command(seen)? else { assert false; return }
+    let want = seen.groups[0].clone()
+    want.threshold_millidb = -42_250
+    assert set.operation == .SetGroup { group: want }
+    let .Some(assign) = md_parse("mic assign 5 2 priority=0 off")?.command(seen)? else { assert false; return }
+    let member = freemix.protocol.MicDeskMember { input: freemix.protocol.WireInputId { value: 5 }, weight_milli: 2_500, enabled: false }
+    assert assign.operation == .SetMember { number: 2, member }
+    let .Some(off) = md_parse("mic off 2")?.command(seen)? else { assert false; return }
+    assert off.operation == .EnableGroup { number: 2, enabled: false }
+    let .Some(reset) = md_parse("mic reset")?.command(freemix.protocol.MicDeskConfig {})? else { assert false; return }
+    assert reset.operation == .Clear
+    for read in ["mic show", "mic config"] {
+        let action = md_parse(read)?
+        assert action.reads() && action.role() == .Audio && action.command(seen)?.is_none()
+    }
+}
+
+test "mic desk: bad words, and edits of what is not there, are refused" {
+    for bad in ["", "mic", "mic group 1", "mic group 9 A", "mic group 1 A name=B", "mic set 1", "mic set 1 hold", "mic set 1 hold=5001",
+        "mic set 1 hold=1 hold=2", "mic set 1 response=0", "mic set 1 response=0.5", "mic set 1 threshold=1", "mic set 1 duck=-96.001",
+        "mic set 1 duck=-1.2345", "mic set 1 silence=off", "mic set 1 name=", "mic assign 0 1", "mic assign 1 1 weight=0", "mic assign 1 1 weight=16.001",
+        "mic assign 1 1 priority=256", "mic assign 1 1 on off", "mic unassign", "mic delete 0", "mic show 1"] {
+        assert (try md_parse(bad)).is_err()
+    }
+    let seen = md_seen()
+    for missing in ["mic group 2 Again", "mic set 1 hold=1", "mic on 1", "mic delete 1", "mic assign 5 1", "mic unassign 6"] {
+        assert (try md_parse(missing)?.command(seen)).is_err()
+    }
+}
+
+test "mic desk: the text shows live shares, and the config is a launch setting" {
+    let seen = md_seen()
+    let message = freemix.protocol.MicDeskMessage {
+        request_id: "mic-1", revision: 1, config: seen.clone(),
+        server: freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" },
+    }
+    assert mic_desk_text(message).contains("not running with these groups yet")
+    message.live = .Some(freemix.protocol.MicDeskStatus { fingerprint: seen.fingerprint(), frame: 1,
+        groups: [freemix.protocol.MicDeskGroupStatus { number: 2, eligible: 1, open: 1, held: false }],
+        strips: [freemix.protocol.MicDeskStripStatus { input: freemix.protocol.WireInputId { value: 5 }, number: 2, level_millionths: 100_000,
+            eligible: true, open: true, ducked: false, share_millionths: 1_000_000, gain_millionths: 1_000_000 }] })
+    message.validate()?
+    assert mic_desk_text(message) == "mic group 2 \"Panel\" on response=30 hold=1.5 threshold=-50 duck=-20 silence=hold open=1/1\n  input 5 weight=2.5 priority=4 share=100% gain=100% open\n"
+    assert freemix.protocol.parse_mic_desk_config(mic_launch_text(seen))? == seen
+}

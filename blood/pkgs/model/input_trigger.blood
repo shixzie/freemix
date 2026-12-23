@@ -1,0 +1,175 @@
+namespace freemix.model
+
+// Per-input trigger rules (IN-027). A rule says when a saved shortcut fires;
+// it holds no role, no rights and no action of its own. What a shortcut may
+// do is decided when it fires, for the caller the host chose.
+
+pub const MAX_INPUT_TRIGGERS: u64 = 64
+pub const MAX_INPUT_TRIGGER_FRAMES: u32 = 90_000
+pub const MAX_INPUT_TRIGGER_CLOCK_MS: i64 = 360_000_000
+pub const MAX_INPUT_TRIGGER_CLOCK_NAME_BYTES: u64 = 64
+pub const MAX_INPUT_TRIGGER_JSON_BYTES: u64 = 65_536
+
+/// Everything here is seen on the authority itself. Calls and meeting guests
+/// have no engine event, so there is no variant that would never fire.
+@derive(Eq, Show, std.Json)
+pub enum InputTriggerEvent {
+    /// The input reached or left the main Program bus: at once for a cut, at
+    /// the end of a fade and at the cut point of a Stinger.
+    TransitionIn
+    TransitionOut
+    /// The input was taken to or off a main overlay channel. An overlay
+    /// counts from the command, not from the end of its own fade.
+    OverlayIn
+    OverlayOut
+    /// A clip or media list played to its end. A loop does not complete.
+    Completed
+    /// Source frames since the trim in point, and left before the end.
+    PlaybackTime { frames: u32 }
+    PlaybackRemaining { frames: u32 }
+    /// A timer that counts down completes at zero. One that counts up does so
+    /// at its limit or, without one, at zero from a negative value. `Time` is
+    /// the value the clock shows, `Remaining` what is left to completion.
+    CountdownCompleted { clock: str }
+    CountdownTime { clock: str, value_ms: i64 }
+    CountdownRemaining { clock: str, remaining_ms: i64 }
+    /// The replay deck played to the end of its range. Only for an input
+    /// that shows the deck.
+    ReplayCompleted
+}
+
+@derive(Eq, Show)
+pub struct InputTriggerRule {
+    pub id: u64
+    pub input: freemix.types.InputId
+    pub event: InputTriggerEvent
+    pub shortcut: u64
+    pub enabled: bool = true
+    pub delay_frames: u32 = 0
+    /// Counted from the last event that was accepted.
+    pub cooldown_frames: u32 = 0
+    /// Drops a delayed action when the input leaves again before it is due.
+    pub while_active: bool = false
+}
+
+/// Trigger files use the same numeric input IDs as the launch flags. Keep
+/// the typed ID in the watch so a shortcut ID cannot stand in for a source.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TriggerFileRule {
+    id: u64
+    input: u64
+    event: InputTriggerEvent
+    shortcut: u64
+    enabled: bool = true
+    delay_frames: u32 = 0
+    cooldown_frames: u32 = 0
+    while_active: bool = false
+}
+
+impl std.Json for InputTriggerRule {
+    fn to_json(rule: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<TriggerFileRule>(TriggerFileRule {
+            id: rule.id, input: rule.input.value, event: rule.event.clone(), shortcut: rule.shortcut,
+            enabled: rule.enabled, delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames,
+            while_active: rule.while_active,
+        }, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<InputTriggerRule>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let rule = std.Json.from_json_at<TriggerFileRule>(bytes, mut at, depth)?
+        InputTriggerRule {
+            id: rule.id, input: freemix.types.InputId { value: rule.input }, event: rule.event.clone(), shortcut: rule.shortcut,
+            enabled: rule.enabled, delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames,
+            while_active: rule.while_active,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "trigger rule", found: .Missing }
+    }
+}
+
+/// Rules run in list order when one event matches several of them.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InputTriggerConfig {
+    pub rules: Vec<InputTriggerRule>
+}
+
+pub fn InputTriggerEvent.clock_name(event: InputTriggerEvent) -> Option<str> {
+    match event {
+        .CountdownCompleted { clock } | .CountdownTime { clock, .. } | .CountdownRemaining { clock, .. } => .Some(clock.clone()),
+        _ => .None,
+    }
+}
+
+/// The clock value whose crossing fires a countdown rule, for a timer that
+/// completes at `target`.
+pub fn InputTriggerEvent.clock_mark(event: InputTriggerEvent, target: i64, down: bool) -> Option<i64> {
+    match event {
+        .CountdownCompleted { .. } => .Some(target),
+        .CountdownTime { value_ms, .. } => .Some(value_ms),
+        .CountdownRemaining { remaining_ms, .. } => .Some(if down { target + remaining_ms } else { target - remaining_ms }),
+        _ => .None,
+    }
+}
+
+priv fn input_trigger_clock_is_valid(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > MAX_INPUT_TRIGGER_CLOCK_NAME_BYTES { return false }
+    for ch in name.chars() { if ch < 32 || ch == 127 { return false } }
+    true
+}
+
+priv fn validate_input_trigger(rule: InputTriggerRule) -> () fails { ModelError } {
+    if rule.id == 0 || rule.shortcut == 0 || rule.input.value == 0 { fail ModelError.InvalidId { value: 0 } }
+    if rule.delay_frames > MAX_INPUT_TRIGGER_FRAMES { fail ModelError.OutOfRange { field: "input_triggers.delay_frames" } }
+    if rule.cooldown_frames > MAX_INPUT_TRIGGER_FRAMES { fail ModelError.OutOfRange { field: "input_triggers.cooldown_frames" } }
+    if rule.while_active && !(rule.event is .TransitionIn | .OverlayIn) {
+        fail ModelError.Invalid { field: "input_triggers.while_active", detail: "only for transition in and overlay in" }
+    }
+    if rule.event.clock_name() is .Some(name) && !input_trigger_clock_is_valid(name) {
+        fail ModelError.OutOfRange { field: "input_triggers.clock" }
+    }
+    match rule.event {
+        .PlaybackTime { frames } | .PlaybackRemaining { frames } =>
+            if frames == 0 { fail ModelError.OutOfRange { field: "input_triggers.frames" } },
+        .CountdownTime { value_ms, .. } =>
+            if value_ms < 0 - MAX_INPUT_TRIGGER_CLOCK_MS || value_ms > MAX_INPUT_TRIGGER_CLOCK_MS {
+                fail ModelError.OutOfRange { field: "input_triggers.value_ms" }
+            },
+        .CountdownRemaining { remaining_ms, .. } =>
+            if remaining_ms <= 0 || remaining_ms > MAX_INPUT_TRIGGER_CLOCK_MS {
+                fail ModelError.OutOfRange { field: "input_triggers.remaining_ms" }
+            },
+        _ => {},
+    }
+}
+
+pub fn validate_input_triggers(config: InputTriggerConfig) -> () fails { ModelError } {
+    if config.rules.len() > MAX_INPUT_TRIGGERS {
+        fail ModelError.TooMany { what: "input_triggers", count: config.rules.len(), maximum: MAX_INPUT_TRIGGERS }
+    }
+    for i in 0..config.rules.len() {
+        validate_input_trigger(config.rules[i])?
+        for j in 0..i {
+            if config.rules[j].id == config.rules[i].id {
+                fail ModelError.DuplicateId { what: "input_triggers", id: config.rules[i].id }
+            }
+        }
+    }
+}
+
+/// Reads a launch file's text. The caller reads the file.
+pub fn input_triggers_from_json(text: str) -> InputTriggerConfig fails { ModelError } {
+    if text.len() > MAX_INPUT_TRIGGER_JSON_BYTES { fail ModelError.OutOfRange { field: "input_triggers" } }
+    let config = try { std.json.decode<InputTriggerConfig>(text)? } catch {
+        _ => fail ModelError.Invalid { field: "input_triggers", detail: "not a valid trigger list" }
+    }
+    validate_input_triggers(config)?
+    config
+}

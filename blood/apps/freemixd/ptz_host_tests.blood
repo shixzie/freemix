@@ -1,0 +1,260 @@
+namespace freemixd_main
+
+// ---- one simulated camera on a network in memory
+
+priv struct PhState {
+    camera: freemix.ptz.SimViscaIpCamera
+    mail: Vec<Vec<u8>> = []
+    deaf: bool = false
+    sent: u64 = 0
+    closed: u64 = 0
+}
+
+priv shareable service PhWire {
+    fn sent(bytes: [u8])
+    fn next() -> Option<Vec<u8>>
+    fn deaf(on: bool)
+    fn closed()
+    fn pan() -> i32
+    /// Datagrams sent, sockets closed.
+    fn view() -> (u64, u64)
+}
+
+priv fn ph_state() -> std.sync.Mutex<PhState> {
+    std.sync.Mutex.new(PhState { camera: freemix.ptz.SimViscaIpCamera.new(freemix.ptz.SimViscaCamera.new()) })
+}
+
+priv layer PhWire.Memory: PhWire {
+    let state: std.sync.Mutex<PhState> = ph_state()
+    fn sent(bytes: [u8]) {
+        state.with { mut s =>
+            s.sent += 1
+            if !s.deaf { for reply in s.camera.receive(bytes) { s.mail.push(reply.clone()) } }
+        }
+    }
+    fn next() -> Option<Vec<u8>> { state.with { mut s => if s.mail.is_empty() { Option<Vec<u8>>.None } else { s.mail.try_remove(0) } } }
+    fn deaf(on: bool) { state.with { mut s => s.deaf = on } }
+    fn closed() { state.with { mut s => s.closed += 1 } }
+    fn pan() -> i32 { state.with { s => s.camera.camera.pan_velocity } }
+    fn view() -> (u64, u64) { state.with { s => (s.sent, s.closed) } }
+}
+
+priv bundle TestViscaNetwork = { PhWire.Memory, PhNet }
+
+priv fn ph_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+priv fn ph_at() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 7]), 52_381) }
+
+priv layer PhNet: std.sys.Net needs { PhWire } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if !(kind is .Datagram) { fail ph_io(.Invalid) }
+        std.os.from_raw(910)
+    }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 4000 }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let .Some(bytes) = PhWire.next() else { fail ph_io(.WouldBlock) }
+        into.push_bytes(bytes.view_of())
+        std.sys.DatagramInfo { addr: ph_at(), len: bytes.len() }
+    }
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr != ph_at() { fail ph_io(.Denied) }
+        PhWire.sent(bytes)
+        bytes.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        PhWire.closed()
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail ph_io(.Invalid) }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+}
+
+priv fn ph_core() -> freemix.control.ControlCore { freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo()) }
+
+priv fn ph_grants(input: u64) -> Vec<freemix.ptz.PtzGrant> {
+    [freemix.ptz.PtzGrant { input, endpoint: ph_at(), presets: 0 }].to_vec()
+}
+
+priv fn ph_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: 11, role }
+}
+
+priv fn ph_call(command: freemix.protocol.PtzCommand) -> freemix.protocol.PtzControlRequest {
+    freemix.protocol.PtzControlRequest { request_id: "r", expected_revision: .None, deadline_ms: .None, command }
+}
+
+priv fn ph_drive(target: freemix.protocol.PtzTarget, serial: u64) -> freemix.protocol.PtzControlRequest {
+    ph_call(.Drive { target, serial, pan: 1000, tilt: 0, zoom: 0, focus: 0, hold_ms: 200 })
+}
+
+priv fn ph_look(core: freemix.control.ControlCore, now: u64) -> Option<freemix.protocol.PtzDeskCamera>
+    needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    match ptz_read_show(core, ph_caller(.Viewer), freemix.protocol.PtzDeskRequest { request_id: "s" }, now) {
+        .Ok(status) => if status.cameras.is_empty() { .None } else { .Some(status.cameras[0].clone()) },
+        .Err(_) => .None,
+    }
+}
+
+/// Waits for real time to pass, up to two seconds.
+priv fn ph_until_pan(speed: i32) -> bool needs { PhWire, std.tasks.Tasks } {
+    for _ in 0..1000 {
+        if PhWire.pan() == speed { return true }
+        std.tasks.sleep(std.time.millis(2)) ?? ()
+    }
+    false
+}
+
+test "ptz host: boot accepts only grants for open inputs of the loaded show" {
+    let show = freemix.engine.ShowState.demo()
+    let roster = ptz_roster(show)
+    assert roster.len() == show.inputs.len() && roster[0].input == show.inputs[0].id.value
+    let first = roster[0].input
+    let config = ptz_boot(ph_grants(first), show, 5)?
+    assert config.run == 5 && config.grants.len() == 1
+    assert (try ptz_boot(ph_grants(first), show, 0)).is_err() && (try ptz_boot([], show, 0)).is_ok()
+    let twice = ph_grants(first)
+    twice.push(ph_grants(roster[1].input)[0])
+    assert (try ptz_boot(twice, show, 5)).is_err()
+    let .Err(e) = (try ptz_boot(ph_grants(4_000), show, 5)) else { assert false; return }
+    assert e.message.contains("4000") && !e.message.contains("192.0")
+    show.inputs[0].lifecycle.closed = true
+    show.inputs[1].generation = 9
+    let after = ptz_roster(show)
+    assert after.len() == roster.len() - 1 && after[0].generation == 9
+    assert (try ptz_boot(ph_grants(first), show, 5)).is_err()
+}
+
+test "ptz host: requests are bound to the show, authorized, and leave the project alone" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { PhWire.Memory, freemix.auth.AuthGate.Memory } {
+        provide { PhNet } {
+            provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+                assert freemix.ptz.PtzDesk.open()? == 1
+                // Reading binds the input, and the next polls reach the camera.
+                assert ph_look(core, 0) is .Some(c) && c.state == .Connecting
+                for i in 0..5 { freemix.ptz.PtzDesk.poll_once(i * 10) }
+                let .Some(camera) = ph_look(core, 50) else { assert false; return }
+                assert camera.state == .Ready && camera.resting
+                let sent = PhWire.view().0
+                let drive = ph_drive(camera.target(5), 1)
+                assert ptz_control_show(core, ph_caller(.Viewer), drive, 60) is .Rejected { code: "forbidden", .. }
+                assert ptz_control_show(core, ph_caller(.Graphics), drive, 60) is .Rejected { code: "forbidden", .. }
+                assert PhWire.view().0 == sent && PhWire.pan() == 0
+                assert ptz_control_show(core, ph_caller(.Operator), drive, 60) is .Accepted { revision: 0, .. } && PhWire.pan() == 24
+                let stop = ph_call(.Stop { input: freemix.protocol.WireInputId { value: input } })
+                assert ptz_control_show(core, ph_caller(.Operator), stop, 70) is .Accepted { .. } && PhWire.pan() == 0
+                assert core.revision() == 0 && core.journal_sequence == 0
+            }
+            // Without a grant there is nothing to move and nothing is sent.
+            provide { freemix.ptz.PtzDesk.Off } {
+                let sent = PhWire.view().0
+                let stop = ph_call(.Stop { input: freemix.protocol.WireInputId { value: input } })
+                assert ptz_control_show(core, ph_caller(.Operator), stop, 80) is .Rejected { code: "unavailable", .. }
+                assert ph_look(core, 80) is .None && PhWire.view().0 == sent
+            }
+        }
+    }
+}
+
+test "ptz host: the worker ends a drive while no frame is made, and stops on the way out" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { PhWire.Memory, freemix.auth.AuthGate.Memory, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { PhNet } {
+            provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+                assert freemix.ptz.PtzDesk.open()? == 1
+                ptz_bind_show(core, ptz_now())
+                let ending = std.sync.Atomic.new(false)
+                scope {
+                    let worker = fork { ptz_worker(ending) }
+                    defer worker.join_ok()
+                    defer ptz_end(ending)
+                    let ready = false
+                    for _ in 0..1000 {
+                        if ph_look(core, ptz_now()) is .Some(c) && c.state == .Ready && c.resting {
+                            ready = true
+                            break
+                        }
+                        std.tasks.sleep(std.time.millis(2)) ?? ()
+                    }
+                    assert ready
+                    let .Some(camera) = ph_look(core, ptz_now()) else { assert false; return }
+                    assert ptz_control_show(core, ph_caller(.Operator), ph_drive(camera.target(5), 1), ptz_now()) is .Accepted { .. }
+                    // From here nothing binds, ticks or polls on this side.
+                    assert ph_until_pan(0)
+                    let .Some(camera) = ph_look(core, ptz_now()) else { assert false; return }
+                    assert !camera.held && camera.epoch == 2
+                    assert ptz_control_show(core, ph_caller(.Operator), ph_drive(camera.target(5), 1), ptz_now()) is .Accepted { .. }
+                }
+                assert PhWire.pan() == 0 && PhWire.view().1 == 1
+            }
+        }
+    }
+}
+
+test "ptz host: in simulated time a drive ends on its limit and the reactor may stay away" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { PhWire.Memory, freemix.auth.AuthGate.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { PhNet } {
+            provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+                assert freemix.ptz.PtzDesk.open()? == 1
+                ptz_bind_show(core, ptz_now())
+                let ending = std.sync.Atomic.new(false)
+                scope {
+                    let worker = fork { ptz_worker(ending) }
+                    defer worker.join_ok()
+                    defer ptz_end(ending)
+                    std.tasks.sleep(std.time.millis(100)) ?? ()
+                    let .Some(camera) = ph_look(core, ptz_now()) else { return assert false }
+                    assert camera.state == .Ready && camera.resting
+                    assert ptz_control_show(core, ph_caller(.Operator), ph_drive(camera.target(5), 1), ptz_now()) is .Accepted { .. }
+                    std.tasks.sleep(std.time.millis(185)) ?? ()
+                    assert PhWire.pan() == 24
+                    std.tasks.sleep(std.time.millis(30)) ?? ()
+                    assert PhWire.pan() == 0
+                }
+                assert PhWire.view().1 == 1
+            }
+        }
+    }
+}
+
+test "ptz host: shutdown repeats stops for a bounded time" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { PhWire.Memory, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        provide { PhNet } {
+            for silent in [false, true] {
+                provide { freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(input) }) } {
+                    let _ = freemix.ptz.PtzDesk.open()?
+                    ptz_bind_show(core, ptz_now())
+                    for _ in 0..5 { freemix.ptz.PtzDesk.poll_once(ptz_now()) }
+                    PhWire.deaf(silent)
+                    let (sent, closed) = PhWire.view()
+                    let started = ptz_now()
+                    assert ptz_shutdown() == !silent
+                    let (after, ended) = PhWire.view()
+                    let took = ptz_now() - started
+                    assert ended == closed + 1
+                    // At least the first stops, three repeats and the farewell.
+                    if silent { assert after - sent >= 15 && took == PTZ_SHUTDOWN_MS } else { assert took <= PTZ_TURN_MS }
+                }
+            }
+        }
+    }
+}

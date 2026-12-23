@@ -10,6 +10,7 @@ priv enum EditEventJson {
     SceneLayoutChanged { change: SceneLayoutChange, history: EditHistoryStatus }
     TitleChanged { change: TitleChange, history: EditHistoryStatus }
     MixerChanged { change: MixerChange, history: EditHistoryStatus }
+    MicAutomixChanged { change: MicDeskChange, history: EditHistoryStatus }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
     InputRenamed { input: WireInputId, name: str }
     InputAdded { input: WireInputId, name: str }
@@ -56,6 +57,7 @@ priv fn edit_payload(move value: EditEventJson) -> EventPayload {
         .SceneLayoutChanged { change, history } => .SceneLayoutChanged { change, history },
         .TitleChanged { change, history } => .TitleChanged { change, history },
         .MixerChanged { change, history } => .MixerChanged { change, history },
+        .MicAutomixChanged { change, history } => .MicAutomixChanged { change, history },
         .ShortcutChanged { change, total, history } => .ShortcutChanged { change, total, history },
         .InputRenamed { input, name } => .InputRenamed { input, name },
         .InputAdded { input, name } => .InputAdded { input, name },
@@ -101,6 +103,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .SceneLayoutChanged { change, history } => std.Json.to_json<EditEventJson>(.SceneLayoutChanged { change, history }, mut out, mut at),
         .TitleChanged { change, history } => std.Json.to_json<EditEventJson>(.TitleChanged { change, history }, mut out, mut at),
         .MixerChanged { change, history } => std.Json.to_json<EditEventJson>(.MixerChanged { change, history }, mut out, mut at),
+        .MicAutomixChanged { change, history } => std.Json.to_json<EditEventJson>(.MicAutomixChanged { change, history }, mut out, mut at),
         .ShortcutChanged { change, total, history } =>
             std.Json.to_json<EditEventJson>(.ShortcutChanged { change, total, history }, mut out, mut at),
         .InputRenamed { input, name } => std.Json.to_json<EditEventJson>(.InputRenamed { input, name }, mut out, mut at),

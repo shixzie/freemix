@@ -1,0 +1,365 @@
+namespace freemix.engine
+
+// Watches one show for the events that input trigger rules name (IN-027).
+// It only reports matches. Nothing here plans, submits or changes the show.
+//
+// Call `observe_tick` once after the runtime half of a tick and `observe` once
+// after every commit, in the order they happened. Only a tick lets time pass:
+// a clock or deck that a commit sets, stops or replaces starts afresh. Bus and overlay changes come from the events, so a
+// take that is reversed within one revision still counts. Clip, clock and
+// replay positions have no events of their own and are compared instead.
+
+/// Signals kept between two drains. If the watch loses ordering, cancel
+/// queued work: the lost signal might itself have been a cancellation.
+pub const MAX_INPUT_TRIGGER_SIGNALS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum InputTriggerSignal {
+    /// `generation` is the opening of the input that caused it.
+    Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64 }
+    /// The state that a `while_active` rule waits on has ended.
+    Ended { rule: u64 }
+    /// The project was replaced. Nothing that is still waiting belongs to it.
+    Reset
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputTriggerLaunchIssue {
+    InvalidConfig
+    UnknownInput { rule: u64 }
+    UnknownShortcut { rule: u64 }
+    /// The input has no clip, list or deck that this event could come from.
+    WrongInput { rule: u64 }
+    /// The project's clock shows a time and is no timer. A name without a
+    /// clock is allowed, because an operation can still make one.
+    WrongClock { rule: u64 }
+}
+
+@derive(Copy, Eq)
+priv struct TriggerClip {
+    input: freemix.types.InputId
+    cue: u64
+    active: bool
+    ended: bool
+    loops: u64
+    elapsed: u64
+    length: u64
+    /// False while the source still grows; its end is not known yet.
+    complete: bool
+}
+
+@derive(Eq)
+priv struct TriggerClock {
+    name: str
+    value_ms: i64
+    running: bool
+}
+
+priv enum TriggerFact {
+    Input { input: freemix.types.InputId, event: freemix.model.InputTriggerEvent }
+    Clip { before: TriggerClip, after: TriggerClip, completed: bool }
+    Clock { name: str, from_ms: i64, to_ms: i64, target: i64, down: bool }
+    Replay
+}
+
+pub struct InputTriggerWatch {
+    priv rules: Vec<freemix.model.InputTriggerRule>
+    /// Same order as `rules`. A removed input leaves its rules unbound: a
+    /// later input with the same id is not the one the rule was made for.
+    priv bound: Vec<bool>
+    priv overlays: Vec<Option<freemix.types.InputId>>
+    priv clips: Vec<TriggerClip>
+    priv clocks: Vec<TriggerClock>
+    priv replay_playing: bool
+    priv signals: Vec<InputTriggerSignal>
+    priv dropped: u64
+    priv overflow: bool = false
+}
+
+/// A watch without rules. It costs nothing and never signals.
+pub fn InputTriggerWatch.off() -> InputTriggerWatch {
+    InputTriggerWatch {
+        rules: [], bound: [], overlays: [], clips: [], clocks: [], replay_playing: false, signals: [], dropped: 0,
+    }
+}
+
+priv fn trigger_input_fits(show: ShowState, rule: freemix.model.InputTriggerRule) -> bool {
+    let .Some(i) = show.input_index(rule.input) else { return false }
+    match rule.event {
+        .Completed => show.inputs[i].source is .Media { .. } || show.media_list_index(rule.input).is_some(),
+        .PlaybackTime { .. } | .PlaybackRemaining { .. } => show.inputs[i].source is .Media { .. },
+        .ReplayCompleted => show.inputs[i].source is .Replay,
+        _ => true,
+    }
+}
+
+/// Checks `config` against the open show and starts from its present state,
+/// so whatever is already on air or already over does not fire.
+pub fn InputTriggerWatch.launch(config: freemix.model.InputTriggerConfig, show: ShowState)
+    -> Result<InputTriggerWatch, InputTriggerLaunchIssue> {
+    if (try freemix.model.validate_input_triggers(config)).is_err() { return .Err(.InvalidConfig) }
+    let watch = InputTriggerWatch.off()
+    for rule in config.rules {
+        if !show.has_input(rule.input) { return .Err(.UnknownInput { rule: rule.id }) }
+        if show.shortcut_index(rule.shortcut).is_none() { return .Err(.UnknownShortcut { rule: rule.id }) }
+        if !trigger_input_fits(show, rule) { return .Err(.WrongInput { rule: rule.id }) }
+        if rule.event.clock_name() is .Some(name) && show.clock_index(name) is .Some(at) &&
+            show.clocks[at].saved is .Some(saved) && !(saved.kind is .ShowElapsed) {
+            return .Err(.WrongClock { rule: rule.id })
+        }
+        if !rule.enabled { continue }
+        watch.rules.push(rule.clone())
+        watch.bound.push(true)
+    }
+    watch.settle(show)
+    .Ok(move watch)
+}
+
+pub fn InputTriggerWatch.is_off(watch: InputTriggerWatch) -> bool { watch.rules.is_empty() }
+
+/// The armed rules, in the order they run.
+pub fn InputTriggerWatch.rules(watch: InputTriggerWatch) -> Vec<freemix.model.InputTriggerRule> { watch.rules.clone() }
+
+/// Rules whose input was removed since the launch.
+pub fn InputTriggerWatch.unbound(watch: InputTriggerWatch) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..watch.rules.len() { if !watch.bound[i] { out.push(watch.rules[i].id) } }
+    out
+}
+
+pub fn InputTriggerWatch.dropped(watch: InputTriggerWatch) -> u64 { watch.dropped }
+
+pub fn InputTriggerWatch.drain(mut watch: InputTriggerWatch) -> Vec<InputTriggerSignal> {
+    watch.overflow = false
+    std.mem.replace(mut watch.signals, [])
+}
+
+priv fn trigger_overlays(show: ShowState) -> Vec<Option<freemix.types.InputId>> {
+    let out: Vec<Option<freemix.types.InputId>> = []
+    for ch in show.switcher.overlays {
+        // An overlay fading out was already turned off.
+        let leaving = ch.automatic is .Some(run) && !run.target_active && !run.hold
+        out.push(if ch.active && !leaving { ch.source } else { .None })
+    }
+    out
+}
+
+priv fn trigger_clips(show: ShowState) -> Vec<TriggerClip> {
+    let out: Vec<TriggerClip> = []
+    for slot in show.media {
+        let p = slot.playback
+        let end = p.playable_end().value
+        out.push(TriggerClip {
+            input: slot.input, cue: slot.cue_generation, active: p.state is .Playing | .Waiting,
+            // A clip that stops at its end rewinds; only a command that also
+            // moves `cue` can stop it anywhere else.
+            ended: p.state is .Ended | .Stopped,
+            loops: p.loops, elapsed: p.position().value.saturating_sub(p.trim_in),
+            length: end.saturating_sub(p.trim_in), complete: p.is_complete(),
+        })
+    }
+    for slot in show.media_lists {
+        out.push(TriggerClip {
+            input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
+            loops: 0, elapsed: 0, length: 0, complete: false,
+        })
+    }
+    out
+}
+
+priv fn InputTriggerWatch.settle(mut watch: InputTriggerWatch, show: ShowState) {
+    if watch.rules.is_empty() { return }
+    watch.overlays = trigger_overlays(show)
+    watch.clips = trigger_clips(show)
+    watch.clocks = show.clocks.map { c => TriggerClock { name: c.name.clone(), value_ms: c.value_ms, running: c.running } }
+    watch.replay_playing = show.replay.playing
+}
+
+priv fn InputTriggerWatch.push(mut watch: InputTriggerWatch, signal: InputTriggerSignal) {
+    if watch.overflow {
+        watch.dropped = watch.dropped.saturating_add(1)
+        return
+    }
+    if watch.signals.len() >= MAX_INPUT_TRIGGER_SIGNALS {
+        watch.dropped = watch.dropped.saturating_add(watch.signals.len() + 1)
+        watch.signals.clear()
+        watch.signals.push(.Reset)
+        watch.overflow = true
+        return
+    }
+    watch.signals.push(signal)
+}
+
+priv fn trigger_reached(mark: u64, before: TriggerClip, after: TriggerClip, wrapped: bool, completed: bool) -> bool {
+    if wrapped { return (mark > before.elapsed && mark <= before.length) || mark <= after.elapsed }
+    mark > before.elapsed && mark <= (if completed { before.length } else { after.elapsed })
+}
+
+priv fn trigger_clip_matches(event: freemix.model.InputTriggerEvent, before: TriggerClip, after: TriggerClip, completed: bool) -> bool {
+    let wrapped = after.loops != before.loops
+    match event {
+        .Completed => completed,
+        .PlaybackTime { frames } => trigger_reached(frames.to_u64(), before, after, wrapped, completed),
+        .PlaybackRemaining { frames } => {
+            // A clip no longer than this never had more than that left.
+            let left = frames.to_u64()
+            before.complete && left < before.length && trigger_reached(before.length - left, before, after, wrapped, completed)
+        },
+        _ => false,
+    }
+}
+
+priv fn trigger_matches(show: ShowState, rule: freemix.model.InputTriggerRule, fact: TriggerFact) -> bool {
+    match fact {
+        .Input { input, event } => rule.input == input && rule.event == event,
+        .Clip { before, after, completed } => rule.input == after.input && trigger_clip_matches(rule.event, before, after, completed),
+        .Clock { name, from_ms, to_ms, target, down } => {
+            let .Some(clock) = rule.event.clock_name() else { return false }
+            let .Some(mark) = rule.event.clock_mark(target, down) else { return false }
+            clock == name && (if down { from_ms > mark && mark >= to_ms } else { from_ms < mark && mark <= to_ms })
+        },
+        .Replay => rule.event is .ReplayCompleted &&
+            (show.input_index(rule.input) is .Some(i) && show.inputs[i].source is .Replay),
+    }
+}
+
+priv fn InputTriggerWatch.report(mut watch: InputTriggerWatch, show: ShowState, frame: u64, fact: TriggerFact) {
+    for i in 0..watch.rules.len() {
+        if !watch.bound[i] { continue }
+        let rule = watch.rules[i].clone()
+        if rule.while_active && fact is .Input { input, event } && input == rule.input {
+            let over = match rule.event {
+                .TransitionIn => event is .TransitionOut,
+                .OverlayIn => event is .OverlayOut,
+                _ => false,
+            }
+            if over { watch.push(.Ended { rule: rule.id }) }
+        }
+        if !trigger_matches(show, rule, fact) { continue }
+        let .Some(row) = show.input_index(rule.input) else { continue }
+        if show.inputs[row].lifecycle.closed { continue }
+        watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame })
+    }
+}
+
+priv fn InputTriggerWatch.report_input(mut watch: InputTriggerWatch, show: ShowState, frame: u64, input: freemix.types.InputId,
+    event: freemix.model.InputTriggerEvent) {
+    watch.report(show, frame, .Input { input, event: event.clone() })
+}
+
+/// `next` replaces whatever the channel showed.
+priv fn InputTriggerWatch.overlay(mut watch: InputTriggerWatch, show: ShowState, frame: u64, channel: u8,
+    next: Option<freemix.types.InputId>) {
+    if channel == 0 || channel.to_u64() > watch.overlays.len() { return }
+    let slot = channel.to_u64() - 1
+    let before = watch.overlays[slot]
+    if before == next { return }
+    watch.overlays[slot] = next
+    if before is .Some(input) { watch.report_input(show, frame, input, .OverlayOut) }
+    if next is .Some(input) { watch.report_input(show, frame, input, .OverlayIn) }
+}
+
+priv fn InputTriggerWatch.unbind(mut watch: InputTriggerWatch, input: Option<freemix.types.InputId>) {
+    for i in 0..watch.rules.len() {
+        if !watch.bound[i] { continue }
+        if input.is_none() || input == .Some(watch.rules[i].input) {
+            watch.bound[i] = false
+            let id = watch.rules[i].id
+            if input.is_some() { watch.push(.Ended { rule: id }) }
+        }
+    }
+}
+
+/// The host has two independent recorded decks. A finish belongs only to
+/// the input generation that actually played it.
+pub fn InputTriggerWatch.replay_ended(mut watch: InputTriggerWatch, show: ShowState, input: freemix.types.InputId,
+    generation: u64, frame: u64) {
+    if watch.is_off() { return }
+    let .Some(i) = show.input_index(input) else { return }
+    if show.inputs[i].generation != generation || !(show.inputs[i].source is .Replay) { return }
+    watch.report_input(show, frame, input, .ReplayCompleted)
+}
+
+priv fn InputTriggerWatch.switcher_event(mut watch: InputTriggerWatch, show: ShowState, frame: u64, event: freemix.switcher.SwitcherEvent) {
+    match event {
+        .ProgramChanged { mix, previous, program } => {
+            if mix != 1 || previous == program { return }
+            if previous is .Input(input) { watch.report_input(show, frame, input, .TransitionOut) }
+            if program is .Input(input) { watch.report_input(show, frame, input, .TransitionIn) }
+        },
+        .OverlayTaken { channel, source } | .OverlayQueueAdvanced { channel, source, .. } =>
+            watch.overlay(show, frame, channel, .Some(source)),
+        .OverlayUpdated { channel, source } => {
+            // An update of a channel that is off only prepares it.
+            let on = channel > 0 && channel.to_u64() <= watch.overlays.len() && watch.overlays[channel.to_u64() - 1].is_some()
+            if on { watch.overlay(show, frame, channel, .Some(source)) }
+        },
+        .OverlayTurnedOff { channel } => watch.overlay(show, frame, channel, .None),
+        _ => {},
+    }
+}
+
+/// Matches one commit. A clock it changed is only a new starting point.
+pub fn InputTriggerWatch.observe(mut watch: InputTriggerWatch, show: ShowState, events: [EngineEvent], frame: u64) {
+    watch.compare(show, events, frame, false)
+}
+
+/// Matches the runtime half of a tick, before anything commits on its frame.
+/// `ClockChanged` here means that a timer ran out by itself.
+pub fn InputTriggerWatch.observe_tick(mut watch: InputTriggerWatch, show: ShowState, events: [EngineEvent], frame: u64) {
+    watch.compare(show, events, frame, true)
+}
+
+/// Signals come out in event order, then clips, clocks and replay, and in
+/// rule order for each of them.
+priv fn InputTriggerWatch.compare(mut watch: InputTriggerWatch, show: ShowState, events: [EngineEvent], frame: u64, ticked: bool) {
+    if watch.rules.is_empty() { return }
+    for event in events {
+        match event {
+            .ProjectReplaced { .. } => {
+                // The rules were checked against the project before this one.
+                watch.unbind(.None)
+                watch.signals.clear()
+                watch.push(.Reset)
+                watch.settle(show)
+                return
+            },
+            .InputRemoved { input } => watch.unbind(.Some(input)),
+            .Switcher(inner) => watch.switcher_event(show, frame, inner),
+            _ => {},
+        }
+    }
+    for after in trigger_clips(show) {
+        for i in 0..watch.clips.len() {
+            let before = watch.clips[i]
+            if before.input != after.input || before.cue != after.cue { continue }
+            let completed = before.active && after.ended
+            let moved = before.active && (after.elapsed > before.elapsed || after.loops != before.loops)
+            if completed || moved { watch.report(show, frame, .Clip { before, after, completed }) }
+            break
+        }
+    }
+    if ticked { watch.time_passed(show, frame) }
+    watch.settle(show)
+}
+
+priv fn InputTriggerWatch.time_passed(mut watch: InputTriggerWatch, show: ShowState, frame: u64) {
+    for clock in show.clocks {
+        let down = clock.setup is .Some(rule) && rule.direction is .Down
+        let target = if clock.setup is .Some(rule) { rule.target() ?? 0 } else { 0i64 }
+        for i in 0..watch.clocks.len() {
+            if watch.clocks[i].name != clock.name { continue }
+            let from_ms = watch.clocks[i].value_ms
+            // The last tick of a timer also stops it.
+            if watch.clocks[i].running && clock.value_ms != from_ms {
+                watch.report(show, frame, .Clock { name: clock.name.clone(), from_ms, to_ms: clock.value_ms, target, down })
+            }
+            break
+        }
+    }
+    let deck = show.replay
+    if watch.replay_playing && !deck.playing && deck.mode != .LivePassthrough {
+        let edge = if deck.speed_permille > 0 { deck.duration_ms } else { 0u64 }
+        if deck.position_ms == edge { watch.report(show, frame, .Replay) }
+    }
+}

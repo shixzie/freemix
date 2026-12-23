@@ -1,0 +1,42 @@
+namespace freemixd_main
+
+test "ptz integration: physical motion requires a native grant and a private operator token" {
+    let args = opt_strings(["serve", "demo.freemix", "--port", "8123", "--ptz", "3=192.0.2.5:52381,presets=4"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    assert opt_error(args).contains("operator token")
+    args.push("--token")
+    args.push("private-A-very-long-operator-secret")
+    let opts = opt_serve(args)?
+    assert opts.ptz.len() == 1 && opts.ptz[0].input == 3 && opts.ptz[0].presets == 4
+    let status = describe_runtime_options(opts)
+    assert !status.contains("192.0.") && !status.contains("private-A")
+    args.push("--ptz=3=192.0.2.6:52381")
+    assert !opt_error(args).is_empty() && !opt_error(args).contains("192.0.")
+}
+
+test "ptz integration: closing the granted input stops the camera before the next frame" {
+    let core = ph_core()
+    let live = new_media()
+    live.ptz_granted = true
+    let cfg = ptz_boot(ph_grants(3), freemix.engine.authority_show_view(core.engine), 5)?
+    provide { TestViscaNetwork, std.sys.MemFs, freemix.auth.AuthGate.Memory, TitlePreviewQueue.Off, DataFeeds.Off } {
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+    provide { freemix.ptz.PtzDesk.Live(cfg), DaemonControlLayer(core, move live) } {
+        ptz_bind_show(core, 0)
+        assert freemix.ptz.PtzDesk.open()? == 1
+        for n in 0..5 { freemix.ptz.PtzDesk.poll_once(n * 10) }
+        let request = freemix.protocol.PtzDeskRequest { request_id: "position" }
+        let .Ok(page) = freemix.server.PtzHost.ptz_read(ph_caller(.Viewer), request, 50) else { assert false; return }
+        assert page.cameras.len() == 1 && page.cameras[0].state == .Ready && page.run == 5
+        let drive = ph_drive(page.cameras[0].target(page.run), 1)
+        assert freemix.server.PtzHost.ptz_control(ph_caller(.Operator), drive, 60) is .Accepted { .. }
+        assert PhWire.pan() == 24 && DaemonMaintenance.revision() == 0
+        let command = bun_command("close", "close", .Inputs { operation: .Close { input: page.cameras[0].input, closed: true } })
+        assert freemix.ingress.Authority.submit(ph_caller(.Graphics), command)? is .Accepted { revision: 1, .. }
+        assert PhWire.pan() == 0
+        assert freemix.server.PtzHost.ptz_control(ph_caller(.Operator), drive, 70) is .Rejected { .. }
+        freemix.ptz.PtzDesk.close(80)
+        assert PhWire.view().1 == 1
+    } } }
+}

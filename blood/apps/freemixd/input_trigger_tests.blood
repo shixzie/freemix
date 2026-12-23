@@ -1,0 +1,42 @@
+namespace freemixd_main
+
+priv fn trigger_options(path: str) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
+    resolve_options(["serve", "test.freemix", "--sim", "--port", "8123", "--input-triggers", path.clone()].to_vec())?
+}
+
+test "trigger launch: the path is explicit, protected and absent from diagnostics" {
+    let .Serve { options } = trigger_options("/private/settings/rules.json")? else { assert false; return }
+    assert options.input_triggers == .Some("/private/settings/rules.json") && !describe_runtime_options(options).contains("settings")
+    assert daemon_options("test.freemix")?.input_triggers.is_none()
+    for path in ["rules.json", "/x.freemix/settings", "/x.FreeMix/rules.json", "/p/../rules", ""] {
+        assert (try trigger_options(path)).is_err()
+    }
+    let twice = ["serve", "test.freemix", "--sim", "--port", "8123", "--input-triggers=/a", "--input-triggers", "/b"].to_vec()
+    assert (try resolve_options(twice)).is_err()
+}
+
+test "trigger launch: parsed rules run on the daemon tick under the current authority" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = freemix.engine.ShowState.demo()
+        let third = show.inputs[2].id
+        show.shortcuts.push(freemix.model.Shortcut { id: 9, name: "Go to 3",
+            action: .Actions { actions: [.Take { input: .Fixed { input: third } }] } })
+        let core = freemix.control.ControlCore.new(show, default_demo_project()?, freemix.control.ControlConfig.demo())
+        let text = "{\"rules\":[{\"id\":1,\"input\":2,\"event\":\"TransitionIn\",\"shortcut\":9}]}"
+        assert (try arm_input_triggers(mut core, text)).is_ok()
+        for bad in ["{}", "{\"rules\":[],\"role\":\"Admin\"}",
+            "{\"rules\":[{\"id\":1,\"input\":1,\"input\":2,\"event\":\"TransitionIn\",\"shortcut\":9}]}",
+            "{\"rules\":[{\"id\":1,\"input\":{\"value\":2},\"event\":\"TransitionIn\",\"shortcut\":9}]}",
+            "{\"rules\":[{\"id\":1,\"input\":2,\"event\":\"TransitionIn\",\"shortcut\":42}]}"] {
+            assert (try arm_input_triggers(mut core, bad)).is_err()
+        }
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let order = bun_command("cut", "cut", .Cut)
+            assert freemix.ingress.Authority.submit(bun_operator(), order)? is .Accepted { revision: 1, .. }
+            assert freemix.ingress.Authority.snapshot()?.desired_program.value == 2
+            assert DaemonMaintenance.tick(1, 33).revision == 2
+            assert freemix.ingress.Authority.snapshot()?.desired_program.value == 3
+            assert DaemonMaintenance.tick(2, 66).revision == 2
+        }
+    }
+}

@@ -3,7 +3,7 @@ namespace freemixd_main
 priv bundle NativeTestHost = {
     std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.sys.Clock.Live, std.sys.SystemFs,
     std.sys.Env.Snapshot, std.sys.SystemProcess, freemix.devices.Displays,
-    freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local,
+    freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local, KeyFillPictures.Cpu,
     freemix.presenter.Presenter.Off, DisplayProbe.Off,
     std.sys.Random.Live, std.sys.Net.Live,
     freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix,

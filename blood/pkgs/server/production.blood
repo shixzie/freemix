@@ -10,6 +10,8 @@ pub service ProductionHost default ProductionHost.Unavailable {
     fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
         -> Option<freemix.protocol.FeedDeskMessage>
     fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse>
+    fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
+        -> Option<freemix.protocol.MicDeskMessage>
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -20,6 +22,31 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
         -> Option<freemix.protocol.FeedDeskMessage> { .None }
     fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> { .None }
+    fn mic_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MicDeskRequest)
+        -> Option<freemix.protocol.MicDeskMessage> { .None }
+}
+
+priv fn dispatch_mics(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.MicDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    if !caller.role.allows_audio() {
+        return media_refusal(mut core, index, session, id, "permission_denied", "microphone desk denied", now_ms)
+    }
+    let .Some(page) = ProductionHost.mic_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no microphone service", now_ms)
+    }
+    if page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
+        enqueue_server_message_at(mut core, index, .MicDesk(page), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid microphone answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
 }
 
 /// Called only for expired requests, after the same rate and role checks
