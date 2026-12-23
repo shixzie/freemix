@@ -1,0 +1,99 @@
+namespace freemix.model
+
+// Mixer settings changed while the show runs: Master and project bus faders,
+// and the strip processing switches that replace those of the saved rack.
+// Only settings that differ from a fresh show are saved, and a project
+// without any has no `mixer_state` at all.
+
+pub const MAX_MIXER_STATE_ROWS: u64 = 256
+pub const MIN_MIXER_FADER_MILLIDB: i64 = -96_000
+pub const MAX_MIXER_FADER_MILLIDB: i64 = 12_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerFader {
+    pub gain_millidb: i64 = 0
+    pub muted: bool = false
+}
+
+impl std.Default for MixerFader {
+    fn default() -> Self { MixerFader {} }
+}
+
+pub fn MixerFader.is_default(fader: MixerFader) -> bool { fader.gain_millidb == 0 && !fader.muted }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerBusFader {
+    pub bus: freemix.types.BusId
+    pub fader: MixerFader = MixerFader {}
+}
+
+/// Replaces every switch of the strip's saved rack. The rack itself keeps its
+/// bands, times and ratios in `InputAudioStrip.dsp`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerDspOverride {
+    pub input: freemix.types.InputId
+    pub bypass: bool = false
+    pub delay_us: u32 = 0
+    pub invert_polarity: bool = false
+    pub high_pass_enabled: bool = false
+    pub high_pass_hz: u32 = 80
+    pub eq_enabled: bool = false
+    pub gate_enabled: bool = false
+    pub gate_threshold_millidb: i32 = -50_000
+    pub compressor_enabled: bool = false
+    pub limiter_enabled: bool = false
+    pub limiter_ceiling_millidb: i32 = -1_000
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MixerState {
+    @std.Json(omit_empty: true) pub master: Option<MixerFader> = Option.None
+    @std.Json(omit_empty: true) pub buses: Vec<MixerBusFader> = []
+    @std.Json(omit_empty: true) pub dsp: Vec<MixerDspOverride> = []
+}
+
+impl std.Default for MixerState {
+    fn default() -> Self { MixerState {} }
+}
+
+pub fn MixerState.is_empty(state: MixerState) -> bool {
+    state.master.is_none() && state.buses.is_empty() && state.dsp.is_empty()
+}
+
+priv fn check_mixer_fader(fader: MixerFader, field: str) fails { ModelError } {
+    if fader.gain_millidb < MIN_MIXER_FADER_MILLIDB || fader.gain_millidb > MAX_MIXER_FADER_MILLIDB {
+        fail ModelError.OutOfRange { field: field.clone() }
+    }
+}
+
+/// Checks ranges and repeated rows. Whether a row's bus or input still exists
+/// is not an error: loading skips rows that name none.
+pub fn MixerState.validate(state: MixerState) -> () fails { ModelError } {
+    if state.master is .Some(master) { check_mixer_fader(master, "mixer_state.master")? }
+    if state.buses.len() > MAX_MIXER_STATE_ROWS {
+        fail ModelError.TooMany { what: "mixer_state.buses", count: state.buses.len(), maximum: MAX_MIXER_STATE_ROWS }
+    }
+    if state.dsp.len() > MAX_MIXER_STATE_ROWS {
+        fail ModelError.TooMany { what: "mixer_state.dsp", count: state.dsp.len(), maximum: MAX_MIXER_STATE_ROWS }
+    }
+    for i in 0..state.buses.len() {
+        let row = state.buses[i]
+        if row.bus.value == 0 { fail ModelError.InvalidId { value: 0 } }
+        check_mixer_fader(row.fader, "mixer_state.buses")?
+        for j in 0..i {
+            if state.buses[j].bus == row.bus { fail ModelError.DuplicateId { what: "mixer_state.buses", id: row.bus.value } }
+        }
+    }
+    for i in 0..state.dsp.len() {
+        let row = state.dsp[i]
+        if row.input.value == 0 { fail ModelError.InvalidId { value: 0 } }
+        if row.delay_us > 500_000 || row.high_pass_hz < 10 || row.high_pass_hz > 24_000
+            || row.gate_threshold_millidb < -96_000 || row.gate_threshold_millidb > 12_000
+            || row.limiter_ceiling_millidb < -96_000 || row.limiter_ceiling_millidb > 0 {
+            fail ModelError.OutOfRange { field: "mixer_state.dsp" }
+        }
+        for j in 0..i {
+            if state.dsp[j].input == row.input { fail ModelError.DuplicateId { what: "mixer_state.dsp", id: row.input.value } }
+        }
+    }
+}

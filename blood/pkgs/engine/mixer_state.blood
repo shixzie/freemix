@@ -1,0 +1,56 @@
+namespace freemix.engine
+
+priv fn saved_fader(gain_millidb: i64, muted: bool) -> Option<freemix.model.MixerFader> {
+    let fader = freemix.model.MixerFader { gain_millidb, muted }
+    if fader.is_default() { .None } else { .Some(fader) }
+}
+
+/// The mixer settings a project keeps beside its strips, or `None` when all
+/// of them are those of a fresh show.
+pub fn saved_mixer_state(show: ShowState) -> Option<freemix.model.MixerState> {
+    let state = freemix.model.MixerState { master: saved_fader(show.master_gain_millidb, show.master_muted) }
+    for row in show.buses {
+        if saved_fader(row.gain_millidb, row.muted) is .Some(fader) {
+            state.buses.push(freemix.model.MixerBusFader { bus: row.bus, fader })
+        }
+    }
+    for row in show.inputs {
+        // A default record is no override: the strip runs its saved rack.
+        let dsp = row.strip.dsp
+        if dsp == EngineStripDsp.default() { continue }
+        state.dsp.push(freemix.model.MixerDspOverride {
+            input: row.id, bypass: dsp.bypass, delay_us: dsp.delay_us, invert_polarity: dsp.invert_polarity,
+            high_pass_enabled: dsp.high_pass_enabled, high_pass_hz: dsp.high_pass_hz, eq_enabled: dsp.eq_enabled,
+            gate_enabled: dsp.gate_enabled, gate_threshold_millidb: dsp.gate_threshold_millidb,
+            compressor_enabled: dsp.compressor_enabled, limiter_enabled: dsp.limiter_enabled,
+            limiter_ceiling_millidb: dsp.limiter_ceiling_millidb,
+        })
+    }
+    if state.is_empty() { .None } else { .Some(move state) }
+}
+
+/// Puts saved mixer settings on a freshly loaded show. A row whose bus or
+/// input is gone is skipped; the next save drops it.
+priv fn restore_mixer_state(mut show: ShowState, saved: Option<freemix.model.MixerState>) fails { EngineLoadError } {
+    let .Some(state) = saved else { return }
+    if (try state.validate()).is_err() { fail EngineLoadError.InvalidProject { errors: 1 } }
+    if state.master is .Some(master) {
+        show.master_gain_millidb = master.gain_millidb
+        show.master_muted = master.muted
+    }
+    for row in state.buses {
+        let .Some(i) = show.bus_index(row.bus) else { continue }
+        show.buses[i].gain_millidb = row.fader.gain_millidb
+        show.buses[i].muted = row.fader.muted
+    }
+    for row in state.dsp {
+        let .Some(i) = show.input_index(row.input) else { continue }
+        show.inputs[i].strip.dsp = EngineStripDsp {
+            bypass: row.bypass, delay_us: row.delay_us, invert_polarity: row.invert_polarity,
+            high_pass_enabled: row.high_pass_enabled, high_pass_hz: row.high_pass_hz, eq_enabled: row.eq_enabled,
+            gate_enabled: row.gate_enabled, gate_threshold_millidb: row.gate_threshold_millidb,
+            compressor_enabled: row.compressor_enabled, limiter_enabled: row.limiter_enabled,
+            limiter_ceiling_millidb: row.limiter_ceiling_millidb,
+        }
+    }
+}

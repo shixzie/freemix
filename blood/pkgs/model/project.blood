@@ -212,6 +212,8 @@ pub struct Project {
     pub scene_flatten: Vec<SceneFlattenEntry> = []
     pub automix: AutomixConfig = default_automix()
     pub multiviews: Vec<MultiviewSlot> = []
+    /// Live mixer settings that differ from a fresh show. Absent when none do.
+    @std.Json(omit_empty: true) pub mixer_state: Option<MixerState> = Option.None
 }
 
 /// The journal watermark is published atomically with the corresponding project.

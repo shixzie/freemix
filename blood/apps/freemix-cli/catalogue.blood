@@ -22,6 +22,7 @@ priv fn catalogue_project(before: freemix.model.Project, show: freemix.engine.Sh
     let project = before.clone()
     project.inputs = move current.inputs
     project.input_audio_strips = move current.input_audio_strips
+    project.mixer_state = move current.mixer_state
     project.input_categories = move current.input_categories
     project.input_lifecycle = move current.input_lifecycle
     project.input_video_delays = move current.input_video_delays

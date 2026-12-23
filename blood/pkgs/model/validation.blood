@@ -424,6 +424,9 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
         try { strip.dsp.validate()? } catch { e => errors.push(map_model_error(entity, e, "audio_strip.dsp")) }
         try { strip.plugins.validate()? } catch { e => errors.push(map_model_error(entity, e, "audio_strip.plugins")) }
     }
+    if project.mixer_state is .Some(state) {
+        try { state.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "mixer_state")) }
+    }
     try { project.master_audio_dsp.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "master_audio_dsp")) }
     try { project.master_audio_plugins.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "master_audio_plugins")) }
     if project.audio_groups.groups.len() != AUDIO_GROUP_COUNT {

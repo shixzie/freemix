@@ -1,0 +1,122 @@
+namespace freemix.control
+
+priv fn ms_bus(id: u64) -> freemix.types.BusId { freemix.types.BusId { value: id } }
+
+/// Demo show with a second project bus and a saved rack on input 2.
+priv fn ms_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.buses.push(freemix.engine.ShowBus { bus: ms_bus(500), name: "Stage" })
+    let strip = freemix.model.InputAudioStrip { input: show.inputs[1].id }
+    strip.dsp.eq.enabled = true
+    strip.dsp.compressor.ratio_milli = 8_000
+    show.inputs[1].saved_strip = .Some(strip)
+    show
+}
+
+priv fn ms_edits(show: freemix.engine.ShowState) -> Vec<freemix.engine.EngineCommand> {
+    [
+        .SetMasterGain { gain_millidb: -4_000 }, .SetMasterMute { muted: true },
+        .SetBusGain { bus: ms_bus(500), gain_millidb: -7_500 }, .SetBusMute { bus: ms_bus(1), muted: true },
+        .ConfigureStripDsp { input: show.inputs[1].id, dsp: freemix.engine.EngineStripDsp {
+            eq_enabled: true, gate_enabled: true, gate_threshold_millidb: -42_000, high_pass_enabled: true, high_pass_hz: 120,
+            delay_us: 20_000, limiter_ceiling_millidb: -3_000 } },
+    ]
+}
+
+priv fn ms_same(a: freemix.engine.ShowState, b: freemix.engine.ShowState) -> bool {
+    for i in 0..a.inputs.len() { if a.inputs[i].strip.dsp != b.inputs[i].strip.dsp { return false } }
+    a.buses == b.buses && a.master_gain_millidb == b.master_gain_millidb && a.master_muted == b.master_muted
+}
+
+priv fn ms_template() -> freemix.model.Project fails { freemix.model.ModelError } {
+    freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Mixer")?
+}
+
+test "mixer state: untouched controls leave no trace and changed ones survive a reload" {
+    let show = ms_show()
+    let plain = project_from_show(ms_template()?, show)
+    assert plain.mixer_state.is_none() && !std.json.encode(plain).contains("mixer_state")
+    assert ms_same(freemix.engine.from_project(plain)?, show)
+    for command in ms_edits(show) {
+        let out = freemix.engine.step(show, command)
+        assert out.accepted()
+        show = out.show
+    }
+    let text = std.json.encode(project_from_show(plain, show))
+    let project = std.json.decode<freemix.model.Project>(text)?
+    assert freemix.model.validate_project(project).errors.is_empty()
+    let opened = freemix.engine.from_project(project)?
+    assert ms_same(opened, show) && !ms_same(opened, ms_show())
+    // The rack's own settings are not overwritten by the switches.
+    let rack = project.input_audio_strips[1].dsp
+    assert rack.eq.enabled && !rack.gate.enabled && rack.compressor.ratio_milli == 8_000
+    assert std.json.encode(project_from_show(project, opened)) == text
+    // Back at their defaults, the settings leave the project again.
+    opened.master_gain_millidb = 0
+    opened.master_muted = false
+    for bus in mut opened.buses {
+        bus.gain_millidb = 0
+        bus.muted = false
+    }
+    opened.inputs[1].strip.dsp = freemix.engine.EngineStripDsp.default()
+    assert project_from_show(project, opened).mixer_state.is_none()
+}
+
+test "mixer state: a replaced project brings its own faders" {
+    let show = ms_show()
+    let fresh = project_from_show(ms_template()?, show)
+    show.master_muted = true
+    let muted = project_from_show(fresh, show)
+    let out = freemix.engine.step(ms_show(), .ReplaceProject { project: muted })
+    assert out.accepted() && out.show.master_muted
+    let back = freemix.engine.step(out.show, .ReplaceProject { project: fresh })
+    assert back.accepted() && !back.show.master_muted
+}
+
+test "mixer state: rows of removed targets are skipped, and malformed rows refuse the project" {
+    let project = project_from_show(ms_template()?, ms_show())
+    let gone = freemix.types.InputId { value: 77 }
+    project.mixer_state = .Some(freemix.model.MixerState {
+        buses: [freemix.model.MixerBusFader { bus: ms_bus(77), fader: freemix.model.MixerFader { muted: true } }],
+        dsp: [freemix.model.MixerDspOverride { input: gone, bypass: true }],
+    })
+    let opened = freemix.engine.from_project(project)?
+    assert ms_same(opened, ms_show()) && project_from_show(project, opened).mixer_state.is_none()
+    let loud = freemix.model.MixerFader { gain_millidb: 12_001 }
+    let row = freemix.model.MixerDspOverride { input: opened.inputs[0].id, bypass: true }
+    let far = row
+    far.delay_us = 500_001
+    let bad: Vec<freemix.model.MixerState> = [
+        freemix.model.MixerState { master: .Some(loud) },
+        freemix.model.MixerState { buses: [freemix.model.MixerBusFader { bus: ms_bus(1), fader: loud }] },
+        freemix.model.MixerState { buses: [freemix.model.MixerBusFader { bus: ms_bus(1) }, freemix.model.MixerBusFader { bus: ms_bus(1) }] },
+        freemix.model.MixerState { dsp: [row, row] },
+        freemix.model.MixerState { dsp: [far] },
+    ]
+    for state in bad {
+        project.mixer_state = .Some(state.clone())
+        assert !freemix.model.validate_project(project).errors.is_empty()
+        assert (try freemix.engine.from_project(project)).is_err()
+    }
+}
+
+test "mixer state: an accepted change recovers from the journal and from a checkpoint" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "mixer.freemix"
+            let show = ms_show()
+            let config = ControlConfig.demo().with_project(project_from_show(ms_template()?, show)).with_initial_show(show)
+                .with_bundle(root).with_checkpoint_cadence(0, 0)
+            let core = ControlCore.demo(config)
+            let _ = save_control_project(mut core)?
+            let intent = Submission { id: "m1", idempotency_key: "m1", expected_revision: .None, origin: .Peer(.Cut) }
+            let result = submit_plan(mut core, intent, ControlCommandPlan { commands: ms_edits(show) }, 5)?
+            assert result is .Accepted { revision: 1, .. } && core.show().master_muted
+            assert freemix.persistence.scan_journal(root)?.checkpoint_revision == 0
+            assert ms_same(recover_control_core(config, root)?.show(), core.show())
+            let _ = save_control_project(mut core)?
+            let saved = recover_control_core(config, root)?
+            assert saved.revision() == 1 && ms_same(saved.show(), core.show())
+        }
+    }
+}
