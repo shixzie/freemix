@@ -1,0 +1,137 @@
+namespace freemix.protocol
+
+/// Only editors that request a display inventory see the physical selectors.
+/// Other clients can follow the desired signal and the presenter's health.
+@derive(Eq, Show, std.Json)
+pub struct DisplayBinding {
+    pub slot: DisplayOutputSlot
+    pub config: DisplayOutputConfig
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DisplayRoute {
+    pub slot: DisplayOutputSlot
+    pub source: DisplayOutputSource
+    pub mode: ModeRequest
+    pub scaling: freemix.types.OutputScaling
+    pub hdr: HdrRequest
+}
+
+pub fn DisplayBinding.route(b: DisplayBinding) -> DisplayRoute {
+    DisplayRoute { slot: b.slot, source: b.config.source, mode: b.config.mode,
+        scaling: b.config.scaling, hdr: b.config.hdr }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplaySettings {
+    pub revision: u64
+    pub saved: Vec<DisplayBinding>
+    pub overridden: bool
+    pub applied: Vec<DisplayOutputStatus> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplaySignal {
+    Waiting(WaitReason)
+    Active { mode: DisplayMode, mode_fallback: bool, hdr: HdrState, live: bool }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DisplaySignalStatus {
+    pub slot: DisplayOutputSlot
+    pub source: DisplayOutputSource
+    pub signal: DisplaySignal
+    pub overridden: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayStatusMessage {
+    pub server: ServerIdentity
+    pub sequence: u64
+    pub slots: Vec<DisplaySignalStatus>
+}
+
+pub fn DisplayOutputSlot.number(slot: DisplayOutputSlot) -> u64 {
+    if slot == .Primary { 1 } else { 2 }
+}
+
+pub fn display_text_valid(s: str) -> bool {
+    s.len() <= 256 && !s.trim().is_empty() && !s.contains(",") && no_control_bytes(s)
+}
+
+pub fn DisplaySelector.is_valid(s: DisplaySelector) -> bool {
+    match s {
+        .Id(id) => display_text_valid(id),
+        .Name(name) => display_text_valid(name),
+        .IdOrName { id, name } => display_text_valid(id) && display_text_valid(name),
+        .Index(n) => n <= MAX_DISPLAY_INDEX,
+    }
+}
+
+pub fn DisplaySelector.conflicts(s: DisplaySelector, other: DisplaySelector) -> bool {
+    match (s, other) {
+        (.IdOrName { id, .. }, .Id(value)) | (.Id(id), .IdOrName { id: value, .. })
+        | (.IdOrName { id, .. }, .IdOrName { id: value, .. }) => id == value,
+        _ => s == other,
+    }
+}
+
+priv fn display_source_valid(source: DisplayOutputSource) -> bool {
+    match source {
+        .Program | .Preview => true,
+        .Multiview(n) | .Confidence(n) => n == 1 || n == 2,
+        .Output(id) => id.value != 0,
+    }
+}
+
+pub fn DisplayOutputConfig.is_valid(c: DisplayOutputConfig) -> bool {
+    c.display.is_valid() && display_source_valid(c.source) && !(c.mode is .Exact(m) && !m.is_valid())
+}
+
+priv fn invalid_display() -> WireError {
+    WireError.InvalidField { field: "display_outputs", value: "invalid display binding, order, source or mode" }
+}
+
+pub fn DisplaySettings.validate(s: DisplaySettings) fails { WireError } {
+    if s.saved.len() > MAX_DISPLAY_OUTPUTS || s.applied.len() > MAX_DISPLAY_OUTPUTS { fail invalid_display() }
+    let last = 0u64
+    for b in s.saved {
+        if b.slot.number() <= last || !b.config.is_valid() { fail invalid_display() }
+        if last > 0 && s.saved[0].config.display.conflicts(b.config.display) { fail invalid_display() }
+        last = b.slot.number()
+    }
+    last = 0
+    for row in s.applied {
+        if row.slot.number() <= last { fail invalid_display() }
+        if row.state is .Active(a) && (!display_text_valid(a.id) || !display_text_valid(a.name) || !a.mode.is_valid()) {
+            fail invalid_display()
+        }
+        last = row.slot.number()
+    }
+}
+
+pub fn validate_display_routes(slots: [DisplayRoute]) fails { WireError } {
+    let last = 0u64
+    for row in slots {
+        if row.slot.number() <= last || !display_source_valid(row.source) ||
+            (row.mode is .Exact(m) && !m.is_valid()) { fail invalid_display() }
+        last = row.slot.number()
+    }
+}
+
+pub fn validate_display_signals(slots: [DisplaySignalStatus]) fails { WireError } {
+    let last = 0u64
+    for row in slots {
+        if row.slot.number() <= last || !display_source_valid(row.source) ||
+            (row.signal is .Active { mode, .. } && !mode.is_valid()) { fail invalid_display() }
+        last = row.slot.number()
+    }
+}
+
+pub fn SnapshotMessage.validate_displays(s: SnapshotMessage) fails { WireError } {
+    validate_display_routes(s.display_outputs)?
+    validate_display_signals(s.display_output_status)?
+    for d in s.display_outputs {
+        if d.source is .Output(id) && !(s.outputs.any { o => o.output == id }) { fail invalid_display() }
+    }
+}

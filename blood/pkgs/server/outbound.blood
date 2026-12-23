@@ -12,6 +12,7 @@ pub enum TelemetryKind {
     AudioMeters,
     StreamStatus,
     LiveLanStatus,
+    DisplayOutputStatus,
     RecorderStatus,
     SourceSyncStatus,
     HealthStatus,
@@ -243,6 +244,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         .AudioMeters(_) => .Telemetry(.AudioMeters)
         .StreamStatus(_) => .Telemetry(.StreamStatus)
         .LiveLanStatus(_) => .Telemetry(.LiveLanStatus)
+        .DisplayOutputStatus(_) => .Telemetry(.DisplayOutputStatus)
         .RecorderStatus(_) => .Telemetry(.RecorderStatus)
         .SourceSyncStatus(_) => .Telemetry(.SourceSyncStatus)
         .HealthStatus(_) => .Telemetry(.HealthStatus)

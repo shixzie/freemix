@@ -27,6 +27,34 @@ priv fn h_name(show: ShowState, id: freemix.types.InputId) -> str {
     }
 }
 
+test "display edits protect bindings, preserve slot numbers and undo exactly over a cut" {
+    let s = ShowState.demo()
+    let id = freemix.switcher.output(17)
+    let config = freemix.model.DisplayOutputConfig {
+        display: .IdOrName { id: "display:123", name: "Confidence" },
+        source: .Output { output: id }, mode: .Custom { width: 640, height: 480, refresh_millihertz: 59940 },
+        scaling: .OneToOne, hdr: .Auto,
+    }
+    let set = EngineCommand.SetDisplayOutput { slot: 2, config: .Some(config.clone()) }
+    let _ = h_refused(s, set)
+    s.outputs = [ShowOutput { id }]
+    s.project_locked = true
+    let _ = h_refused(s, set)
+    s.project_locked = false
+    let one = h_ok(s, set)
+    assert one.show.display_outputs[0].slot == 2 && one.events[0] == .DisplayOutputChanged { slot: 2 }
+    config.display = .Id { id: "display:123" }
+    let _ = h_refused(one.show, .SetDisplayOutput { slot: 1, config: .Some(config.clone()) })
+    config.display = .Index { index: 0 }
+    let both = h_ok(one.show, .SetDisplayOutput { slot: 1, config: .Some(config.clone()) }).show
+    assert both.display_outputs.len() == 2 && both.display_outputs[0].slot == 1
+    let clear = h_ok(both, .SetDisplayOutput { slot: 2, config: .None }).show
+    let cut = h_ok(clear, .Cut).show
+    let undo = h_ok(cut, .Undo { expected_edit: .Some(3) }).show
+    assert undo.display_outputs == both.display_outputs && undo.current_program() == cut.current_program()
+    assert h_ok(undo, .Redo { expected_edit: .Some(3) }).show.display_outputs == clear.display_outputs
+}
+
 test "multiview edits respect locks and refuse dangling inputs, including after undo" {
     let s = ShowState.demo()
     let grid = freemix.model.MultiviewDefinition { sources: [.Program, .Input(h_input4())] }

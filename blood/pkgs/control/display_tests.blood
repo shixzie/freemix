@@ -1,0 +1,58 @@
+namespace freemix.control
+
+test "display bindings stay private through authorization, history, durable events and recovery" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "outputs.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        p.scenes = [freemix.model.Scene {}]
+        p.outputs = [freemix.model.Output {}]
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let editor = pc_caller(.Graphics)
+        let config = freemix.protocol.DisplayOutputConfig {
+            display: .IdOrName { id: "screen-private", name: "Backstage desk" },
+            mode: .Exact(freemix.protocol.DisplayMode { width: 1280, height: 720, refresh_millihertz: 59940 }),
+            hdr: .Auto, scaling: .Fill, source: .Output(freemix.protocol.WireOutputId { value: 1 }),
+        }
+        let set = pc_cmd("disp1", "disp1", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
+        let clear = pc_cmd("disp2", "disp2", .ClearDisplayOutput { slot: .Secondary })
+        for role in [freemix.protocol.Role.Operator, .Viewer, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), set, 1)?) == "forbidden"
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), clear, 1)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, set, 2)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor, set, 3)?) == 1
+        let saved = editor_display_bindings(core.project_template.display_outputs)
+        assert saved.len() == 1 && saved[0].slot == .Secondary && saved[0].config == config
+        let second = core.snapshot()
+        assert second.display_outputs == [saved[0].route()]
+        assert second.display_output_status[0].signal == .Waiting(.NoPresenter)
+        let wire = freemix.protocol.encode_server_line(.Snapshot(second.clone()))?
+        assert !wire.contains("screen-private") && !wire.contains("Backstage desk")
+        config.display = .Id("screen-private")
+        let duplicate = pc_cmd("disp3", "disp3", .SetDisplayOutput { slot: .Primary, config: config.clone() })
+        assert control_submit_at(mut core, editor, duplicate, 4)? is .Rejected { .. }
+        config.display = .Index(1)
+        config.source = .Output(freemix.protocol.WireOutputId { value: 2 })
+        let missing = pc_cmd("disp4", "disp4", .SetDisplayOutput { slot: .Primary, config })
+        assert control_submit_at(mut core, editor, missing, 5)? is .Rejected { .. }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, clear, 6)?) == 2
+        assert core.snapshot().display_outputs.is_empty()
+        let undo = pc_cmd("disp5", "disp5", .Undo { expected_edit: 2 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 7)?) == 3
+        for batch in core.events_page(0, 16).batches {
+            assert batch.events[0].event_type == "display_output_changed"
+            let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            assert !line.contains("screen-private") && !line.contains("Backstage desk")
+            replica.apply_durable_batch(batch)?
+        }
+        assert replica.snapshot is .Some(view) && view.display_outputs == second.display_outputs && view.revision == 3
+        let recovered = recover_control_core(cfg, root)?
+        assert editor_display_bindings(recovered.project_template.display_outputs) == saved
+        let _ = save_control_project(mut core)?
+        assert recover_control_core(cfg, root)?.snapshot().display_outputs == second.display_outputs
+    }
+}

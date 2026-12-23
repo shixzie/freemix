@@ -2143,6 +2143,22 @@ impl std.Default for DisplayOutputEntry {
     fn default() -> Self { DisplayOutputEntry { slot: DisplayOutputSlot(1), config: DisplayOutputConfig {} } }
 }
 
+/// Build and check the entire two-slot assignment before replacing either
+/// binding. A lone Secondary remains Secondary, even after clearing Primary.
+pub fn edited_display_outputs(
+    entries: [DisplayOutputEntry], outputs: [freemix.types.OutputId],
+    slot: DisplayOutputSlot, config: Option<DisplayOutputConfig>,
+) -> Vec<DisplayOutputEntry> fails { ModelError } {
+    let next: Vec<DisplayOutputEntry> = []
+    for row in entries {
+        if row.slot != slot { next.push(row.clone()) }
+    }
+    if config is .Some(c) { next.push(DisplayOutputEntry { slot, config: c.clone() }) }
+    validate_display_outputs(next, outputs)?
+    if next.len() == 2 && next[0].slot == 2 { next.reverse() }
+    move next
+}
+
 pub fn validate_display_outputs(
     entries: [DisplayOutputEntry],
     outputs: [freemix.types.OutputId],

@@ -305,6 +305,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .MultiviewResponse(answer) => pointed(mut s, answer),
             .MultiviewFrame(part) => take_part(mut s, part, now_ms),
             .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
+            .DisplayOutputStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .DisplayOutputStatus(status), now_ms).model,
             .StreamStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .StreamStatus(status), now_ms).model,
             .RecorderStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .RecorderStatus(status), now_ms).model,
             _ => (),
@@ -363,7 +364,7 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
             let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. }
             if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
-                || payload is .LogicalOutputChanged { .. } {
+                || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. } {
                 s.model = freemix.ui.apply_server_message(s.model, .Event(freemix.protocol.EventMessage {
                     cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
                     payload, edit_history: s.model.edit_history,

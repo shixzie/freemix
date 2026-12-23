@@ -119,6 +119,35 @@ priv fn t_studio_ready() -> StudioModel {
     applied.model
 }
 
+test "studio: display edits are guarded and stale display telemetry never replaces a newer reading" {
+    let m = t_studio_ready()
+    let config = freemix.protocol.DisplayOutputConfig {
+        display: .Index(1), source: .Preview, mode: .Current, scaling: .Fit, hdr: .Off,
+    }
+    let edit = StudioMsg.ConfigureDisplayOutput { slot: .Secondary, config: .Some(config.clone()) }
+    assert update(m, edit).refused
+    m = update(m, .RoleGranted { role: .Graphics }).model
+    let sent = update(m, edit)
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(3)
+    assert sent.commands[0].payload == .SetDisplayOutput { slot: .Secondary, config: config.clone() }
+    let clear = StudioMsg.ConfigureDisplayOutput { slot: .Secondary, config: .None }
+    assert update(m, clear).refused
+    let route = freemix.protocol.DisplayBinding { slot: .Secondary, config }.route()
+    let event = t_event(4, .DisplayOutputChanged { slots: [route] })
+    m = apply_server_message(sent.model, .Event(event), 1001).model
+    assert emit(update(m, clear))[0] == .ClearDisplayOutput { slot: .Secondary }
+    let report = freemix.protocol.DisplayStatusMessage { server: t_server(), sequence: 2, slots: [
+        freemix.protocol.DisplaySignalStatus { slot: .Secondary, source: .Preview, signal: .Waiting(.DisplayAbsent) },
+    ] }
+    m = apply_server_message(m, .DisplayOutputStatus(report.clone()), 1002).model
+    assert m.display_output_status == report.slots
+    report.sequence = 1
+    report.slots.clear()
+    assert apply_server_message(m, .DisplayOutputStatus(report), 1003).model == m
+    m.edit_locks_project = true
+    assert update(m, clear).refused
+}
+
 test "studio: logical output edits are revision guarded and await a valid graph" {
     let model = t_studio_ready()
     let slot = freemix.protocol.WireLogicalOutputSlot { number: 4 }

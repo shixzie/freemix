@@ -439,6 +439,13 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 })
             }
         }
+        .DisplayOutputChanged { slots } => {
+            snapshot.display_outputs = slots.clone()
+            snapshot.display_output_status.clear()
+            if (try snapshot.validate_displays()).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid display outputs" }
+            }
+        }
         .LogicalOutputChanged { slots } => {
             snapshot.logical_outputs = slots.clone()
             if (try snapshot.validate_routes()).is_err() {
@@ -499,7 +506,7 @@ priv fn is_projection(kind: str) -> bool {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
-        | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
+        | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
         | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" => true,
         _ => false,
     }

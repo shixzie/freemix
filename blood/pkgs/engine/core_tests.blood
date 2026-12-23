@@ -669,6 +669,10 @@ test "restored secondary mixes resolve forward references, preserve mode and gua
 test "project load and replace keep inputs, scenes, grading and reset history" {
     let project = freemix.model.Project {
         name: "Loaded"
+        display_outputs: [freemix.model.DisplayOutputEntry {
+            slot: 2,
+            config: freemix.model.DisplayOutputConfig { display: .Index { index: 1 }, source: .Preview },
+        }]
         inputs: [
             freemix.model.Input { id: input1(), name: "A", kind: .Color, required_capabilities: [] },
             freemix.model.Input { id: input2(), name: "B", kind: .Color, required_capabilities: [] },
@@ -687,6 +691,7 @@ test "project load and replace keep inputs, scenes, grading and reset history" {
     assert out.show.history.undo.len() == 1
     let out = ok(out.show, .ReplaceProject { project })
     assert out.show.name == "Loaded"
+    assert out.show.display_outputs == show.display_outputs && out.show.display_outputs[0].slot == 2
     assert out.show.history.undo.len() == 0
     let no_inputs: Vec<freemix.model.Input> = []
     let bad = freemix.model.Project { name: "Bad", inputs: no_inputs }

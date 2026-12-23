@@ -362,6 +362,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.outputs = source.outputs.clone()
     target.live_lan = source.live_lan.clone()
     target.multiviews = source.multiviews.clone()
+    target.display_outputs = source.display_outputs.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -1137,6 +1138,19 @@ fn apply_command_body(
         }
         .SetMediaPlayback { input, settings } => {
             apply_media_settings(mut show, input, settings, mut events)?
+            .Ok(.None)
+        }
+        .SetDisplayOutput { slot, config } => {
+            let ids = show.outputs.map { row => row.id }
+            let next = freemix.model.edited_display_outputs(show.display_outputs, ids, slot, config) catch {
+                freemix.model.ModelError.UnknownOutput { .. } =>
+                    return .Err(reject_invalid("source", "unknown_output", "choose an existing project output")),
+                freemix.model.ModelError.DuplicateReference { .. } =>
+                    return .Err(reject_invalid("display", "display_in_use", "each display can be assigned to only one slot")),
+                _ => return .Err(reject_invalid("display", "invalid_display", "invalid display selector, source or mode")),
+            }
+            show.display_outputs = move next
+            events.push(.DisplayOutputChanged { slot })
             .Ok(.None)
         }
         .SetMultiview { slot, definition } => {

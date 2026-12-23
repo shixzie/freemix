@@ -1,0 +1,50 @@
+namespace freemix.protocol
+
+test "display wire edits check selectors, source bounds, private inventory and status before dispatch" {
+    let mode = DisplayMode { width: 1280, height: 720, refresh_millihertz: 59940 }
+    let c = DisplayOutputConfig {
+        display: .IdOrName { id: "desk", name: "Studio" }, source: .Confidence(2),
+        mode: .Exact(mode), scaling: .OneToOne, hdr: .Auto,
+    }
+    for payload in [CommandPayload.SetDisplayOutput { slot: .Secondary, config: c.clone() }, .ClearDisplayOutput { slot: .Primary }] {
+        let message = ClientMessage.Command(media_command(payload))
+        assert decode_client_line(encode_client_line(message)?)? == message
+    }
+    let binding = DisplayBinding { slot: .Secondary, config: c.clone() }
+    let settings = DisplaySettings { revision: 9, saved: [binding.clone()], overridden: false, applied: [
+        DisplayOutputStatus { slot: .Secondary, state: .Active(WireActiveDisplay {
+            id: "desk", name: "Studio", mode, mode_fallback: false, hdr: .SdrPresenterLimited,
+        }) },
+    ] }
+    let inventory = ServerMessage.DisplayInventory(DisplayInventoryMessage {
+        request_id: "request", inventory: DisplayInventory { presenter: true, error: .None, displays: [], settings: .Some(settings.clone()) },
+    })
+    assert decode_server_line(encode_server_line(inventory)?)? == inventory
+    let row = DisplaySignalStatus { slot: .Secondary, source: c.source, signal: .Waiting(.DisplayAbsent) }
+    let message = ServerMessage.DisplayOutputStatus(DisplayStatusMessage { server: test_server(), sequence: 7, slots: [row] })
+    assert decode_server_line(encode_server_line(message)?)? == message
+    assert (try validate_display_signals([row, row])).is_err()
+    let snapshot = test_snapshot()
+    snapshot.display_outputs = [binding.route()]
+    snapshot.display_output_status = [row]
+    snapshot.validate()?
+    snapshot.display_outputs[0].source = .Output(WireOutputId { value: 999 })
+    assert (try snapshot.validate()).is_err()
+    let other = binding.clone()
+    other.slot = .Primary
+    other.config.display = .Id("desk")
+    settings.saved = [other, binding]
+    assert (try settings.validate()).is_err()
+    for d in [DisplaySelector.Index(64), .Name("  "), .Id("desk\n"), .Id("a,b"), .IdOrName { id: "", name: "Desk" }] {
+        c.display = d.clone()
+        assert (try media_command(.SetDisplayOutput { slot: .Primary, config: c.clone() }).validate()).is_err()
+    }
+    c.display = .Index(63)
+    for s in [DisplayOutputSource.Multiview(0), .Confidence(3), .Output(WireOutputId { value: 0 })] {
+        c.source = s
+        assert !c.is_valid()
+    }
+    c.source = .Program
+    c.mode = .Exact(DisplayMode { width: 16385, ..mode })
+    assert !c.is_valid()
+}

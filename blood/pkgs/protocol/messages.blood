@@ -698,6 +698,8 @@ pub struct SnapshotMessage {
     pub live_lan: LiveLanEntry = LiveLanEntry {},
     pub multiviews: Vec<WireMultiviewSlot> = [],
     pub logical_outputs: Vec<WireLogicalOutputConfig> = [],
+    pub display_outputs: Vec<DisplayRoute> = [],
+    pub display_output_status: Vec<DisplaySignalStatus> = [],
     pub audio_buses: Vec<AudioBusEntry> = [],
     pub mix_numbers: Vec<u8> = [1],
 }
@@ -706,6 +708,7 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?
     msg.validate_routes()?
+    msg.validate_displays()?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -830,6 +833,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     for i in 0..delta.events.len() {
         let event = delta.events[i]
         if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
+        if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         if event.cursor.revision != delta.from_revision + 1 + i {
             fail WireError.InvalidField { field: "events", value: "revision gap" }
         }
@@ -1069,6 +1073,8 @@ pub enum CommandPayload {
     MultiviewSet { slot: u8, definition: Option<WireMultiviewDefinition> }
     SetLogicalOutput { config: WireLogicalOutputConfig }
     ClearLogicalOutput { slot: WireLogicalOutputSlot }
+    SetDisplayOutput { slot: DisplayOutputSlot, config: DisplayOutputConfig }
+    ClearDisplayOutput { slot: DisplayOutputSlot }
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
 }
@@ -1103,6 +1109,8 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .MultiviewSet { .. } => "multiview_set",
         .SetLogicalOutput { .. } => "set_logical_output",
         .ClearLogicalOutput { .. } => "clear_logical_output",
+        .SetDisplayOutput { .. } => "set_display_output",
+        .ClearDisplayOutput { .. } => "clear_display_output",
         .Undo { .. } => "undo",
         .Redo { .. } => "redo",
     }
@@ -1145,6 +1153,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Media { operation, .. } => MediaOperation.validate(operation)?,
         .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
         .LiveLanSet { settings } => settings.validate()?,
+        .SetDisplayOutput { config, .. } => if !config.is_valid() { fail invalid_display() },
         .SetLogicalOutput { config } => if !config.is_valid() {
             fail WireError.InvalidField { field: "logical_output", value: "invalid output configuration" }
         },
@@ -1282,6 +1291,7 @@ pub enum EventPayload {
     LiveLanChanged { config: LiveLanEntry }
     MultiviewChanged { slots: Vec<WireMultiviewSlot> }
     LogicalOutputChanged { slots: Vec<WireLogicalOutputConfig> }
+    DisplayOutputChanged { slots: Vec<DisplayRoute> }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
     ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
     ReelRemoved { reel: u64 }
@@ -1307,6 +1317,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .LiveLanChanged { .. } => "live_lan_changed",
         .MultiviewChanged { .. } => "multiview_changed",
         .LogicalOutputChanged { .. } => "logical_output_changed",
+        .DisplayOutputChanged { .. } => "display_output_changed",
         .ReplayChanged { .. } => "replay_changed",
         .ReelChanged { .. } => "reel_changed",
         .ReelRemoved { .. } => "reel_removed",
@@ -1358,6 +1369,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
                 fail WireError.InvalidField { field: "events", value: "invalid logical output event" }
             }
             validate_logical_outputs(slots)?
+        }
+        if batch.events[i].event_type == "display_output_changed" {
+            let .Ok(.DisplayOutputChanged { slots }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
+                fail invalid_display()
+            }
+            validate_display_routes(slots)?
         }
     }
 }
@@ -1688,6 +1705,7 @@ pub enum ServerMessage {
     SystemAudioDevices(SystemAudioDevicesMessage)
     AudioOutputDevices(AudioOutputDevicesMessage)
     DisplayInventory(DisplayInventoryMessage)
+    DisplayOutputStatus(DisplayStatusMessage)
     ScreenCaptureTargets(ScreenCaptureTargetsMessage)
     WebAccess(WebAccessMessage)
     MultiviewResponse(MultiviewResponse)

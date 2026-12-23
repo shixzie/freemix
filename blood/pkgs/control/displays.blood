@@ -1,0 +1,70 @@
+namespace freemix.control
+
+priv fn saved_display_slot(slot: freemix.protocol.DisplayOutputSlot) -> freemix.model.DisplayOutputSlot {
+    if slot == .Primary { freemix.model.DisplayOutputSlot(1) } else { freemix.model.DisplayOutputSlot(2) }
+}
+
+pub fn display_config(c: freemix.protocol.DisplayOutputConfig) -> freemix.model.DisplayOutputConfig {
+    freemix.model.DisplayOutputConfig {
+        display: match c.display {
+            .Index(index) => .Index { index },
+            .Id(id) => .Id { id: id.clone() },
+            .Name(name) => .Name { name: name.clone() },
+            .IdOrName { id, name } => .IdOrName { id: id.clone(), name: name.clone() },
+        },
+        source: match c.source {
+            .Program => .Program, .Preview => .Preview,
+            .Output(id) => .Output { output: freemix.types.OutputId { value: id.value } },
+            .Multiview(slot) => .Multiview { slot: slot.to_u64() },
+            .Confidence(slot) => .Confidence { slot: slot.to_u64() },
+        },
+        mode: match c.mode {
+            .Current => .Current,
+            .Exact(m) => .Custom { width: m.width, height: m.height, refresh_millihertz: m.refresh_millihertz },
+        },
+        scaling: c.scaling, hdr: if c.hdr == .Auto { .Auto } else { .Off },
+    }
+}
+
+/// Return selectors only to the editor-only inventory endpoint.
+pub fn editor_display_bindings(entries: [freemix.model.DisplayOutputEntry]) -> Vec<freemix.protocol.DisplayBinding> {
+    let out: Vec<freemix.protocol.DisplayBinding> = []
+    for slot in [freemix.protocol.DisplayOutputSlot.Primary, .Secondary] {
+        for entry in entries {
+            if entry.slot != slot.number() { continue }
+            let c = entry.config
+            let config = freemix.protocol.DisplayOutputConfig {
+                display: match c.display {
+                    .Index { index } => .Index(index),
+                    .Id { id } => .Id(id.clone()),
+                    .Name { name } => .Name(name.clone()),
+                    .IdOrName { id, name } => .IdOrName { id: id.clone(), name: name.clone() },
+                },
+                source: match c.source {
+                    .Program => .Program, .Preview => .Preview,
+                    .Output { output } => .Output(freemix.protocol.WireOutputId { value: output.value }),
+                    .Multiview { slot: n } => .Multiview(n.to_u8()),
+                    .Confidence { slot: n } => .Confidence(n.to_u8()),
+                },
+                mode: match c.mode {
+                    .Current => .Current,
+                    .Custom { width, height, refresh_millihertz } =>
+                        .Exact(freemix.protocol.DisplayMode { width, height, refresh_millihertz }),
+                },
+                scaling: c.scaling, hdr: if c.hdr == .Auto { .Auto } else { .Off },
+            }
+            out.push(freemix.protocol.DisplayBinding { slot, config })
+        }
+    }
+    move out
+}
+
+pub fn public_display_routes(show: freemix.engine.ShowState) -> Vec<freemix.protocol.DisplayRoute> {
+    editor_display_bindings(show.display_outputs).map { row => row.route() }
+}
+
+priv fn waiting_displays(show: freemix.engine.ShowState) -> Vec<freemix.protocol.DisplaySignalStatus> {
+    public_display_routes(show).map { row =>
+        freemix.protocol.DisplaySignalStatus { slot: row.slot, source: row.source, signal: .Waiting(.NoPresenter) }
+    }
+}

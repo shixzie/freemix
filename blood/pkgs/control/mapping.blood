@@ -397,6 +397,17 @@ pub fn command_payload_to_engine_plan(
             }] })
         },
         .ClearLogicalOutput { slot } => .Ok(ControlCommandPlan { commands: [.DisableLogicalOutput { slot: slot.number }] }),
+        .SetDisplayOutput { slot, config } => {
+            if !config.is_valid() {
+                return .Err(ControlRefusal.invalid("display", "invalid_display", "invalid display configuration"))
+            }
+            .Ok(ControlCommandPlan { commands: [.SetDisplayOutput {
+                slot: saved_display_slot(slot), config: .Some(display_config(config)),
+            }] })
+        },
+        .ClearDisplayOutput { slot } => .Ok(ControlCommandPlan {
+            commands: [.SetDisplayOutput { slot: saved_display_slot(slot), config: .None }],
+        }),
         .MultiviewSet { slot, definition } => {
             let command = freemix.engine.EngineCommand.SetMultiview {
                 slot, definition: match definition {
@@ -614,7 +625,8 @@ pub fn payload_required_action(
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
         .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
-        | .ClearLogicalOutput { .. } | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
+        | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,

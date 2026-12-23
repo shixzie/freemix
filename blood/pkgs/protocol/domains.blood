@@ -852,6 +852,7 @@ pub struct DisplayInventory {
     pub presenter: bool,
     pub error: Option<str>,
     pub displays: Vec<DisplayInventoryEntry>,
+    pub settings: Option<DisplaySettings> = .None,
 }
 
 @derive(Eq, Show, std.Json)

@@ -133,6 +133,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .Event(event) => {
             validate_edit_history(event.edit_history, event.cursor.revision)?
             if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
+            if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         },
         .RevisionDelta(delta) => RevisionDelta.validate(delta)?,
         .DurableEventBatch(batch) => DurableEventBatch.validate(batch)?,
@@ -157,6 +158,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .SystemAudioDevices(msg) => validate_system_audio_devices(msg)?,
         .AudioOutputDevices(msg) => validate_audio_output_devices(msg)?,
         .DisplayInventory(msg) => validate_display_inventory(msg)?,
+        .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
         .ScreenCaptureTargets(msg) => validate_screen_capture_targets(msg)?,
         .WebAccess(msg) => validate_web_access_message(msg)?,
         .MultiviewResponse(msg) => {
@@ -389,6 +391,7 @@ priv fn validate_audio_output_devices(msg: AudioOutputDevicesMessage) -> () fail
 
 priv fn validate_display_inventory(msg: DisplayInventoryMessage) -> () fails { WireError } {
     validate_request_id(msg.request_id)?
+    if msg.inventory.settings is .Some(settings) { settings.validate()? }
     match msg.inventory.error {
         .None => (),
         .Some(error) => if error.len() > MAX_DISPLAY_INVENTORY_ERROR_BYTES || !no_control_bytes(error) {
@@ -403,6 +406,9 @@ priv fn validate_display_inventory(msg: DisplayInventoryMessage) -> () fails { W
         fail WireError.TooManyItems { field: "displays", count: msg.inventory.displays.len(), maximum: MAX_INVENTORY_DISPLAYS }
     }
     for display in msg.inventory.displays {
+        if !display.current_mode.is_valid() || !display_text_valid(display.id) || !display_text_valid(display.name) {
+            fail invalid_display()
+        }
         if display.modes.len() > MAX_INVENTORY_DISPLAY_MODES {
             fail WireError.TooManyItems { field: "modes", count: display.modes.len(), maximum: MAX_INVENTORY_DISPLAY_MODES }
         }

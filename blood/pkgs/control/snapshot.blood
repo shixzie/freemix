@@ -482,6 +482,8 @@ pub fn snapshot_from_show(
         live_lan: public_live_lan(show.live_lan)
         multiviews: public_multiviews(show.multiviews)
         logical_outputs: public_logical_outputs(show)
+        display_outputs: public_display_routes(show)
+        display_output_status: waiting_displays(show)
         audio_buses: show.buses.map { b => freemix.protocol.AudioBusEntry {
             id: freemix.protocol.WireBusId { value: b.bus.value }, name: b.name.clone(),
         } }

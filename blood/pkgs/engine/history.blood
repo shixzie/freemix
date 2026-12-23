@@ -26,6 +26,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetMediaPlayback { .. }
         | .SetLiveLan { .. }
         | .SetMultiview { .. }
+        | .SetDisplayOutput { .. }
         | .SetReplaySettings { .. }
         | .AddSceneLayer { .. }
         | .UpdateSceneLayer { .. }
@@ -196,6 +197,13 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             .None => .Some(.DisableLogicalOutput { slot }),
         },
         .SetReplaySettings { .. } => .Some(.SetReplaySettings { settings: show.replay_settings.clone() }),
+        .SetDisplayOutput { slot, .. } => {
+            let config: Option<freemix.model.DisplayOutputConfig> = .None
+            for row in show.display_outputs {
+                if row.slot == slot { config = .Some(row.config.clone()) }
+            }
+            .Some(.SetDisplayOutput { slot, config: move config })
+        },
         .SetMultiview { slot, .. } => {
             let previous: Option<freemix.model.MultiviewDefinition> = .None
             for entry in show.multiviews {

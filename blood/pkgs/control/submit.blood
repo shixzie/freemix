@@ -385,9 +385,10 @@ pub fn control_submit_at(
                     match core.bundle_root.clone() {
                         .Some(root) => {
                             // Recovery uses the project delta, which already contains
-                            // the private setting. Do not duplicate PINs in the audit payload.
+                            // the private setting. Omit PINs and display selectors from the audit payload.
                             let payload_json = match cmd.payload {
                                 .LiveLanSet { .. } => std.json.encode(public_live_lan(draft_show.live_lan)),
+                                .SetDisplayOutput { .. } => std.json.encode(public_display_routes(draft_show)),
                                 _ => std.json.encode(cmd.payload.clone()),
                             }
                             let base_revision = new_revision - 1
@@ -412,6 +413,7 @@ pub fn control_submit_at(
                         .None => {
                             // In-memory hosts also render and hit-test the committed layout.
                             core.project_template.multiviews = draft_show.multiviews.clone()
+                            core.project_template.display_outputs = draft_show.display_outputs.clone()
                             if freemix.engine.saved_logical_outputs(draft_show) is .Some(routes) {
                                 core.project_template.logical_outputs = move routes
                             }
