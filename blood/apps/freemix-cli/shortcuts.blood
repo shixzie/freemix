@@ -1,0 +1,58 @@
+namespace freemix_cli_main
+
+@derive(std.Json)
+priv struct ShortcutList {
+    revision: u64
+    shortcut_count: u16
+    shortcuts: Vec<freemix.protocol.ShortcutEntry>
+}
+
+priv fn shortcut_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
+    if json {
+        let list = ShortcutList { revision: s.revision, shortcut_count: s.shortcut_count, shortcuts: s.shortcuts.clone() }
+        return "${std.json.encode(list)}\n"
+    }
+    "revision=${s.revision}\n${freemix.routing.shortcuts_text(s.shortcuts, s.shortcut_count)}"
+}
+
+/// Frames a rehearsal must run, or `None` if a step needs the daemon's
+/// clocks, players or outputs.
+priv fn rehearsal_frames(action: freemix.model.ShortcutAction) -> Option<u32> {
+    let .Actions { actions } = action else { return .None }
+    let frames = 0u32
+    for step in actions {
+        match step {
+            .Fade { duration_frames, .. } => frames = std.num.max(frames, duration_frames),
+            .Script { .. } | .Cue { .. } | .Media { .. } | .Page { .. } | .Stream { .. } | .Wait { .. } | .Delay { .. } => return .None,
+            _ => {},
+        }
+    }
+    .Some(frames)
+}
+
+/// Runs every step on a copy of the saved show, all or nothing. Like other
+/// local live actions, it saves nothing.
+priv fn rehearse_shortcut(path: str, shortcut: u64, selected: Option<freemix.protocol.WireInputId>,
+    expected: Option<u64>, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    if expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}")
+    }
+    let show = session.show.clone()
+    let payload = freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut, selected } }
+    let plan = match freemix.control.command_payload_to_engine_plan(payload, show, show.current_frame) {
+        .Ok(value) => move value, .Err(error) => fail CliFailure.domain(error.message),
+    }
+    let .Some(i) = show.shortcut_index(shortcut) else { fail CliFailure.domain("shortcut ${shortcut} does not exist") }
+    let .Some(frames) = rehearsal_frames(show.shortcuts[i].action) else {
+        fail CliFailure.domain("shortcut ${shortcut} runs a cue, script or media; use remote shortcut run with a running daemon")
+    }
+    for command in plan.commands {
+        let result = freemix.engine.step(show, command)
+        if result.rejection is .Some(reason) { fail CliFailure.domain(reason.message) }
+        show = move result.show
+    }
+    show = settle_switcher(show, frames)?
+    let view = freemix.control.snapshot_from_show(show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+    CliOutcome.success(bank_list(view, json, true))
+}

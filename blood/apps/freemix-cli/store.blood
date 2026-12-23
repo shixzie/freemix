@@ -277,6 +277,11 @@ pub fn apply_engine_command(
                     let updated_project = match command {
                         .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. } =>
                             catalogue_project(session.project, staged_show),
+                        .SetShortcut { .. } | .RemoveShortcut { .. } => {
+                            let next = session.project.clone()
+                            next.shortcuts = staged_show.shortcuts.clone()
+                            move next
+                        }
                         .SetPlaylist { .. } | .PlaylistControl { .. } => {
                             let next = session.project.clone()
                             if staged_show.playlist.next_take != session.show.playlist.next_take {

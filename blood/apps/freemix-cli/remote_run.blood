@@ -171,6 +171,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
         }
         .Routing(.Inventory) => remote_inventory(fd, mut w, call.json, until)?,
         .Routing(.Catalogue) => input_list(snapshot, call.json),
+        .Routing(.Shortcuts) => shortcut_list(snapshot, call.json),
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),

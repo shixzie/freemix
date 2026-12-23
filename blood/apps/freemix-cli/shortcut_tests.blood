@@ -1,0 +1,50 @@
+namespace freemix_cli_main
+
+test "shortcut control: the CLI saves, lists and rehearses shortcuts without printing title text" {
+    provide { std.sys.MemFs } {
+        let p = "keys.freemix"
+        assert run_cli(["new", p.clone()]).exit_code == 0
+        let before = load_session(p)?
+        let add = ["shortcut-add", p.clone(), "1", "Go live", "key=Ctrl+K", "do", "take:selected", "overlay:2:4", "--key", "one"].to_vec()
+        assert run_cli(add).stdout.contains("shortcut_create saved revision=1")
+        assert run_cli(add).stdout.contains("already saved revision=1")
+        let secret = run_cli(["shortcut-add", p.clone(), "2", "Name", "do", "title:1:1:SECRET", "--expect", "1"])
+        assert secret.exit_code == 0 && !secret.stdout.contains("SECRET")
+        assert run_cli(["shortcut", p.clone(), "add", "3", "Clash", "key=Ctrl+K@cues", "do", "cut"]).stderr.contains("already uses this key")
+        assert run_cli(["shortcut-set", p.clone(), "2", "off", "--expect", "1"]).exit_code == 1
+        assert run_cli(["shortcut-set", p.clone(), "2", "off"]).exit_code == 0
+        let text = run_cli(["shortcuts", p.clone()]).stdout
+        assert text.contains("revision=3") && text.contains("key=Ctrl+K") && text.contains("needs=selection") && !text.contains("SECRET")
+        let json = run_cli(["shortcut-list", p.clone(), "--json"]).stdout
+        let list = std.json.decode<ShortcutList>(json)?
+        assert list.shortcut_count == 2 && list.shortcuts[1].needs_edit && !list.shortcuts[1].enabled && !json.contains("SECRET")
+
+        // A rehearsal binds the selection, runs every step and saves nothing.
+        assert run_cli(["shortcut-run", p.clone(), "1"]).stderr.contains("select one first")
+        let run = std.json.decode<BankList>(run_cli(["shortcut-run", p.clone(), "1", "selected:2", "--expect", "3", "--json"]).stdout)?
+        assert run.simulated && run.program.value == 2 && run.revision == 3
+        assert run_cli(["shortcut-run", p.clone(), "1", "selected:2", "--expect", "2"]).exit_code == 1
+        assert run_cli(["shortcut-run", p.clone(), "1", "selected:2", "--key", "x"]).exit_code == 1
+        assert run_cli(["shortcut-run", p.clone(), "2"]).stderr.contains("disabled")
+        assert run_cli(["shortcut-add", p.clone(), "4", "Fade", "do", "fade:4:12"]).exit_code == 0
+        assert run_cli(["shortcut-run", p.clone(), "4"]).stdout.contains("program=input:4")
+        assert run_cli(["shortcut-add", p.clone(), "5", "Play", "do", "media:1:play"]).exit_code == 0
+        assert run_cli(["shortcut-run", p.clone(), "5"]).stderr.contains("running daemon")
+        assert run_cli(["shortcut-remove", p.clone(), "5"]).exit_code == 0
+        let saved = load_session(p)?
+        assert saved.revision == 6 && saved.project.shortcuts.len() == 3 && saved.project.main_mix == before.project.main_mix
+        assert saved.project.inputs == before.project.inputs && saved.project.outputs == before.project.outputs
+    }
+}
+
+test "shortcut control: remote CLI roles, guards and refusals" {
+    assert remote_role(remote_parsed("127.0.0.1:9 shortcut list")?.action) == .Viewer
+    assert remote_parsed("127.0.0.1:9 shortcuts")?.action == .Routing(.Shortcuts)
+    assert remote_role(remote_parsed("127.0.0.1:9 shortcut-add 1 Go do cut")?.action) == .Graphics
+    let run = remote_parsed("127.0.0.1:9 shortcut run 4 selected:2 --expect-revision 8 --key go")?
+    assert run.action == .Routing(.Shortcut(.Invoke { shortcut: 4, selected: .Some(freemix.protocol.WireInputId { value: 2 }) }))
+    assert remote_role(run.action) == .Operator && run.expect_revision == .Some(8) && run.retry_key == .Some("go")
+    for bad in ["shortcut", "shortcut run", "shortcut run 0", "shortcut list --key a", "shortcut-add 1 Go do", "shortcut run 1 --then cut 2"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+}
