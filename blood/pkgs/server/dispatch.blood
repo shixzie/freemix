@@ -99,13 +99,26 @@ priv fn authority_error_result(
     }
 }
 
-/// Processes one decoded client message for a live session.
+/// The unmounted server never inspects the host or a device registry.
 pub fn dispatch_line(
     mut core: ServerCore,
     session_id: u64,
     line: str,
     now_ms: u64,
 ) -> SubmitReport needs { freemix.ingress.Authority } {
+    provide { WebAccessManager.Unavailable, NoMediaHost } {
+        dispatch_managed_line(mut core, session_id, line, now_ms)
+    }
+}
+
+/// All requests pass through the same length, session, and handshake checks
+/// before host service dispatch. Decode each line exactly once.
+pub fn dispatch_managed_line(
+    mut core: ServerCore,
+    session_id: u64,
+    line: str,
+    now_ms: u64,
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -378,13 +391,7 @@ pub fn dispatch_line(
             )
         }
         .DisplayInventoryRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_displays(mut core, index, session_id, request.request_id, now_ms)
         }
         .ScreenCaptureTargetsRequest(request) => {
             refuse_unsupported(
@@ -396,13 +403,7 @@ pub fn dispatch_line(
             )
         }
         .WebAccessRequest(request) => {
-            // Without an attached manager (`SessionServer.Managed`), an
-            // administrator learns that web access is unavailable.
-            let outcome = match admit_web_access(mut core, index, request, now_ms) {
-                .Some(refused) => refused,
-                .None => refuse_web_access(mut core, index, request.request_id, .Unavailable, now_ms),
-            }
-            dispatch_report(core, session_id, outcome, false)
+            dispatch_web_access(mut core, index, session_id, request, now_ms)
         }
         .MultiviewRequest(request) => {
             refuse_unsupported(

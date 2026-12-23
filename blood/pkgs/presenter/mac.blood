@@ -34,8 +34,8 @@ pub layer Stage.Mac(visible: bool): Stage needs { PresenterSys, freemix.devices.
     fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } {
         rig.with_try(|mut r: Rig| -> Vec<freemix.io.DisplayInfo> { rig_displays(mut r)? })
     }
-    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError } {
-        rig.with_try(|mut r: Rig| -> () { rig_attach(mut r, output, display, visible)? })
+    fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { PresenterError } {
+        rig.with_try(|mut r: Rig| -> () { rig_attach(mut r, output, display.id, visible)? })
     }
     fn detach(output: u64) { rig.with { mut r => rig_detach(mut r, output) } }
     fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {

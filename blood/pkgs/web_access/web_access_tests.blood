@@ -255,7 +255,7 @@ test "admin TCP pairs over HTTP and revocation ends the device's live session" {
             freemix.api.TokenAuthenticator.Memory(bindings()), DeviceTokens, DeviceManager,
             freemix.api.ControlApiLive, freemix.api.ControlApi.App,
             freemix.session_io.BearerRoles,
-            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+            freemix.server.NoMediaHost, freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
             freemix.session_io.SessionIo.Live(config),
         } {
             provide { PairingApi } {

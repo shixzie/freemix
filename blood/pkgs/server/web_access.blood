@@ -40,12 +40,11 @@ priv fn refuse_web_access(
     SubmitOutcome.Refused { code: refusal.token() }
 }
 
-/// Charges the inbound command rate, then requires the Admin role. `None`
-/// means the request may proceed; otherwise the answer is already queued.
-priv fn admit_web_access(
+/// Host requests share the command budget with ordinary mutations.
+priv fn charge_request(
     mut core: ServerCore,
     index: u64,
-    request: freemix.protocol.WebAccessRequest,
+    request_id: str,
     now_ms: u64,
 ) -> Option<SubmitOutcome> {
     if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
@@ -53,7 +52,7 @@ priv fn admit_web_access(
         enqueue_error_message(
             mut core,
             index,
-            .Some(request.request_id.clone()),
+            .Some(request_id.clone()),
             "resource_exhausted",
             "inbound command rate limit exceeded",
             true,
@@ -61,6 +60,16 @@ priv fn admit_web_access(
         )
         return .Some(SubmitOutcome.RateLimited { retryable: true })
     }
+    .None
+}
+
+priv fn admit_web_access(
+    mut core: ServerCore,
+    index: u64,
+    request: freemix.protocol.WebAccessRequest,
+    now_ms: u64,
+) -> Option<SubmitOutcome> {
+    if charge_request(mut core, index, request.request_id, now_ms) is .Some(outcome) { return .Some(outcome) }
     let is_admin = core.sessions[index].role == .Some(freemix.protocol.Role.Admin)
     match web_access_refusal(false, is_admin) {
         .Some(refusal) => .Some(refuse_web_access(mut core, index, request.request_id, refusal, now_ms)),
@@ -84,39 +93,13 @@ pub fn revoke_principal(mut core: ServerCore, principal_id: u64) -> u64 {
     ended
 }
 
-/// The web access request on `line`, if an Active session sent one. Other
-/// lines, including malformed ones, are left to `dispatch_line`.
-priv fn web_access_request(
-    core: ServerCore,
-    index: u64,
-    line: str,
-) -> Option<freemix.protocol.WebAccessRequest> {
-    if !(core.sessions[index].state is .Active) || line.len() > core.config.max_line_bytes {
-        return .None
-    }
-    // Avoids decoding every other command twice.
-    if !std.text.contains(line, "WebAccessRequest") { return .None }
-    match (try freemix.protocol.decode_client_line(line)) {
-        .Ok(.WebAccessRequest(request)) => .Some(request.clone()),
-        _ => .None,
-    }
-}
-
-/// `dispatch_line` with web access management attached.
-pub fn dispatch_managed_line(
+priv fn dispatch_web_access(
     mut core: ServerCore,
+    index: u64,
     session_id: u64,
-    line: str,
+    request: freemix.protocol.WebAccessRequest,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager } {
-    let .Some(index) = find_session_index(core, session_id) else {
-        return dispatch_line(mut core, session_id, line, now_ms)
-    }
-    let .Some(request) = web_access_request(core, index, line) else {
-        return dispatch_line(mut core, session_id, line, now_ms)
-    }
-    core.sessions[index].consecutive_protocol_errors = 0
-    core.sessions[index].last_activity_ms = now_ms
+) -> SubmitReport needs { WebAccessManager } {
     if admit_web_access(mut core, index, request, now_ms) is .Some(refused) {
         return dispatch_report(core, session_id, refused, false)
     }
@@ -154,7 +137,7 @@ priv fn session_submit_managed(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog } {
     state.with { mut core => dispatch_managed_line(mut core, session_id, line, now_ms) }
 }
 
@@ -173,9 +156,11 @@ priv fn session_connect_managed(
     admission
 }
 
-/// `SessionServer.MemoryWith` plus web access management for administrators.
+/// `SessionServer.MemoryWith` plus the attached host services.
 /// Mount as `SessionServer.Managed(ServerCore.default())`.
-pub layer SessionServer.Managed(core: ServerCore): SessionServer needs { freemix.ingress.Authority, RolePolicy, WebAccessManager } {
+pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
+    freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog,
+} {
     let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
 
     fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {

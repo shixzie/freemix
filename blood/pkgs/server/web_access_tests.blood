@@ -1,7 +1,7 @@
 namespace freemix.server
 
 test "web access without a manager: roles are checked, then it is unavailable" {
-    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable } {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, NoMediaHost } {
         for (role, code) in [
             (freemix.protocol.Role.Operator, "permission_denied"),
             (freemix.protocol.Role.Admin, "unavailable"),
@@ -36,7 +36,7 @@ test "web access without a manager: roles are checked, then it is unavailable" {
 }
 
 test "web access requests count against the command rate" {
-    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable } {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, NoMediaHost } {
         let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
         let id = admit_session(mut core, .Some(RoleGrant.new(7, .Admin)), 0)?.session_id
         core.sessions[0].state = .Active

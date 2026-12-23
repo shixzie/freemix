@@ -54,7 +54,7 @@ test "pair, redeem, list and revoke over the real control socket" {
             freemix.control.ControlMemoryRig, freemix.web_access.WebAccess.Live(seed),
             freemix.api.TokenAuthenticator.Memory(bindings()), freemix.web_access.DeviceTokens,
             freemix.web_access.DeviceManager, freemix.session_io.BearerRoles,
-            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+            freemix.server.NoMediaHost, freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
             freemix.session_io.SessionIo.Live(config),
         } {
             let _ = freemix.server.SessionServer.mark_ready()?

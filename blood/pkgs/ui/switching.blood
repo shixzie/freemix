@@ -84,7 +84,7 @@ pub fn session_permissions_for_role(role: freemix.protocol.Role) -> SessionPermi
     SessionPermissions {
         select_preview: freemix.protocol.Role.allows_transition(role),
         transition: freemix.protocol.Role.allows_transition(role),
-        control_audio: freemix.protocol.Role.allows_live(role),
+        control_audio: role.allows_audio(),
         edit_project: freemix.protocol.Role.allows_edit(role),
     }
 }

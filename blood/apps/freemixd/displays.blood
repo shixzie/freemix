@@ -1,0 +1,200 @@
+namespace freemixd_main
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenStatus {
+    pub slot: u64
+    pub source: str
+    pub state: str
+    pub mode: Option<str> = .None
+    pub mode_fallback: bool = false
+    pub hdr: Option<str> = .None
+    pub health: freemix.presenter.OutputHealth = .Waiting
+    pub frames: u64 = 0
+    pub rejected: u64 = 0
+    pub sample: Option<DisplaySample> = .None
+}
+
+priv fn from_saved_display(d: freemix.model.DisplayOutputConfig) -> freemix.io.DisplayOutputConfig
+    fails { MediaError } {
+    let display: freemix.io.DisplaySelector = match d.display {
+        .Index { index } => .Index { index },
+        .Id { id } => .Id { id: freemix.io.DisplayId { value: "${id}" } },
+        .Name { name } => {
+            freemix.io.validate_display_text(name) catch { _ => fail MediaError { message: "invalid display name" } }
+            .Name { name: name.clone() }
+        },
+    }
+    freemix.io.DisplayOutputConfig {
+        display,
+        source: match d.source {
+            .Program => .Program,
+            .Preview => .Preview,
+            .Output { output } => .Output { id: output.value },
+            .Multiview { slot } => .Multiview { slot },
+            .Confidence { slot } => .Confidence { slot },
+        },
+        mode: match d.mode {
+            .Current => .Current,
+            .Custom { width, height, refresh_millihertz } => .Exact {
+                mode: freemix.io.DisplayMode.new(width.to_u64(), height.to_u64(), refresh_millihertz.to_u64()),
+            },
+        },
+        scaling: d.scaling,
+        hdr: if d.hdr == .Auto { .Auto } else { .Off },
+    }
+}
+
+priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputSource) -> PictureRoute
+    fails { MediaError } {
+    match source {
+        .Program => PictureRoute { bus: .Program },
+        .Preview => PictureRoute { bus: .Preview },
+        .Output { id } => picture_route(p, .Some(id))?,
+        .Multiview { .. } | .Confidence { .. } => fail MediaError { message: "a configured multiview slot is required" },
+    }
+}
+
+/// Saved slots alone never open a window. A command-line output list wins
+/// for this run without modifying the saved display selectors.
+priv fn start_displays(options: DaemonRuntimeOptions, p: freemix.model.Project) -> bool
+    needs { freemix.presenter.Presenter, std.sys.Stdio } fails { MediaError } {
+    let .Some(c) = options.native else { return false }
+    if !c.fullscreen_program && c.display_inventory is .None { return false }
+    let outputs = freemix.presenter.requested_outputs(c) catch {
+        _ => fail MediaError { message: "invalid or duplicate display request" }
+    }
+    let secondary_only = false
+    if outputs.is_empty() {
+        for number in 1..=2 {
+            for row in p.display_outputs {
+                if row.slot == number {
+                    if number == 2 && outputs.is_empty() { secondary_only = true }
+                    outputs.push(from_saved_display(row.config)?)
+                }
+            }
+        }
+    }
+    if outputs.is_empty() { return false }
+    for display in outputs { let _ = screen_route(p, display.source)? }
+    if (try freemix.presenter.Presenter.start(outputs)) is .Err(error) {
+        if c.presenter_fallback {
+            std.sys.Stdio.eprintln("freemixd: display presenter unavailable; outputs waiting")
+            return false
+        }
+        fail MediaError { message: "display presenter: ${std.text.show(error)}" }
+    }
+    if secondary_only {
+        // start takes a dense vector. Move the lone secondary to slot two
+        // before the first poll, so slot one never owns a window.
+        let moved = try {
+            freemix.presenter.Presenter.revoke(0)?
+            freemix.presenter.Presenter.configure(1, outputs[0])?
+            true
+        } catch { _ => false }
+        if !moved {
+            freemix.presenter.Presenter.shutdown()
+            fail MediaError { message: "could not configure secondary display" }
+        }
+    }
+    true
+}
+
+priv fn report_display(row: freemix.presenter.OutputStatus) -> ScreenStatus needs { DisplayProbe } {
+    let out = ScreenStatus {
+        slot: row.output + 1, source: row.source.format(), state: "active", health: row.health,
+        frames: row.frames, rejected: row.rejected, sample: DisplayProbe.sample(row.output),
+    }
+    match row.state {
+        .Active(active) => {
+            out.mode = .Some(active.mode.format())
+            out.mode_fallback = active.mode_fallback
+            out.hdr = .Some(active.hdr.as_str())
+        },
+        .Waiting(reason) => out.state = reason.as_str(),
+    }
+    out
+}
+
+priv fn finish_displays() needs { freemix.presenter.Presenter, std.sys.Stdio } {
+    let status = freemix.presenter.Presenter.status()
+    if !status.enabled { return }
+    for row in status.outputs {
+        std.sys.Stdio.eprintln("FREEMIXD_DISPLAY_OUTPUTS\tv=1\tslot=${row.output + 1}\tframes=${row.frames}\trejected=${row.rejected}")
+    }
+    freemix.presenter.Presenter.shutdown()
+}
+
+priv fn wire_display_mode(m: freemix.io.DisplayMode) -> freemix.protocol.DisplayMode {
+    freemix.protocol.DisplayMode {
+        width: m.width.to_u32(), height: m.height.to_u32(), refresh_millihertz: m.refresh_millihertz.to_u32(),
+    }
+}
+
+priv fn display_inventory(enabled: bool, presenting: bool) -> freemix.protocol.DisplayInventory
+    needs { freemix.presenter.Presenter } {
+    let inventory = freemix.protocol.DisplayInventory { presenter: presenting, displays: [], error: .None }
+    if !enabled { return inventory }
+    let found = freemix.presenter.Presenter.inventory() catch {
+        freemix.presenter.PresenterError.Unsupported => return inventory,
+        _ => {
+            inventory.error = .Some("display enumeration failed")
+            return inventory
+        },
+    }
+    for screen in found {
+        if inventory.displays.len() >= freemix.protocol.MAX_INVENTORY_DISPLAYS ||
+            screen.modes.len() > freemix.protocol.MAX_INVENTORY_DISPLAY_MODES || !screen.current_mode.is_valid() ||
+            screen.x < -2_147_483_648 || screen.y < -2_147_483_648 ||
+            screen.x > 2_147_483_647 || screen.y > 2_147_483_647 {
+            inventory.error = .Some("display inventory exceeds protocol bounds")
+            inventory.displays.clear()
+            return inventory
+        }
+        inventory.displays.push(freemix.protocol.DisplayInventoryEntry {
+            id: screen.id.value.clone(), name: screen.name.clone(), x: screen.x.to_i32(), y: screen.y.to_i32(),
+            current_mode: wire_display_mode(screen.current_mode), modes: screen.modes.map { m => wire_display_mode(m) },
+            hdr_capability: match screen.hdr {
+                .Unknown => .SdrCapabilityUnknown,
+                .Sdr => .SdrDisplayNotCapable,
+                .Hdr => .Hdr,
+            },
+        })
+    }
+    inventory
+}
+
+/// A request burst should never trigger repeated platform enumeration.
+priv struct InventoryCache {
+    until: u64 = 0
+    last: Option<freemix.protocol.DisplayInventory> = .None
+}
+
+priv layer ScreenCatalog(enabled: bool, presenting: bool): freemix.server.DisplayCatalog needs { freemix.presenter.Presenter } {
+    let cache: std.sync.Mutex<InventoryCache> = std.sync.Mutex.new(InventoryCache {})
+    fn inventory(now_ms: u64) -> freemix.protocol.DisplayInventory {
+        cache.with { mut c =>
+            if now_ms >= c.until || c.last is .None {
+                c.last = .Some(display_inventory(enabled, presenting))
+                c.until = now_ms.saturating_add(freemix.presenter.RECONCILE_MS)
+            }
+            c.last.clone() ?? freemix.protocol.DisplayInventory { presenter: false, displays: [], error: .None }
+        }
+    }
+}
+
+priv layer DisplayTicker(enabled: bool): http.Ticker needs { http.Ticker, freemix.presenter.Presenter, std.sys.Stdio } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if enabled {
+            let poll = freemix.presenter.Presenter.poll(now_ms)
+            for change in poll.changes {
+                let state = match change.current {
+                    .Waiting(reason) => reason.as_str(),
+                    .Active(active) => "active\tmode=${active.mode.format()}\tfallback=${active.mode_fallback}",
+                }
+                std.sys.Stdio.eprintln("FREEMIXD_DISPLAY_OUTPUT\tv=1\tslot=${change.output + 1}\tstate=${state}")
+            }
+            if poll.stop_requested { return .Stop }
+        }
+        http.Ticker.on_tick(now_ms)
+    }
+}

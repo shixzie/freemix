@@ -205,8 +205,11 @@ test "options: native media and simulation modes are exclusive" {
         "--allow-capture", "7",
     ]))?
     assert !native.sim_mode && native.native is .Some(config) && config.capture_inputs == [7u64]
+    let fullscreen = opt_serve(opt_strings(["serve", "show.freemix", "--port", "8123", "--native-media",
+        "--fullscreen-program"]))?
+    assert fullscreen.native is .Some(cfg) && cfg.fullscreen_program && cfg.display_outputs.len() == 1
     assert opt_error(opt_strings(["serve", "show.freemix", "--port", "8123", "--native-media",
-        "--fullscreen-program"])).contains("unavailable")
+        "--display-output", "display=index:0,source=preview", "--display-output", "display=index:0,source=program"])).contains("duplicate")
     let sim_conflict = opt_error(opt_strings([
         "serve",
         "show.freemix",

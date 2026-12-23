@@ -45,6 +45,8 @@ pub struct MediaState {
     feeds: Vec<Feed> = []
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0
+    presenting: bool = false
+    displays: Vec<ScreenStatus> = []
 }
 
 priv fn new_media() -> MediaState {

@@ -48,7 +48,7 @@ pub service Stage {
     fn begin() fails { PresenterError }
     fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError }
     /// Create the output's window or move it. Repeating it for the same display changes nothing.
-    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError }
+    fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { PresenterError }
     fn detach(output: u64)
     fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError }
     fn blank(output: u64)
@@ -176,13 +176,13 @@ priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { St
         }
     }
     for i in 0..c.slots.len() {
-        let target: Option<freemix.io.DisplayId> = match c.tracker.state(i) {
-            .Some(.Active(active)) => .Some(active.id.clone()),
+        let target: Option<freemix.io.ActiveDisplay> = match c.tracker.state(i) {
+            .Some(.Active(active)) => .Some(active.clone()),
             _ => .None,
         }
-        if target is .Some(id) {
+        if target is .Some(display) {
             let fault: Option<PresenterError> = try {
-                Stage.attach(i, id)?
+                Stage.attach(i, display)?
                 .None
             } catch { e => .Some(e) }
             if fault is .None {

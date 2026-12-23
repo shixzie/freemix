@@ -61,8 +61,8 @@ priv layer FakeDesk.Memory: FakeDesk {
 priv layer Stage.Fake: Stage needs { FakeDesk } {
     fn begin() fails { PresenterError } { FakeDesk.note("begin", false)? }
     fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { FakeDesk.listed()? }
-    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError } {
-        FakeDesk.note("attach ${output} ${display.value}", true)?
+    fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { PresenterError } {
+        FakeDesk.note("attach ${output} ${display.id.value}", true)?
     }
     fn detach(output: u64) { FakeDesk.note("detach ${output}", false) ?? () }
     fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {

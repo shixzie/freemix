@@ -18,6 +18,8 @@ Package {
         Dep { name: "freemix.video", allow_ffi: true }
         Dep { name: "freemix.titles" }
         Dep { name: "freemix.devices", allow_ffi: true }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.presenter", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.live_source", allow_ffi: true }
         Dep { name: "freemix.live_sink", allow_ffi: true }

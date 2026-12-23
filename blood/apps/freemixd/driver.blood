@@ -9,6 +9,7 @@ pub struct MediaStatus {
     pub title_diagnostics: u64
     pub audio_error: Option<str>
     pub gpu_composites: u64
+    pub displays: Vec<ScreenStatus>
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -19,6 +20,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         title_diagnostics: live.video.title_diagnostics().len(),
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
+        displays: live.displays.clone(),
     }
 }
 
@@ -276,6 +278,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+    freemix.presenter.Presenter, DisplayProbe,
 } {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {

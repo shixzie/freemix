@@ -25,6 +25,7 @@ pub struct DestinationStatus {
 priv struct PictureRoute {
     bus: freemix.live_video.Bus
     overlays: u64 = 255
+    routed_to: Option<freemix.types.OutputId> = .None
 }
 
 priv struct Destination {
@@ -88,7 +89,7 @@ priv fn picture_route(p: freemix.model.Project, number: Option<u64>) -> PictureR
                     }
                     bits
                 },
-                .Routed => fail destination_error(id, "per-output overlay routing is unavailable"),
+                .Routed => return PictureRoute { bus, routed_to: .Some(output.id) },
             }
             return PictureRoute { bus, overlays: mask }
         }

@@ -205,10 +205,14 @@ priv fn render_route(
     frames: [freemix.render.SourceFrame], route: PictureRoute,
 ) -> freemix.types.RawVideo needs { PictureRenderer } fails { freemix.live_video.VideoError } {
     let dims = p.settings.video.dims
-    if route.bus == .Program && route.overlays != 255 {
+    if route.bus == .Program && (route.overlays != 255 || route.routed_to is .Some(_)) {
         let clean = show.clone()
         for i in 0..clean.switcher.overlays.len() {
-            if (route.overlays & (1u64 << i)) == 0 { clean.switcher.overlays[i].source = .None }
+            let include = match route.routed_to {
+                .Some(output) => clean.switcher.overlays[i].is_included_in(output),
+                .None => (route.overlays & (1u64 << i)) != 0,
+            }
+            if !include { clean.switcher.overlays[i].source = .None }
         }
         return PictureRenderer.draw(mut cache, clean, p, frames, route.bus, dims.width, dims.height)?
     }
@@ -216,12 +220,21 @@ priv fn render_route(
 }
 
 /// Render each distinct route once, then borrow the same pixels for every
-/// matching encoder. Free the frame before rendering another route.
+/// matching encoder and display. Free the frame before rendering another route.
 priv fn output_tick(
     mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
-) needs { freemix.live_sink.Sinks, PictureRenderer } {
-    if live.destinations.is_empty() { return }
+) needs { freemix.live_sink.Sinks, PictureRenderer, freemix.presenter.Presenter, DisplayProbe } {
+    if live.destinations.is_empty() && !live.presenting { return }
     let routes: Vec<PictureRoute> = []
+    let windows: Vec<(freemix.presenter.Route, PictureRoute)> = []
+    if live.presenting {
+        for window in freemix.presenter.Presenter.routes() {
+            if (try screen_route(p, window.source)) is .Ok(route) {
+                if !routes.contains(route) { routes.push(route) }
+                windows.push((window, route))
+            }
+        }
+    }
     for slot in mut live.destinations {
         let desired = wants_output(slot, show)
         set_desired(mut slot, desired, now_ms)
@@ -230,6 +243,13 @@ priv fn output_tick(
     }
     for route in routes {
         let result = try render_route(mut live.video, show, p, live.frames.view_of(), route)
+        if result is .Ok(frame) {
+            for (window, selected) in windows {
+                if selected == route {
+                    let _ = try freemix.presenter.Presenter.present(window.output, window.source, frame)
+                }
+            }
+        }
         for slot in mut live.destinations {
             if slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
             match result {
@@ -249,8 +269,11 @@ priv fn output_tick(
             }
         }
     }
+    if live.presenting {
+        live.displays = freemix.presenter.Presenter.status().outputs.map { row => report_display(row) }
+    }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
-    let _ = try freemix.live_sink.Sinks.pump(2000)
+    if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(2000) }
 }
 
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool

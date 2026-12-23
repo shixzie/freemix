@@ -138,7 +138,10 @@ test "studio: snapshot installs replicated state and reconciles panels" {
     assert model.overlay_panel.outputs == [10]
     assert model.edit_history.next_undo == .Some(3)
     assert studio_gate(model.clone()).preview_available()
-    let availability = studio_edit_history_availability(model.clone())
+    assert !studio_edit_history_availability(model.clone()).undo.enabled()
+    assert !session_permissions_for_role(.Replay).control_audio
+    let editor = update(model, StudioMsg.RoleGranted { role: .Graphics })
+    let availability = studio_edit_history_availability(editor.model)
     assert availability.undo.enabled()
     assert availability.undo.expected_edit == .Some(3)
     assert !availability.redo.enabled()

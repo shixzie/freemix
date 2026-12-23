@@ -1,0 +1,37 @@
+namespace freemix.server
+
+/// Local display names and identifiers are disclosed only to project editors.
+pub service DisplayCatalog default DisplayCatalog.Unavailable {
+    fn inventory(now_ms: u64) -> freemix.protocol.DisplayInventory
+}
+
+pub layer DisplayCatalog.Unavailable: DisplayCatalog {
+    fn inventory(now_ms: u64) -> freemix.protocol.DisplayInventory {
+        freemix.protocol.DisplayInventory { presenter: false, displays: [], error: .None }
+    }
+}
+
+/// Service set for a control session without a local media plane.
+pub bundle NoMediaHost = { DisplayCatalog.Unavailable }
+
+priv fn dispatch_displays(
+    mut core: ServerCore, index: u64, session_id: u64, request_id: str, now_ms: u64,
+) -> SubmitReport needs { DisplayCatalog } {
+    if charge_request(mut core, index, request_id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    if !(core.sessions[index].role is .Some(role) && role.allows_edit()) {
+        enqueue_error_message(mut core, index, .Some(request_id.clone()), "permission_denied",
+            "display inventory requires edit_project", false, now_ms)
+        return dispatch_report(core, session_id, .Refused { code: "permission_denied" }, false)
+    }
+    let reply = freemix.protocol.DisplayInventoryMessage {
+        request_id: request_id.clone(), inventory: DisplayCatalog.inventory(now_ms),
+    }
+    if enqueue_server_message_at(mut core, index, .DisplayInventory(reply), now_ms) is .InvalidMessage {
+        enqueue_error_message(mut core, index, .Some(request_id.clone()), "internal",
+            "display inventory could not be encoded", false, now_ms)
+        return dispatch_report(core, session_id, .Refused { code: "internal" }, false)
+    }
+    dispatch_report(core, session_id, .Handled, false)
+}

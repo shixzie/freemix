@@ -1,0 +1,105 @@
+namespace freemixd_main
+
+test "display: bounded diagnostic inventory, mode selection, hot-plug and stale pixels" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let path = "outputs.tsv"
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, ScreenCatalog(true, true) } {
+            let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "7001",
+                "--diagnostic-display-inventory", path.clone(), "--display-output",
+                "display=index:0,source=preview,mode=80x60@60,hdr=auto",
+                "--display-output", "display=id:b,source=program,mode=1080x720@60"])?
+            let p = default_demo_project()?
+            assert start_displays(options, p)?
+            let _ = freemix.presenter.Presenter.poll(0)
+            assert freemix.presenter.Presenter.routes().is_empty()
+            assert freemix.server.DisplayCatalog.inventory(0).displays.is_empty()
+            std.sys.Fs.write_atomic(path, b"# reversed order\nid=b\tmode=64x32@60\tx=80\nid=a\tmode=64x32@60\tname=Left\tx=-10\thdr=hdr\tmodes=80x60@60;64x32@60\n")?
+            assert freemix.server.DisplayCatalog.inventory(499).displays.is_empty()
+            let inventory = freemix.server.DisplayCatalog.inventory(500)
+            assert inventory.displays.len() == 2 && inventory.displays[0].id == "a"
+            assert inventory.displays[0].hdr_capability == .Hdr && inventory.displays[0].modes.len() == 2
+            assert freemix.presenter.Presenter.poll(500).changes.len() == 2
+            let windows = freemix.presenter.Presenter.routes()
+            assert windows.len() == 2 && windows[0].width == 80 && windows[1].width == 64
+            let show = freemix.engine.ShowState.demo()
+            let cache = freemix.live_video.Cache.new()
+            let frame = freemix.live_video.render(mut cache, show, p, [], .Preview, 64, 32)?
+            freemix.presenter.Presenter.present(0, .Preview, frame)?
+            let status = freemix.presenter.Presenter.status()
+            let first = report_display(status.outputs[0])
+            assert first.health == .Live && first.hdr == .Some("sdr-presenter-limited") && !first.mode_fallback
+            assert first.sample is .Some(s) && s.width == 80 && s.center_rgb == 0xc82828 && s.corner_rgb == 0
+            assert report_display(status.outputs[1]).mode_fallback
+            std.sys.Fs.write_atomic(path, b"id=a\tmode=64x32\nid=a\tmode=1x1")?
+            assert freemix.presenter.Presenter.poll(1000).changes.len() == 2
+            let lost = report_display(freemix.presenter.Presenter.status().outputs[0])
+            assert lost.state == "enumeration-failed" && lost.sample is .None
+            let failed = freemix.server.DisplayCatalog.inventory(1000)
+            assert failed.displays.is_empty() && failed.error is .Some(_)
+            std.sys.Fs.write_atomic(path, b"id=b\tmode=64x32\n")?
+            let _ = freemix.presenter.Presenter.poll(1500)
+            let only = freemix.presenter.Presenter.routes()
+            assert only.len() == 1 && only[0].output == 1
+            std.sys.Fs.write_atomic(path, b"id=b\tmode=64x32\nid=a\tname=Left\tx=100\tmode=72x64")?
+            let _ = freemix.presenter.Presenter.poll(2000)
+            assert freemix.presenter.Presenter.routes()[0].width == 72
+            assert report_display(freemix.presenter.Presenter.status().outputs[0]).health == .Blank
+            freemix.presenter.Presenter.shutdown()
+            assert !freemix.presenter.Presenter.status().enabled
+        }
+    }
+}
+
+test "display: saved secondary slot needs a grant and presents clean and individually routed Program" {
+    provide { NativeTestHost, std.sys.SystemStdio } {
+        let tmp = std.test.TempDir.with_prefix("freemix-wall")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/screens"
+        std.sys.Fs.write_atomic(path, b"id=32\tname=Desk\tmode=64x32\n")?
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let p = default_demo_project()?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+            let output = freemix.types.OutputId { value: 1 }
+            p.outputs = [freemix.model.Output { id: output }]
+            p.logical_outputs = [freemix.model.LogicalOutputConfig {
+                slot: freemix.model.LogicalOutputSlot(1), source: .Program, overlays: .Clean,
+            }]
+            p.display_outputs = [freemix.model.DisplayOutputEntry {
+                slot: freemix.model.DisplayOutputSlot(2), config: freemix.model.DisplayOutputConfig {
+                    display: .Id { id: 32 }, source: .Output { output },
+                },
+            }]
+            let show = freemix.engine.ShowState.demo()
+            show.inputs[0].source = .Color { r: 0, g: 0, b: 255, a: 255 }
+            show.switcher.overlays[0].take(freemix.switcher.input(2))
+            let off = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111"])?
+            assert !start_displays(off, p)?
+            let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
+                "--diagnostic-display-inventory", path.clone()])?
+            let live = new_media()
+            live.presenting = start_displays(options, p)?
+            let _ = freemix.presenter.Presenter.poll(0)
+            output_tick(mut live, show, p, 0)
+            assert live.displays.len() == 1 && live.displays[0].slot == 2
+            assert live.displays[0].sample is .Some(s) && s.center_rgb == 255
+            p.logical_outputs[0].overlays = .Routed
+            output_tick(mut live, show, p, 34)
+            assert live.displays[0].sample is .Some(s) && s.center_rgb == 255
+            show.switcher.overlays[0].set_output_inclusion(output, true)
+            output_tick(mut live, show, p, 67)
+            assert live.displays[0].sample is .Some(s) && s.center_rgb == 0xc82828
+            assert live.displays[0].frames == 3 && live.displays[0].rejected == 0
+            assert !std.json.encode(describe_media(live)).contains("Desk")
+            freemix.presenter.Presenter.shutdown()
+        }
+    }
+}
+
+test "display: malformed, oversized and ambiguous diagnostic fields are refused" {
+    for line in ["id=a", "name=Blank\tmode=1x1", "id=x\tmode=4x4\tid=y",
+        "id=a\tmode=8x8\ty=2147483648", "id=b\tmode=16384x16384",
+        "id=b\tmode=128x72\tmodes=1x1;16384x16384", "id=one\tmode=4x4\thdr=1", "id=a\tmode=4x4\tunknown=x"] {
+        assert (try parse_screen(line)) is .Err(.InventoryFailed)
+    }
+}

@@ -114,9 +114,17 @@ pub fn Role.allows_live(role: Role) -> bool {
     role is .Operator | .Admin | .Audio | .Replay
 }
 
+pub fn Role.allows_audio(role: Role) -> bool {
+    role is .Operator | .Admin | .Audio
+}
+
+pub fn Role.allows_replay(role: Role) -> bool {
+    role is .Operator | .Admin | .Replay
+}
+
 /// Whether `role` may edit the project.
 pub fn Role.allows_edit(role: Role) -> bool {
-    role is .Operator | .Admin | .Graphics
+    role is .Admin | .Graphics
 }
 
 @derive(Eq, Show, std.Json)

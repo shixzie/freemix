@@ -40,13 +40,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
             provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
                 provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                     if std.os.target() is .MacOs {
-                        provide { freemix.discovery.BonjourSys, freemix.discovery.Responder.Bonjour,
+                        provide { freemix.presenter.PresenterSys, freemix.presenter.Stage.Mac(true),
+                            freemix.presenter.Presenter.Live, DisplayProbe.Off,
+                            freemix.discovery.BonjourSys, freemix.discovery.Responder.Bonjour,
                             freemix.discovery.Discovery.Live } { run_with_renderer(options) }
                     } else if std.os.target() is .Linux {
-                        provide { freemix.discovery.Responder.Avahi("avahi-publish-service"),
+                        provide { freemix.presenter.Presenter.Off, DisplayProbe.Off,
+                            freemix.discovery.Responder.Avahi("avahi-publish-service"),
                             freemix.discovery.Discovery.Live } { run_with_renderer(options) }
                     } else {
-                        provide { freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
+                        provide { freemix.presenter.Presenter.Off, DisplayProbe.Off,
+                            freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
                             run_with_renderer(options)
                         }
                     }
@@ -60,7 +64,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 /// a serve error must never lead to running the whole show a second time.
 priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, freemix.presenter.Presenter, DisplayProbe,
 } {
     if !options.sim_mode && std.os.target() is .MacOs {
         let accelerated = try {
@@ -76,7 +80,19 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
 
 priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
-    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+} {
+    if options.native is .Some(c) && c.display_inventory is .Some(path) {
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live } {
+            return run_with_access(options)
+        }
+    }
+    run_with_access(options)
+}
+
+priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
+    std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
+    freemix.live_sink.Sinks, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
 } {
     if options.keys.admin is .None {
         provide { freemix.web_access.WebAccess.Off } { return run_serve(options) }
@@ -108,7 +124,7 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
 pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
-    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
 } {
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
@@ -167,12 +183,20 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
             return 1
         }
     }
+    let displays = start_displays(options, core.project_template) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: ${error.message}")
+            return 1
+        }
+    }
+    defer finish_displays()
     let initial = prepare_media(mut core, options) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
             return 1u8
         }
     }
+    initial.presenting = displays
     let outcome: DaemonServeOutcome = provide {
         freemix.persistence.ProjectPersistence.Disk,
         freemix.auth.AuthGate.Memory,
@@ -185,6 +209,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
             freemix.web_access.DeviceManager,
             freemix.web_access.ClientAddress.Shared,
             freemix.session_io.BearerRoles,
+            ScreenCatalog(!options.sim_mode, displays),
             freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
             freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
         } {
@@ -199,7 +224,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
                     DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
                     provide { freemix.web_access.PairingApi, SessionTicker } {
                         provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
-                            provide { freemix.gateway.PairedBrowser } {
+                            provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
                                 provide { WebBoundary(gateway, options.port) } {
                                     provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                         serve_web(options, gateway, watcher)?

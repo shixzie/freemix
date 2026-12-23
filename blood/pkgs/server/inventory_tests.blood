@@ -1,0 +1,36 @@
+namespace freemix.server
+
+priv layer DeskInventory: DisplayCatalog {
+    fn inventory(now_ms: u64) -> freemix.protocol.DisplayInventory {
+        freemix.protocol.DisplayInventory { presenter: true, displays: [], error: .Some("diagnostic ${now_ms}") }
+    }
+}
+
+test "display inventory requires edit_project, a handshake and a shared request budget" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, DeskInventory } {
+        let line = freemix.protocol.encode_client_line(.DisplayInventoryRequest(
+            freemix.protocol.DisplayInventoryRequest { request_id: "displays:1" }))?
+        for role in [freemix.protocol.Role.Admin, .Graphics, .Operator, .Audio, .Replay, .Viewer] {
+            let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 1 }, ..test_config() })?
+            let grant = Option<RoleGrant>.Some(RoleGrant.new(7, role))
+            let first = admit_session(mut core, grant, 0)?.session_id
+            assert dispatch_managed_line(mut core, first, line, 1).outcome is .Refused { .. }
+            assert !take_outbound(mut core, first).lines[0].contains("diagnostic")
+            let id = admit_session(mut core, grant, 1)?.session_id
+            let .Some(index) = find_session_index(core, id) else { assert false; return }
+            core.sessions[index].state = .Active
+            core.sessions[index].role = .Some(role)
+            let outcome = dispatch_managed_line(mut core, id, line, 2).outcome
+            let reply = take_outbound(mut core, id).lines[0].clone()
+            if role is .Admin | .Graphics {
+                assert outcome is .Handled
+                let .DisplayInventory(info) = freemix.protocol.decode_server_line(reply)? else { assert false; return }
+                assert info.request_id == "displays:1" && info.inventory.error == .Some("diagnostic 2")
+            } else {
+                assert outcome == .Refused { code: "permission_denied" }
+                assert !reply.contains("diagnostic")
+            }
+            assert dispatch_managed_line(mut core, id, line, 3).outcome is .RateLimited { .. }
+        }
+    }
+}
