@@ -54,3 +54,12 @@ test "grants: launch keys replace inherited credentials and stay out of argument
     assert env.contains("FREEMIX_ADMIN_TOKEN=admin-key")
     for arg in studio_daemon_argv("a.freemix", 1, 2, StudioDaemonGrants {}) { assert !arg.contains("-key") }
 }
+
+test "grants: diagnostic cameras still require explicit input grants" {
+    let a = ["--diagnostic-capture-inventory", "camera rig.tsv"].to_vec()
+    assert (try t_grants(a)).is_err()
+    a.push("--allow-capture")
+    a.push("2")
+    let launch = studio_daemon_argv("test.freemix", 9, 10, t_grants(a)?)
+    assert launch[7] == "--native-media" && launch[8..].to_vec() == a
+}

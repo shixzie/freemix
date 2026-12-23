@@ -1,0 +1,134 @@
+namespace freemixd_main
+
+priv fn test_camera_project(black: bool) -> freemix.model.Project fails { BootError } {
+    let project = default_demo_project()?
+    project.inputs[0].kind = .Device {
+        stable_key: "v4l2:usb-22#Private Camera",
+        capture: freemix.model.CaptureConfig {
+            width: 1920, height: 1080, frame_rate: freemix.types.FPS_2997, scan: .InterlacedTff,
+            audio_device: .Some("hw:0"), loss_slate: black,
+        },
+    }
+    project
+}
+
+priv fn test_camera_config() -> freemix.daemon_arguments.DaemonConfig {
+    let config = freemix.daemon_arguments.DaemonConfig.new("test.freemix")
+    config.native_media = true
+    config.capture_inputs = [1]
+    config.capture_inventory = .Some("cameras.tsv")
+    config
+}
+
+priv fn write_camera(extra: str, mode: str = "1920x1080@30000/1001:yuyv:tff", node: u64 = 2)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "key=v4l2:usb-22#Private Camera\tpath=/dev/video${node}\tformats=640x360@25/1:nv12:p,${mode}${extra}\n"
+    std.sys.Fs.write_atomic("cameras.tsv", std.bytes.of_str(line).view_of())?
+}
+
+priv fn test_camera_tick(mut live: MediaState, show: freemix.engine.ShowState, now_ms: u64) -> FeedStatus
+    needs { std.sys.Fs } {
+    capture_tick(mut live.cameras, show, freemix.model.default_video_format(), mut live.frames, now_ms)
+    describe_media(live).inputs[0].clone()
+}
+
+test "capture: diagnostics require a camera grant, reject malformed startup inventories and never expose raw names" {
+    provide { std.sys.MemFs } {
+        let bad = opt_strings(["serve", "cam.freemix", "--native-media", "--port", "16231", "--diagnostic-capture-inventory", "cams.tsv"])
+        assert opt_error(bad).contains("--allow-capture")
+        bad.push("--allow-capture")
+        bad.push("1")
+        assert opt_serve(bad)?.native is .Some(config) && config.capture_inventory == .Some("cams.tsv")
+        let project = test_camera_project(true)?
+        let c = test_camera_config()
+        let canvas = native_canvas(project)?
+        let live = new_media()
+        c.capture_inputs = []
+        assert (try prepare_cameras(mut live, project, c, canvas)).is_err()
+        c.capture_inputs = [1]
+        write_camera("\trgba=invalid-private")?
+        let failed = try prepare_cameras(mut live, project, c, canvas)
+        assert failed is .Err(e) && !e.message.contains("private")
+        let bytes = Vec.filled(262_145, 32u8)
+        std.sys.Fs.write_atomic("cameras.tsv", bytes.view_of())?
+        let probe = DiagnosticCameras { inventory: "cameras.tsv" }
+        assert (try read_cameras(mut probe)).is_err()
+        assert probe.devices.is_empty() && probe.pictures.is_empty()
+    }
+}
+
+test "capture: interlaced diagnostics reconnect, renegotiate and distinguish stalled and unplugged cameras from no signal" {
+    provide { std.sys.MemFs } {
+        for black in [true, false] {
+            let project = test_camera_project(black)?
+            let show = freemix.engine.from_project(project)?
+            let live = new_media()
+            write_camera("\trgba=FF0011FF")?
+            prepare_cameras(mut live, project, test_camera_config(), native_canvas(project)?)?
+            let first = test_camera_tick(mut live, show, 0)
+            assert first.kind == "diagnostic_camera" && first.state == "playing" && first.generation == 1
+            assert first.capture is .Some(c) && c.format == .Some("1920x1080@30000/1001:yuyv:tff") && !c.audio
+            let public = std.json.encode(describe_media(live))
+            assert !public.contains("Private Camera") && !public.contains("/dev/") && !public.contains("cameras.tsv")
+            assert live.frames[0].frame.data == [255u8, 0, 17, 255].to_vec()
+            write_camera("\tno_signal=1\trgba=0000FFFF")?
+            assert test_camera_tick(mut live, show, 199).state == "playing"
+            let lost = test_camera_tick(mut live, show, 200)
+            assert lost.state == "recovering" && lost.fault == .Some("no_signal")
+            assert live.frames[0].frame.data[0] == (if black { 0u8 } else { 255u8 })
+            assert test_camera_tick(mut live, show, 400).capture is .Some(c) && c.losses == 1 && c.frames == 2
+            write_camera("\trgba=00AA00FF", "1280x720@30/1:yuyv:p")?
+            let back = test_camera_tick(mut live, show, 600)
+            assert back.generation == 2 && back.capture is .Some(c) && c.recoveries == 1 && c.renegotiations == 1
+            assert live.frames[0].frame.data[1] == 170
+            write_camera("\tstalled=1", "1280x720@30/1:yuyv:p")?
+            assert test_camera_tick(mut live, show, 1599).fault.is_none()
+            assert test_camera_tick(mut live, show, 1600).fault == .Some("stalled")
+            std.sys.Fs.write_atomic("cameras.tsv", b"")?
+            assert test_camera_tick(mut live, show, 1800).fault == .Some("unplugged")
+            write_camera("\tbogus=secret")?
+            let invalid = test_camera_tick(mut live, show, 2000)
+            assert invalid.fault == .Some("inventory") && !std.json.encode(invalid).contains("secret")
+            write_camera("\trgba=0000CCFF", "640x480@25/1:mjpeg:p", 17)?
+            let restored = test_camera_tick(mut live, show, 2200)
+            assert restored.state == "playing" && restored.input == 1 && restored.reconnects == 2
+            assert restored.capture is .Some(c) && c.recoveries == 2 && c.losses == 2
+            assert live.frames[0].frame.data[2] == 204
+        }
+    }
+}
+
+test "capture: delayed pictures cannot cross acquisition boundaries, pause, freeze, close or source replacement" {
+    provide { std.sys.MemFs } {
+        let project = test_camera_project(true)?
+        let live = new_media()
+        let show = freemix.engine.from_project(project)?
+        show.inputs[0].video_delay_frames = 1
+        write_camera("\trgba=FF0000FF")?
+        prepare_cameras(mut live, project, test_camera_config(), native_canvas(project)?)?
+        let _ = test_camera_tick(mut live, show, 0)
+        assert live.frames[0].frame.data[0] == 0
+        write_camera("\trgba=0000FFFF", "1920x1080@30000/1001:yuyv:tff", 8)?
+        assert test_camera_tick(mut live, show, 200).generation == 2
+        assert live.frames[0].frame.data[0] == 0
+        let _ = test_camera_tick(mut live, show, 210)
+        assert live.frames[0].frame.data[2] == 255
+        show.inputs[0].frozen = true
+        write_camera("\tno_signal=1")?
+        let _ = test_camera_tick(mut live, show, 410)
+        assert live.frames[0].frame.data[2] == 255
+        show.inputs[0].frozen = false
+        let _ = test_camera_tick(mut live, show, 420)
+        assert live.frames[0].frame.data[2] == 0
+        show.inputs[0].lifecycle.paused = true
+        assert test_camera_tick(mut live, show, 430).state == "paused"
+        show.inputs[0].lifecycle.closed = true
+        assert test_camera_tick(mut live, show, 440).state == "closed" && live.frames.is_empty()
+        show.inputs[0].lifecycle = freemix.model.InputLifecycle {}
+        show.inputs[0].video_delay_frames = 0
+        write_camera("\trgba=FF0000FF")?
+        assert test_camera_tick(mut live, show, 700).state == "playing" && live.frames.len() == 1
+        show.inputs[0].source = .Device { stable_key: "other" }
+        assert test_camera_tick(mut live, show, 710).state == "closed" && live.frames.is_empty()
+    }
+}

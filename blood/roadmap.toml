@@ -4,9 +4,9 @@
 schema_version = 1
 
 [[features]]
-status = "adapter"
-evidence = ["freemix.devices#avfoundation selects uid and separates loopback, mic, display and camera", "freemix.io#supervisor unplug reopens and renumbers nodes", "freemixd#native: capture and network grants cover only matching rows and all must pass before preparation"]
-gap = "Prove sustained physical capture, interlaced formats, hot-plug and A/V alignment on each supported platform."
+status = "exercised"
+evidence = ["freemix.devices#avfoundation selects uid and separates loopback, mic, display and camera", "freemix.control#native input grants are scoped to the original source and do not survive restart", "freemixd#capture: diagnostics require a camera grant, reject malformed startup inventories and never expose raw names", "freemixd#capture: interlaced diagnostics reconnect, renegotiate and distinguish stalled and unplugged cameras from no signal", "freemixd#capture: delayed pictures cannot cross acquisition boundaries, pause, freeze, close or source replacement"]
+gap = "Diagnostic cameras use solid pictures and silence. Prove sustained physical capture, interlaced acquisition, hot-plug and A/V alignment on each supported platform."
 capability = "Local camera/capture inputs at SD, HD, UHD; common progressive and interlaced frame rates"
 acceptance = "Enumerate, hot-plug, configure format, acquire A/V, detect signal loss, and recover without changing input ID"
 [features.contract]

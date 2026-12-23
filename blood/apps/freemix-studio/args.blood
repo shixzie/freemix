@@ -493,6 +493,7 @@ pub fn help_text() -> str {
     out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")
     out.push("    --display-presenter or --display-presenter-if-available (physical screens),\n")
     out.push("    --diagnostic-display-inventory <tsv> (headless display test),\n")
+    out.push("    --diagnostic-capture-inventory <tsv> (synthetic cameras; needs --allow-capture),\n")
     out.push("    --allow-replay <id> (up to 8), --replay-dir <dir>, --replay-export-dir <dir>,\n")
     out.push("    --replay-max-mib <n>. The export directory must exist\n")
     out.push("  An existing movie is kept: the daemon records to <name>-2, then <name>-3\n")

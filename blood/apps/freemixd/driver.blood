@@ -22,9 +22,11 @@ pub struct MediaStatus {
 priv fn describe_media(live: MediaState) -> MediaStatus {
     let diagnostics = live.video.title_diagnostics().len()
     for output in live.output_caches { diagnostics += output.rasters.title_diagnostics().len() }
+    let inputs = live.feeds.map { feed => feed.status.clone() }
+    for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
-        inputs: live.feeds.map { feed => feed.status.clone() },
+        inputs: move inputs,
         destinations: live.destinations.map { slot => slot.status.clone() },
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
@@ -169,7 +171,7 @@ priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freem
             freemix.live_source.Sources.seek(feed.handle, 0, at)?
             feed.cue = slot.cue_generation
             feed.loops = playback.loop_count()
-            feed.queue.clear()
+            feed.queue.pending.clear()
         }
         feed.hold = playback.state == .Ended
         // A waiting transport consumes nothing until a complete block arrives.
@@ -206,9 +208,37 @@ priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     let _ = try freemix.live_source.Sources.close(feed.handle)
     if feed.list.take() is .Some(reader) { close_spare(mut reader) }
     feed.closed = true
-    feed.queue.clear()
+    feed.queue.pending.clear()
     feed.status.state = "closed"
     feed.status.buffered = 0
+}
+
+priv struct PictureDelay {
+    pending: Vec<freemix.types.RawVideo> = []
+    delay: u64 = 0
+}
+
+priv fn deliver_picture(
+    mut queue: PictureDelay, mut frames: Vec<freemix.render.SourceFrame>,
+    input: freemix.engine.ShowInput, move picture: freemix.types.RawVideo,
+) fails { freemix.live_source.SourceError } {
+    let delay = input.video_delay_frames.to_u64()
+    if queue.delay != delay {
+        queue.pending.clear()
+        queue.delay = delay
+    }
+    if delay == 0 {
+        put_picture(mut frames, input.id.value, move picture)
+        return
+    }
+    if input.video_delay_frames > freemix.engine.MAX_VIDEO_DELAY_FRAMES || delay.saturating_mul(picture.data.len()) > 134_217_728 {
+        queue.pending.clear()
+        fail freemix.live_source.SourceError.Capacity
+    }
+    queue.pending.push(move picture)
+    if queue.pending.len() > delay && queue.pending.try_remove(0) is .Some(ready) {
+        put_picture(mut frames, input.id.value, move ready)
+    }
 }
 
 priv fn receive(
@@ -265,31 +295,19 @@ priv fn receive(
     }
     if !feed.video || input.frozen { return }
     if block.image.take() is .Some(picture) {
-        let delay = input.video_delay_frames.to_u64()
-        if feed.delay != delay {
-            feed.queue.clear()
-            feed.delay = delay
-        }
-        if delay == 0 {
-            put_picture(mut frames, id.value, move picture)
-        } else {
-            if delay * picture.data.len() > 134_217_728 { fail freemix.live_source.SourceError.Capacity }
-            feed.queue.push(move picture)
-            if feed.queue.len() > delay && feed.queue.try_remove(0) is .Some(ready) {
-                put_picture(mut frames, id.value, move ready)
-            }
-        }
+        deliver_picture(mut feed.queue, mut frames, input, move picture)?
     } else if feed.loss_slate && feed.status.fault is .Some(_) {
-        feed.queue.clear()
+        feed.queue.pending.clear()
         clear_picture(mut frames, id.value)
     }
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
-    -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk } {
+    -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs } {
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []
+    capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
     for feed in mut live.feeds {
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })

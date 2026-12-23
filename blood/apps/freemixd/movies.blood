@@ -63,7 +63,7 @@ priv fn reload_movie(
     feed.muted_at_speed = spec.mute_at_speed
     feed.paused = pause
     feed.hold = next.state == .Ended
-    feed.queue.clear()
+    feed.queue.pending.clear()
     feed.status.settings = .Some(settings)
     steps.push(.Reloaded { input: slot.input, playback: move next })
     true

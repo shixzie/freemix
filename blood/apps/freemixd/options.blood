@@ -186,8 +186,11 @@ priv fn resolve_serve(
             message: "project path must name a .freemix directory bundle (got `${config.project}`)"
         }
     }
-    if config.capture_inventory is .Some(_) || config.camera_helper is .Some(_) {
-        fail freemix.daemon_arguments.ArgError { message: "external capture inventory and helper overrides are unavailable" }
+    if config.capture_inventory is .Some(path) && (path.trim().is_empty() || config.capture_inputs.is_empty()) {
+        fail freemix.daemon_arguments.ArgError { message: "--diagnostic-capture-inventory requires a file and --allow-capture" }
+    }
+    if config.camera_helper is .Some(_) {
+        fail freemix.daemon_arguments.ArgError { message: "camera helper overrides are unavailable" }
     }
     if (try freemix.presenter.requested_outputs(config)).is_err() {
         fail freemix.daemon_arguments.ArgError { message: "invalid or duplicate display selector" }

@@ -14,6 +14,7 @@ pub struct FeedStatus {
     pub position_ms: u64 = 0
     pub duration_ms: Option<u64> = .None
     pub growth: Option<GrowthReport> = .None
+    pub capture: Option<CaptureReport> = .None
     pub settings: Option<freemix.model.MediaPlaybackSettings> = .None
     pub buffered: u64 = 0
     pub dropped: u64 = 0
@@ -33,8 +34,7 @@ priv struct Feed {
     muted_at_speed: bool = true
     hold: bool = false
     closed: bool = false
-    queue: Vec<freemix.types.RawVideo> = []
-    delay: u64 = 0
+    queue: PictureDelay = PictureDelay {}
     list: Option<ListReader> = .None
     movie: Option<MovieBinding> = .None
     loops: u64 = 0
@@ -275,6 +275,7 @@ priv fn prepare_inputs(
 ) needs { freemix.live_source.Sources, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { MediaError } {
     let canvas = native_canvas(p)?
+    prepare_cameras(mut live, p, config, canvas)?
     let root = config.project
     let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
     let still_bytes = 0u64
@@ -304,6 +305,7 @@ priv fn prepare_inputs(
                 show.next_title_id += 1
             },
             .Device { stable_key, capture } => {
+                if config.capture_inventory.is_some() { continue }
                 if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
                 let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
                 open_device(mut live, id, .Camera, stable_key, canvas, .Some(mode), paused, capture.loss_slate)?

@@ -84,7 +84,7 @@ priv fn cue_list(
     feed.handle = handle
     feed.paused = false
     feed.cue = slot.cue_generation
-    feed.queue.clear()
+    feed.queue.pending.clear()
     feed.status.advance_fault = false
     reader.active = list.active
     reader.cycle = list.cycle

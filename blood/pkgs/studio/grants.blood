@@ -22,7 +22,8 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         "--record-wav" | "--record-on-start" | "--videotoolbox"
         | "--display-presenter" | "--display-presenter-if-available" => .Some(.Switch),
         "--record-program" | "--record-program-2" => .Some(.Movie),
-        "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory" => .Some(.Path),
+        "--record-fallback-dir" | "--web-state-dir" | "--diagnostic-display-inventory"
+        | "--diagnostic-capture-inventory" => .Some(.Path),
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
         "--hls-listen" => .Some(.Loopback),
@@ -88,6 +89,9 @@ pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGra
         if grants.has(option) { screens += 1 }
     }
     if screens > 1 { fail StudioGrantError { message: "choose one display presenter or diagnostic inventory" } }
+    if grants.has("--diagnostic-capture-inventory") && !grants.has("--allow-capture") {
+        fail StudioGrantError { message: "a capture inventory requires --allow-capture" }
+    }
     for slot in ["", "-2"] {
         if grants.has("--record-program${slot}") { continue }
         for option in ["--record-output", "--record-segment-seconds", "--record-bitrate-kbps", "--record-audio-bitrate-kbps"] {

@@ -47,6 +47,7 @@ pub struct MediaState {
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
+    cameras: Cameras = Cameras {}
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0
     presenting: bool = false
