@@ -41,6 +41,8 @@ pub struct DaemonRuntimeOptions {
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     /// One launch only. Do not persist, advertise or render in diagnostics.
     import_files: Vec<str> = []
+    /// The operator's data feed file. One launch only, like `import_files`.
+    data_feeds: Option<str> = .None
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -76,6 +78,16 @@ priv struct Credentials {
     viewer: Option<str> = .None
     admin: Option<str> = .None
     imports: Vec<str> = []
+    data_feeds: Option<str> = .None
+}
+
+/// An absolute path outside every `.freemix` folder. The loader checks links.
+priv fn valid_data_feeds_path(path: str) -> bool {
+    if !feed_absolute(path) { return false }
+    for part in std.text.split(path, "/") {
+        if std.text.ascii_lower_str(part).ends_with(".freemix") { return false }
+    }
+    true
 }
 
 priv fn extract_extra_tokens(
@@ -89,7 +101,8 @@ priv fn extract_extra_tokens(
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
-        if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" {
+        if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
+            name != "--data-feeds" {
             filtered.push(raw.clone())
             continue
         }
@@ -103,6 +116,14 @@ priv fn extract_extra_tokens(
             args[at - 1].clone()
         }
         if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if name == "--data-feeds" {
+            if secrets.data_feeds.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--data-feeds`" } }
+            if !valid_data_feeds_path(value) {
+                fail freemix.daemon_arguments.ArgError { message: "--data-feeds needs an absolute file path outside any .freemix project" }
+            }
+            secrets.data_feeds = .Some(move value)
+            continue
+        }
         if name == "--allow-import" {
             if !value.starts_with("/") || value.len() > freemix.model.MAX_INPUT_SOURCE_BYTES ||
                 !freemix.persistence.is_safe_relative(value[1..]) || !freemix.model.is_media_file_name(value) {
@@ -138,6 +159,9 @@ pub fn daemon_help_text() -> str {
     out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
     out.push("  --allow-import FILE            grant one absolute media file to local Admin\n")
     out.push("                                input import/replace (repeat up to 64; requires --native-media)\n")
+    out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
+    out.push("                                (requires --native-media). Keep it outside projects and\n")
+    out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
@@ -381,6 +405,15 @@ priv fn resolve_options_with_tokens(
                     }
                 }
                 options.import_files = move secrets.imports
+            }
+            if secrets.data_feeds is .Some(file) {
+                if options.native.is_none() {
+                    fail freemix.daemon_arguments.ArgError { message: "--data-feeds requires --native-media" }
+                }
+                if options.import_files.contains(file) {
+                    fail freemix.daemon_arguments.ArgError { message: "--data-feeds and --allow-import must name different files" }
+                }
+                options.data_feeds = .Some(file.clone())
             }
             DaemonCliCommand.Serve { options }
         },

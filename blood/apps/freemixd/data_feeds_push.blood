@@ -1,0 +1,43 @@
+namespace freemixd_main
+
+priv const FEED_PUSH_PATH: str = "/v1/data/"
+
+priv fn feed_reply(status: u16, state: str) -> http.Response {
+    http.Response.text(status, "{\"state\":\"${state}\"}").with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+/// `POST /v1/data/{source}` for signed updates. It takes no cookie, bearer
+/// token or paired device, and refuses anything a browser sent, so another
+/// site cannot drive it. Mount it inside `WebBoundary`, which checks Host.
+pub layer DataPush: http.App needs { http.App, DataFeeds, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Post, "/v1/data/{source}", b.len().to_u32())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if !path.starts_with(FEED_PUSH_PATH) || !DataFeeds.enabled() { return http.App.handle(mut req) }
+        if req.method() != .Post { return http.Response.wrong_method("POST") }
+        if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() {
+            return feed_reply(403, "forbidden")
+        }
+        let source: str = path[FEED_PUSH_PATH.len()..path.len()].clone()
+        let stamp = std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0
+        let signature = req.header("X-FreeMix-Signature") ?? ""
+        let wall = std.sys.Clock.wall().ns
+        let wall_ms: u64 = if wall > 0 { (wall / 1_000_000).to_u64() } else { 0 }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        match DataFeeds.push(source, stamp, signature, req.body_bytes(), now_ms, wall_ms) {
+            .Queued => feed_reply(202, "queued")
+            .Unauthorized => feed_reply(401, "unauthorized")
+            .OutOfWindow => feed_reply(409, "timestamp_out_of_window")
+            .Replayed => feed_reply(409, "already_received")
+            .TooSoon => feed_reply(429, "too_soon").with_header("Retry-After", "1")
+            .TooLarge => feed_reply(413, "too_large")
+            .Unavailable => feed_reply(503, "unavailable")
+        }
+    }
+}

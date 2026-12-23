@@ -1,0 +1,366 @@
+namespace freemixd_main
+
+// The operator's launch file for title data. It lives outside every project,
+// names secrets by environment variable only, and is read once at startup.
+priv const MAX_FEED_MANIFEST_BYTES: u64 = 262_144
+priv const MAX_FEED_PUSH_BYTES: u64 = 262_144
+priv const FEED_ENV_PREFIX: str = "FREEMIXD_FEED_"
+// Endpoints choose their own keys; push tokens are ours to make strong.
+priv const MIN_FEED_BEARER_BYTES: u64 = 16
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestFile { root: str, path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestHttps { url: str, secret_env: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestPush { token_env: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestSource {
+    id: str
+    file: Option<ManifestFile> = .None
+    https: Option<ManifestHttps> = .None
+    push: Option<ManifestPush> = .None
+    format: str
+    sheet: Option<str> = .None
+    rows_xpath: Option<str> = .None
+    interval_ms: u64 = 5_000
+    stale_ms: u64 = 30_000
+    max_bytes: u64 = 262_144
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestField { field: u64, column: str, kind: str, required: bool = true, fallback: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestKey { column: str, value: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestTitle {
+    id: str
+    source: str
+    input: u64
+    template: str
+    fields: Vec<ManifestField>
+    row: Option<u64> = .None
+    key: Option<ManifestKey> = .None
+    when_missing: str = "keep"
+    partial: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FeedManifest { version: u64, sources: Vec<ManifestSource>, titles: Vec<ManifestTitle> }
+
+/// Rows are numbered from 1 in the order written. No message repeats a path,
+/// name, URL, variable or value from the file.
+@derive(Copy, Eq, Show)
+pub enum FeedManifestError {
+    NotAbsolute
+    Project
+    InsideProject
+    Unreadable
+    Unprotected
+    TooLarge
+    Invalid
+    Version
+    Empty
+    TooMany
+    Source { row: u64, problem: FeedSourceProblem }
+    Title { row: u64, problem: FeedTitleProblem }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeedSourceProblem { Id, Origin, Format, Size, SecretName, SecretReused, SecretMissing, Cleartext, Credential, Folder, InsideProject, Refused }
+
+@derive(Copy, Eq, Show)
+pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Row, Missing }
+
+pub fn FeedManifestError.message(e: FeedManifestError) -> str {
+    match e {
+        .NotAbsolute => "--data-feeds needs an absolute file path"
+        .Project => "the project folder could not be checked; create its parent folder, then start again"
+        .InsideProject => "the data feed file must not be inside a project"
+        .Unreadable => "the data feed file could not be read as a regular file"
+        .Unprotected => "the data feed file or its folder can be changed by other users"
+        .TooLarge => "the data feed file is too large"
+        .Invalid => "the data feed file is not valid"
+        .Version => "the data feed file has an unsupported version"
+        .Empty => "the data feed file maps no titles"
+        .TooMany => "the data feed file has too many entries"
+        .Source { row, problem } => {
+            let why = match problem {
+                .Id => "the id is not valid or is repeated"
+                .Origin => "give exactly one of file, https or push"
+                .Format => "the format is not valid"
+                .Size => "the size limit is out of range"
+                .SecretName => "a secret must name a FREEMIXD_FEED_ environment variable"
+                .SecretReused => "its secret is already used by another source or a FreeMix login"
+                .SecretMissing => "its secret is not set or is not usable"
+                .Cleartext => "the address must use https"
+                .Credential => "the address must not contain a login or key; use secret_env"
+                .Folder => "the root must be an absolute folder path that can be checked"
+                .InsideProject => "a file source must not be inside a project"
+                .Refused => "the location or timing is not allowed"
+            }
+            "data feed source ${row}: ${why}"
+        }
+        .Title { row, problem } => {
+            let why = match problem {
+                .Id => "the id is not valid or is repeated"
+                .Source => "the source is not in this file"
+                .Input => "the input is not valid or is already mapped"
+                .Template => "the template is not valid"
+                .Fields => "the fields are not valid"
+                .Kind => "a field must be text, number or color"
+                .Fallback => "a fallback must match its field's kind, and when_missing fallback needs one for every field"
+                .Row => "give either a row or a valid key"
+                .Missing => "when_missing must be keep, clear or fallback"
+            }
+            "data feed title ${row}: ${why}"
+        }
+    }
+}
+
+/// One startup mapping. `template_uri` is the design the operator meant.
+priv struct FeedLink {
+    spec: freemix.data.ProviderLinkSpec
+    input: freemix.types.InputId
+    template_uri: str
+    fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)>
+}
+
+priv struct FeedKey { source: str, token: str, max_bytes: u64 }
+priv struct FeedSecret { name: str, value: str }
+
+/// Everything the daemon keeps from the file. No `Show`: it holds secrets.
+pub struct FeedLaunch {
+    grants: freemix.data.ProviderGrants
+    links: Vec<FeedLink>
+    keys: Vec<FeedKey>
+    secrets: Vec<FeedSecret>
+    files: Vec<FeedFile>
+    project: str
+}
+
+priv fn feed_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// The prefix keeps the file from sending some unrelated secret, such as the
+/// daemon's own admin token, to a data endpoint.
+priv fn feed_env_name(name: str) -> bool {
+    if !name.starts_with(FEED_ENV_PREFIX) || name.len() == FEED_ENV_PREFIX.len() || name.len() > 100 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parent_folder(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { end = i } }
+    if end == 0 { "/" } else { path[0..end].clone() }
+}
+
+priv fn read_feed_file(path: str, project: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { FeedManifestError } {
+    try {
+        if !(std.sys.Fs.stat(path)?.kind is .File) { fail FeedManifestError.Unreadable }
+        let real = std.sys.Fs.resolve(path)?
+        if inside_project(real, project)? { fail FeedManifestError.InsideProject }
+        let before = std.sys.Fs.stat(real)?
+        if !(before.kind is .File) { fail FeedManifestError.Unreadable }
+        if (before.mode & 0o022) != 0 || (std.sys.Fs.stat(parent_folder(real))?.mode & 0o022) != 0 {
+            fail FeedManifestError.Unprotected
+        }
+        if before.len > MAX_FEED_MANIFEST_BYTES { fail FeedManifestError.TooLarge }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_FEED_MANIFEST_BYTES)?
+        if std.sys.Fs.stat(real)? != before { fail FeedManifestError.Unreadable }
+        bytes
+    } catch {
+        std.sys.IoError { .. } => fail FeedManifestError.Unreadable
+        e => fail e
+    }
+}
+
+priv fn feed_format(source: ManifestSource) -> Option<freemix.data.ProviderFormat> {
+    let workbook = source.format == "xlsx" || source.format == "ods"
+    if (source.sheet is .Some(_) && !workbook) || source.rows_xpath.is_some() != (source.format == "xml") { return .None }
+    let limits = freemix.data.ParseLimits.default()
+    match source.format {
+        "csv" => .Some(.Table(.Csv(freemix.data.CsvOptions.default())))
+        "tsv" => .Some(.Table(.Tsv(freemix.data.CsvOptions.tsv())))
+        "json" => .Some(.Table(.Json(limits)))
+        "html" => .Some(.Table(.HtmlTable(limits)))
+        "feed" => .Some(.Table(.Feed(limits)))
+        "xlsx" => .Some(.Table(.Xlsx { sheet: source.sheet.clone() }))
+        "ods" => .Some(.Table(.Ods { sheet: source.sheet.clone() }))
+        "text" => .Some(.Text)
+        "xml" => match source.rows_xpath {
+            .Some(rows) => .Some(.XmlRows { row_xpath: rows.clone() })
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManifestError } {
+    if !feed_name(title.id) { fail FeedManifestError.Title { row, problem: .Id } }
+    if title.input == 0 { fail FeedManifestError.Title { row, problem: .Input } }
+    if !feed_plain_text(title.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
+        (try freemix.persistence.asset_uri_key(title.template)).is_err() { fail FeedManifestError.Title { row, problem: .Template } }
+    let bad_fields = FeedManifestError.Title { row, problem: .Fields }
+    if title.fields.is_empty() || title.fields.len() > freemix.engine.MAX_TITLE_FIELDS_UPDATES { fail bad_fields }
+    let bad_fallback = FeedManifestError.Title { row, problem: .Fallback }
+    let bindings: Vec<freemix.data.TitleFieldBinding> = []
+    let fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)> = []
+    for entry in title.fields {
+        if !feed_plain_text(entry.column, 256) { fail bad_fields }
+        // Images stay out until something vets what a feed may show.
+        let (kind, expected): (freemix.data.TitleFieldKind, freemix.titles.FieldType) = match entry.kind {
+            "text" => (.Text, .Text)
+            "number" => (.Number, .Number)
+            "color" => (.Color, .Color)
+            _ => fail FeedManifestError.Title { row, problem: .Kind }
+        }
+        let binding = freemix.data.TitleFieldBinding.new("${entry.field}", freemix.data.DataPath.root().field(entry.column), kind)
+        binding.required = entry.required
+        if entry.fallback is .Some(given) {
+            binding.fallback = feed_fallback(given, kind)
+            if binding.fallback.is_none() { fail bad_fallback }
+        } else if title.when_missing == "fallback" { fail bad_fallback }
+        bindings.push(binding)
+        fields.push((freemix.titles.FieldId.new(entry.field), expected))
+    }
+    if (try freemix.data.TitleMapper.new(bindings, freemix.data.CoercionPolicy.default())).is_err() { fail bad_fields }
+    let selection: freemix.data.ProviderSelection = match (title.row, title.key) {
+        (.Some(index), .None) => .Row(index)
+        (.None, .Some(key)) if feed_plain_text(key.column, 256) && feed_plain_text(key.value, 1024) => .Key { column: key.column.clone(), value: .String(key.value.clone()) }
+        _ => fail FeedManifestError.Title { row, problem: .Row }
+    }
+    let missing: freemix.data.RowOutOfRangePolicy = match title.when_missing {
+        "keep" => .KeepPrevious
+        "clear" => .Clear
+        "fallback" => .UseBindingFallback
+        _ => fail FeedManifestError.Title { row, problem: .Missing }
+    }
+    FeedLink {
+        spec: freemix.data.ProviderLinkSpec {
+            id: title.id.clone(), source_id: title.source.clone(), title_id: "${title.input}"
+            bindings, base_revision: 0, selection, missing_row: missing, live: true, allow_partial: title.partial
+        }
+        input: freemix.types.InputId { value: title.input }
+        template_uri: title.template.clone()
+        fields
+    }
+}
+
+priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
+    needs { std.sys.Env, std.sys.Fs } fails { FeedManifestError } {
+    let raw = std.json.decode_value_bytes(bytes, 16) catch { _ => fail FeedManifestError.Invalid }
+    if feed_repeats_name(raw) { fail FeedManifestError.Invalid }
+    let manifest = std.json.decode_bytes<FeedManifest>(bytes) catch { _ => fail FeedManifestError.Invalid }
+    if manifest.version != 1 { fail FeedManifestError.Version }
+    if manifest.sources.len() > freemix.data.PROVIDER_MAX_SOURCES || manifest.titles.len() > freemix.data.PROVIDER_MAX_LINKS {
+        fail FeedManifestError.TooMany
+    }
+    if manifest.sources.is_empty() || manifest.titles.is_empty() { fail FeedManifestError.Empty }
+    let grants: Vec<freemix.data.ProviderGrant> = []
+    let push_keys: Vec<FeedKey> = []
+    let files: Vec<FeedFile> = []
+    let secrets: Vec<FeedSecret> = []
+    let used = feed_credentials(keys)
+    let names: Vec<str> = []
+    let row: u64 = 0
+    for source in manifest.sources {
+        row += 1
+        if !feed_name(source.id) || names.contains(source.id) { fail FeedManifestError.Source { row, problem: .Id } }
+        names.push(source.id.clone())
+        let .Some(format) = feed_format(source) else { fail FeedManifestError.Source { row, problem: .Format } }
+        let origin: freemix.data.ProviderOrigin = match (source.file, source.https, source.push) {
+            (.Some(file), .None, .None) => {
+                let bad = FeedManifestError.Source { row, problem: .Folder }
+                if !feed_absolute(file.root) { fail bad }
+                let root = std.sys.Fs.resolve(file.root) catch { _ => fail bad }
+                files.push(FeedFile { root: root.clone(), path: file.path.clone() })
+                .File { root, path: file.path.clone() }
+            }
+            (.None, .Some(web), .None) => {
+                if !std.text.ascii_lower_str(web.url).starts_with("https://") { fail FeedManifestError.Source { row, problem: .Cleartext } }
+                if feed_url_has_key(web.url) { fail FeedManifestError.Source { row, problem: .Credential } }
+                match web.secret_env {
+                    .None => .Https { url: web.url.clone(), secret: .None }
+                    .Some(name) => {
+                        let value = feed_secret(name, MIN_FEED_BEARER_BYTES, row, mut used)?
+                        let id = freemix.data.SecretRefId.parse(name) catch { _ => fail FeedManifestError.Source { row, problem: .SecretName } }
+                        secrets.push(FeedSecret { name: name.clone(), value })
+                        .Https { url: web.url.clone(), secret: .Some(id) }
+                    }
+                }
+            }
+            (.None, .None, .Some(push)) => {
+                if source.max_bytes > MAX_FEED_PUSH_BYTES { fail FeedManifestError.Source { row, problem: .Size } }
+                let token = feed_secret(push.token_env, freemix.data.PROVIDER_MIN_PUSH_TOKEN_BYTES, row, mut used)?
+                let .Some(key) = freemix.data.ProviderPushKey.from_token(token) else {
+                    fail FeedManifestError.Source { row, problem: .SecretMissing }
+                }
+                push_keys.push(FeedKey { source: source.id.clone(), token, max_bytes: source.max_bytes })
+                .Push { key }
+            }
+            _ => fail FeedManifestError.Source { row, problem: .Origin }
+        }
+        let grant = freemix.data.ProviderGrant {
+            id: source.id.clone(), origin, format
+            interval_ms: source.interval_ms, stale_ttl_ms: source.stale_ms, max_bytes: source.max_bytes
+        }
+        // Check one at a time so the answer can point at its row.
+        if (try freemix.data.ProviderGrants.build([grant.clone()])).is_err() { fail FeedManifestError.Source { row, problem: .Refused } }
+        if source.file is .Some(_) {
+            let file = files[files.len() - 1]
+            match (try inside_project("${file.root}/${file.path}", project)) {
+                .Ok(false) => {}
+                .Ok(true) => fail FeedManifestError.Source { row, problem: .InsideProject }
+                .Err(_) => fail FeedManifestError.Source { row, problem: .Folder }
+            }
+        }
+        grants.push(grant)
+    }
+    let links: Vec<FeedLink> = []
+    row = 0
+    for title in manifest.titles {
+        row += 1
+        let link = feed_link(title, row)?
+        if !names.contains(title.source) { fail FeedManifestError.Title { row, problem: .Source } }
+        if (links.any { other => other.spec.id == link.spec.id }) { fail FeedManifestError.Title { row, problem: .Id } }
+        if (links.any { other => other.input == link.input }) { fail FeedManifestError.Title { row, problem: .Input } }
+        links.push(link)
+    }
+    let built = freemix.data.ProviderGrants.build(grants) catch { _ => fail FeedManifestError.Invalid }
+    FeedLaunch { grants: built, links, keys: push_keys, secrets, files, project: project.clone() }
+}
+
+/// Reads `--data-feeds FILE`. Call it once at startup, after taking the project
+/// writer lock and before opening the project. `bundle` need not exist yet, but
+/// its parent folder must. `keys` are this launch's logins; no feed may reuse one.
+pub fn load_data_feeds(path: str, bundle: str, keys: StaticDigests) -> FeedLaunch
+    needs { std.sys.Fs, std.sys.Env } fails { FeedManifestError } {
+    if !feed_absolute(path) { fail FeedManifestError.NotAbsolute }
+    let project = feed_project_root(bundle)?
+    let bytes = read_feed_file(path, project)?
+    plan_feeds(bytes.view_of(), project, keys)?
+}

@@ -52,6 +52,39 @@ test "host import: grants are explicit absolute media files restricted to authen
     assert opt_error(base).contains("64")
 }
 
+test "data feeds: the launch option is one absolute file for native media only" {
+    let base = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    assert opt_serve(base)?.data_feeds is .None
+    let simulated = base.clone()
+    simulated.push("--data-feeds=/private/feeds.json")
+    assert opt_error(simulated) == "--data-feeds requires --native-media"
+    base.push("--native-media")
+    for split in [true, false] {
+        let args = base.clone()
+        if split { args.push("--data-feeds"); args.push("/private/My feeds.json") } else { args.push("--data-feeds=/private/My feeds.json") }
+        let options = opt_serve(args)?
+        assert options.data_feeds == .Some("/private/My feeds.json")
+        assert !describe_runtime_options(options).contains("private")
+        args.push("--data-feeds=/private/other.json")
+        assert opt_error(args) == "duplicate option `--data-feeds`"
+    }
+    for path in ["private.json", "./private.json", "~/private.json", "/", "/private/", "//private/a.json", "/private/../a.json", "/private/./a.json",
+        "/private/a\nb.json", "/private/a\\b.json", "/private/Show.FreeMix/a.json", "file:///private/a.json"] {
+        let args = base.clone()
+        args.push("--data-feeds=${path}")
+        assert opt_error(args) == "--data-feeds needs an absolute file path outside any .freemix project"
+    }
+    for tail in [["--data-feeds"].to_vec(), ["--data-feeds="].to_vec(), ["--data-feeds", "--once"].to_vec()] {
+        let args = base.clone()
+        for item in tail { args.push(item.clone()) }
+        assert opt_error(args) == "missing value for --data-feeds"
+    }
+    for item in ["--control-listen=127.0.0.1:8111", "--admin-token=correctly-distinct-test-admin-token-abcdef",
+        "--allow-import=/private/a.mov", "--data-feeds=/private/a.mov"] { base.push(item.clone()) }
+    assert opt_error(base) == "--data-feeds and --allow-import must name different files"
+    assert daemon_help_text().contains("--data-feeds FILE")
+}
+
 test "options: serve resolves default loopback listener and deterministic tokens" {
     let opts = opt_serve(opt_strings(["serve", "show.freemix", "--port", "8123"]))?
     assert opts.bundle == "show.freemix"

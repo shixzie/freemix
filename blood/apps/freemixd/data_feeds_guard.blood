@@ -1,0 +1,151 @@
+namespace freemixd_main
+
+// What a launch file may point at: no project, no login, no key in the clear.
+
+/// A file source as pinned at startup. `root` has no links left in it.
+priv struct FeedFile { root: str, path: str }
+
+priv struct FeedCredentials {
+    names: Vec<str> = []
+    values: Vec<str> = []
+    logins: Vec<freemix.auth.TokenDigest>
+}
+
+priv fn feed_credentials(keys: StaticDigests) -> FeedCredentials {
+    let logins = [keys.operator, keys.viewer].to_vec()
+    if keys.admin is .Some(admin) { logins.push(admin) }
+    FeedCredentials { logins }
+}
+
+/// Reads one secret and proves that nothing else in this process uses it. A
+/// shared value would let one endpoint or sender act as another, or sign in.
+priv fn feed_secret(name: str, minimum: u64, row: u64, mut used: FeedCredentials) -> str
+    needs { std.sys.Env } fails { FeedManifestError } {
+    if !feed_env_name(name) { fail FeedManifestError.Source { row, problem: .SecretName } }
+    let reused = FeedManifestError.Source { row, problem: .SecretReused }
+    if used.names.contains(name) { fail reused }
+    let missing = FeedManifestError.Source { row, problem: .SecretMissing }
+    let .Some(value) = std.sys.Env.var(name) else { fail missing }
+    if value.len() < minimum || value.len() > freemix.data.PROVIDER_MAX_PUSH_TOKEN_BYTES { fail missing }
+    for i in 0..value.len() {
+        if value.byte(i) <= ' ' || value.byte(i) >= 127 { fail missing }
+    }
+    if used.values.contains(value) || used.logins.contains(freemix.auth.TokenDigest.from_token(value)) { fail reused }
+    // Covers FREEMIX_*_TOKEN, FREEMIXD_HLS_TOKEN and feed names this file omits.
+    for (other, held) in std.sys.Env.vars() {
+        if other != name && held == value && other.starts_with("FREEMIX") { fail reused }
+    }
+    used.names.push(name.clone())
+    used.values.push(value.clone())
+    value
+}
+
+/// Whether the address carries a login or a key, which belongs in `secret_env`.
+priv fn feed_url_has_key(url: str) -> bool {
+    let start = (std.text.find(url, "://") ?? 0) + 3
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    if start < end && url[start..end].contains("@") { return true }
+    let query = std.text.find(url, "?") ?? url.len()
+    if query >= url.len() { return false }
+    let pairs: str = url[query + 1..].clone()
+    for pair in std.text.split(pairs, "&") {
+        let cut = std.text.find(pair, "=") ?? pair.len()
+        let name = std.text.replace(std.text.replace(std.text.ascii_lower_str(pair[0..cut].clone()), "_", ""), "-", "")
+        if name.contains("%") || name == "key" || name == "auth" || name == "sig" || name == "pwd" { return true }
+        for word in ["apikey", "accesskey", "token", "secret", "password", "signature"] {
+            if name.ends_with(word) { return true }
+        }
+    }
+    false
+}
+
+priv fn feed_plain_text(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+/// Absolute, with no empty, `.` or `..` parts.
+priv fn feed_absolute(path: str) -> bool {
+    path.starts_with("/") && feed_plain_text(path, 4096) && freemix.persistence.is_safe_relative(path[1..])
+}
+
+/// Where the project is, or will be: missing last folders are fine.
+priv fn feed_project_root(bundle: str) -> str needs { std.sys.Fs } fails { FeedManifestError } {
+    let root = std.sys.Fs.resolve(bundle) catch { _ => fail FeedManifestError.Project }
+    if !root.starts_with("/") || root == "/" { fail FeedManifestError.Project }
+    root
+}
+
+/// Whether `path` is in the project at `root` or in any other project. Names
+/// are compared without case because the disk may ignore it.
+priv fn inside_project(path: str, root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let low = std.text.ascii_lower_str(path)
+    let low_root = std.text.ascii_lower_str(root)
+    if low == low_root || low.starts_with("${low_root}/") { return true }
+    let made = std.sys.Fs.exists(root)?
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let folder: str = path[0..i].clone()
+        if std.text.ascii_lower_str(folder).ends_with(".freemix") || std.sys.Fs.exists("${folder}/project.json")? { return true }
+        if i > 0 && made && std.sys.Fs.exists(folder)? {
+            let id = std.sys.Fs.stat(folder)?.file_id()
+            if id.is_some() && id == std.sys.Fs.stat(root)?.file_id() { return true }
+        }
+    }
+    false
+}
+
+/// Whether a granted file has since become part of a project, or its folder now
+/// leads elsewhere. A folder that cannot be inspected cannot be read either, so
+/// it does not count here: that source reports its own fault.
+priv fn feed_files_moved(launch: FeedLaunch) -> bool needs { std.sys.Fs } {
+    for file in launch.files {
+        if (try std.sys.Fs.resolve(file.root)) is .Ok(now) && now != file.root { return true }
+        if (try inside_project("${file.root}/${file.path}", launch.project)) == .Ok(true) { return true }
+    }
+    false
+}
+
+/// Checks every pinned file again after each read and before anything is
+/// parsed. The job does not say which source it is for, so one moved file
+/// stops all file and HTTPS reads.
+priv layer FeedFiles(launch: FeedLaunch): freemix.data.ProviderIo needs { freemix.data.ProviderIo, std.sys.Fs } {
+    fn read(target: freemix.data.ProviderTarget) -> Vec<u8> fails { freemix.data.ProviderFault } {
+        let bytes = freemix.data.ProviderIo.read(target)?
+        if feed_files_moved(launch) { fail freemix.data.ProviderFault.Denied }
+        bytes
+    }
+}
+
+/// `std.json` keeps the last of two equal names; a launch file may not have any.
+priv fn feed_repeats_name(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                for j in 0..i { if keys[i] == keys[j] { return true } }
+                if feed_repeats_name(values[i]) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if feed_repeats_name(items[i]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The value must have the field's own JSON type: `"3"` is not a number.
+priv fn feed_fallback(value: std.json.Value, kind: freemix.data.TitleFieldKind) -> Option<freemix.data.TitleFieldValue> {
+    let policy = freemix.data.CoercionPolicy.default()
+    match (value, kind) {
+        (.Str { value: text }, .Text) | (.Str { value: text }, .Color) => (try freemix.data.coerce_title_value(.String(text.clone()), kind, policy)).ok()
+        (.Number { value: number }, .Number) => {
+            let whole: Option<i64> = try std.num.parse_i64(number.text)
+            match whole { .Some(n) => .Some(.Number(n)), .None => .None }
+        }
+        _ => .None
+    }
+}
