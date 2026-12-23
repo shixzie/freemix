@@ -1,0 +1,123 @@
+namespace freemix.live_source
+
+/// What a source turned out to contain.
+@derive(Eq, Show)
+pub struct ImageCatalogue {
+    /// Distinct asset URIs.
+    files: Vec<str>
+    /// The file each slide shows.
+    slides: Vec<u64>
+    /// One per slide, or none at all.
+    captions: Vec<str> = []
+    /// Frame numbers of a sequence's files, ascending; empty for a show.
+    numbers: Vec<u64> = []
+    /// Timeline frames of a sequence, held gaps included.
+    frames: u64 = 0
+    /// Directory entries that are not usable pictures, or not part of the sequence.
+    skipped: u64 = 0
+    missing: u64 = 0
+}
+
+priv fn list_catalogue(items: Vec<freemix.model.SlideshowItem>) -> ImageCatalogue {
+    let out = ImageCatalogue { files: [], slides: [] }
+    let seen: Map<str, u64> = Map.new()
+    for item in items {
+        let file = out.files.len()
+        if seen.lookup(item.asset_uri) is .Some(known) { file = known }
+        else {
+            seen.insert(item.asset_uri.clone(), file)
+            out.files.push(item.asset_uri.clone())
+        }
+        out.slides.push(file)
+        out.captions.push(item.caption.clone())
+    }
+    out
+}
+
+/// Hidden files, names a URI cannot carry and TIFF, which the decoder lacks, are left out.
+priv fn usable_image_name(folder: str, name: str) -> bool {
+    !name.starts_with(".") && !name.contains("/") && freemix.model.is_image_file_name(name) &&
+        !freemix.model.has_extension_in(name, ["tif", "tiff"]) &&
+        freemix.model.validate_asset_uri("${folder}/${name}", 1024)
+}
+
+priv fn folder_catalogue(folder: str, names: Vec<str>) -> ImageCatalogue fails { ImagesFault } {
+    let kept: Vec<str> = []
+    for name in names { if usable_image_name(folder, name) { kept.push(name.clone()) } }
+    if kept.is_empty() { fail ImagesFault.Empty }
+    kept.sort_by(|a: str, b: str| -> Ordering { freemix.playback.natural_cmp(a, b) })
+    let out = ImageCatalogue { files: [], slides: [], skipped: names.len() - kept.len() }
+    for i in 0..kept.len() {
+        if i > 0 && kept[i] == kept[i - 1] { fail ImagesFault.Unsafe }
+        out.files.push("${folder}/${kept[i]}")
+        out.slides.push(i)
+    }
+    out
+}
+
+priv fn sequence_catalogue(folder: str, seed: str, gaps: freemix.playback.GapPolicy, names: Vec<str>)
+    -> ImageCatalogue fails { ImagesFault } {
+    let .Some(key) = freemix.playback.parse_sequence_name(seed) else { fail ImagesFault.InvalidSpec }
+    // Discovery compares every pair of names, so give it only this sequence's own.
+    let own: Vec<str> = []
+    for name in names {
+        if !usable_image_name(folder, name) { continue }
+        if freemix.playback.parse_sequence_name(name) is .Some(n) {
+            if n.prefix == key.prefix && n.infix == key.infix { own.push(name.clone()) }
+        }
+    }
+    let found = freemix.playback.ImageSequence.discover(own, seed, gaps) catch {
+        freemix.playback.ImageSequenceError.SeedNotFound { .. } => fail ImagesFault.NotFound,
+        freemix.playback.ImageSequenceError.DuplicateNumber { number, .. } => fail ImagesFault.DuplicateNumber { number },
+        freemix.playback.ImageSequenceError.Gap { first_missing, last_missing } =>
+            fail ImagesFault.Gap { first: first_missing, last: last_missing },
+        freemix.playback.ImageSequenceError.TooManyFrames { .. } => fail ImagesFault.TooMany,
+        _ => fail ImagesFault.Unsafe,
+    }
+    let out = ImageCatalogue { files: [], slides: [], frames: found.frame_count(), missing: found.missing_numbers() }
+    for file in found.files() {
+        out.slides.push(out.files.len())
+        out.files.push("${folder}/${file.name}")
+        out.numbers.push(file.number)
+    }
+    out.skipped = names.len() - out.files.len()
+    out
+}
+
+/// The file shown at a timeline frame. A held gap shows the file before it.
+priv fn sequence_file(c: ImageCatalogue, gaps: freemix.playback.GapPolicy, frame: u64) -> u64 {
+    if gaps != .HoldPrevious { return frame }
+    let target = c.numbers[0] + frame
+    let low: u64 = 0
+    let high = c.numbers.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if c.numbers[middle] <= target { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// One row of a browser page.
+@derive(Eq, Show)
+pub struct ImageLabel {
+    pub slide: u64
+    pub uri: str
+    /// The authored caption, or the file's own name.
+    pub caption: str
+    /// False for a set too large to draw thumbnails for: show the caption.
+    pub thumbnail: bool
+}
+
+priv fn catalogue_page(c: ImageCatalogue, offset: u64, limit: u64) -> Vec<ImageLabel> {
+    let out: Vec<ImageLabel> = []
+    let thumbnail = c.slides.len() <= freemix.playback.DEFAULT_LARGE_SET_THRESHOLD
+    let i = offset
+    while i < c.slides.len() && out.len() < std.num.min<u64>(limit, freemix.playback.MAX_SLIDE_BROWSER_PAGE) {
+        let uri = c.files[c.slides[i]].clone()
+        let caption = if i < c.captions.len() && !c.captions[i].is_empty() { c.captions[i].clone() }
+            else { freemix.model.media_input_name(uri) }
+        out.push(ImageLabel { slide: i, uri: move uri, caption: move caption, thumbnail })
+        i += 1
+    }
+    out
+}

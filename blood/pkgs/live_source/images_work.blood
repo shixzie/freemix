@@ -1,0 +1,101 @@
+namespace freemix.live_source
+
+/// Identifies one job. A reply whose ticket is no longer wanted is dropped by `install`.
+@derive(Copy, Eq, Show)
+pub struct ImageTicket {
+    /// The ID given to `ImageReel.new`.
+    pub reel: u64
+    pub serial: u64
+}
+
+priv enum ImageWork {
+    Scan { source: ImagesSource, limit: u64 }
+    Decode { uri: str, geometry: ImageGeometry, limit: u64 }
+}
+
+/// Self-contained work for another thread. It borrows nothing from the reel.
+pub struct ImageJob {
+    pub ticket: ImageTicket
+    work: ImageWork
+}
+
+priv struct ImagePicture {
+    frame: freemix.video.FrameBuffer
+    opaque: bool
+    original: std.sys.Stat
+}
+
+priv enum ImageLoad {
+    Catalogue(ImageCatalogue)
+    Picture(ImagePicture)
+}
+
+pub struct ImageReply {
+    pub ticket: ImageTicket
+    result: Result<ImageLoad, ImagesFault>
+}
+
+/// The refusal this job met, if any.
+pub fn ImageReply.fault(reply: ImageReply) -> Option<ImagesFault> {
+    if reply.result is .Err(e) { .Some(e) } else { .None }
+}
+
+priv fn scan_images(source: ImagesSource, limit: u64) -> ImageCatalogue needs { ImageAssets } fails { ImagesFault } {
+    match source {
+        .List { items } => list_catalogue(items),
+        .Folder { folder } => {
+            let uri = folder_uri(folder)?
+            let names = ImageAssets.list(uri, limit)?
+            if names.len() > limit { fail ImagesFault.TooMany }
+            folder_catalogue(uri, names)?
+        }
+        .Sequence { seed, gaps, .. } => {
+            let (folder, leaf) = split_image_uri(seed)?
+            let names = ImageAssets.list(folder, limit)?
+            if names.len() > limit { fail ImagesFault.TooMany }
+            sequence_catalogue(folder, leaf, gaps, names)?
+        }
+    }
+}
+
+priv fn decode_image(uri: str, g: ImageGeometry, limit: u64) -> ImagePicture needs { ImageAssets } fails { ImagesFault } {
+    let file = ImageAssets.read(uri, limit)?
+    if file.bytes.len() > limit { fail ImagesFault.TooLarge }
+    let limits = freemix.video.StillDecodeLimits {
+        max_encoded_bytes: limit, max_width: 8192, max_height: 8192, max_decoded_rgba_bytes: 134_217_728
+        ..freemix.video.StillDecodeLimits.default()
+    }
+    let dims = freemix.types.VideoDimensions { width: g.width.to_u64(), height: g.height.to_u64() }
+    let still = freemix.video.decode_still_for_output(file.bytes.view_of(), limits, dims, g.fit) catch {
+        freemix.video.VideoError.Limits { .. } => fail ImagesFault.TooLarge,
+        freemix.video.VideoError.UnsupportedFormat { .. } | freemix.video.VideoError.SvgUnsupported { .. } =>
+            fail ImagesFault.Unsupported,
+        _ => fail ImagesFault.Corrupt,
+    }
+    let frame = still.frame
+    if frame.pixels.len() != geometry_bytes(g) { fail ImagesFault.Corrupt }
+    let opaque = true
+    let at: u64 = 3
+    while at < frame.pixels.len() {
+        if frame.pixels[at] != 255 {
+            opaque = false
+            break
+        }
+        at += 4
+    }
+    if g.premultiplied && !opaque {
+        frame.pixels = freemix.video.premultiply_rgba8(frame.pixels, g.width, g.height) catch { _ => fail ImagesFault.Corrupt }
+    }
+    ImagePicture { frame: move frame, opaque, original: file.original }
+}
+
+/// Lists a directory, or reads and decodes one picture. Run it off the foreground.
+pub fn ImageJob.run(job: ImageJob) -> ImageReply needs { ImageAssets } {
+    let result: Result<ImageLoad, ImagesFault> = try {
+        match job.work {
+            .Scan { source, limit } => Result.Ok(ImageLoad.Catalogue(scan_images(source, limit)?)),
+            .Decode { uri, geometry, limit } => Result.Ok(ImageLoad.Picture(decode_image(uri, geometry, limit)?)),
+        }
+    } catch { e => Result.Err(e) }
+    ImageReply { ticket: job.ticket, result: move result }
+}

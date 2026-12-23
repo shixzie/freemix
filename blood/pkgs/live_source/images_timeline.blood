@@ -1,0 +1,163 @@
+namespace freemix.live_source
+
+// `freemix.playback.Slideshow` defines the show, one tick at a time. A live input must also seek,
+// so these are its closed forms; the tests hold the two together tick by tick.
+
+@derive(Copy, Eq, Show)
+priv struct ShowTiming {
+    count: u64
+    hold: u64
+    /// Zero for a cut.
+    fade: u64
+    repeat: bool
+    order: freemix.playback.SlideOrder
+}
+
+priv fn show_timing(spec: ImagesSpec, count: u64) -> ShowTiming {
+    ShowTiming {
+        count, hold: spec.slide_frames, fade: if spec.transition == .Cut { 0 } else { spec.transition_frames }
+        repeat: spec.repeat, order: spec.order
+    }
+}
+
+/// The `ordinal`-th slide played, `offset` frames after it was first shown alone.
+@derive(Copy, Eq, Show)
+priv struct ShowSlot {
+    ordinal: u64
+    offset: u64
+    ended: bool = false
+}
+
+/// The first frame past a finite show.
+priv fn show_end(t: ShowTiming) -> Option<u64> {
+    if t.repeat { .None } else { .Some(t.count * (t.hold + t.fade) - t.fade) }
+}
+
+priv fn show_slot(t: ShowTiming, frame: u64) -> ShowSlot {
+    if show_end(t) is .Some(end) && frame >= end { return ShowSlot { ordinal: t.count - 1, offset: t.hold, ended: true } }
+    let period = t.hold + t.fade
+    ShowSlot { ordinal: frame / period, offset: frame % period }
+}
+
+@overflow(wrap)
+priv fn shuffle_mix(state: u64) -> u64 {
+    let a = (state ^ (state >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let b = (a ^ (a >> 27)) * 0x94D0_49BB_1331_11EB
+    b ^ (b >> 31)
+}
+
+/// One shuffled pass, before the rule that no slide follows itself.
+@overflow(wrap)
+priv fn shuffled(count: u64, seed: u64, cycle: u64) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i) }
+    let state = seed ^ (cycle * 0xA076_1D64_78BD_642F) ^ 0x5D1D_E5A0_5EED_0001
+    let i = count
+    while i > 1 {
+        state = state + 0x9E37_79B9_7F4A_7C15
+        order.swap(i - 1, shuffle_mix(state) % i)
+        i -= 1
+    }
+    order
+}
+
+/// The last slide of a pass. It depends on earlier passes only while each one's first slide may
+/// have been the last of the pass before, so the walk back is short.
+priv fn cycle_last(count: u64, seed: u64, cycle: u64) -> u64 {
+    let raw = shuffled(count, seed, cycle)
+    if cycle == 0 { return raw[count - 1] }
+    let before = shuffled(count, seed, cycle - 1)
+    if raw[0] != before[0] && raw[0] != before[count - 1] { return raw[count - 1] }
+    if cycle_last(count, seed, cycle - 1) == raw[0] { raw[0] } else { raw[count - 1] }
+}
+
+priv fn cycle_order(count: u64, seed: u64, cycle: u64) -> Vec<u64> {
+    // Two slides can only alternate.
+    if count <= 2 { return shuffled(count, seed, 0) }
+    let order = shuffled(count, seed, cycle)
+    if cycle > 0 && cycle_last(count, seed, cycle - 1) == order[0] { order.swap(0, count - 1) }
+    order
+}
+
+/// The two shuffled passes in use, so an advancing show shuffles once per pass.
+priv struct ShuffleCache {
+    rows: Vec<(u64, Vec<u64>)> = []
+}
+
+priv fn slide_at(mut cache: ShuffleCache, t: ShowTiming, ordinal: u64) -> u64 {
+    let .Random { seed } = t.order else { return ordinal % t.count }
+    let cycle = ordinal / t.count
+    for i in 0..cache.rows.len() { if cache.rows[i].0 == cycle { return cache.rows[i].1[ordinal % t.count] } }
+    let order = cycle_order(t.count, seed, cycle)
+    let slide = order[ordinal % t.count]
+    if cache.rows.len() >= 2 { let _ = cache.rows.try_remove(0) }
+    cache.rows.push((cycle, move order))
+    slide
+}
+
+priv fn ordinal_of(mut cache: ShuffleCache, t: ShowTiming, cycle: u64, slide: u64) -> u64 {
+    for i in 0..t.count {
+        let ordinal = cycle * t.count + i
+        if slide_at(mut cache, t, ordinal) == slide { return ordinal }
+    }
+    cycle * t.count
+}
+
+/// One picture of a frame. `local` counts from the first frame of its fade in; `span` is its
+/// whole visible life.
+@derive(Copy, Eq, Show)
+priv struct ImageView {
+    slide: u64
+    file: u64
+    local: u64 = 0
+    span: u64 = 1
+}
+
+/// Everything needed to draw one output frame. The mix is `step / steps` of the incoming view.
+@derive(Copy, Eq, Show)
+priv struct ImageShot {
+    outgoing: Option<ImageView> = .None
+    incoming: ImageView
+    step: u64 = 1
+    steps: u64 = 1
+    ended: bool = false
+    /// Ended with nothing left on screen.
+    hidden: bool = false
+}
+
+/// `slide` and `next` are what plays at `slot` and after it. Files are filled in by the caller.
+priv fn show_shot(t: ShowTiming, slot: ShowSlot, slide: u64, next: u64) -> ImageShot {
+    let span = t.hold + 2 * t.fade
+    if slot.offset < t.hold || slot.ended {
+        let local = std.num.min<u64>(t.fade + slot.offset, span - 1)
+        return ImageShot { incoming: ImageView { slide, file: 0, local, span }, ended: slot.ended }
+    }
+    let step = slot.offset - t.hold
+    ImageShot {
+        outgoing: .Some(ImageView { slide, file: 0, local: t.fade + slot.offset, span })
+        incoming: ImageView { slide: next, file: 0, local: step, span }
+        step: step + 1, steps: t.fade + 1
+    }
+}
+
+priv fn focus_rect(f: ImageFocus, width: u32, height: u32) -> freemix.playback.PixelRect {
+    freemix.playback.PixelRect.new(
+        (f.x * width.to_u64() / FULL_FOCUS).to_u32(), (f.y * height.to_u64() / FULL_FOCUS).to_u32(),
+        std.num.max<u64>(f.size * width.to_u64() / FULL_FOCUS, 1).to_u32(),
+        std.num.max<u64>(f.size * height.to_u64() / FULL_FOCUS, 1).to_u32())
+}
+
+/// The exact crop at `view`, over an unreduced denominator.
+priv fn motion_crop(m: ImageMotion, view: ImageView, width: u32, height: u32) -> freemix.playback.CropRect {
+    let a = focus_rect(m.from, width, height)
+    let b = focus_rect(m.to, width, height)
+    let d = std.num.max<u64>(view.span, 2) - 1
+    let k = std.num.min<u64>(view.local, d)
+    freemix.playback.CropRect {
+        x: a.x.to_u64() * (d - k) + b.x.to_u64() * k
+        y: a.y.to_u64() * (d - k) + b.y.to_u64() * k
+        width: a.width.to_u64() * (d - k) + b.width.to_u64() * k
+        height: a.height.to_u64() * (d - k) + b.height.to_u64() * k
+        denominator: d
+    }
+}

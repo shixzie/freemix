@@ -8,5 +8,7 @@ Package {
         Dep { name: "freemix.playback" }
         Dep { name: "freemix.types" }
         Dep { name: "freemix.codec" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.video" }
     ]
 }

@@ -1,0 +1,392 @@
+namespace freemix.live_source
+
+// Only std.sys.MemFs and pure values: no host file, process, clock or device.
+
+priv const TINY: Canvas = Canvas { width: 2, height: 2, rate: freemix.types.FPS_25 }
+priv const RED: u32 = 0xff00_00ff
+priv const GREEN: u32 = 0xff00_ff00
+priv const BLUE: u32 = 0xffff_0000
+
+priv fn solid(p: u32, width: u32, height: u32) -> Vec<u8> {
+    let out = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    let into: [u8] = out.view_of_mut()
+    for i in 0..width.to_u64() * height.to_u64() { std.bytes.store_u32_le_slice(mut into, i * 4, p) }
+    out
+}
+
+priv fn png_of(p: u32) -> Vec<u8> fails { freemix.video.VideoError } {
+    freemix.video.png_encode_rgba8(freemix.video.FrameBuffer.from_packed(2, 2, solid(p, 2, 2))?)?
+}
+
+priv fn put_png(leaf: str, p: u32) needs { std.sys.Fs } fails { freemix.video.VideoError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("show/assets/pics")?
+    std.sys.Fs.write("show/assets/pics/${leaf}", png_of(p)?)?
+}
+
+/// Runs jobs until none is wanted, as a worker would between ticks.
+priv fn drain_jobs(mut r: ImageReel) -> u64 needs { ImageAssets } {
+    let count: u64 = 0
+    while count < 100 {
+        let .Some(job) = r.plan() else { break }
+        let _ = r.install(job.run())
+        count += 1
+    }
+    count
+}
+
+priv fn first_pixel(t: ImageTick) -> u32 {
+    if t.image is .Some(v) { std.bytes.load_u32_le(v.data, 0) } else { 0 }
+}
+
+priv fn folder_spec(hold: u64, fade: u64) -> ImagesSpec {
+    ImagesSpec { source: .Folder { folder: "asset://pics/" }, canvas: TINY, slide_frames: hold, transition_frames: fade }
+}
+
+priv fn sequence_of(rate: u64, gaps: freemix.playback.GapPolicy, end: freemix.playback.SequenceEndMode) -> ImagesSpec {
+    ImagesSpec {
+        source: .Sequence { seed: "asset://pics/f_01.png", rate: freemix.types.FrameRate { num: rate, den: 1 }, gaps, end }
+        canvas: TINY
+    }
+}
+
+priv fn seeks(mut r: ImageReel, frame: u64) -> bool { (try r.seek_frame(frame)).is_ok() }
+
+test "image acquisition: seekable timing equals the playback slideshow on every tick" {
+    let motion = ImageMotion { from: ImageFocus { x: 1000, y: 500, size: 5000 }, to: ImageFocus { x: 0, y: 2000, size: 8000 } }
+    let a = focus_rect(motion.from, 640, 360)
+    let b = focus_rect(motion.to, 640, 360)
+    for count in [1u64, 2u64, 3u64, 5u64] {
+        for fade in [0u64, 1u64, 4u64] {
+            for mode in 0..4u64 {
+                let order: freemix.playback.SlideOrder = if mode >= 2 { .Random { seed: 77 + count } } else { .Ordered }
+                let config = freemix.playback.SlideshowConfig.new(3)
+                config.loop_show = mode % 2 == 1
+                config.order = order
+                config.transition = if fade == 0 { .Cut } else { .Crossfade { frames: fade.to_u32() } }
+                let slides: Vec<freemix.playback.Slide> = []
+                for i in 0..count {
+                    slides.push(freemix.playback.Slide.new(freemix.playback.SlideId.new(i), "s${i}.png", 640, 360)
+                        .with_ken_burns(freemix.playback.KenBurns { start: a, end: b }))
+                }
+                let model = freemix.playback.Slideshow.new(slides, config)?
+                let t = ShowTiming { count, hold: 3, fade, repeat: config.loop_show, order }
+                let cache = ShuffleCache {}
+                for frame in 0..160u64 {
+                    let want = model.tick()
+                    let slot = show_slot(t, frame)
+                    let shot = show_shot(t, slot, slide_at(mut cache, t, slot.ordinal), slide_at(mut cache, t, slot.ordinal + 1))
+                    assert want.incoming.id.value == shot.incoming.slide && want.cycle == slot.ordinal / count + (
+                        if shot.outgoing.is_some() && (slot.ordinal + 1) % count == 0 { 1 } else { 0 })
+                    assert want.at_end == shot.ended && want.outgoing.is_some() == shot.outgoing.is_some()
+                    if want.outgoing is .Some(from) && shot.outgoing is .Some(view) {
+                        assert from.id.value == view.slide
+                        assert want.mix_basis_points.to_u64() == shot.step * 10_000 / shot.steps
+                    }
+                    let crop = motion_crop(motion, shot.incoming, 640, 360)
+                    assert crop.x * want.incoming.crop.denominator == want.incoming.crop.x * crop.denominator
+                    assert crop.y * want.incoming.crop.denominator == want.incoming.crop.y * crop.denominator
+                    assert crop.width * want.incoming.crop.denominator == want.incoming.crop.width * crop.denominator
+                }
+            }
+        }
+    }
+}
+
+test "image acquisition: a distant shuffled pass needs no replay and never repeats a slide" {
+    for count in [3u64, 4u64, 9u64] {
+        let last = cycle_order(count, 5, 0)[count - 1]
+        for cycle in 1..200u64 {
+            let order = cycle_order(count, 5, cycle)
+            assert order[0] != last
+            last = order[count - 1]
+            assert cycle_last(count, 5, cycle) == last
+            order.sort_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(a, b) })
+            for i in 0..count { assert order[i] == i }
+        }
+    }
+}
+
+test "image acquisition: a bundle folder plays in natural order through its fades" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("s10.png", BLUE)?
+            put_png("s2.png", GREEN)?
+            put_png("s1.png", RED)?
+            put_png(".hidden.png", RED)?
+            std.sys.Fs.write("show/assets/pics/notes.txt", [1u8])?
+            std.sys.Fs.write("show/outside.png", png_of(RED)?)?
+            std.sys.Fs.symlink("../../outside.png", "show/assets/pics/s3.png")?
+            let spec = folder_spec(2, 1)
+            spec.repeat = false
+            let r = ImageReel.new(7, spec)?
+            assert r.tick().state == .Loading
+            assert drain_jobs(mut r) == 4
+            let page = r.slides(0, 10)
+            assert page.len() == 3 && page[0].caption == "s1" && page[2].uri == "asset://pics/s10.png" && page[0].thumbnail
+            assert r.status().skipped_names == 2 && r.status().preloaded && r.status().duration_ms == .Some(320)
+            let seen: Vec<u32> = []
+            for _ in 0..8 {
+                let t = r.tick()
+                assert t.state == .Playing && t.position_ms == t.frame * 40
+                seen.push(first_pixel(t))
+            }
+            assert seen[0] == RED && seen[1] == RED && seen[3] == GREEN && seen[4] == GREEN && seen[7] == BLUE
+            assert seen[2] == 0xff00_8080 && seen[5] == 0xff80_8000
+            for _ in 0..3 {
+                let t = r.tick()
+                assert t.state == .Ended && t.frame == 8 && first_pixel(t) == BLUE
+            }
+            assert !seeks(mut r, 8) && seeks(mut r, 2) && first_pixel(r.tick()) == seen[2]
+            // Nothing outside the assets, and no link inside them.
+            assert (try ImageAssets.read("asset://pics/s3.png", 9999)) is .Err(.Unsafe)
+            assert (try ImageAssets.read("asset://../outside.png", 9999)) is .Err(.Unsafe)
+            assert (try ImageAssets.read("asset://pics/s1.png", 10)) is .Err(.TooLarge)
+            assert (try ImageAssets.list("asset://pics", 3)) is .Err(.TooMany)
+        }
+    }
+}
+
+test "image acquisition: missing numbers are held, skipped or refused, at exact rational rates" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("f_01.png", RED)?
+            put_png("f_02.png", GREEN)?
+            put_png("f_05.png", BLUE)?
+            put_png("other_03.png", BLUE)?
+            let held = ImageReel.new(1, sequence_of(25, .HoldPrevious, .Loop))?
+            assert drain_jobs(mut held) == 4
+            assert held.status().missing_numbers == 2 && held.status().skipped_names == 1
+            for want in [RED, GREEN, GREEN, GREEN, BLUE, RED, GREEN] { assert first_pixel(held.tick()) == want }
+            assert seeks(mut held, 5_000_004) && first_pixel(held.tick()) == BLUE
+
+            let skipped = ImageReel.new(2, sequence_of(10, .Skip, .Once))?
+            let _ = drain_jobs(mut skipped)
+            // Ten a second at 25: frame k shows from ceil(2.5 k).
+            for want in [RED, RED, RED, GREEN, GREEN, BLUE, BLUE, BLUE] { assert first_pixel(skipped.tick()) == want }
+            let done = skipped.tick()
+            assert done.state == .Ended && done.image.is_none() && skipped.status().preloaded
+            assert seeks(mut skipped, 0) && first_pixel(skipped.tick()) == RED
+
+            let fast = ImageReel.new(3, sequence_of(50, .Skip, .Hold))?
+            assert drain_jobs(mut fast) == 3 && fast.status().held_pictures == 2
+            assert first_pixel(fast.tick()) == RED && first_pixel(fast.tick()) == BLUE
+            let end = fast.tick()
+            assert end.state == .Ended && first_pixel(end) == BLUE
+
+            let strict = ImageReel.new(4, sequence_of(25, .Reject, .Loop))?
+            let _ = drain_jobs(mut strict)
+            assert strict.tick().state == .Failed { fault: .Gap { first: 3, last: 4 } }
+            put_png("f_03.png", RED)?
+            put_png("f_04.png", RED)?
+            strict.retry()
+            let _ = drain_jobs(mut strict)
+            assert strict.tick().state == .Playing
+        }
+    }
+}
+
+test "image acquisition: replies are installed only for a wanted, unchanged file" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            put_png("b.png", GREEN)?
+            let r = ImageReel.new(1, folder_spec(5, 0))?
+            let .Some(scan) = r.plan() else { fail ImagesFault.Empty }
+            assert r.plan().is_none()
+            r.cancel(scan.ticket)
+            assert !r.install(scan.run())
+            let .Some(again) = r.plan() else { fail ImagesFault.Empty }
+            assert r.install(again.run())
+            let .Some(one) = r.plan() else { fail ImagesFault.Empty }
+            let .Some(two) = r.plan() else { fail ImagesFault.Empty }
+            assert r.plan().is_none() && one.ticket != two.ticket
+            let late = one.run()
+            put_png("a.png", BLUE)?
+            std.sys.Fs.write("show/assets/pics/a.png", png_of(0x8012_3456)?)?
+            std.sys.Fs.write("show/assets/pics/a.png", [1u8, 2u8, 3u8])?
+            assert !r.install(move late) && r.status().last_fault == .Some(.Replaced) && r.status().failed_files == 0
+            assert r.install(two.run())
+            // The new bytes are no picture: its neighbour stands in, and timing is unchanged.
+            assert drain_jobs(mut r) == 1 && r.status().failed_files == 1 && r.status().preloaded
+            assert first_pixel(r.tick()) == GREEN
+            put_png("a.png", BLUE)?
+            r.rescan()
+            let _ = drain_jobs(mut r)
+            assert r.status().failed_files == 0 && r.status().frame == 1 && first_pixel(r.tick()) == BLUE
+            let other = ImageReel.new(2, folder_spec(5, 0))?
+            let .Some(foreign) = other.plan() else { fail ImagesFault.Empty }
+            assert !r.install(foreign.run())
+        }
+    }
+    let offline = ImageReel.new(3, folder_spec(5, 0))?
+    provide { ImageAssets.Offline } {
+        let _ = drain_jobs(mut offline)
+        assert offline.tick().state == .Failed { fault: .Offline }
+    }
+}
+
+test "image acquisition: the cache stays within its budget while a long show loops" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            for i in 0..9u64 { put_png("p${i}.png", 0xff00_0000 + i.to_u32())? }
+            let spec = folder_spec(1, 1)
+            // Room for three pictures of sixteen bytes.
+            spec.limits.cache_bytes = 50
+            let r = ImageReel.new(1, spec)?
+            assert r.reserved_bytes() == 80
+            for n in 0..60u64 {
+                let _ = drain_jobs(mut r)
+                assert r.status().held_bytes <= 48 && r.status().preloaded
+                let t = r.tick()
+                assert t.state == .Playing
+                if n % 2 == 0 { assert (first_pixel(t) & 0xff).to_u64() == n / 2 % 9 }
+            }
+            assert r.status().underruns == 0
+            // An unprepared seek waits without losing its place.
+            r.seek_slide(3)?
+            r.seek_slide(8)?
+            let waiting = r.tick()
+            assert waiting.state == .Loading && waiting.image.is_none()
+            let _ = drain_jobs(mut r)
+            let t = r.tick()
+            assert t.state == .Playing && t.slide == 8 && t.frame == waiting.frame
+            spec.limits.cache_bytes = 31
+            assert (try ImageReel.new(1, spec)) is .Err(.InvalidSpec)
+        }
+    }
+}
+
+priv fn listed(leaves: Vec<str>) -> ImagesSource {
+    .List { items: leaves.map { s => freemix.model.SlideshowItem { asset_uri: "asset://pics/${s}.png", caption: "about ${s}" } } }
+}
+
+test "image acquisition: live edits, pause and paging keep the slide on air" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            put_png("b.png", GREEN)?
+            put_png("c.png", BLUE)?
+            let config = freemix.model.SlideshowConfig { source: .List { items: [
+                freemix.model.SlideshowItem { asset_uri: "asset://pics/a.png" },
+                freemix.model.SlideshowItem { asset_uri: "asset://pics/b.png", caption: "Bee" },
+                freemix.model.SlideshowItem { asset_uri: "asset://pics/a.png" },
+            ] }, slide_frames: 4, transition_frames: 2 }
+            let spec = ImagesSpec.slideshow(config, TINY, 1)?
+            let r = ImageReel.new(1, spec)?
+            // The repeated picture is decoded once.
+            assert drain_jobs(mut r) == 2 && r.slides(1, 1)[0].caption == "Bee"
+            assert seeks(mut r, 7) && r.tick().slide == 1
+            spec.source = listed(["c", "a", "b"])
+            r.reconfigure(spec)?
+            assert r.status().slide == 2 && r.status().frame == 14 && r.status().held_pictures == 2
+            assert drain_jobs(mut r) == 1 && first_pixel(r.tick()) == GREEN
+            r.pause()
+            let still = r.tick()
+            assert still.state == .Paused && r.tick().frame == still.frame && first_pixel(still) == GREEN
+            assert r.previous_slide() && first_pixel(r.tick()) == RED
+            assert r.next_slide() && r.next_slide() && r.status().slide == 0 && first_pixel(r.tick()) == BLUE
+            r.resume()
+            // Playing, the next slide arrives through its transition.
+            assert r.next_slide() && r.tick().state == .Playing && r.status().frame == 23
+            // The slide on air is gone: its place in the list remains.
+            r.seek_slide(1)?
+            spec.source = listed(["c", "b"])
+            r.reconfigure(spec)?
+            assert r.status().slide == 1 && first_pixel(r.tick()) == GREEN
+            // A new directory takes over only once listed; a bad one never does.
+            spec.source = .Folder { folder: "asset://nowhere" }
+            r.reconfigure(spec)?
+            assert first_pixel(r.tick()) == GREEN
+            let _ = drain_jobs(mut r)
+            assert r.status().last_fault == .Some(.NotFound) && r.tick().state == .Playing && r.status().slides == 2
+            spec.source = .Folder { folder: "asset://pics" }
+            r.reconfigure(spec)?
+            let _ = drain_jobs(mut r)
+            assert r.status().slides == 3 && r.status().slide == 1
+        }
+    }
+}
+
+test "image acquisition: transition kernels agree with freemix.video and keep alpha" (seed: u64, mut tape: std.Tape) {
+    for _ in 0..12 {
+        let left: Vec<u8> = []
+        let right: Vec<u8> = []
+        for i in 0..60u64 {
+            left.push(if i % 4 == 3 { 255 } else { tape.uint_span(0, 255).to_u8() })
+            right.push(if i % 4 == 3 { 255 } else { tape.uint_span(0, 255).to_u8() })
+        }
+        let steps = tape.uint_span(2, 60)
+        let step = tape.uint_span(1, steps - 1)
+        let want = freemix.video.crossfade_rgba8(left, right, 5, 3, step.to_u32(), steps.to_u32())?
+        let got = fade_pictures(left, right, step, steps, false)
+        for i in 0..60u64 {
+            let d = got[i].to_i64() - want[i].to_i64()
+            assert d >= -1 && d <= 1
+        }
+        let a = freemix.video.FrameBuffer.from_packed(5, 3, left.clone())?
+        let b = freemix.video.FrameBuffer.from_packed(5, 3, right.clone())?
+        assert shift_pictures(left, right, 5, step, steps, false) ==
+            freemix.video.render_transition(.Wipe, a, b, step.to_u32(), steps.to_u32())?.pixels
+        assert shift_pictures(left, right, 5, step, steps, true) ==
+            freemix.video.render_transition(.Slide, a, b, step.to_u32(), steps.to_u32())?.pixels
+    }
+    // A clear picture has no colour to lend: red fades out as red.
+    assert mix_straight(RED, 0x0000_ff00, 32_768) == 0x8000_00ff
+    assert mix_straight(0, 0, 32_768) == 0 && mix_straight(0x8000_00ff, 0x8000_00ff, 10_000) == 0x8000_00ff
+}
+
+test "image acquisition: fades and letterboxed moves keep exact ends at a full raster" {
+    let hd = Canvas { width: 640, height: 360, rate: freemix.types.FrameRate { num: 60_000, den: 1001 } }
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            put_png("b.png", GREEN)?
+            let spec = folder_spec(3, 3)
+            spec.canvas = hd
+            for moving in [false, true] {
+                if moving { spec.motions = [ImageMotion { from: ImageFocus {}, to: ImageFocus { x: 1000, y: 1000, size: 8000 } }] }
+                let r = ImageReel.new(1, spec)?
+                let _ = drain_jobs(mut r)
+                for frame in 0..12u64 {
+                    let .Some(v) = r.tick().image else { fail ImagesFault.Empty }
+                    assert v.data.len() == 640 * 360 * 4 && v.pts_ns == hd.rate.pts_ns(frame)
+                    // The square picture leaves clear bars left and right, and is solid between.
+                    let middle = std.bytes.load_u32_le(v.data, (180 * 640 + 320) * 4)
+                    assert std.bytes.load_u32_le(v.data, 180 * 640 * 4) == 0 && middle >> 24 == 255
+                    if frame < 3 { assert middle == RED }
+                    if frame >= 6 && frame < 9 { assert middle == GREEN }
+                }
+                assert (try r.seek_ms(1000)).is_ok() && r.status().frame == 59
+            }
+        }
+    }
+}
+
+test "image acquisition: Ken Burns samples the exact crop and returns straight alpha" {
+    // Columns 0, 64, 128 and 192 over a 4x1 picture.
+    let ramp = freemix.video.FrameBuffer.from_packed(4, 1, [0, 0, 0, 255, 64, 0, 0, 255, 128, 0, 0, 255, 192, 0, 0, 255])?
+    let two = Canvas { width: 2, height: 1, rate: freemix.types.FPS_25 }
+    let whole = sample_crop(ramp, freemix.playback.CropRect { x: 0, y: 0, width: 4, height: 1, denominator: 1 }, two)
+    assert whole[0] == 32 && whole[4] == 160 && whole[3] == 255
+    let part = sample_crop(ramp, freemix.playback.CropRect { x: 3, y: 0, width: 4, height: 2, denominator: 2 }, two)
+    assert part[0] == 96 && part[4] == 160
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", 0x8000_00c8)?
+            let spec = folder_spec(4, 2)
+            spec.motions = [ImageMotion { from: ImageFocus {}, to: ImageFocus { x: 2500, y: 2500, size: 5000 } }]
+            let r = ImageReel.new(1, spec)?
+            // Twice the canvas each way.
+            assert r.reserved_bytes() == 64 * 14
+            let _ = drain_jobs(mut r)
+            for _ in 0..12 {
+                let t = r.tick()
+                let p = first_pixel(t)
+                assert t.state == .Playing && p >> 24 == 0x80 && (p & 0xff) >= 0xc6 && (p & 0xff) <= 0xca
+                assert t.image is .Some(v) && v.data.len() == 16
+            }
+            spec.motions[0].to.x = 6000
+            assert (try ImageReel.new(1, spec)) is .Err(.InvalidSpec)
+        }
+    }
+}

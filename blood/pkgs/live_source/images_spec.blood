@@ -1,0 +1,170 @@
+namespace freemix.live_source
+
+pub const MAX_IMAGE_FILES: u64 = 16_384
+pub const MAX_IMAGE_PICTURES: u64 = 256
+pub const MAX_IMAGE_JOBS: u64 = 4
+/// The highest output frame a show reaches; over two years at 60 fps.
+pub const MAX_IMAGE_FRAME: u64 = 4_294_967_296
+priv const FULL_FOCUS: u64 = 10_000
+
+/// A square window onto the placed picture, in ten-thousandths of the canvas. It keeps the
+/// canvas aspect, so a move never distorts the picture.
+@derive(Copy, Eq, Show)
+pub struct ImageFocus {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    /// 1000..=10_000; the whole canvas is 10_000.
+    pub size: u64 = 10_000
+}
+
+/// Ken Burns: the focus travels in a straight line while its slide is visible, fades included.
+@derive(Copy, Eq, Show)
+pub struct ImageMotion {
+    pub from: ImageFocus
+    pub to: ImageFocus
+}
+
+@derive(Eq, Show)
+pub enum ImagesSource {
+    List { items: Vec<freemix.model.SlideshowItem> }
+    /// An `asset://` directory. Its pictures play in natural order: 2 before 10.
+    Folder { folder: str }
+    /// The numbered siblings of one asset, e.g. `asset://sting/f_0001.png`.
+    Sequence {
+        seed: str
+        rate: freemix.types.FrameRate
+        gaps: freemix.playback.GapPolicy
+        end: freemix.playback.SequenceEndMode
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageLimits {
+    /// Names one directory may hold.
+    pub files: u64 = 4096
+    pub encoded_bytes: u64 = 67_108_864
+    /// Decoded pictures held, as bytes and as a count (2..=MAX_IMAGE_PICTURES). The lower wins.
+    pub cache_bytes: u64 = 268_435_456
+    pub pictures: u64 = 12
+    /// Jobs out at once, 1..=MAX_IMAGE_JOBS.
+    pub jobs: u64 = 2
+}
+
+@derive(Eq, Show)
+pub struct ImagesSpec {
+    pub source: ImagesSource
+    pub canvas: Canvas
+    pub fit: freemix.types.OutputScaling = .Fit
+    /// Output frames a slide holds between transitions.
+    pub slide_frames: u64 = 150
+    pub transition: freemix.model.SlideTransitionStyle = .Fade
+    pub transition_frames: u64 = 30
+    pub order: freemix.playback.SlideOrder = .Ordered
+    pub repeat: bool = true
+    /// Slide `n` uses entry `n % len`. Empty keeps every slide still. Not for sequences.
+    pub motions: Vec<ImageMotion> = []
+    pub limits: ImageLimits = ImageLimits {}
+}
+
+/// `seed` orders a random show whose config names no seed of its own; keep it stable per input.
+pub fn ImagesSpec.slideshow(config: freemix.model.SlideshowConfig, canvas: Canvas, seed: u64) -> ImagesSpec
+    fails { ImagesFault } {
+    config.validate() catch { _ => fail ImagesFault.InvalidSpec }
+    let source: ImagesSource = match config.source {
+        .Folder { folder } => .Folder { folder: folder.clone() },
+        .List { items } => .List { items: items.clone() },
+    }
+    let spec = ImagesSpec {
+        source: move source, canvas, fit: config.fit, slide_frames: config.slide_frames.to_u64()
+        transition: config.transition, transition_frames: config.transition_frames.to_u64()
+        order: if config.random_order { .Random { seed: config.seed ?? seed } } else { .Ordered }
+        repeat: config.loop_list
+    }
+    let _ = image_geometry(spec)?
+    spec
+}
+
+/// The model has no sequence kind: a still-image config names the seed frame and the fit.
+pub fn ImagesSpec.sequence(
+    config: freemix.model.ImageInputConfig, canvas: Canvas, rate: freemix.types.FrameRate,
+    gaps: freemix.playback.GapPolicy, end: freemix.playback.SequenceEndMode,
+) -> ImagesSpec fails { ImagesFault } {
+    let spec = ImagesSpec {
+        source: .Sequence { seed: config.asset_uri.clone(), rate, gaps, end }, canvas, fit: config.fit
+    }
+    let _ = image_geometry(spec)?
+    spec
+}
+
+/// How decoded pictures are stored. Moving pictures are premultiplied, and twice the canvas
+/// size where three of those fit the cache, so a zoom has detail to show.
+@derive(Copy, Eq)
+priv struct ImageGeometry {
+    width: u32
+    height: u32
+    fit: freemix.types.OutputScaling
+    premultiplied: bool
+    slots: u64
+}
+
+priv fn geometry_bytes(g: ImageGeometry) -> u64 { g.width.to_u64() * g.height.to_u64() * 4 }
+
+priv fn valid_image_rate(r: freemix.types.FrameRate) -> bool {
+    r.den > 0 && r.den <= 100_000 && r.num >= r.den && r.num <= r.den * 1000
+}
+
+priv fn valid_focus(f: ImageFocus) -> bool {
+    f.size >= 1000 && f.size <= FULL_FOCUS && f.x <= FULL_FOCUS - f.size && f.y <= FULL_FOCUS - f.size
+}
+
+/// `asset://a/b/` and `asset://a/b` name the same directory.
+priv fn folder_uri(folder: str) -> str fails { ImagesFault } {
+    let uri: str = if folder.ends_with("/") { folder[0..folder.len() - 1].clone() } else { folder.clone() }
+    if !freemix.model.validate_asset_uri(uri, 1024) { fail ImagesFault.InvalidSpec }
+    uri
+}
+
+/// Splits `asset://dir/leaf`. Sequences need a directory of their own.
+priv fn split_image_uri(uri: str) -> (str, str) fails { ImagesFault } {
+    if !freemix.model.validate_asset_uri(uri, 1024) { fail ImagesFault.InvalidSpec }
+    let .Some(slash) = freemix.model.find_last_char(uri, '/') else { fail ImagesFault.InvalidSpec }
+    if slash < "asset://".len() { fail ImagesFault.InvalidSpec }
+    (uri[0..slash].clone(), uri[slash + 1..uri.len()].clone())
+}
+
+/// Checks the whole spec.
+priv fn image_geometry(spec: ImagesSpec) -> ImageGeometry fails { ImagesFault } {
+    let c = spec.canvas
+    let l = spec.limits
+    if c.width == 0 || c.height == 0 || c.width > 8192 || c.height > 8192 || !valid_image_rate(c.rate) ||
+        l.files == 0 || l.files > MAX_IMAGE_FILES || l.encoded_bytes == 0 || l.encoded_bytes > 268_435_456 ||
+        l.cache_bytes > MAX_VIDEO_BYTES || l.pictures < 2 || l.pictures > MAX_IMAGE_PICTURES ||
+        l.jobs == 0 || l.jobs > MAX_IMAGE_JOBS || spec.slide_frames == 0 || spec.slide_frames > 1_000_000 ||
+        spec.transition_frames > 3600 || spec.motions.len() > MAX_IMAGE_FILES { fail ImagesFault.InvalidSpec }
+    for m in spec.motions { if !valid_focus(m.from) || !valid_focus(m.to) { fail ImagesFault.InvalidSpec } }
+    match spec.source {
+        .List { items } => {
+            if items.is_empty() || items.len() > l.files { fail ImagesFault.InvalidSpec }
+            for item in items {
+                if !freemix.model.validate_asset_uri(item.asset_uri, 1024) ||
+                    !freemix.model.is_image_file_name(item.asset_uri) { fail ImagesFault.InvalidSpec }
+            }
+        }
+        .Folder { folder } => { let _ = folder_uri(folder)? }
+        .Sequence { seed, rate, .. } => {
+            let (_, leaf) = split_image_uri(seed)?
+            if freemix.playback.parse_sequence_name(leaf).is_none() || !valid_image_rate(rate) ||
+                !spec.motions.is_empty() { fail ImagesFault.InvalidSpec }
+        }
+    }
+    let moving = !spec.motions.is_empty()
+    let bytes = c.width * c.height * 4
+    let scale: u64 = if moving && spec.fit != .OneToOne && c.width <= 4096 && c.height <= 4096 &&
+        bytes * 12 <= l.cache_bytes { 2 } else { 1 }
+    let slots = std.num.min<u64>(l.cache_bytes / (bytes * scale * scale), l.pictures)
+    if slots < 2 { fail ImagesFault.InvalidSpec }
+    ImageGeometry {
+        width: (c.width * scale).to_u32(), height: (c.height * scale).to_u32()
+        fit: spec.fit, premultiplied: moving, slots
+    }
+}

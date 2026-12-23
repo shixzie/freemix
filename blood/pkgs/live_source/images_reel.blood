@@ -1,0 +1,558 @@
+namespace freemix.live_source
+
+@derive(Copy, Eq, Show)
+pub enum ImagesState {
+    /// The picture for this frame is not decoded yet; time stands still.
+    Loading
+    Playing
+    Paused
+    /// A finite show holds its last picture; a `Once` sequence shows nothing.
+    Ended
+    /// Nothing can be shown until `retry`, `rescan` or `reconfigure`.
+    Failed { fault: ImagesFault }
+}
+
+pub struct ImageTick {
+    pub state: ImagesState
+    /// Tightly packed straight RGBA8. While Loading, keep showing the last one.
+    pub image: Option<freemix.types.RawVideo> = .None
+    pub slide: u64 = 0
+    pub frame: u64 = 0
+    pub position_ms: u64 = 0
+    /// Changes whenever a seek or edit breaks continuity.
+    pub generation: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImagesStatus {
+    pub state: ImagesState
+    pub paused: bool
+    pub frame: u64
+    pub position_ms: u64
+    /// One pass; also known for a repeating source.
+    pub duration_ms: Option<u64>
+    /// The slide on air (the incoming one during a transition), or the sequence's file.
+    pub slide: u64
+    /// Slides in the show, or files in the sequence.
+    pub slides: u64
+    pub generation: u64
+    pub held_pictures: u64
+    pub held_bytes: u64
+    /// Everything prefetch wants now is decoded or has failed.
+    pub preloaded: bool
+    pub failed_files: u64
+    pub skipped_names: u64
+    /// Numbers absent from the sequence.
+    pub missing_numbers: u64
+    pub underruns: u64
+    pub last_fault: Option<ImagesFault>
+}
+
+priv struct CachedImage {
+    file: u64
+    uri: str
+    original: std.sys.Stat
+    frame: freemix.video.FrameBuffer
+    opaque: bool
+}
+
+@derive(Copy, Eq)
+priv struct PendingImage {
+    serial: u64
+    /// None for a directory scan.
+    file: Option<u64>
+}
+
+/// A file that keeps changing under the reader is given up after this many attempts.
+priv const DEAD: u8 = 3
+
+/// One slideshow or image sequence. The foreground owns it: it plans jobs, installs their
+/// replies and ticks. Position counts output frames, so the same inputs give the same frames.
+pub struct ImageReel {
+    id: u64
+    spec: ImagesSpec
+    /// Replaces `spec` once its directory has been listed.
+    next: Option<ImagesSpec> = .None
+    geometry: ImageGeometry
+    /// Has no slides until it is known.
+    catalogue: ImageCatalogue
+    clock: Option<freemix.playback.SequenceClock> = .None
+    scan: bool = false
+    frame: u64 = 0
+    paused: bool = false
+    generation: u64 = 1
+    orders: ShuffleCache = ShuffleCache {}
+    /// The current frame, and the files wanted from here on, soonest first. `settle` sets both.
+    now: Option<ImageShot> = .None
+    window: Vec<u64> = []
+    cache: Vec<CachedImage> = []
+    /// Failed attempts per file.
+    health: Vec<u8> = []
+    jobs: Vec<PendingImage> = []
+    serial: u64 = 0
+    underruns: u64 = 0
+    fault: Option<ImagesFault> = .None
+}
+
+priv fn cached(r: ImageReel, file: u64) -> Option<u64> {
+    for i in 0..r.cache.len() { if r.cache[i].file == file { return .Some(i) } }
+    .None
+}
+
+/// `file`, or when it failed the nearest one before it that did not, or else after it.
+priv fn usable(health: Vec<u8>, file: u64) -> Option<u64> {
+    let i = file + 1
+    while i > 0 {
+        i -= 1
+        if health[i] < DEAD { return .Some(i) }
+    }
+    for later in file + 1..health.len() { if health[later] < DEAD { return .Some(later) } }
+    .None
+}
+
+priv fn want(mut r: ImageReel, file: u64) {
+    if usable(r.health, file) is .Some(f) && !r.window.contains(f) { r.window.push(f) }
+}
+
+priv fn is_sequence(r: ImageReel) -> bool { r.catalogue.frames > 0 }
+
+priv fn timing(r: ImageReel) -> ShowTiming { show_timing(r.spec, r.catalogue.slides.len()) }
+
+/// The frame at which a finite source ends.
+priv fn reel_end(r: ImageReel) -> Option<u64> {
+    if r.clock is .Some(clock) {
+        return if clock.end_mode == .Loop { .None } else { .Some(clock.output_frames_per_pass(r.spec.canvas.rate)) }
+    }
+    if r.catalogue.slides.is_empty() { .None } else { show_end(timing(r)) }
+}
+
+priv fn settle_sequence(mut r: ImageReel, clock: freemix.playback.SequenceClock, gaps: freemix.playback.GapPolicy) {
+    let out = r.spec.canvas.rate
+    let start = r.frame
+    let ended = reel_end(r) is .Some(end) && start >= end
+    let hidden = false
+    if !(clock.position_at_output_frame(start, out) is .Frame(_)) {
+        // Prepare the opening, ready to be cued again.
+        hidden = true
+        start = 0
+    }
+    let current: u64 = if clock.position_at_output_frame(start, out) is .Frame(k) { k } else { 0 }
+    if usable(r.health, sequence_file(r.catalogue, gaps, current)) is .Some(file) {
+        r.now = .Some(ImageShot { incoming: ImageView { slide: file, file }, ended, hidden })
+    }
+    if clock.rate.num * out.den <= out.num * clock.rate.den {
+        for k in clock.upcoming_frames(current, r.geometry.slots - 1) { want(mut r, sequence_file(r.catalogue, gaps, k)) }
+    } else {
+        // Faster than the output: never decode the frames it steps over.
+        for j in 0..r.geometry.slots {
+            if clock.position_at_output_frame(start + j, out) is .Frame(k) { want(mut r, sequence_file(r.catalogue, gaps, k)) }
+        }
+    }
+}
+
+/// Recomputes what the current frame shows and what to have ready.
+priv fn settle(mut r: ImageReel) {
+    r.now = .None
+    r.window = []
+    if r.catalogue.slides.is_empty() { return }
+    if r.spec.source is .Sequence { gaps, .. } {
+        if r.clock is .Some(clock) { settle_sequence(mut r, clock, gaps) }
+        return
+    }
+    let t = timing(r)
+    let slot = show_slot(t, r.frame)
+    let slide = slide_at(mut r.orders, t, slot.ordinal)
+    let final = !t.repeat && slot.ordinal + 1 >= t.count
+    let shot = show_shot(t, slot, slide, if final { slide } else { slide_at(mut r.orders, t, slot.ordinal + 1) })
+    if usable(r.health, r.catalogue.slides[shot.incoming.slide]) is .Some(file) {
+        shot.incoming.file = file
+        if shot.outgoing is .Some(view) {
+            view.file = usable(r.health, r.catalogue.slides[view.slide]) ?? file
+            shot.outgoing = .Some(view)
+        }
+        r.now = .Some(shot)
+    }
+    // A whole pass ahead at most, which touches only two shuffles.
+    for j in 0..=std.num.min<u64>(t.count, r.geometry.slots * 2) {
+        if r.window.len() >= r.geometry.slots || (!t.repeat && slot.ordinal + j >= t.count) { break }
+        let coming = slide_at(mut r.orders, t, slot.ordinal + j)
+        want(mut r, r.catalogue.slides[coming])
+    }
+}
+
+priv fn move_reel(mut r: ImageReel, frame: u64) {
+    r.frame = std.num.min<u64>(frame, MAX_IMAGE_FRAME)
+    r.generation += 1
+    settle(mut r)
+}
+
+/// The frame of the new show that continues from `slot` of the old one, whose slide showed `uri`.
+priv fn anchor_frame(
+    mut orders: ShuffleCache, t: ShowTiming, c: ImageCatalogue, uri: str, slot: ShowSlot, old: ShowTiming,
+) -> u64 {
+    let period = t.hold + t.fade
+    let cycle = if t.repeat { slot.ordinal / old.count } else { 0 }
+    for slide in 0..t.count {
+        if c.files[c.slides[slide]] != uri { continue }
+        let offset = if slot.offset < old.hold { std.num.min<u64>(slot.offset, t.hold - 1) }
+            else { t.hold + std.num.min<u64>(slot.offset - old.hold, t.fade.saturating_sub(1)) }
+        return ordinal_of(mut orders, t, cycle, slide) * period + offset
+    }
+    (cycle * t.count + std.num.min<u64>(slot.ordinal % old.count, t.count - 1)) * period
+}
+
+/// Switches to `spec` and `catalogue`, keeping the slide on air and every picture both share.
+priv fn adopt(mut r: ImageReel, move spec: ImagesSpec, g: ImageGeometry, move catalogue: ImageCatalogue) {
+    let old = timing(r)
+    let t = show_timing(spec, catalogue.slides.len())
+    let orders = ShuffleCache {}
+    let known = old.count > 0
+    if known && is_sequence(r) != (catalogue.frames > 0) {
+        r.frame = 0
+    } else if known && !is_sequence(r) {
+        let slot = show_slot(old, r.frame)
+        let slide = slide_at(mut r.orders, old, slot.ordinal)
+        let uri = r.catalogue.files[r.catalogue.slides[slide]].clone()
+        r.frame = anchor_frame(mut orders, t, catalogue, uri, slot, old)
+    }
+    let same = r.geometry.width == g.width && r.geometry.height == g.height && r.geometry.fit == g.fit &&
+        r.geometry.premultiplied == g.premultiplied
+    let held: Vec<CachedImage> = []
+    std.mem.swap(mut held, mut r.cache)
+    if same {
+        let index: Map<str, u64> = Map.new()
+        for i in 0..catalogue.files.len() { index.insert(catalogue.files[i].clone(), i) }
+        for item in move held {
+            if r.cache.len() < g.slots && index.lookup(item.uri) is .Some(file) {
+                item.file = file
+                r.cache.push(move item)
+            }
+        }
+    }
+    r.clock = .None
+    if spec.source is .Sequence { rate, end, .. } {
+        r.clock = try { .Some(freemix.playback.SequenceClock.new(rate, catalogue.frames, end)?) } catch { _ => .None }
+    }
+    r.health = Vec.zeroed_u8(catalogue.files.len())
+    r.orders = move orders
+    r.catalogue = move catalogue
+    r.spec = move spec
+    r.geometry = g
+    r.jobs = []
+    r.fault = .None
+    move_reel(mut r, r.frame)
+}
+
+/// Validates `spec` without touching any file. A list is known at once; a directory is listed
+/// by the first job.
+pub fn ImageReel.new(id: u64, spec: ImagesSpec) -> ImageReel fails { ImagesFault } {
+    let g = image_geometry(spec)?
+    let r = ImageReel { id, spec: spec.clone(), geometry: g, catalogue: ImageCatalogue { files: [], slides: [] } }
+    if spec.source is .List { items } { adopt(mut r, spec.clone(), g, list_catalogue(items)) }
+    else { r.scan = true }
+    r
+}
+
+/// Applies an edited spec, keeping the slide on air in place if it is still there. A new
+/// directory takes over once it has been listed; until then the old show goes on.
+pub fn ImageReel.reconfigure(mut r: ImageReel, spec: ImagesSpec) fails { ImagesFault } {
+    let g = image_geometry(spec)?
+    r.next = .None
+    if spec.source is .List { items } {
+        r.scan = false
+        adopt(mut r, spec.clone(), g, list_catalogue(items))
+    } else if spec.source == r.spec.source && !r.catalogue.slides.is_empty() {
+        adopt(mut r, spec.clone(), g, r.catalogue.clone())
+    } else {
+        if r.catalogue.slides.is_empty() {
+            r.spec = spec.clone()
+            r.geometry = g
+        } else { r.next = .Some(spec.clone()) }
+        r.scan = true
+        // A listing of the old directory must not be taken for the new one.
+        r.jobs.retain { j => j.file.is_some() }
+    }
+}
+
+/// Picks up files added, removed or replaced since they were read.
+pub fn ImageReel.rescan(mut r: ImageReel) needs { ImageAssets } {
+    let held: Vec<CachedImage> = []
+    std.mem.swap(mut held, mut r.cache)
+    for item in move held {
+        if (try ImageAssets.verify(item.uri, item.original)).is_ok() { r.cache.push(move item) }
+    }
+    r.retry()
+    if !(r.spec.source is .List { .. }) { r.scan = true }
+}
+
+/// Tries failed files again.
+pub fn ImageReel.retry(mut r: ImageReel) {
+    r.health = Vec.zeroed_u8(r.catalogue.files.len())
+    r.fault = .None
+    if r.catalogue.slides.is_empty() || r.next.is_some() { r.scan = true }
+    settle(mut r)
+}
+
+/// The most urgent job not already out, if any. Hand it to a worker and `install` its reply;
+/// `cancel` it when it cannot be queued.
+pub fn ImageReel.plan(mut r: ImageReel) -> Option<ImageJob> {
+    if r.jobs.len() >= r.spec.limits.jobs { return .None }
+    let work: Option<ImageWork> = .None
+    let file: Option<u64> = .None
+    if r.scan {
+        let source = if r.next is .Some(spec) { spec.source.clone() } else { r.spec.source.clone() }
+        let limit = if r.next is .Some(spec) { spec.limits.files } else { r.spec.limits.files }
+        r.scan = false
+        r.jobs.retain { j => j.file.is_some() }
+        work = .Some(.Scan { source: move source, limit })
+    } else {
+        for f in r.window {
+            if cached(r, f).is_some() || (r.jobs.any { j => j.file == .Some(f) }) { continue }
+            file = .Some(f)
+            work = .Some(.Decode { uri: r.catalogue.files[f].clone(), geometry: r.geometry, limit: r.spec.limits.encoded_bytes })
+            break
+        }
+    }
+    if work is .Some(w) {
+        r.serial += 1
+        r.jobs.push(PendingImage { serial: r.serial, file })
+        return .Some(ImageJob { ticket: ImageTicket { reel: r.id, serial: r.serial }, work: w.clone() })
+    }
+    .None
+}
+
+priv fn take_pending(mut r: ImageReel, ticket: ImageTicket) -> Option<PendingImage> {
+    if ticket.reel != r.id { return .None }
+    for i in 0..r.jobs.len() { if r.jobs[i].serial == ticket.serial { return r.jobs.try_remove(i) } }
+    .None
+}
+
+/// Gives a job back undone, to be planned again.
+pub fn ImageReel.cancel(mut r: ImageReel, ticket: ImageTicket) {
+    if take_pending(mut r, ticket) is .Some(job) && job.file.is_none() { r.scan = true }
+}
+
+/// Makes room for one picture. The window never exceeds the slots, so only a picture nobody
+/// waits for can be in the way.
+priv fn make_room(mut r: ImageReel) -> bool {
+    let i: u64 = 0
+    while r.cache.len() >= r.geometry.slots && i < r.cache.len() {
+        if r.window.contains(r.cache[i].file) { i += 1 } else { let _ = r.cache.try_remove(i) }
+    }
+    r.cache.len() < r.geometry.slots
+}
+
+/// Takes a worker's reply. False when it was stale, refused or no longer needed. A picture is
+/// installed only while its URI still names the file it was decoded from.
+pub fn ImageReel.install(mut r: ImageReel, move reply: ImageReply) -> bool needs { ImageAssets } {
+    let .Some(job) = take_pending(mut r, reply.ticket) else { return false }
+    match move reply.result {
+        .Err(e) => {
+            refuse_image(mut r, job, e)
+            false
+        }
+        .Ok(.Catalogue(found)) => {
+            if job.file.is_some() { return false }
+            let spec = if r.next is .Some(next) { next.clone() } else { r.spec.clone() }
+            r.next = .None
+            let g = image_geometry(spec) catch {
+                e => {
+                    r.fault = .Some(e)
+                    return false
+                }
+            }
+            adopt(mut r, move spec, g, move found)
+            true
+        }
+        .Ok(.Picture(p)) => {
+            let .Some(file) = job.file else { return false }
+            let uri = r.catalogue.files[file].clone()
+            if (try ImageAssets.verify(uri, p.original)) is .Err(e) {
+                refuse_image(mut r, job, e)
+                return false
+            }
+            if cached(r, file).is_some() || p.frame.pixels.len() != geometry_bytes(r.geometry) { return false }
+            if !r.window.contains(file) && r.cache.len() >= r.geometry.slots { return false }
+            if !make_room(mut r) { return false }
+            r.health[file] = 0
+            r.cache.push(CachedImage { file, uri: move uri, original: p.original, frame: move p.frame, opaque: p.opaque })
+            true
+        }
+    }
+}
+
+priv fn refuse_image(mut r: ImageReel, job: PendingImage, e: ImagesFault) {
+    r.fault = .Some(e)
+    let .Some(file) = job.file else {
+        // A failed listing leaves the old show on air.
+        r.next = .None
+        return
+    }
+    r.health[file] = if e == .Replaced { r.health[file] + 1 } else { DEAD }
+    settle(mut r)
+}
+
+priv fn shot_ready(r: ImageReel, shot: ImageShot) -> bool {
+    if shot.hidden { return false }
+    let from = if shot.outgoing is .Some(view) { cached(r, view.file).is_some() } else { true }
+    from && cached(r, shot.incoming.file).is_some()
+}
+
+priv fn reel_state(r: ImageReel) -> ImagesState {
+    if r.catalogue.slides.is_empty() {
+        if r.fault is .Some(fault) && !r.scan && r.jobs.is_empty() { return .Failed { fault } }
+        return .Loading
+    }
+    let .Some(shot) = r.now else { return .Failed { fault: r.fault ?? .Corrupt } }
+    if shot.ended { return .Ended }
+    if r.paused { return .Paused }
+    if shot_ready(r, shot) { .Playing } else { .Loading }
+}
+
+priv fn moving_view(r: ImageReel, view: ImageView, source: freemix.video.FrameBuffer) -> Vec<u8> {
+    let motion = r.spec.motions[view.slide % r.spec.motions.len()]
+    sample_crop(source, motion_crop(motion, view, source.width, source.height), r.spec.canvas)
+}
+
+/// Draws the current frame. Pure: it reads only installed pictures and moves nothing. None
+/// when a picture is still missing or nothing is on screen.
+pub fn ImageReel.render(r: ImageReel) -> Option<freemix.types.RawVideo> {
+    let .Some(shot) = r.now else { return .None }
+    if shot.hidden { return .None }
+    let .Some(to) = cached(r, shot.incoming.file) else { return .None }
+    let c = r.spec.canvas
+    let width = c.width.to_u32()
+    let moving = r.geometry.premultiplied
+    let opaque = r.cache[to].opaque
+    let data: Vec<u8> = []
+    if shot.outgoing is .Some(view) {
+        let .Some(from) = cached(r, view.file) else { return .None }
+        opaque = opaque && r.cache[from].opaque
+        if moving {
+            let left = moving_view(r, view, r.cache[from].frame)
+            let right = moving_view(r, shot.incoming, r.cache[to].frame)
+            data = combine_pictures(r.spec.transition, left, right, width, shot, true)
+        } else {
+            data = combine_pictures(r.spec.transition, r.cache[from].frame.pixels, r.cache[to].frame.pixels, width, shot, false)
+        }
+    } else if moving {
+        data = moving_view(r, shot.incoming, r.cache[to].frame)
+    } else {
+        data = r.cache[to].frame.pixels.clone()
+    }
+    if moving && !opaque {
+        data = freemix.video.unpremultiply_rgba8(data, width, c.height.to_u32()) catch { _ => return .None }
+    }
+    let pts = c.rate.pts_ns(r.frame)
+    .Some(freemix.types.RawVideo {
+        data: move data
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+            rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: pts
+        duration_ns: (c.rate.pts_ns(r.frame + 1) - pts).to_u64()
+    })
+}
+
+/// Moves on by `frames` output frames, whether or not their pictures are ready. `tick` calls it;
+/// a caller that skipped output frames can too.
+pub fn ImageReel.advance(mut r: ImageReel, frames: u64) {
+    let to = r.frame.saturating_add(frames)
+    if reel_end(r) is .Some(end) { to = std.num.min<u64>(to, end) }
+    r.frame = if to < MAX_IMAGE_FRAME { to } else if r.spec.repeat { 0 } else { MAX_IMAGE_FRAME }
+    settle(mut r)
+}
+
+/// Draws one output frame and advances if it was Playing.
+pub fn ImageReel.tick(mut r: ImageReel) -> ImageTick {
+    let state = reel_state(r)
+    let out = ImageTick {
+        state, image: r.render(), slide: current_slide(r), frame: r.frame
+        position_ms: frame_ms(r, r.frame), generation: r.generation
+    }
+    if state == .Playing { r.advance(1) }
+    else if state == .Loading && r.frame > 0 { r.underruns += 1 }
+    out
+}
+
+priv fn current_slide(r: ImageReel) -> u64 { if r.now is .Some(shot) { shot.incoming.slide } else { 0 } }
+
+priv fn frame_ms(r: ImageReel, frame: u64) -> u64 { r.spec.canvas.rate.pts_ns(frame).to_u64() / 1_000_000 }
+
+pub fn ImageReel.pause(mut r: ImageReel) { r.paused = true }
+pub fn ImageReel.resume(mut r: ImageReel) { r.paused = false }
+
+/// Goes to an output frame. Before the directory is listed any frame is taken.
+pub fn ImageReel.seek_frame(mut r: ImageReel, frame: u64) fails { ImagesFault } {
+    if frame >= MAX_IMAGE_FRAME || (reel_end(r) is .Some(end) && frame >= end) { fail ImagesFault.InvalidSeek }
+    move_reel(mut r, frame)
+}
+
+/// Goes to the output frame on screen at `at_ms`.
+pub fn ImageReel.seek_ms(mut r: ImageReel, at_ms: u64) fails { ImagesFault } {
+    let rate = r.spec.canvas.rate
+    r.seek_frame(freemix.playback.mul_div_ratio_floor(at_ms, rate.num, rate.den, 1, 1000))?
+}
+
+/// Cuts to a slide by its place in the list. A shuffled show stays in its current pass.
+pub fn ImageReel.seek_slide(mut r: ImageReel, slide: u64) fails { ImagesFault } {
+    if is_sequence(r) || slide >= r.catalogue.slides.len() { fail ImagesFault.InvalidSeek }
+    let t = timing(r)
+    let cycle = show_slot(t, r.frame).ordinal / t.count
+    move_reel(mut r, ordinal_of(mut r.orders, t, cycle, slide) * (t.hold + t.fade))
+}
+
+/// Starts the transition to the next slide, or cuts to it when paused or already in one.
+/// False at the end of a finite show and for a sequence.
+pub fn ImageReel.next_slide(mut r: ImageReel) -> bool {
+    if is_sequence(r) || r.catalogue.slides.is_empty() { return false }
+    let t = timing(r)
+    let slot = show_slot(t, r.frame)
+    if !t.repeat && slot.ordinal + 1 >= t.count { return false }
+    let start = slot.ordinal * (t.hold + t.fade)
+    move_reel(mut r, if r.paused || slot.offset >= t.hold { start + t.hold + t.fade } else { start + t.hold })
+    true
+}
+
+/// Cuts to the slide before this one. False at the start and for a sequence.
+pub fn ImageReel.previous_slide(mut r: ImageReel) -> bool {
+    if is_sequence(r) || r.catalogue.slides.is_empty() { return false }
+    let t = timing(r)
+    let slot = show_slot(t, r.frame)
+    if slot.ordinal == 0 { return false }
+    move_reel(mut r, (slot.ordinal - 1) * (t.hold + t.fade))
+    true
+}
+
+/// A page of the show in list order, whatever order it plays in.
+pub fn ImageReel.slides(r: ImageReel, offset: u64, limit: u64) -> Vec<ImageLabel> {
+    catalogue_page(r.catalogue, offset, limit)
+}
+
+/// The most decoded data the reel and its jobs' replies can hold. A running job needs its
+/// encoded file and the full-size picture besides.
+pub fn ImageReel.reserved_bytes(r: ImageReel) -> u64 {
+    geometry_bytes(r.geometry) * (r.geometry.slots + r.spec.limits.jobs)
+}
+
+pub fn ImageReel.status(r: ImageReel) -> ImagesStatus {
+    let failed: u64 = 0
+    for h in r.health { if h >= DEAD { failed += 1 } }
+    let ready = !r.catalogue.slides.is_empty()
+    for f in r.window { if cached(r, f).is_none() { ready = false } }
+    let pass: Option<u64> = .None
+    if r.clock is .Some(clock) { pass = .Some(clock.output_frames_per_pass(r.spec.canvas.rate)) }
+    else if !r.catalogue.slides.is_empty() {
+        let t = timing(r)
+        pass = .Some(t.count * (t.hold + t.fade) - (if t.repeat { 0 } else { t.fade }))
+    }
+    ImagesStatus {
+        state: reel_state(r), paused: r.paused, frame: r.frame, position_ms: frame_ms(r, r.frame)
+        duration_ms: if pass is .Some(n) { .Some(frame_ms(r, n)) } else { .None }
+        slide: current_slide(r), slides: r.catalogue.slides.len(), generation: r.generation
+        held_pictures: r.cache.len(), held_bytes: r.cache.len() * geometry_bytes(r.geometry)
+        preloaded: ready, failed_files: failed, skipped_names: r.catalogue.skipped
+        missing_numbers: r.catalogue.missing, underruns: r.underruns, last_fault: r.fault
+    }
+}

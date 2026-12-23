@@ -1,0 +1,104 @@
+namespace freemix.live_source
+
+/// Names carry no path or URL, so any of these may be shown to a client.
+@derive(Copy, Eq, Show)
+pub enum ImagesFault {
+    InvalidSpec
+    /// Beyond the end of a finite show, or not a slide it has.
+    InvalidSeek
+    /// No asset layer is bound.
+    Offline
+    NotFound
+    /// A link, a special file or a name outside the bundle's assets.
+    Unsafe
+    /// The folder has no usable picture.
+    Empty
+    TooLarge
+    TooMany
+    /// The file changed between reading it and installing its picture.
+    Replaced
+    Unreadable
+    Unsupported
+    Corrupt
+    Gap { first: u64, last: u64 }
+    DuplicateNumber { number: u64 }
+}
+
+/// One whole file and the identity it had while it was read.
+pub struct ImageFile {
+    pub bytes: std.bytes.Bytes
+    pub original: std.sys.Stat
+}
+
+/// Read-only access to `asset://` pictures. `list` and `read` run on the worker, `verify` on
+/// the foreground. A replacement layer must refuse whatever its caller may not see.
+pub shareable service ImageAssets default ImageAssets.Offline {
+    /// Leaf names of the regular files directly inside `folder`, in any order.
+    fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault }
+    fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault }
+    /// Fails unless `uri` still names the unchanged file.
+    fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault }
+}
+
+pub layer ImageAssets.Offline: ImageAssets {
+    fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault } { fail ImagesFault.Offline }
+    fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault } { fail ImagesFault.Offline }
+    fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault } { fail ImagesFault.Offline }
+}
+
+priv fn image_io(e: std.sys.IoError) -> ImagesFault {
+    if e.kind == .NotFound { .NotFound } else { .Unreadable }
+}
+
+/// The path of `uri` under the bundle's assets, after checking every directory above it.
+priv fn image_path(root: str, uri: str) -> str needs { std.sys.Fs } fails { ImagesFault } {
+    if !freemix.model.validate_asset_uri(uri, 1024) { fail ImagesFault.Unsafe }
+    let path = std.path.join(root, "assets")
+    let key: str = uri["asset://".len()..uri.len()].clone()
+    for segment in key.split("/") {
+        let st = std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
+        if st.kind != .Dir { fail ImagesFault.Unsafe }
+        path = std.path.join(path, segment)
+    }
+    path
+}
+
+priv fn list_images(root: str, folder: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { ImagesFault } {
+    let path = image_path(root, folder)?
+    let st = std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
+    if st.kind != .Dir { fail ImagesFault.Unsafe }
+    let entries = std.sys.Fs.list(path) catch { e => fail image_io(e) }
+    if entries.len() > limit { fail ImagesFault.TooMany }
+    let names: Vec<str> = []
+    for entry in entries { if entry.kind == .File { names.push(entry.name.clone()) } }
+    names
+}
+
+priv fn verify_image(root: str, uri: str, original: std.sys.Stat) needs { std.sys.Fs } fails { ImagesFault } {
+    let path = image_path(root, uri)?
+    let st = std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
+    if st != original { fail ImagesFault.Replaced }
+}
+
+priv fn read_image(root: str, uri: str, limit: u64) -> ImageFile needs { std.sys.Fs } fails { ImagesFault } {
+    let path = image_path(root, uri)?
+    let original = std.sys.Fs.lstat(path) catch { e => fail image_io(e) }
+    if original.kind != .File || original.file_id().is_none() { fail ImagesFault.Unsafe }
+    if original.len == 0 { fail ImagesFault.Corrupt }
+    if original.len > limit { fail ImagesFault.TooLarge }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail image_io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(original) { fail ImagesFault.Replaced }
+    let bytes = std.bytes.Bytes.with_capacity(original.len)
+    let count = std.sys.Fs.read_at(fd, 0, original.len, mut bytes) catch { e => fail image_io(e) }
+    if count != original.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(original) { fail ImagesFault.Replaced }
+    verify_image(root, uri, original)?
+    ImageFile { bytes: move bytes, original }
+}
+
+/// Serves the `assets` directory of the project bundle at `root` and nothing else.
+pub layer ImageAssets.Bundle(root: str): ImageAssets needs { std.sys.Fs } {
+    fn list(folder: str, limit: u64) -> Vec<str> fails { ImagesFault } { list_images(root, folder, limit)? }
+    fn read(uri: str, limit: u64) -> ImageFile fails { ImagesFault } { read_image(root, uri, limit)? }
+    fn verify(uri: str, original: std.sys.Stat) fails { ImagesFault } { verify_image(root, uri, original)? }
+}

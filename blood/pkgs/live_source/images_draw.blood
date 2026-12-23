@@ -1,0 +1,133 @@
+namespace freemix.live_source
+
+// Per-frame kernels over packed RGBA8. They work a pixel at a time instead of a byte.
+
+/// Two channels, each in its own 32 bits.
+priv fn even_lanes(p: u32) -> u64 { (p & 0xff).to_u64() | (((p >> 16) & 0xff).to_u64() << 32) }
+
+priv const LANE_HALF: u64 = 0x0000_8000_0000_8000
+priv const LANE_BYTE: u64 = 0x0000_00ff_0000_00ff
+
+/// `(p * (65536 - w) + q * w) / 65536` in every channel, rounded.
+priv fn mix_pixel(p: u32, q: u32, w: u64) -> u32 {
+    let v = 65_536 - w
+    let rb = ((even_lanes(p) * v + even_lanes(q) * w + LANE_HALF) >> 16) & LANE_BYTE
+    let ga = ((even_lanes(p >> 8) * v + even_lanes(q >> 8) * w + LANE_HALF) >> 16) & LANE_BYTE
+    let low = rb | (ga << 8)
+    ((low & 0xffff) | ((low >> 16) & 0xffff_0000)).to_u32()
+}
+
+/// The same mix of straight pixels, with each colour weighted by its own coverage.
+priv fn mix_straight(p: u32, q: u32, w: u64) -> u32 {
+    let pa = (p >> 24).to_u64() * (65_536 - w)
+    let qa = (q >> 24).to_u64() * w
+    let sum = pa + qa
+    let alpha = (sum + 32_768) >> 16
+    if alpha == 0 { return 0 }
+    let out = alpha << 24
+    for shift in [0u32, 8u32, 16u32] {
+        let c = (((p >> shift) & 0xff).to_u64() * pa + ((q >> shift) & 0xff).to_u64() * qa + sum / 2) / sum
+        out = out | (c << shift)
+    }
+    out.to_u32()
+}
+
+priv fn fade_pictures(left: [u8], right: [u8], step: u64, steps: u64, premultiplied: bool) -> Vec<u8> {
+    let w = (step * 65_536 + steps / 2) / steps
+    let out = Vec.zeroed_u8(left.len())
+    let into: [u8] = out.view_of_mut()
+    let at: u64 = 0
+    while at < left.len() {
+        let p = std.bytes.load_u32_le(left, at)
+        let q = std.bytes.load_u32_le(right, at)
+        let solid = premultiplied || (p & q) >> 24 == 255
+        std.bytes.store_u32_le_slice(mut into, at, if solid { mix_pixel(p, q, w) } else { mix_straight(p, q, w) })
+        at += 4
+    }
+    out
+}
+
+/// A left-to-right wipe, or a slide in which the incoming picture pushes from the right.
+priv fn shift_pictures(left: [u8], right: [u8], width: u32, step: u64, steps: u64, slide: bool) -> Vec<u8> {
+    let row = width.to_u64() * 4
+    let edge = freemix.video.transition_extent(width, step.to_u32(), steps.to_u32()).to_u64() * 4
+    let out = Vec.zeroed_u8(left.len())
+    let at: u64 = 0
+    while at < left.len() {
+        if slide {
+            out.copy_from_slice(at, left, at + edge, row - edge)
+            out.copy_from_slice(at + row - edge, right, at, edge)
+        } else {
+            out.copy_from_slice(at, right, at, edge)
+            out.copy_from_slice(at + edge, left, at + edge, row - edge)
+        }
+        at += row
+    }
+    out
+}
+
+priv fn combine_pictures(
+    style: freemix.model.SlideTransitionStyle, left: [u8], right: [u8], width: u32, shot: ImageShot, premultiplied: bool,
+) -> Vec<u8> {
+    match style {
+        .Cut | .Fade => fade_pictures(left, right, shot.step, shot.steps, premultiplied),
+        .Wipe => shift_pictures(left, right, width, shot.step, shot.steps, false),
+        .Slide => shift_pictures(left, right, width, shot.step, shot.steps, true),
+    }
+}
+
+/// Where output columns (or rows) sample: the two source positions and the weight of the second
+/// in 1/256. `start` and `extent` are over `d`.
+priv struct SampleAxis {
+    first: Vec<u64>
+    second: Vec<u64>
+    weight: Vec<u32>
+}
+
+priv fn sample_axis(start: u64, extent: u64, d: u64, size: u32, count: u64) -> SampleAxis {
+    let axis = SampleAxis { first: [], second: [], weight: [] }
+    let last = size.to_u64() - 1
+    for i in 0..count {
+        // Pixel centres, in 1/256 of a source pixel.
+        let centre = (2 * start * count + (2 * i + 1) * extent) * 128 / (d * count)
+        let at = std.num.min<u64>(if centre > 128 { centre - 128 } else { 0 }, last * 256)
+        axis.first.push(at / 256)
+        axis.second.push(std.num.min<u64>(at / 256 + 1, last))
+        axis.weight.push((at % 256).to_u32())
+    }
+    axis
+}
+
+priv fn blend_texel(p: u32, q: u32, w: u32) -> u32 {
+    let v = 256 - w
+    let rb = (((p & 0xff_00ff) * v + (q & 0xff_00ff) * w + 0x80_0080) >> 8) & 0xff_00ff
+    let ga = (((p >> 8) & 0xff_00ff) * v + ((q >> 8) & 0xff_00ff) * w + 0x80_0080) & 0xff00_ff00
+    rb | ga
+}
+
+/// Draws `crop` of a premultiplied picture over the whole canvas with bilinear sampling.
+priv fn sample_crop(source: freemix.video.FrameBuffer, crop: freemix.playback.CropRect, canvas: Canvas) -> Vec<u8> {
+    let xs = sample_axis(crop.x, crop.width, crop.denominator, source.width, canvas.width)
+    let ys = sample_axis(crop.y, crop.height, crop.denominator, source.height, canvas.height)
+    let out = Vec.zeroed_u8(canvas.width * canvas.height * 4)
+    let into: [u8] = out.view_of_mut()
+    let from: [u8] = source.pixels.view_of()
+    let at: u64 = 0
+    for y in 0..canvas.height {
+        let top = ys.first[y] * source.stride
+        let bottom = ys.second[y] * source.stride
+        let down = ys.weight[y]
+        for x in 0..canvas.width {
+            let a = xs.first[x] * 4
+            let b = xs.second[x] * 4
+            let w = xs.weight[x]
+            let p = blend_texel(std.bytes.load_u32_le(from, top + a), std.bytes.load_u32_le(from, top + b), w)
+            if down != 0 {
+                p = blend_texel(p, blend_texel(std.bytes.load_u32_le(from, bottom + a), std.bytes.load_u32_le(from, bottom + b), w), down)
+            }
+            std.bytes.store_u32_le_slice(mut into, at, p)
+            at += 4
+        }
+    }
+    out
+}
