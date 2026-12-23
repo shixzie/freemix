@@ -1,0 +1,898 @@
+namespace freemix.devices
+
+// ScreenCaptureKit without a compiled helper. The framework is opened by
+// name on first use, so a program that never captures does not load it.
+//
+// ScreenCaptureKit calls the four `kit_on_` functions on threads of its own,
+// which have no Blood runtime. They allocate nothing and take no lock: they
+// retain a sample and put it into a CoreMedia queue of fixed size, or count
+// it as lost. Everything they touch lives as long as the process, so a late
+// call is harmless.
+
+@derive(Copy)
+@repr(transparent)
+priv struct KitObj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct KitRect { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+
+/// CMTime.
+@derive(Copy)
+@repr(C)
+priv struct KitTime { priv value: i64, priv scale: i32, priv flags: u32, priv epoch: i64 }
+
+/// Shareable: each of these may be used from any thread.
+@target(os: "macos")
+pub shareable extern service KitSys {
+    priv fn kit_allowed() -> bool = "CGPreflightScreenCaptureAccess";
+    priv fn kit_main_display() -> u32 = "CGMainDisplayID";
+    priv fn kit_open(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen";
+    priv fn kit_symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn kit_memory(count: u64, size: u64) -> std.ffi.MutPtr<u64> = "calloc";
+    priv fn kit_free(at: u64) = "free";
+    priv fn kit_copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memmove";
+    /// Both have a full barrier.
+    priv fn kit_add(amount: i64, at: std.ffi.MutPtr<u64>) -> i64 = "OSAtomicAdd64Barrier";
+    priv fn kit_swap(old: i64, new: i64, at: std.ffi.MutPtr<u64>) -> bool = "OSAtomicCompareAndSwap64Barrier";
+    priv fn kit_nap(micros: u32) -> i32 = "usleep";
+    priv fn kit_process(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u64], size: i32) -> i32 = "proc_pidinfo";
+
+    priv fn kit_queue(label: std.ffi.CStr, attributes: u64) -> u64 = "dispatch_queue_create";
+    priv fn kit_queue_sync(queue: u64, context: u64, work: u64) = "dispatch_sync_f";
+    priv fn kit_fifo(allocator: u64, capacity: i32, @ptr mut out: [u64]) -> i32 = "CMSimpleQueueCreate";
+    priv fn kit_put(fifo: u64, item: u64) -> i32 = "CMSimpleQueueEnqueue";
+    priv fn kit_get(fifo: u64) -> u64 = "CMSimpleQueueDequeue";
+    priv fn kit_keep(item: u64) -> u64 = "CFRetain";
+    priv fn kit_drop(item: u64) = "CFRelease";
+
+    priv fn kit_image(sample: u64) -> u64 = "CMSampleBufferGetImageBuffer";
+    priv fn kit_notes(sample: u64, create: u8) -> KitObj = "CMSampleBufferGetSampleAttachmentsArray";
+    priv fn kit_samples(sample: u64) -> i64 = "CMSampleBufferGetNumSamples";
+    priv fn kit_format(sample: u64) -> u64 = "CMSampleBufferGetFormatDescription";
+    priv fn kit_stream_format(format: u64) -> std.ffi.MutPtr<u32> = "CMAudioFormatDescriptionGetStreamBasicDescription";
+    priv fn kit_pcm(sample: u64, at: i32, count: i32, list: std.ffi.MutPtr<u64>) -> i32 = "CMSampleBufferCopyPCMDataIntoAudioBufferList";
+    priv fn kit_lock(pixels: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    priv fn kit_unlock(pixels: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    priv fn kit_pixels(pixels: u64) -> u64 = "CVPixelBufferGetBaseAddress";
+    priv fn kit_row(pixels: u64) -> u64 = "CVPixelBufferGetBytesPerRow";
+    priv fn kit_wide(pixels: u64) -> u64 = "CVPixelBufferGetWidth";
+    priv fn kit_high(pixels: u64) -> u64 = "CVPixelBufferGetHeight";
+    priv fn kit_kind(pixels: u64) -> u32 = "CVPixelBufferGetPixelFormatType";
+    priv fn kit_permute(@ptr from: [u64], @ptr into: [u64], @ptr order: [u8], flags: u32) -> i64 = "vImagePermuteChannels_ARGB8888";
+
+    priv fn kit_pool() -> u64 = "objc_autoreleasePoolPush";
+    priv fn kit_pool_end(pool: u64) = "objc_autoreleasePoolPop";
+    priv fn kit_retain(obj: u64) -> u64 = "objc_retain";
+    priv fn kit_release(obj: u64) = "objc_release";
+    priv fn kit_class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    priv fn kit_class_new(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair";
+    priv fn kit_class_method(cls: u64, name: u64, imp: u64, types: std.ffi.CStr) -> bool = "class_addMethod";
+    priv fn kit_class_protocol(cls: u64, protocol: u64) -> bool = "class_addProtocol";
+    priv fn kit_protocol(name: std.ffi.CStr) -> u64 = "objc_getProtocol";
+    priv fn kit_class_end(cls: u64) = "objc_registerClassPair";
+    priv fn kit_answers(cls: u64, name: u64) -> bool = "class_respondsToSelector";
+    priv fn kit_selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn kit_instance(cls: u64, extra: u64) -> u64 = "class_createInstance";
+    priv fn kit_extra(obj: u64) -> std.ffi.MutPtr<u64> = "object_getIndexedIvars";
+
+    @c_symbol("freemix_kit_on_sample")
+    priv fn kit_sample_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>;
+    @c_symbol("freemix_kit_on_stop")
+    priv fn kit_stop_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_kit_on_content")
+    priv fn kit_content_fn() -> std.ffi.CFn<fn(std.ffi.MutPtr<u64>, u64, u64) -> ()>;
+    @c_symbol("freemix_kit_on_done")
+    priv fn kit_done_fn() -> std.ffi.CFn<fn(std.ffi.MutPtr<u64>, u64) -> ()>;
+    @c_symbol("freemix_kit_on_barrier")
+    priv fn kit_barrier_fn() -> std.ffi.CFn<fn(u64) -> ()>;
+
+    @objc("alloc")
+    priv fn alloc(cls: KitObj) -> KitObj;
+    @objc("init")
+    priv fn init(obj: KitObj) -> KitObj;
+    @objc("array")
+    priv fn array(cls: KitObj) -> KitObj;
+    @objc("arrayWithObject:")
+    priv fn array_of(cls: KitObj, item: KitObj) -> KitObj;
+    @objc("count")
+    priv fn count(list: KitObj) -> u64;
+    @objc("objectAtIndex:")
+    priv fn object(list: KitObj, index: u64) -> KitObj;
+    @objc("objectForKey:")
+    priv fn lookup(list: KitObj, key: KitObj) -> Option<KitObj>;
+    @objc("integerValue")
+    priv fn integer(number: KitObj) -> i64;
+    @objc("code")
+    priv fn code(error: KitObj) -> i64;
+    @objc("getCString:maxLength:encoding:")
+    priv fn text(obj: KitObj, @ptr mut out: [u8], capacity: u64, encoding: u64) -> bool;
+
+    @objc("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
+    priv fn content(cls: KitObj, no_desktop: bool, on_screen: bool, done: KitObj);
+    @objc("displays")
+    priv fn displays(content: KitObj) -> KitObj;
+    @objc("applications")
+    priv fn applications(content: KitObj) -> KitObj;
+    @objc("windows")
+    priv fn windows(content: KitObj) -> KitObj;
+    @objc("displayID")
+    priv fn display_id(display: KitObj) -> u32;
+    @objc("frame")
+    priv fn frame(obj: KitObj) -> KitRect;
+    @objc("bundleIdentifier")
+    priv fn bundle(app: KitObj) -> Option<KitObj>;
+    @objc("applicationName")
+    priv fn app_name(app: KitObj) -> Option<KitObj>;
+    @objc("processID")
+    priv fn process_id(app: KitObj) -> i32;
+    @objc("windowID")
+    priv fn window_id(win: KitObj) -> u32;
+    @objc("title")
+    priv fn title(win: KitObj) -> Option<KitObj>;
+    @objc("windowLayer")
+    priv fn window_layer(win: KitObj) -> i64;
+    @objc("owningApplication")
+    priv fn owner(win: KitObj) -> Option<KitObj>;
+    @objc("isOnScreen")
+    priv fn on_screen(win: KitObj) -> bool;
+
+    @objc("initWithDesktopIndependentWindow:")
+    priv fn filter_window(obj: KitObj, win: KitObj) -> Option<KitObj>;
+    @objc("initWithDisplay:excludingWindows:")
+    priv fn filter_display(obj: KitObj, display: KitObj, windows: KitObj) -> Option<KitObj>;
+    @objc("initWithDisplay:includingApplications:exceptingWindows:")
+    priv fn filter_app(obj: KitObj, display: KitObj, apps: KitObj, windows: KitObj) -> Option<KitObj>;
+
+    @objc("setWidth:")
+    priv fn set_width(config: KitObj, value: u64);
+    @objc("setHeight:")
+    priv fn set_height(config: KitObj, value: u64);
+    @objc("setMinimumFrameInterval:")
+    priv fn set_interval(config: KitObj, move value: KitTime);
+    @objc("setPixelFormat:")
+    priv fn set_format(config: KitObj, value: u32);
+    @objc("setScalesToFit:")
+    priv fn set_scales(config: KitObj, value: bool);
+    @objc("setShowsCursor:")
+    priv fn set_cursor(config: KitObj, value: bool);
+    @objc("setSourceRect:")
+    priv fn set_source(config: KitObj, move value: KitRect);
+    @objc("setQueueDepth:")
+    priv fn set_depth(config: KitObj, value: i64);
+    @objc("setColorSpaceName:")
+    priv fn set_color(config: KitObj, value: KitObj);
+    @objc("setIgnoreShadowsSingleWindow:")
+    priv fn set_no_shadow(config: KitObj, value: bool);
+    @objc("setCapturesAudio:")
+    priv fn set_audio(config: KitObj, value: bool);
+    @objc("setSampleRate:")
+    priv fn set_rate(config: KitObj, value: i64);
+    @objc("setChannelCount:")
+    priv fn set_channels(config: KitObj, value: i64);
+    @objc("setExcludesCurrentProcessAudio:")
+    priv fn set_not_self(config: KitObj, value: bool);
+
+    @objc("initWithFilter:configuration:delegate:")
+    priv fn stream(obj: KitObj, filter: KitObj, config: KitObj, delegate: KitObj) -> Option<KitObj>;
+    @objc("addStreamOutput:type:sampleHandlerQueue:error:")
+    priv fn add_output(stream: KitObj, output: KitObj, kind: i64, queue: KitObj, error: u64) -> bool;
+    @objc("startCaptureWithCompletionHandler:")
+    priv fn begin(stream: KitObj, done: KitObj);
+    @objc("stopCaptureWithCompletionHandler:")
+    priv fn end(stream: KitObj, done: KitObj);
+}
+
+/// `RTLD_DEFAULT`: search what is already loaded.
+priv const KIT_LOADED: u64 = 0xFFFF_FFFF_FFFF_FFFE
+priv const KIT_BGRA: u32 = 0x4247_5241
+priv const KIT_LPCM: u32 = 0x6C70_636D
+priv const KIT_PICTURES: i32 = 3
+priv const KIT_SOUNDS: i32 = 32
+/// More than the queue holds and one is read, so the system never waits.
+priv const KIT_DEPTH: i64 = 6
+priv const KIT_PCM_FRAMES: u64 = 4096
+/// A capture that is ending keeps its slot for a moment.
+priv const KIT_SLOTS: u64 = 16
+
+// Words of a slot's memory.
+priv const SLOT_STREAM: u64 = 0
+priv const SLOT_PICTURES: u64 = 1
+priv const SLOT_SOUNDS: u64 = 2
+priv const SLOT_LOST: u64 = 3
+priv const SLOT_ENDED: u64 = 4
+/// Zero until the start or the stop was answered, then 1 or an error code.
+priv const SLOT_STARTED: u64 = 5
+priv const SLOT_STOPPED: u64 = 6
+priv const SLOT_START_BLOCK: u64 = 8
+priv const SLOT_STOP_BLOCK: u64 = 16
+priv const SLOT_WORDS: u64 = 24
+
+// Words of the memory shared by a layer.
+priv const HOST_BLOCK: u64 = 0
+priv const HOST_CONTENT: u64 = 8
+priv const HOST_ANSWER: u64 = 9
+priv const HOST_DONE_SHAPE: u64 = 10
+priv const HOST_CONTENT_SHAPE: u64 = 13
+priv const HOST_DONE_TYPES: u64 = 16
+priv const HOST_CONTENT_TYPES: u64 = 20
+priv const HOST_PCM: u64 = 24
+
+/// An error is never mistaken for `0`, still waiting, or `1`, good.
+@overflow(wrap)
+priv fn kit_answer(error: u64) -> i64 needs { KitSys } {
+    if error == 0 { return 1 }
+    let code = KitSys.code(KitObj { raw: error })
+    if code == 0 || code == 1 { -1 } else { code }
+}
+
+/// `stream:didOutputSampleBuffer:ofType:`, only on the slot's serial queue.
+@target(os: "macos")
+@c_fn("freemix_kit_on_sample")
+@overflow(wrap)
+pub fn kit_on_sample(this: u64, name: u64, stream: u64, sample: u64, kind: i64) {
+    if this == 0 || stream == 0 || sample == 0 { return }
+    provide { std.Unsafe, KitSys } {
+        let slot: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(KitSys.kit_extra(this).read())
+        // A stopped capture, or an earlier one that used this slot.
+        if slot.is_null() || KitSys.kit_add(0, slot).to_u64() != stream { return }
+        let fifo: u64 = 0
+        // A sample without an image says that nothing changed.
+        if kind == 0 && KitSys.kit_image(sample) != 0 { fifo = slot.read_at(SLOT_PICTURES) }
+        if kind == 1 { fifo = slot.read_at(SLOT_SOUNDS) }
+        if fifo == 0 { return }
+        let _ = KitSys.kit_keep(sample)
+        if KitSys.kit_put(fifo, sample) != 0 {
+            KitSys.kit_drop(sample)
+            if kind == 0 { let _ = KitSys.kit_add(1, slot.add(SLOT_LOST)) }
+        }
+    }
+}
+
+/// `stream:didStopWithError:`, on any thread.
+@target(os: "macos")
+@c_fn("freemix_kit_on_stop")
+@overflow(wrap)
+pub fn kit_on_stop(this: u64, name: u64, stream: u64, error: u64) {
+    if this == 0 || stream == 0 { return }
+    provide { std.Unsafe, KitSys } {
+        let slot: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(KitSys.kit_extra(this).read())
+        if slot.is_null() || KitSys.kit_add(0, slot).to_u64() != stream { return }
+        let _ = KitSys.kit_swap(0, kit_answer(error), slot.add(SLOT_ENDED))
+    }
+}
+
+/// The block that receives an inventory. Its fifth word is the host memory.
+@target(os: "macos")
+@c_fn("freemix_kit_on_content")
+@overflow(wrap)
+pub fn kit_on_content(block: std.ffi.MutPtr<u64>, content: u64, error: u64) {
+    if block.is_null() { return }
+    provide { std.Unsafe, KitSys } {
+        let host: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(block.read_at(4))
+        // Answered already: nobody would release a second one.
+        if KitSys.kit_add(0, host.add(HOST_ANSWER)) != 0 { return }
+        let answer = kit_answer(error)
+        if answer == 1 && content == 0 { answer = -1 }
+        if answer == 1 { host.write_at(HOST_CONTENT, KitSys.kit_retain(content)) }
+        let _ = KitSys.kit_swap(0, answer, host.add(HOST_ANSWER))
+    }
+}
+
+/// The block that receives the end of a start or stop. Its fifth word is
+/// where the answer goes.
+@target(os: "macos")
+@c_fn("freemix_kit_on_done")
+@overflow(wrap)
+pub fn kit_on_done(block: std.ffi.MutPtr<u64>, error: u64) {
+    if block.is_null() { return }
+    provide { std.Unsafe, KitSys } {
+        let at: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(block.read_at(4))
+        let _ = KitSys.kit_swap(0, kit_answer(error), at)
+    }
+}
+
+/// Run on a slot's queue to know that nothing else runs there.
+@target(os: "macos")
+@c_fn("freemix_kit_on_barrier")
+pub fn kit_on_barrier(context: u64) {}
+
+@derive(Copy, Eq)
+priv enum KitPhase { Free, Running, Closing, Stopping }
+
+priv struct KitSlot {
+    id: u64 = 0
+    phase: KitPhase = .Free
+    memory: u64
+    queue: u64
+    delegate: u64
+    stream: u64 = 0
+    /// The canvas: transparent, with the picture drawn into the middle.
+    canvas: u64 = 0
+    canvas_width: u64 = 0
+    canvas_height: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+}
+
+priv struct KitHost {
+    loaded: bool = false
+    sound: bool = false
+    memory: u64 = 0
+    sink: u64 = 0
+    status_key: u64 = 0
+    color: u64 = 0
+    serial: u64 = 0
+    asking: bool = false
+    /// The newest SCShareableContent, retained.
+    content: u64 = 0
+    next: u64 = 1
+    slots: Vec<KitSlot> = []
+}
+
+priv fn kit_words(at: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(at) }
+
+priv fn kit_load(memory: u64, word: u64) -> i64 needs { std.Unsafe, KitSys } {
+    KitSys.kit_add(0, kit_words(memory).add(word))
+}
+
+priv fn kit_store(memory: u64, word: u64, value: u64) needs { std.Unsafe, KitSys } {
+    let at = kit_words(memory).add(word)
+    while !KitSys.kit_swap(KitSys.kit_add(0, at), value.to_i64(), at) { () }
+}
+
+priv fn kit_types(memory: u64, word: u64, text: str) needs { std.Unsafe } {
+    let at: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(kit_words(memory).add(word).raw())
+    for i in 0..text.len() { at.write_at(i, text.byte(i)) }
+}
+
+/// A global block: copying and releasing it does nothing, so it may stay in
+/// memory of ours for as long as the process lives.
+priv fn kit_block(memory: u64, word: u64, call: u64, shape: u64, capture: u64) needs { std.Unsafe, KitSys } {
+    let at = kit_words(memory).add(word)
+    at.write_at(0, KitSys.kit_symbol(KIT_LOADED, c"_NSConcreteGlobalBlock"))
+    // BLOCK_IS_GLOBAL and BLOCK_HAS_SIGNATURE.
+    at.write_at(1, 0x5000_0000)
+    at.write_at(2, call)
+    at.write_at(3, shape)
+    at.write_at(4, capture)
+}
+
+priv fn kit_shape(memory: u64, word: u64, types: u64) -> u64 needs { std.Unsafe } {
+    let at = kit_words(memory).add(word)
+    at.write_at(1, 40)
+    at.write_at(2, kit_words(memory).add(types).raw())
+    at.raw()
+}
+
+/// The class of the objects ScreenCaptureKit reports to. It stays registered.
+priv fn kit_sink() -> u64 needs { KitSys } {
+    let known = KitSys.kit_class(c"FreemixScreenKitSink")
+    if known != 0 { return known }
+    let cls = KitSys.kit_class_new(KitSys.kit_class(c"NSObject"), c"FreemixScreenKitSink", 0)
+    if cls == 0 { return 0 }
+    let good = KitSys.kit_class_method(cls, KitSys.kit_selector(c"stream:didOutputSampleBuffer:ofType:"),
+        KitSys.kit_sample_fn().raw(), c"v40@0:8@16^v24q32")
+    good = KitSys.kit_class_method(cls, KitSys.kit_selector(c"stream:didStopWithError:"),
+        KitSys.kit_stop_fn().raw(), c"v32@0:8@16@24") && good
+    let output = KitSys.kit_protocol(c"SCStreamOutput")
+    if output != 0 { let _ = KitSys.kit_class_protocol(cls, output) }
+    let delegate = KitSys.kit_protocol(c"SCStreamDelegate")
+    if delegate != 0 { let _ = KitSys.kit_class_protocol(cls, delegate) }
+    KitSys.kit_class_end(cls)
+    if good { cls } else { 0 }
+}
+
+/// The value of a string constant, or zero.
+priv fn kit_constant(image: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, KitSys } {
+    let at = KitSys.kit_symbol(image, name)
+    if at == 0 { 0 } else { kit_words(at).read() }
+}
+
+priv fn kit_ready(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !std.os.macos() { fail DeviceError.Unsupported }
+    // Asking ScreenCaptureKit anything without permission would show the
+    // system's prompt. The operator grants it in System Settings.
+    if !KitSys.kit_allowed() { fail DeviceError.Denied }
+    if h.loaded { return }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let image = KitSys.kit_open(c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", 2)
+    if image == 0 { fail DeviceError.Unsupported }
+    let config = KitSys.kit_class(c"SCStreamConfiguration")
+    h.status_key = kit_constant(image, c"SCStreamFrameInfoStatus")
+    h.color = kit_constant(KIT_LOADED, c"kCGColorSpaceSRGB")
+    if config == 0 || h.status_key == 0 || h.color == 0 || KitSys.kit_class(c"SCStream") == 0 ||
+        KitSys.kit_class(c"SCContentFilter") == 0 || KitSys.kit_class(c"SCShareableContent") == 0 {
+        fail DeviceError.Unsupported
+    }
+    h.sound = KitSys.kit_answers(config, KitSys.kit_selector(c"setCapturesAudio:"))
+    // A program without windows has no window server connection until it
+    // asks for a display, and ScreenCaptureKit aborts without one.
+    if KitSys.kit_main_display() == 0 { fail DeviceError.Lost }
+    h.sink = kit_sink()
+    if h.sink == 0 { fail DeviceError.ProbeFailed }
+    if h.memory == 0 {
+        let memory = KitSys.kit_memory(HOST_PCM + 5 + KIT_PCM_FRAMES, 8)
+        if memory.is_null() { fail DeviceError.Overflow }
+        h.memory = memory.raw()
+        kit_types(h.memory, HOST_DONE_TYPES, "v16@?0@8")
+        kit_types(h.memory, HOST_CONTENT_TYPES, "v24@?0@8@16")
+        let _ = kit_shape(h.memory, HOST_DONE_SHAPE, HOST_DONE_TYPES)
+        let shape = kit_shape(h.memory, HOST_CONTENT_SHAPE, HOST_CONTENT_TYPES)
+        kit_block(h.memory, HOST_BLOCK, KitSys.kit_content_fn().raw(), shape, h.memory)
+    }
+    h.loaded = true
+}
+
+priv fn kit_refresh(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    kit_ready(mut h)?
+    if h.asking { return h.serial }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    h.serial += 1
+    h.asking = true
+    KitSys.content(KitObj { raw: KitSys.kit_class(c"SCShareableContent") }, true, false, KitObj { raw: h.memory })
+    h.serial
+}
+
+priv fn kit_text(value: Option<KitObj>) -> str needs { KitSys } {
+    let .Some(obj) = value else { return "" }
+    let bytes: [u8; 1024] = [0u8; 1024]
+    // NSUTF8StringEncoding. A text that does not fit is left out.
+    if !KitSys.text(obj, mut bytes, 1024, 4) { return "" }
+    kit_label(bytes[0..1024])
+}
+
+/// PROC_PIDTBSDINFO. Zero when the process ended or belongs to the system.
+priv fn kit_born(pid: i32) -> u64 needs { KitSys } {
+    let info: [u64; 17] = [0u64; 17]
+    if pid < 2 || KitSys.kit_process(pid, 3, 0, mut info, 136) != 136 { return 0 }
+    info[15] * 1_000_000 + info[16]
+}
+
+priv fn kit_app(app: KitObj) -> Option<KitApp> needs { KitSys } {
+    let pid = KitSys.process_id(app)
+    let started = kit_born(pid)
+    if started == 0 { return .None }
+    .Some(KitApp { pid: pid.to_u64(), started, bundle: kit_text(KitSys.bundle(app)), name: kit_text(KitSys.app_name(app)) })
+}
+
+priv fn kit_points(value: f64) -> u64 { if value >= 1.0 && value <= 65536.0 { value.to_u64() } else { 0 } }
+
+priv fn kit_display_key(id: u32) -> str needs { Displays } {
+    kit_key(Displays.vendor(id), Displays.model(id), Displays.serial(id), id)
+}
+
+priv fn kit_list(content: KitObj, serial: u64) -> KitInventory needs { KitSys, Displays } fails { DeviceError } {
+    let out = KitInventory { serial }
+    let displays = KitSys.displays(content)
+    let apps = KitSys.applications(content)
+    let windows = KitSys.windows(content)
+    // A short list would look as if a target had gone.
+    if KitSys.count(displays) > 32 || KitSys.count(apps) > 512 || KitSys.count(windows) > 2048 { fail DeviceError.Overflow }
+    for i in 0..KitSys.count(displays) {
+        let d = KitSys.object(displays, i)
+        let id = KitSys.display_id(d)
+        let area = KitSys.frame(d)
+        let (width, height) = (kit_points(area.w), kit_points(area.h))
+        if width >= 2 && height >= 2 { out.displays.push(KitDisplay { key: kit_display_key(id), id: id.to_u64(), width, height }) }
+    }
+    for i in 0..KitSys.count(apps) {
+        if kit_app(KitSys.object(apps, i)) is .Some(app) { out.apps.push(app) }
+    }
+    for i in 0..KitSys.count(windows) {
+        let w = KitSys.object(windows, i)
+        let .Some(owner) = KitSys.owner(w) else { continue }
+        let pid = KitSys.process_id(owner)
+        let app: Option<KitApp> = .None
+        for a in out.apps { if a.pid.to_i64() == pid.to_i64() { app = .Some(a.clone()) } }
+        if app.is_none() { app = kit_app(owner) }
+        let .Some(known) = app else { continue }
+        let area = KitSys.frame(w)
+        let (width, height) = (kit_points(area.w), kit_points(area.h))
+        if width < 2 || height < 2 { continue }
+        out.windows.push(KitWindow {
+            id: KitSys.window_id(w).to_u64(), app: known, title: kit_text(KitSys.title(w)), width, height,
+            visible: KitSys.on_screen(w), normal: KitSys.window_layer(w) == 0,
+        })
+    }
+    out
+}
+
+priv fn kit_inventory(mut h: KitHost) -> Option<KitInventory> needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    if !h.asking { return .None }
+    let answer = kit_load(h.memory, HOST_ANSWER)
+    if answer == 0 { return .None }
+    let found = kit_words(h.memory).read_at(HOST_CONTENT)
+    kit_words(h.memory).write_at(HOST_CONTENT, 0)
+    kit_store(h.memory, HOST_ANSWER, 0)
+    h.asking = false
+    if answer != 1 {
+        let error = kit_error(answer)
+        fail (if error == .CaptureFailed { DeviceError.ProbeFailed } else { error })
+    }
+    if h.content != 0 { KitSys.kit_release(h.content) }
+    h.content = found
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    .Some(kit_list(KitObj { raw: found }, h.serial)?)
+}
+
+priv fn kit_find_display(content: KitObj, key: str) -> KitObj needs { KitSys, Displays } fails { DeviceError } {
+    let list = KitSys.displays(content)
+    let found: Option<KitObj> = .None
+    for i in 0..KitSys.count(list) {
+        let d = KitSys.object(list, i)
+        if kit_display_key(KitSys.display_id(d)) != key { continue }
+        if found.is_some() { fail DeviceError.Ambiguous }
+        found = .Some(d)
+    }
+    let .Some(d) = found else { fail DeviceError.Lost }
+    d
+}
+
+/// The filter, owned by the caller. The owner is checked again here, on the
+/// very object that is captured.
+priv fn kit_filter(content: KitObj, target: KitTarget) -> KitObj needs { KitSys, Displays } fails { DeviceError } {
+    let cls = KitObj { raw: KitSys.kit_class(c"SCContentFilter") }
+    let arrays = KitObj { raw: KitSys.kit_class(c"NSArray") }
+    let made: Option<KitObj> = .None
+    match target {
+        .Display { key } => {
+            let d = kit_find_display(content, key)?
+            made = KitSys.filter_display(KitSys.alloc(cls), d, KitSys.array(arrays))
+        }
+        .App { app, display } => {
+            let d = kit_find_display(content, display)?
+            let list = KitSys.applications(content)
+            for i in 0..KitSys.count(list) {
+                let a = KitSys.object(list, i)
+                if KitSys.process_id(a).to_i64() != app.pid.to_i64() { continue }
+                let .Some(now) = kit_app(a) else { fail DeviceError.Lost }
+                if !app.same(now) { fail DeviceError.Lost }
+                made = KitSys.filter_app(KitSys.alloc(cls), d, KitSys.array_of(arrays, a), KitSys.array(arrays))
+                break
+            }
+        }
+        .Window { window } => {
+            let list = KitSys.windows(content)
+            for i in 0..KitSys.count(list) {
+                let w = KitSys.object(list, i)
+                if KitSys.window_id(w).to_u64() != window.id { continue }
+                let .Some(owner) = KitSys.owner(w) else { fail DeviceError.Lost }
+                let .Some(now) = kit_app(owner) else { fail DeviceError.Lost }
+                if !window.app.same(now) { fail DeviceError.Lost }
+                made = KitSys.filter_window(KitSys.alloc(cls), w)
+                break
+            }
+        }
+    }
+    let .Some(filter) = made else { fail DeviceError.Lost }
+    filter
+}
+
+/// The settings, owned by the caller.
+priv fn kit_config(h: KitHost, spec: KitStart) -> KitObj needs { KitSys } {
+    let config = KitSys.init(KitSys.alloc(KitObj { raw: KitSys.kit_class(c"SCStreamConfiguration") }))
+    KitSys.set_width(config, spec.width)
+    KitSys.set_height(config, spec.height)
+    KitSys.set_interval(config, KitTime { value: 1, scale: spec.fps.to_i32(), flags: 1, epoch: 0 })
+    KitSys.set_format(config, KIT_BGRA)
+    KitSys.set_scales(config, true)
+    KitSys.set_cursor(config, spec.cursor)
+    KitSys.set_depth(config, KIT_DEPTH)
+    KitSys.set_color(config, KitObj { raw: h.color })
+    if !spec.whole {
+        let a = spec.area
+        KitSys.set_source(config, KitRect { x: a.x.to_f64(), y: a.y.to_f64(), w: a.width.to_f64(), h: a.height.to_f64() })
+    }
+    let cls = KitSys.kit_class(c"SCStreamConfiguration")
+    if KitSys.kit_answers(cls, KitSys.kit_selector(c"setIgnoreShadowsSingleWindow:")) { KitSys.set_no_shadow(config, true) }
+    if spec.sound {
+        KitSys.set_audio(config, true)
+        KitSys.set_rate(config, 48_000)
+        KitSys.set_channels(config, 2)
+        // The show itself, played by this process, must not come back in.
+        KitSys.set_not_self(config, true)
+    }
+    config
+}
+
+/// A slot's memory, queue and object are made once and never freed.
+priv fn kit_slot(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    let busy: u64 = 0
+    for s in h.slots { if s.phase == .Running { busy += 1 } }
+    if busy >= MAX_KIT_CAPTURES { fail DeviceError.Busy }
+    for i in 0..h.slots.len() { if h.slots[i].phase == .Free { return i } }
+    if h.slots.len() >= KIT_SLOTS { fail DeviceError.Busy }
+    let block = KitSys.kit_memory(SLOT_WORDS, 8)
+    if block.is_null() { fail DeviceError.Overflow }
+    let memory = block.raw()
+    let pictures: [u64; 1] = [0u64; 1]
+    let sounds: [u64; 1] = [0u64; 1]
+    let good = KitSys.kit_fifo(0, KIT_PICTURES, mut pictures) == 0 && KitSys.kit_fifo(0, KIT_SOUNDS, mut sounds) == 0
+    let queue = if good { KitSys.kit_queue(c"freemix.screenkit", 0) } else { 0u64 }
+    let delegate = if queue != 0 { KitSys.kit_instance(h.sink, 8) } else { 0u64 }
+    if delegate == 0 {
+        if pictures[0] != 0 { KitSys.kit_drop(pictures[0]) }
+        if sounds[0] != 0 { KitSys.kit_drop(sounds[0]) }
+        if queue != 0 { KitSys.kit_release(queue) }
+        KitSys.kit_free(memory)
+        fail DeviceError.Overflow
+    }
+    block.write_at(SLOT_PICTURES, pictures[0])
+    block.write_at(SLOT_SOUNDS, sounds[0])
+    let shape = kit_words(h.memory).add(HOST_DONE_SHAPE).raw()
+    let call = KitSys.kit_done_fn().raw()
+    kit_block(memory, SLOT_START_BLOCK, call, shape, block.add(SLOT_STARTED).raw())
+    kit_block(memory, SLOT_STOP_BLOCK, call, shape, block.add(SLOT_STOPPED).raw())
+    KitSys.kit_extra(delegate).write(memory)
+    h.slots.push(KitSlot { memory, queue, delegate })
+    h.slots.len() - 1
+}
+
+priv fn kit_start(mut h: KitHost, spec: KitStart) -> u64 needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    kit_ready(mut h)?
+    if h.content == 0 { fail DeviceError.Lost }
+    if spec.sound && !h.sound { fail DeviceError.Unsupported }
+    if spec.width < 2 || spec.height < 2 || spec.width > spec.canvas_width || spec.height > spec.canvas_height ||
+        spec.canvas_width > 8192 || spec.canvas_height > 8192 || spec.fps == 0 || spec.fps > 240 {
+        fail DeviceError.InvalidFormat
+    }
+    kit_sweep(mut h)
+    let at = kit_slot(mut h)?
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let filter = kit_filter(KitObj { raw: h.content }, spec.target)?
+    defer KitSys.kit_release(filter.raw)
+    let config = kit_config(h, spec)
+    defer KitSys.kit_release(config.raw)
+    let canvas = KitSys.kit_memory(spec.canvas_width * spec.canvas_height, 4)
+    if canvas.is_null() { fail DeviceError.Overflow }
+    let memory = h.slots[at].memory
+    let delegate = KitObj { raw: h.slots[at].delegate }
+    let made = KitSys.stream(KitSys.alloc(KitObj { raw: KitSys.kit_class(c"SCStream") }), filter, config, delegate)
+    let .Some(stream) = made else {
+        KitSys.kit_free(canvas.raw())
+        fail DeviceError.CaptureFailed
+    }
+    for word in [SLOT_LOST, SLOT_ENDED, SLOT_STARTED, SLOT_STOPPED] { kit_store(memory, word, 0) }
+    let queue = KitObj { raw: h.slots[at].queue }
+    let good = KitSys.add_output(stream, delegate, 0, queue, 0)
+    if good && spec.sound { good = KitSys.add_output(stream, delegate, 1, queue, 0) }
+    if !good {
+        KitSys.kit_release(stream.raw)
+        KitSys.kit_free(canvas.raw())
+        fail DeviceError.CaptureFailed
+    }
+    kit_store(memory, SLOT_STREAM, stream.raw)
+    let id = h.next
+    h.next += 1
+    h.slots[at] = KitSlot {
+        id, phase: .Running, memory, queue: queue.raw, delegate: delegate.raw, stream: stream.raw, canvas: canvas.raw(),
+        canvas_width: spec.canvas_width, canvas_height: spec.canvas_height, width: spec.width, height: spec.height,
+    }
+    KitSys.begin(stream, KitObj { raw: kit_words(memory).add(SLOT_START_BLOCK).raw() })
+    id
+}
+
+priv fn kit_empty(memory: u64, word: u64) needs { std.Unsafe, KitSys } {
+    let fifo = kit_words(memory).read_at(word)
+    let sample = KitSys.kit_get(fifo)
+    while sample != 0 {
+        KitSys.kit_drop(sample)
+        sample = KitSys.kit_get(fifo)
+    }
+}
+
+/// Cuts the capture off at once. `kit_sweep` ends it in the system.
+priv fn kit_close(mut s: KitSlot) needs { std.Unsafe, KitSys } {
+    if s.phase != .Running { return }
+    kit_store(s.memory, SLOT_STREAM, 0)
+    KitSys.kit_queue_sync(s.queue, 0, KitSys.kit_barrier_fn().raw())
+    kit_empty(s.memory, SLOT_PICTURES)
+    kit_empty(s.memory, SLOT_SOUNDS)
+    KitSys.kit_free(s.canvas)
+    s.canvas = 0
+    s.id = 0
+    s.phase = .Closing
+}
+
+/// Stops cut-off captures once they have started, and frees the slots of
+/// those that have stopped.
+priv fn kit_sweep(mut h: KitHost) needs { std.Unsafe, KitSys } {
+    for i in 0..h.slots.len() {
+        let s = h.slots[i].clone()
+        if s.phase == .Closing {
+            let started = kit_load(s.memory, SLOT_STARTED)
+            if started == 0 { continue }
+            if started == 1 {
+                let pool = KitSys.kit_pool()
+                KitSys.end(KitObj { raw: s.stream }, KitObj { raw: kit_words(s.memory).add(SLOT_STOP_BLOCK).raw() })
+                KitSys.kit_pool_end(pool)
+                h.slots[i].phase = .Stopping
+                continue
+            }
+        }
+        let over = s.phase == .Closing || (s.phase == .Stopping && kit_load(s.memory, SLOT_STOPPED) != 0)
+        if !over { continue }
+        KitSys.kit_release(s.stream)
+        h.slots[i].stream = 0
+        h.slots[i].phase = .Free
+    }
+}
+
+/// Whether the sample holds a finished picture.
+priv fn kit_complete(h: KitHost, sample: u64) -> bool needs { KitSys } {
+    let notes = KitSys.kit_notes(sample, 0)
+    if notes.raw == 0 || KitSys.count(notes) == 0 { return false }
+    let .Some(status) = KitSys.lookup(KitSys.object(notes, 0), KitObj { raw: h.status_key }) else { return false }
+    let value = KitSys.integer(status)
+    value == 0 || value == 4
+}
+
+priv fn kit_picture(s: KitSlot, sample: u64) -> Option<Vec<u8>> needs { KitSys } {
+    let pixels = KitSys.kit_image(sample)
+    if pixels == 0 || KitSys.kit_kind(pixels) != KIT_BGRA { return .None }
+    let (width, height, row) = (KitSys.kit_wide(pixels), KitSys.kit_high(pixels), KitSys.kit_row(pixels))
+    if width != s.width || height != s.height || row < width * 4 { return .None }
+    if KitSys.kit_lock(pixels, 1) != 0 { return .None }
+    defer { let _ = KitSys.kit_unlock(pixels, 1) }
+    let base = KitSys.kit_pixels(pixels)
+    if base == 0 { return .None }
+    let line = s.canvas_width * 4
+    let corner = (s.canvas_height - height) / 2 * line + (s.canvas_width - width) / 2 * 4
+    let from: [u64; 4] = [base, height, width, row]
+    let into: [u64; 4] = [s.canvas + corner, height, width, line]
+    let order: [u8; 4] = [2u8, 1, 0, 3]
+    // kvImageDoNotTile: stay on this thread.
+    if KitSys.kit_permute(from, into, order, 16) != 0 { return .None }
+    let out = Vec.zeroed_u8(line * s.canvas_height)
+    let _ = KitSys.kit_copy(mut out, s.canvas, line * s.canvas_height)
+    .Some(out)
+}
+
+/// Appends the sample's sound. False when its form is not what was asked for.
+priv fn kit_sound(h: KitHost, sample: u64, mut out: Vec<f32>) -> bool needs { std.Unsafe, KitSys } {
+    let format = KitSys.kit_format(sample)
+    if format == 0 { return false }
+    let about = KitSys.kit_stream_format(format)
+    if about.is_null() { return false }
+    let rate: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(about.raw())
+    let (flags, channels) = (about.read_at(3), about.read_at(7).to_u64())
+    // Little endian 32-bit float: bit 0 is float, bit 1 big endian.
+    if rate.read() != 48_000.0 || about.read_at(2) != KIT_LPCM || flags & 3 != 1 || about.read_at(8) != 32 ||
+        channels == 0 || channels > 2 { return false }
+    let planar = flags & 32 != 0 && channels == 2
+    let list = kit_words(h.memory).add(HOST_PCM)
+    let data = list.add(5)
+    let pcm: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(data.raw())
+    let total = std.num.max<i64>(KitSys.kit_samples(sample), 0).to_u64()
+    if total > 48_000 { return false }
+    let at: u64 = 0
+    while at < total {
+        let count = std.num.min<u64>(total - at, KIT_PCM_FRAMES)
+        // AudioBufferList: a count, then channels, bytes and address of each.
+        list.write_at(0, if planar { 2 } else { 1 })
+        let each = if planar { 1u64 } else { channels }
+        let size = count * each * 4
+        list.write_at(1, each | (size << 32))
+        list.write_at(2, data.raw())
+        list.write_at(3, each | (size << 32))
+        list.write_at(4, data.raw() + size)
+        if KitSys.kit_pcm(sample, at.to_i32(), count.to_i32(), list) != 0 { return false }
+        for i in 0..count {
+            let left = pcm.read_at(if planar { i } else { i * channels })
+            let right = if planar { pcm.read_at(count + i) } else { pcm.read_at(i * channels + channels - 1) }
+            // Neither infinite nor NaN.
+            out.push(if left - left == 0.0 { left } else { 0.0 })
+            out.push(if right - right == 0.0 { right } else { 0.0 })
+        }
+        at += count
+    }
+    true
+}
+
+priv fn kit_take(mut h: KitHost, id: u64) -> KitDelivery needs { std.Unsafe, KitSys } fails { DeviceError } {
+    kit_sweep(mut h)
+    let found: Option<KitSlot> = .None
+    for s in h.slots { if s.id == id && s.phase == .Running { found = .Some(s.clone()) } }
+    let .Some(s) = found else { fail DeviceError.InvalidSelection }
+    let out = KitDelivery {}
+    let started = kit_load(s.memory, SLOT_STARTED)
+    let ended = kit_load(s.memory, SLOT_ENDED)
+    if ended != 0 || (started != 0 && started != 1) {
+        out.ended = .Some(kit_error(if ended != 0 { ended } else { started }))
+        return out
+    }
+    // Permission taken away in System Settings.
+    if !KitSys.kit_allowed() {
+        out.ended = .Some(.Denied)
+        return out
+    }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let lost = kit_load(s.memory, SLOT_LOST)
+    let _ = KitSys.kit_add(0 - lost, kit_words(s.memory).add(SLOT_LOST))
+    out.dropped = lost.to_u64()
+    let newest = 0u64
+    let pictures = kit_words(s.memory).read_at(SLOT_PICTURES)
+    for _ in 0..KIT_PICTURES {
+        let sample = KitSys.kit_get(pictures)
+        if sample == 0 { break }
+        if !kit_complete(h, sample) {
+            KitSys.kit_drop(sample)
+            continue
+        }
+        if newest != 0 {
+            KitSys.kit_drop(newest)
+            out.dropped += 1
+        }
+        newest = sample
+    }
+    if newest != 0 {
+        out.picture = kit_picture(s, newest)
+        KitSys.kit_drop(newest)
+        if out.picture.is_none() { out.ended = .Some(.InvalidFormat) }
+    }
+    let sounds = kit_words(s.memory).read_at(SLOT_SOUNDS)
+    for _ in 0..KIT_SOUNDS {
+        let sample = KitSys.kit_get(sounds)
+        if sample == 0 { break }
+        if !kit_sound(h, sample, mut out.pcm) { out.bad_sound = true }
+        KitSys.kit_drop(sample)
+    }
+    out
+}
+
+/// Ends every capture and waits up to two seconds for the system to agree.
+priv fn kit_shut(state: std.sync.Mutex<KitHost>) needs { std.Unsafe, KitSys } {
+    state.with { mut h => kit_end_all(mut h) }
+}
+
+priv fn kit_end_all(mut h: KitHost) needs { std.Unsafe, KitSys } {
+    for i in 0..h.slots.len() { kit_close(mut h.slots[i]) }
+    for _ in 0..100 {
+        kit_sweep(mut h)
+        let open = false
+        for s in h.slots { if s.phase != .Free { open = true } }
+        if !open { break }
+        let _ = KitSys.kit_nap(20_000)
+    }
+    // A start that was never answered may still be running.
+    for s in h.slots {
+        if s.phase == .Closing { KitSys.end(KitObj { raw: s.stream }, KitObj { raw: kit_words(s.memory).add(SLOT_STOP_BLOCK).raw() }) }
+    }
+    if h.content != 0 { KitSys.kit_release(h.content) }
+    h.content = 0
+}
+
+/// Real capture. Every call may come from any thread and returns at once,
+/// except that leaving the scope waits for running captures to end. Only a
+/// program's root can hand over `std.Unsafe`, so capture stays its decision:
+/// `provide { std.Unsafe } { provide { ScreenKit.Mac } { ... } }`.
+pub layer ScreenKit.Mac: ScreenKit needs { std.Unsafe, KitSys, Displays } {
+    let state: std.sync.Mutex<KitHost> = std.sync.Mutex.new(KitHost {})
+    defer kit_shut(state)
+
+    fn ready() -> bool fails { DeviceError } {
+        state.with_try { mut h =>
+            kit_ready(mut h)?
+            h.sound
+        }
+    }
+    fn refresh() -> u64 fails { DeviceError } { state.with_try { mut h => kit_refresh(mut h)? } }
+    fn inventory() -> Option<KitInventory> fails { DeviceError } { state.with_try { mut h => kit_inventory(mut h)? } }
+    fn running(app: KitApp) -> bool {
+        std.os.macos() && app.pid < 0x7fff_ffff && kit_born(app.pid.to_i32()) == app.started
+    }
+    fn start(spec: KitStart) -> u64 fails { DeviceError } { state.with_try { mut h => kit_start(mut h, spec)? } }
+    fn take(id: u64) -> KitDelivery fails { DeviceError } { state.with_try { mut h => kit_take(mut h, id)? } }
+    fn stop(id: u64) {
+        state.with { mut h =>
+            for i in 0..h.slots.len() { if h.slots[i].id == id { kit_close(mut h.slots[i]) } }
+            kit_sweep(mut h)
+        }
+    }
+}

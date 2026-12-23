@@ -12,6 +12,7 @@ pub struct TitlePreviewWork {
     caller: freemix.ingress.CallerContext
     request_id: str
     ticket: InputTicket
+    animation: freemix.titles.TitleAnimation
     snapshot: freemix.live_video.TitlePreviewSnapshot
 }
 
@@ -19,6 +20,7 @@ pub struct TitlePreviewDone {
     caller: freemix.ingress.CallerContext
     request_id: str
     ticket: InputTicket
+    animation: freemix.titles.TitleAnimation
     result: Result<freemix.live_video.TitlePreview, freemix.live_video.TitlePreviewError>
 }
 
@@ -111,9 +113,12 @@ priv fn preview_fault(why: freemix.live_video.TitlePreviewError) -> freemix.prot
     }
 }
 
-/// A checked draft and the generation of the title it came from.
+/// A checked draft, and the generation and animation of the title it came
+/// from. An animation edit changes neither the generation nor the field
+/// revision, so the picture is sent only if the animation is still equal.
 priv struct PreparedPreview {
     ticket: InputTicket
+    animation: freemix.titles.TitleAnimation
     job: freemix.live_video.TitlePreviewJob
 }
 
@@ -130,7 +135,10 @@ priv fn prepare_preview(show: freemix.engine.ShowState, caller: freemix.ingress.
     let audience: freemix.live_video.TitlePreviewAudience = if draft.exposed_only { .ExposedOnly } else { .Operator }
     match (try freemix.live_video.prepare_title_preview_for(show, audience, draft.input, request.base_revision,
         draft.updates, request.width.to_u64(), request.height.to_u64())) {
-        .Ok(job) => .Ok(PreparedPreview { ticket, job }),
+        .Ok(job) => {
+            let .Some(i) = show.title_index(draft.input) else { return .Err(.UnknownTitle) }
+            .Ok(PreparedPreview { ticket, animation: show.titles[i].runtime.scene.animation.clone(), job: move job })
+        },
         .Err(why) => .Err(preview_fault(why)),
     }
 }
@@ -142,7 +150,8 @@ priv fn copy_preview(live: MediaState, move prepared: PreparedPreview, caller: f
     let ticket = prepared.ticket
     if (live.roster.titles.any { lease => lease.ticket.input == ticket.input && lease.ticket != ticket }) { return .Err(.Stale) }
     match (try live.video.snapshot_title_preview(move prepared.job)) {
-        .Ok(snapshot) => .Ok(TitlePreviewWork { caller, request_id: request_id.clone(), ticket, snapshot }),
+        .Ok(snapshot) => .Ok(TitlePreviewWork { caller, request_id: request_id.clone(), ticket,
+            animation: move prepared.animation, snapshot: move snapshot }),
         .Err(why) => .Err(preview_fault(why)),
     }
 }
@@ -187,10 +196,13 @@ priv fn wire_preview(made: freemix.live_video.TitlePreview) -> freemix.protocol.
     }
 }
 
-/// Whether the title is still the one that was drawn, with the same values.
-priv fn preview_current(show: freemix.engine.ShowState, ticket: InputTicket, revision: u64) -> bool {
+/// Whether the title is still the one that was drawn, with the same values
+/// and animation. Clocks and the playhead may have moved on.
+priv fn preview_current(show: freemix.engine.ShowState, ticket: InputTicket, revision: u64,
+    animation: freemix.titles.TitleAnimation) -> bool {
     let .Some(i) = show.title_index(ticket.input) else { return false }
     owns_input(show, ticket) && show.titles[i].runtime.scene.fields.revision == revision
+        && show.titles[i].runtime.scene.animation == animation
 }
 
 /// `TitlePreviewHost.finished_previews` of the layer that owns the authority.
@@ -201,7 +213,8 @@ priv fn finish_title_previews(state: std.sync.Mutex<freemix.control.ControlCore>
         let result: Result<freemix.protocol.TitlePreviewPicture, freemix.protocol.TitlePreviewFault> = match done.result {
             .Ok(made) => {
                 let current = state.with { core =>
-                    preview_current(freemix.engine.authority_show_view(core.engine), done.ticket, made.live_revision)
+                    preview_current(freemix.engine.authority_show_view(core.engine), done.ticket, made.live_revision,
+                        done.animation)
                 }
                 if current { .Ok(wire_preview(made)) } else { .Err(.Stale) }
             },
@@ -224,8 +237,9 @@ priv fn title_preview_step() -> bool needs { TitlePreviewQueue } {
     let caller = work.caller
     let ticket = work.ticket
     let request_id = work.request_id.clone()
+    let animation = move work.animation
     let result = try draw_preview(move work.snapshot)
-    TitlePreviewQueue.finish(TitlePreviewDone { caller, request_id, ticket, result: move result })
+    TitlePreviewQueue.finish(TitlePreviewDone { caller, request_id, ticket, animation: move animation, result: move result })
 }
 
 /// Runs until `TitlePreviewQueue.close`, which waits for at most one drawing.

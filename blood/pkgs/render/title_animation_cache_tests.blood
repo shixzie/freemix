@@ -1,0 +1,104 @@
+namespace freemix.render
+
+// Synthetic titles and frames in memory only.
+
+priv fn tac_title() -> freemix.titles.TitleScene fails { freemix.titles.InstantiateError } {
+    let scene = sr_test_title()?
+    scene.animation = freemix.titles.TitleAnimation {
+        in_duration_ms: 100, out_duration_ms: 100, stagger_ms: 0,
+        tracks: [freemix.titles.AnimationTrack.slide_x(freemix.titles.ElementId.new(1), -1, 0, 100, .Linear)],
+    }
+    scene
+}
+
+test "animation cache: every kind of keyframe edit draws again without a field revision, and an undo is a hit" {
+    let first = tac_title()?
+    for edit in 0u64..8u64 {
+        let cache = TitleRenderCache.new()
+        let _ = render_title_cached(mut cache, first, 0, .Hold, 4, 4)?
+        let scene = first.clone()
+        match edit {
+            0 => { scene.animation.tracks[0].keyframes[1].value = 1 },
+            1 => { scene.animation.tracks[0].keyframes[0].time_ms = 1 },
+            2 => { scene.animation.tracks[0].keyframes[0].easing = .QuadIn },
+            3 => { scene.animation.tracks[0].property = .OffsetY },
+            4 => { scene.animation.in_duration_ms = 101 },
+            5 => { scene.animation.out_duration_ms = 101 },
+            6 => { scene.animation.stagger_ms = 1 },
+            _ => { scene.animation = freemix.titles.TitleAnimation.empty() },
+        }
+        assert scene.revision() == first.revision()
+        let (edited, stale) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+        assert !stale && cache.renders == 2
+        assert edited == render_title_overlay_frame(scene, 0, .Hold, 4, 4)?
+        let (undone, hit) = render_title_cached(mut cache, first, 0, .Hold, 4, 4)?
+        assert hit && cache.renders == 2
+        assert undone == render_title_overlay_frame(first, 0, .Hold, 4, 4)?
+    }
+}
+
+test "animation cache: an edit moves the drawn box" {
+    let cache = TitleRenderCache.new()
+    let scene = tac_title()?
+    let (before, _) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+    assert sr_pixel(before, 1, 1) == (255u8, 0u8, 0u8, 255u8) && sr_pixel(before, 3, 1).3 == 0
+    scene.animation.tracks[0].keyframes[1].value = 1
+    let (after, hit) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+    assert !hit && sr_pixel(after, 1, 1).3 == 0 && sr_pixel(after, 3, 1) == (255u8, 0u8, 0u8, 255u8)
+}
+
+test "animation cache: a playing title keeps one copy of its keyframes, and an equal animation shares it" {
+    let cache = TitleRenderCache.new()
+    let scene = tac_title()?
+    for frame in 0u64..20u64 {
+        let (_, hit) = render_title_cached(mut cache, scene, frame * 5, .In, 4, 4)?
+        assert !hit
+    }
+    assert cache.entries.len() == 20 && cache.animations.len() == 1
+    let other = scene.clone()
+    other.id = freemix.titles.TitleId.new(8)
+    let (_, hit) = render_title_cached(mut cache, other, 0, .In, 4, 4)?
+    assert !hit && cache.entries.len() == 21 && cache.animations.len() == 1
+}
+
+test "animation cache: old animations go with their last frame and are never matched again" {
+    let cache = TitleRenderCache.new()
+    cache.max_entries = 2
+    let scene = tac_title()?
+    for edit in 0u64..10u64 {
+        scene.animation.stagger_ms = edit
+        let _ = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+        assert cache.entries.len() <= 2 && cache.animations.len() == cache.entries.len()
+    }
+    // Live video clears the frames itself when the canvas size changes.
+    cache.entries = []
+    let (_, stale) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+    assert !stale && cache.entries.len() == 1 && cache.animations.len() == 1
+    scene.animation.stagger_ms = 0
+    let (_, evicted) = render_title_cached(mut cache, scene, 0, .Hold, 4, 4)?
+    assert !evicted
+
+    let off = TitleRenderCache.new()
+    off.max_entries = 0
+    for _ in 0..2 {
+        let (_, hit) = render_title_cached(mut off, scene, 0, .Hold, 4, 4)?
+        assert !hit
+    }
+    assert off.entries.is_empty() && off.animations.is_empty()
+}
+
+test "animation cache: clock readings and animations invalidate independently" {
+    let cache = TitleRenderCache.new()
+    let scene = tac_title()?
+    let assets = freemix.titles.TitleAssets.empty()
+    let (_, a) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:15")?
+    let (_, b) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:15")?
+    let (_, c) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?
+    assert !a && b && !c
+    // A tick alone needs no second copy of the keyframes.
+    assert cache.animations.len() == 1
+    scene.animation.stagger_ms = 5
+    let (_, d) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?
+    let (_, e) = render_title_cached_with(mut cache, scene, assets, 0, 0, .Hold, 4, 4, "0:00:14")?
+    assert !d && e
+}

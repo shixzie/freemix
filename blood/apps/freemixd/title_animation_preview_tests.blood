@@ -1,0 +1,80 @@
+namespace freemixd_main
+
+// In memory only: the synthetic title of the preview delivery tests.
+
+@derive(Copy, Eq)
+priv enum AnimationEdit { Keyframe, Duration, Undone, Playhead }
+
+priv fn edit_preview_animation(mut show: freemix.engine.ShowState, edit: AnimationEdit) {
+    let track = freemix.titles.AnimationTrack.single(freemix.titles.ElementId.new(1), .OffsetX, 0, 8)
+    match edit {
+        .Keyframe => { show.titles[0].runtime.scene.animation.tracks.push(track) },
+        .Duration => { show.titles[0].runtime.scene.animation.out_duration_ms += 1 },
+        .Undone => {
+            let before = show.titles[0].runtime.scene.animation.clone()
+            show.titles[0].runtime.scene.animation.tracks.push(track)
+            show.titles[0].runtime.scene.animation = before
+        },
+        .Playhead => { show.titles[0].runtime.playback.scene_time_ms += 40 },
+    }
+}
+
+priv fn change_preview_show(state: std.sync.Mutex<freemix.control.ControlCore>, edit: AnimationEdit) {
+    state.with { mut core => core.engine.runtime_update { mut show => edit_preview_animation(mut show, edit) } }
+}
+
+test "animation cache: a preview drawn across a keyframe edit is stale, but not across an undone edit or playback" {
+    for edit in [AnimationEdit.Keyframe, .Duration, .Undone, .Playhead] {
+        for drawn_first in [false, true] {
+            provide { TitlePreviewQueue.Live } {
+                let state = preview_state(preview_core()?)
+                let media = std.sync.Mutex.new(new_media())
+                defer { let _ = std.sync.Mutex.into_inner(move state) }
+                defer { let _ = std.sync.Mutex.into_inner(move media) }
+                assert begin_title_preview(state, media, preview_caller(7), preview_request("p1")) == .None
+                if drawn_first { assert title_preview_step() }
+                change_preview_show(state, edit)
+                if !drawn_first { assert title_preview_step() }
+                let answers = finish_title_previews(state)
+                assert answers.len() == 1
+                if edit == .Keyframe || edit == .Duration { assert answers[0].result is .Err(.Stale) }
+                else { assert answers[0].result is .Ok(_) }
+                // The session has its place back, and the new animation draws.
+                assert begin_title_preview(state, media, preview_caller(7), preview_request("p2")) == .None
+                assert title_preview_step()
+                let again = finish_title_previews(state)
+                assert again.len() == 1 && again[0].result is .Ok(_)
+            }
+        }
+    }
+}
+
+test "animation cache: a running production clock does not make a preview stale, and the next one shows its new time" {
+    provide { TitlePreviewQueue.Live } {
+        let state = preview_state(preview_core()?)
+        let media = std.sync.Mutex.new(new_media())
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        state.with { mut core => core.engine.runtime_update { mut show =>
+            let spec = freemix.titles.ProductionClockSpec.new("Intro", .CountDown, 80_000)
+            show.titles[0].runtime.scene.elements.push(freemix.titles.Element.new_production_clock(
+                freemix.titles.ElementId.new(3), "T", freemix.titles.Bounds.new(0, 0, 64, 32), spec,
+                freemix.titles.TextStyle.default()))
+            show.clocks = freemix.engine.restore_production_clocks(
+                [freemix.model.ProductionClock { id: 1, name: "Intro", kind: .ShowElapsed }],
+                [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 686_000 }])
+        } }
+        assert begin_title_preview(state, media, preview_caller(7), preview_request("p1")) == .None
+        state.with { mut core => core.engine.runtime_update { mut show => { show.clocks[0].value_ms = 15_000 } } }
+        assert title_preview_step()
+        let first = finish_title_previews(state)
+        assert first.len() == 1
+        let .Ok(before) = first[0].result else { assert false; return }
+        assert begin_title_preview(state, media, preview_caller(7), preview_request("p2")) == .None
+        assert title_preview_step()
+        let second = finish_title_previews(state)
+        assert second.len() == 1
+        let .Ok(after) = second[0].result else { assert false; return }
+        assert before.png != after.png
+    }
+}

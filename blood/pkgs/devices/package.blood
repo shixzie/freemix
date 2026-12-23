@@ -8,7 +8,34 @@ Package {
             "CGDisplayVendorNumber"
             "CGDisplayModelNumber"
             "CGDisplaySerialNumber"
+            // ScreenCaptureKit (screenkit_mac.blood). The framework itself is opened by name.
+            "CGPreflightScreenCaptureAccess", "CGMainDisplayID", "dlopen", "dlsym", "calloc", "free", "memmove", "usleep",
+            "OSAtomicAdd64Barrier", "OSAtomicCompareAndSwap64Barrier", "proc_pidinfo",
+            "dispatch_queue_create", "dispatch_sync_f", "CFRetain", "CFRelease",
+            "CMSimpleQueueCreate", "CMSimpleQueueEnqueue", "CMSimpleQueueDequeue",
+            "CMSampleBufferGetImageBuffer", "CMSampleBufferGetSampleAttachmentsArray", "CMSampleBufferGetNumSamples",
+            "CMSampleBufferGetFormatDescription", "CMAudioFormatDescriptionGetStreamBasicDescription",
+            "CMSampleBufferCopyPCMDataIntoAudioBufferList",
+            "CVPixelBufferLockBaseAddress", "CVPixelBufferUnlockBaseAddress", "CVPixelBufferGetBaseAddress",
+            "CVPixelBufferGetBytesPerRow", "CVPixelBufferGetWidth", "CVPixelBufferGetHeight",
+            "CVPixelBufferGetPixelFormatType", "vImagePermuteChannels_ARGB8888",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release", "objc_getClass",
+            "objc_allocateClassPair", "objc_registerClassPair", "objc_getProtocol", "sel_registerName",
+            "class_addMethod", "class_addProtocol", "class_respondsToSelector", "class_createInstance", "object_getIndexedIvars",
+            "freemix_kit_on_sample", "freemix_kit_on_stop", "freemix_kit_on_content", "freemix_kit_on_done", "freemix_kit_on_barrier",
+            "alloc", "init", "array", "arrayWithObject:", "count", "objectAtIndex:", "objectForKey:", "integerValue", "code",
+            "getCString:maxLength:encoding:",
+            "getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:",
+            "displays", "applications", "windows", "displayID", "frame", "bundleIdentifier", "applicationName", "processID",
+            "windowID", "title", "windowLayer", "owningApplication", "isOnScreen",
+            "initWithDesktopIndependentWindow:", "initWithDisplay:excludingWindows:",
+            "initWithDisplay:includingApplications:exceptingWindows:",
+            "setWidth:", "setHeight:", "setMinimumFrameInterval:", "setPixelFormat:", "setScalesToFit:", "setShowsCursor:",
+            "setSourceRect:", "setQueueDepth:", "setColorSpaceName:", "setIgnoreShadowsSingleWindow:", "setCapturesAudio:",
+            "setSampleRate:", "setChannelCount:", "setExcludesCurrentProcessAudio:",
+            "initWithFilter:configuration:delegate:", "addStreamOutput:type:sampleHandlerQueue:error:",
+            "startCaptureWithCompletionHandler:", "stopCaptureWithCompletionHandler:",
         ]
-        macos: Link { frameworks: ["CoreGraphics"] }
+        macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation", "CoreMedia", "CoreVideo", "Accelerate"] }
     }
 }

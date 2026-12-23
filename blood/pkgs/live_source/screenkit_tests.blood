@@ -1,0 +1,222 @@
+namespace freemix.live_source
+
+priv struct KitStage {
+    serial: u64 = 0
+    asked: bool = false
+    answering: bool = true
+    sound: bool = true
+    windows: Vec<freemix.devices.KitWindow> = []
+    starts: Vec<freemix.devices.KitStart> = []
+    stopped: Vec<u64> = []
+    next: freemix.devices.KitDelivery = freemix.devices.KitDelivery {}
+}
+
+/// A desktop made of values. It cannot reach the system.
+priv service KitScript {
+    fn show(windows: Vec<freemix.devices.KitWindow>)
+    fn answer(yes: bool)
+    fn mute()
+    fn deliver(next: freemix.devices.KitDelivery)
+    fn starts() -> Vec<freemix.devices.KitStart>
+    fn stopped() -> Vec<u64>
+}
+
+priv layer KitActor: freemix.devices.ScreenKit, KitScript {
+    let stage: std.sync.Mutex<KitStage> = std.sync.Mutex.new(KitStage {})
+    fn show(windows: Vec<freemix.devices.KitWindow>) { stage.with { mut s => s.windows = windows.clone() } }
+    fn answer(yes: bool) { stage.with { mut s => s.answering = yes } }
+    fn mute() { stage.with { mut s => s.sound = false } }
+    fn deliver(next: freemix.devices.KitDelivery) { stage.with { mut s => s.next = next.clone() } }
+    fn starts() -> Vec<freemix.devices.KitStart> { stage.with { mut s => s.starts.clone() } }
+    fn stopped() -> Vec<u64> { stage.with { mut s => s.stopped.clone() } }
+
+    fn ready() -> bool fails { freemix.devices.DeviceError } { stage.with { mut s => s.sound } }
+    fn refresh() -> u64 fails { freemix.devices.DeviceError } {
+        stage.with { mut s =>
+            if !s.asked { s.serial += 1 }
+            s.asked = true
+            s.serial
+        }
+    }
+    fn inventory() -> Option<freemix.devices.KitInventory> fails { freemix.devices.DeviceError } {
+        stage.with { mut s =>
+            if !s.asked || !s.answering { return .None }
+            s.asked = false
+            .Some(freemix.devices.KitInventory { serial: s.serial, windows: s.windows.clone(),
+                displays: [freemix.devices.KitDisplay { key: "cg:1:2:3", id: 5, width: 1920, height: 1080 }] })
+        }
+    }
+    fn running(app: freemix.devices.KitApp) -> bool { false }
+    fn start(spec: freemix.devices.KitStart) -> u64 fails { freemix.devices.DeviceError } {
+        stage.with { mut s =>
+            s.starts.push(spec.clone())
+            s.starts.len()
+        }
+    }
+    fn take(id: u64) -> freemix.devices.KitDelivery fails { freemix.devices.DeviceError } {
+        stage.with { mut s =>
+            let out = s.next.clone()
+            s.next = freemix.devices.KitDelivery {}
+            out
+        }
+    }
+    fn stop(id: u64) { stage.with { mut s => s.stopped.push(id) } }
+}
+
+priv fn kit_page(started: u64, width: u64) -> freemix.devices.KitWindow {
+    freemix.devices.KitWindow {
+        id: 7, app: freemix.devices.KitApp { pid: 40, started, bundle: "org.example.deck", name: "Deck" },
+        title: "Intro", width, height: 600, visible: true, normal: true,
+    }
+}
+
+priv fn kit_show(sound: ScreenSound) -> KitSpec {
+    KitSpec {
+        target: .Window { window: kit_page(7000, 800) }, sound,
+        canvas: Canvas { width: 4, height: 2, rate: freemix.types.FPS_25 },
+    }
+}
+
+priv fn kit_shot() -> freemix.devices.KitDelivery {
+    freemix.devices.KitDelivery { picture: .Some(Vec.filled(32, 9u8)) }
+}
+
+priv fn kit_later(ms: u64) needs { std.sys.Clock.TestControl, KitFeeds } {
+    std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+    KitFeeds.poll()
+}
+
+test "screenkit: a picture waits for an inventory begun after it" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            KitScript.show([kit_page(7000, 800)])
+            let id = KitFeeds.open(kit_show(.Off))?
+            kit_later(1)
+            kit_later(1)
+            assert KitScript.starts().len() == 1 && KitScript.starts()[0].fps == 25 && KitScript.starts()[0].whole
+            kit_later(600)
+            // The inventory of this pass is under way before the picture comes.
+            KitScript.deliver(kit_shot())
+            kit_later(1)
+            let early = KitFeeds.read(id, 0)?
+            assert early.state == .Opening && early.image is .None
+            kit_later(1)
+            let block = KitFeeds.read(id, 0)?
+            assert block.state == .Live && block.image.is_some()
+            // A still window sends nothing more and stays live.
+            for _ in 0..40 { kit_later(600) }
+            assert KitFeeds.read(id, 0)?.state == .Live
+            assert KitScript.starts().len() == 1
+        }
+    }
+}
+
+test "screenkit: a resize reopens and a new owner of the window ends the grant" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            KitScript.show([kit_page(7000, 800)])
+            let id = KitFeeds.open(kit_show(.Off))?
+            for _ in 0..3 { kit_later(600) }
+            KitScript.show([kit_page(7000, 1000)])
+            for _ in 0..3 { kit_later(600) }
+            assert KitScript.starts().len() == 2 && KitScript.stopped() == [1u64]
+            assert KitFeeds.status(id)?.width == 1000
+            KitScript.show([kit_page(9000, 1000)])
+            for _ in 0..3 { kit_later(600) }
+            assert KitFeeds.read(id, 0)?.state == (ScreenState.TargetGone { returns: false })
+            KitScript.show([kit_page(7000, 1000)])
+            for _ in 0..3 { kit_later(600) }
+            KitFeeds.pause(id, true)?
+            KitFeeds.pause(id, false)?
+            for _ in 0..3 { kit_later(600) }
+            assert KitScript.starts().len() == 2
+            KitFeeds.grant(id, .Window { window: kit_page(7000, 1000) })?
+            for _ in 0..3 { kit_later(600) }
+            assert KitScript.starts().len() == 3
+        }
+    }
+}
+
+test "screenkit: an inventory from before the grant cannot end it" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            let list = KitFeeds.survey()?
+            KitFeeds.poll()
+            assert KitFeeds.targets(list) is .None
+            let id = KitFeeds.open(kit_show(.Off))?
+            kit_later(1)
+            assert KitFeeds.targets(list).is_some()
+            assert KitFeeds.read(id, 0)?.state == .Opening
+            KitScript.show([kit_page(7000, 800)])
+            kit_later(600)
+            assert KitScript.starts().len() == 1
+        }
+    }
+}
+
+test "screenkit: a stop by the user is final and a silent system hides the picture" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            KitScript.show([kit_page(7000, 800)])
+            let id = KitFeeds.open(kit_show(.Off))?
+            for _ in 0..3 { kit_later(600) }
+            KitScript.answer(false)
+            for _ in 0..8 { kit_later(600) }
+            assert KitFeeds.read(id, 0)?.state is .Reopening { .. }
+            assert KitScript.stopped() == [1u64]
+            KitScript.answer(true)
+            for _ in 0..3 { kit_later(600) }
+            assert KitScript.starts().len() == 2
+            KitScript.deliver(freemix.devices.KitDelivery { ended: .Some(.Denied) })
+            for _ in 0..20 { kit_later(600) }
+            assert KitFeeds.read(id, 0)?.state == (ScreenState.Failed { error: .Device(.Denied) })
+            assert KitScript.starts().len() == 2
+        }
+    }
+}
+
+test "screenkit: sound is bounded, follows the picture's proof and is refused where it cannot be" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            KitScript.show([kit_page(7000, 800)])
+            assert (try KitFeeds.open(kit_show(.System))) == .Err(SourceError.InvalidSpec)
+            let id = KitFeeds.open(kit_show(.Application))?
+            for _ in 0..2 { kit_later(600) }
+            assert KitScript.starts()[0].sound
+            let early = kit_shot()
+            early.pcm = Vec.filled(9600, 0.5f32)
+            KitScript.deliver(early)
+            for _ in 0..3 { kit_later(600) }
+            let block = KitFeeds.read(id, 960)?
+            assert block.image.is_some() && block.audio is .None
+            KitScript.deliver(freemix.devices.KitDelivery { pcm: Vec.filled(96_000, 0.25f32) })
+            kit_later(1)
+            let first = KitFeeds.read(id, 480)?
+            assert first.audio is .None
+            KitScript.deliver(freemix.devices.KitDelivery { pcm: Vec.filled(1920, 0.25f32) })
+            kit_later(1)
+            let sound = KitFeeds.read(id, 960)?.audio ?? []
+            assert sound.len() == 1920 && sound[0] == 0.25
+            assert KitFeeds.status(id)?.sound == .Live
+        }
+        provide { KitFeeds.Live } {
+            KitScript.mute()
+            assert (try KitFeeds.open(kit_show(.Application))) == .Err(SourceError.Device(.Unsupported))
+        }
+    }
+}
+
+test "screenkit: closing a feed and leaving the scope stop every capture" {
+    provide { std.sys.Clock.Test, KitActor } {
+        provide { KitFeeds.Live } {
+            KitScript.show([kit_page(7000, 800)])
+            let first = KitFeeds.open(kit_show(.Off))?
+            let _ = KitFeeds.open(kit_show(.Off))?
+            for _ in 0..3 { kit_later(600) }
+            assert KitScript.starts().len() == 2
+            KitFeeds.close(first)?
+            assert KitScript.stopped() == [1u64]
+        }
+        assert KitScript.stopped() == [1u64, 2]
+    }
+}

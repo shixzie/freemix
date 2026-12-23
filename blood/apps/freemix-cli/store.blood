@@ -299,6 +299,27 @@ pub fn apply_engine_command(
                             move next
                         }
                         .SetVirtualSet { .. } | .RecallSetCamera { .. } => virtual_set_project(session.project, staged_show),
+                        .SetSceneAnimation { .. } => {
+                            let next = session.project.clone()
+                            next.scenes = staged_show.scenes.clone()
+                            move next
+                        }
+                        .SetTitleAnimation { input, .. } => {
+                            let next = session.project.clone()
+                            let own = staged_show.title_animation(input)
+                            for row in mut next.inputs {
+                                if row.id != input { continue }
+                                let .Title { title } = row.kind else { fail CliFailure.domain("the title input has changed") }
+                                let kept = title.clone()
+                                kept.animation = if own is .Some(animation) {
+                                    .Some(freemix.engine.save_title_animation(animation) catch {
+                                        _ => fail CliFailure.domain("the title animation cannot be saved")
+                                    })
+                                } else { .None }
+                                row.kind = .Title { title: move kept }
+                            }
+                            move next
+                        }
                         .SetSecondaryMix { .. } => {
                             let next = session.project.clone()
                             next.secondary_mixes = staged_show.secondary_mixes.clone()

@@ -1,0 +1,101 @@
+namespace freemix.devices
+
+priv service KitAlive { fn set(yes: bool) }
+
+/// Answers only whether a process runs. It cannot capture.
+priv layer KitProcesses: ScreenKit, KitAlive {
+    let alive: std.sync.Mutex<bool> = std.sync.Mutex.new(true)
+    fn set(yes: bool) { alive.with { mut a => a = yes } }
+    fn ready() -> bool fails { DeviceError } { true }
+    fn refresh() -> u64 fails { DeviceError } { 1 }
+    fn inventory() -> Option<KitInventory> fails { DeviceError } { .None }
+    fn running(app: KitApp) -> bool { alive.with { mut a => a } }
+    fn start(spec: KitStart) -> u64 fails { DeviceError } { 1 }
+    fn take(id: u64) -> KitDelivery fails { DeviceError } { KitDelivery {} }
+    fn stop(id: u64) {}
+}
+
+priv fn kit_deck(started: u64) -> KitApp { KitApp { pid: 40, started, bundle: "org.example.deck", name: "Deck" } }
+
+priv fn kit_slide(started: u64, title: str) -> KitWindow {
+    KitWindow { id: 7, app: kit_deck(started), title: title.clone(), width: 800, height: 600, visible: true, normal: true }
+}
+
+priv fn kit_desk() -> KitInventory {
+    KitInventory {
+        serial: 1, displays: [KitDisplay { key: "cg:1:2:3", id: 5, width: 1920, height: 1080 }],
+        apps: [kit_deck(7000)], windows: [kit_slide(7000, "Intro")],
+    }
+}
+
+test "screenkit: a window ID that changed owner is lost, a new title is not" {
+    provide { KitProcesses } {
+        let target = KitTarget.Window { window: kit_slide(7000, "Before") }
+        let sight = kit_sight(target, kit_desk())?
+        assert sight.width == 800 && sight.visible
+        assert sight.target == (KitTarget.Window { window: kit_slide(7000, "Intro") })
+        let old = KitTarget.Window { window: kit_slide(6999, "Intro") }
+        assert (try kit_sight(old, kit_desk())) == .Err(DeviceError.Lost)
+        assert !target.returns()
+    }
+}
+
+test "screenkit: an application without windows is hidden until its process ends" {
+    provide { KitProcesses } {
+        let target = KitTarget.App { app: kit_deck(7000), display: "cg:1:2:3" }
+        assert kit_sight(target, kit_desk())?.visible
+        let desk = kit_desk()
+        desk.apps = []
+        assert !kit_sight(target, desk)?.visible
+        KitAlive.set(false)
+        assert (try kit_sight(target, desk)) == .Err(DeviceError.Lost)
+    }
+}
+
+test "screenkit: equal displays are refused and only a serial number lets one return" {
+    provide { KitProcesses } {
+        let desk = kit_desk()
+        let target = KitTarget.Display { key: "cg:1:2:3" }
+        assert kit_sight(target, desk)?.height == 1080
+        desk.displays.push(desk.displays[0].clone())
+        assert (try kit_sight(target, desk)) == .Err(DeviceError.Ambiguous)
+        assert target.returns()
+        assert !(KitTarget.Display { key: kit_key(1, 2, 0, 5) }).returns()
+    }
+}
+
+test "screenkit: crops are cut to the target and pictures keep its shape" {
+    let sight = KitSight { target: .Display { key: "d" }, width: 1920, height: 1080, visible: true }
+    assert kit_area(sight, .None) == .Some(ScreenRegion { x: 0, y: 0, width: 1920, height: 1080 })
+    assert kit_area(sight, .Some(ScreenRegion { x: 1900, y: 0, width: 100, height: 50 })) ==
+        .Some(ScreenRegion { x: 1900, y: 0, width: 20, height: 50 })
+    assert kit_area(sight, .Some(ScreenRegion { x: 1920, y: 0, width: 100, height: 50 })) is .None
+    assert kit_fit(ScreenRegion { x: 0, y: 0, width: 800, height: 600 }, 1920, 1080) == (1440, 1080)
+    assert kit_fit(ScreenRegion { x: 0, y: 0, width: 3000, height: 1000 }, 1920, 1080) == (1920, 640)
+    assert kit_fit(ScreenRegion { x: 0, y: 0, width: 60000, height: 2 }, 1920, 1080) == (1920, 2)
+}
+
+test "screenkit: a stop by the user is a refusal and labels hold no control bytes" {
+    assert kit_error(-3817) == .Denied && kit_error(-3801) == .Denied
+    assert kit_error(-3815) == .Lost && kit_error(-3811) == .CaptureFailed
+    assert kit_label([65u8, 10, 66, 0, 67]) == "A B"
+}
+
+test "screenkit: systems without it say so" {
+    provide { ScreenKit.Absent } {
+        assert (try ScreenKit.ready()) == .Err(DeviceError.Unsupported)
+        assert (try ScreenKit.refresh()) == .Err(DeviceError.Unsupported)
+    }
+}
+
+/// Compiles and links the native layer. The test below never enters it.
+priv fn kit_native(enter: bool) -> bool needs { std.Unsafe, KitSys, Displays } {
+    if !enter { return false }
+    provide { ScreenKit.Mac } { (try ScreenKit.ready()).is_ok() }
+}
+
+test "screenkit: the native layer links without being entered" {
+    provide { std.Unsafe } {
+        provide { KitSys, Displays } { assert !kit_native(false) }
+    }
+}

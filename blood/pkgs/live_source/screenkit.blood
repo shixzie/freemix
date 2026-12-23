@@ -1,0 +1,405 @@
+namespace freemix.live_source
+
+// ScreenCaptureKit feeds with the rules of `ScreenFeeds`: a picture is shown
+// only after its target was found again, still owned by the granted process,
+// in an inventory begun after the capture's first picture. One inventory
+// twice a second serves every feed.
+
+priv const KIT_CHECK_NS: u64 = 500 * NS_PER_MS
+priv const KIT_CHECK_LIMIT_NS: u64 = 3000 * NS_PER_MS
+priv const KIT_FIRST_NS: u64 = 10_000 * NS_PER_MS
+
+pub struct KitSpec {
+    /// From the inventory the operator chose from.
+    pub target: freemix.devices.KitTarget
+    pub canvas: Canvas
+    /// In points of the target.
+    pub crop: Option<freemix.devices.ScreenRegion> = .None
+    pub cursor: bool = true
+    /// A cap; the canvas rate is the other one.
+    pub fps: u64 = 30
+    /// `System` goes with a display, `Application` with an application or a
+    /// window. Sound this process plays is never included.
+    pub sound: ScreenSound = .Off
+    pub paused: bool = false
+}
+
+/// The same calls and answers as `ScreenFeeds`. In a status, sizes are points.
+pub service KitFeeds {
+    /// Fails `Denied` without Screen Recording permission and `Unsupported`
+    /// where the target or its sound cannot be captured.
+    fn open(spec: KitSpec) -> u64 fails { SourceError }
+    /// Asks for a new list of targets, and returns its number.
+    fn survey() -> u64 fails { SourceError }
+    /// The list, once `poll` has received it. Show only to the local operator.
+    fn targets(survey: u64) -> Option<freemix.devices.KitInventory>
+    /// Nonblocking. Call it on every reactor turn.
+    fn poll()
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError }
+    /// A paused feed runs no capture at all.
+    fn pause(id: u64, paused: bool) fails { SourceError }
+    /// Only after a new operator grant. Also restarts a gone or failed feed.
+    fn grant(id: u64, target: freemix.devices.KitTarget) fails { SourceError }
+    fn status(id: u64) -> ScreenStatus fails { SourceError }
+    fn close(id: u64) fails { SourceError }
+}
+
+priv struct KitFeed {
+    id: u64
+    spec: KitSpec
+    state: ScreenState = .Opening
+    paused: bool
+    capture: Option<u64> = .None
+    start: Option<freemix.devices.KitStart> = .None
+    /// Older inventories do not know the granted target.
+    since: u64
+    /// Not opened again before this.
+    wait_until: u64 = 0
+    opened_at: u64 = 0
+    /// The first inventory that can prove the running capture.
+    proof: Option<u64> = .None
+    proven: bool = false
+    fresh: Option<Vec<u8>> = .None
+    held: Vec<f32> = []
+    primed: bool = false
+    sound: ScreenSoundState
+    attempts: u64 = 0
+    generation: u64 = 0
+    frames_out: u64 = 0
+    dropped: u64 = 0
+    reopens: u64 = 0
+}
+
+priv struct KitAsk { serial: u64, began: u64, late: bool = false }
+
+priv struct KitTable {
+    next: u64 = 1
+    feeds: Vec<KitFeed> = []
+    ask: Option<KitAsk> = .None
+    last_serial: u64 = 0
+    next_ask: u64 = 0
+    /// The newest inventory somebody waits for, and the last one asked for.
+    survey: u64 = 0
+    list: Option<freemix.devices.KitInventory> = .None
+}
+
+priv fn kit_sound_start(spec: KitSpec) -> ScreenSoundState { if spec.sound == .Off { .Off } else { .Opening } }
+
+/// Ends the capture and discards everything not yet read.
+priv fn stop_kit(mut f: KitFeed) needs { freemix.devices.ScreenKit } {
+    if f.capture.take() is .Some(id) { freemix.devices.ScreenKit.stop(id) }
+    f.start = .None
+    f.proof = .None
+    f.proven = false
+    f.fresh = .None
+    f.held = []
+    f.primed = false
+    f.sound = kit_sound_start(f.spec)
+}
+
+priv fn kit_ended(f: KitFeed) -> bool {
+    f.state is .Failed { .. } || f.state == (ScreenState.TargetGone { returns: false })
+}
+
+priv fn kit_fault(mut f: KitFeed, error: freemix.devices.DeviceError, now: u64) needs { freemix.devices.ScreenKit } {
+    stop_kit(mut f)
+    if error == .Lost {
+        f.state = .TargetGone { returns: f.spec.target.returns() }
+        return
+    }
+    f.attempts += 1
+    if (error is .Unsupported | .Denied | .InvalidSelection | .InvalidFormat) || f.attempts > SCREEN_TRIES {
+        f.state = .Failed { error: .Device(error) }
+        return
+    }
+    f.reopens += 1
+    f.state = .Reopening { attempt: f.attempts, error: .Device(error) }
+    let ms = 250u64
+    for _ in 1..f.attempts { ms = std.num.min<u64>(ms * 2, 5000) }
+    f.wait_until = now + ms * NS_PER_MS
+}
+
+/// What to capture for a target measured just now. None while it is hidden.
+priv fn kit_plan(f: KitFeed, sight: freemix.devices.KitSight) -> Option<freemix.devices.KitStart> {
+    if !sight.visible { return .None }
+    let .Some(area) = freemix.devices.kit_area(sight, f.spec.crop) else { return .None }
+    let c = f.spec.canvas
+    let (width, height) = freemix.devices.kit_fit(area, c.width, c.height)
+    .Some(freemix.devices.KitStart {
+        target: f.spec.target.clone(), area,
+        whole: area == (freemix.devices.ScreenRegion { x: 0, y: 0, width: sight.width, height: sight.height }),
+        width, height, canvas_width: c.width, canvas_height: c.height, cursor: f.spec.cursor,
+        fps: std.num.min<u64>(f.spec.fps, (c.rate.num + c.rate.den - 1) / c.rate.den), sound: f.spec.sound != .Off,
+    })
+}
+
+priv fn apply_kit(mut f: KitFeed, inventory: freemix.devices.KitInventory, now: u64)
+    needs { freemix.devices.ScreenKit } fails { freemix.devices.DeviceError } {
+    let sight = freemix.devices.kit_sight(f.spec.target, inventory)?
+    f.spec.target = sight.target.clone()
+    let .Some(plan) = kit_plan(f, sight) else {
+        stop_kit(mut f)
+        f.state = .Hidden
+        return
+    }
+    if f.start is .Some(running) {
+        // A new title alone does not change what is captured.
+        if running.area == plan.area && running.whole == plan.whole {
+            if f.proof is .Some(serial) && inventory.serial >= serial && !f.proven {
+                f.proven = true
+                f.attempts = 0
+                f.state = .Live
+            }
+            return
+        }
+        stop_kit(mut f)
+        f.reopens += 1
+    }
+    f.capture = .Some(freemix.devices.ScreenKit.start(plan)?)
+    f.start = .Some(plan)
+    f.opened_at = now
+    f.generation += 1
+    if !(f.state is .Reopening { .. }) { f.state = .Opening }
+}
+
+priv fn kit_active(f: KitFeed) -> bool { !f.paused && !kit_ended(f) }
+
+priv fn fault_kits(mut t: KitTable, error: freemix.devices.DeviceError, now: u64) needs { freemix.devices.ScreenKit } {
+    for i in 0..t.feeds.len() {
+        if kit_active(t.feeds[i]) && now >= t.feeds[i].wait_until { kit_fault(mut t.feeds[i], error, now) }
+    }
+}
+
+priv fn pump_kits(mut t: KitTable, now: u64) needs { freemix.devices.ScreenKit } {
+    for i in 0..t.feeds.len() { take_kit(mut t, i, now) }
+    if t.ask is .Some(ask) {
+        match (try freemix.devices.ScreenKit.inventory()) {
+            .Ok(.Some(found)) => {
+                t.ask = .None
+                if t.survey != 0 && found.serial >= t.survey {
+                    t.survey = 0
+                    t.list = .Some(found.clone())
+                }
+                for i in 0..t.feeds.len() {
+                    let f = t.feeds[i]
+                    if !kit_active(f) || now < f.wait_until || found.serial < f.since { continue }
+                    if (try apply_kit(mut t.feeds[i], found, now)) is .Err(error) { kit_fault(mut t.feeds[i], error, now) }
+                }
+            }
+            .Ok(.None) => {
+                // Without an answer nobody knows whose picture this is.
+                if !ask.late && now > ask.began + KIT_CHECK_LIMIT_NS {
+                    t.ask = .Some(KitAsk { serial: ask.serial, began: ask.began, late: true })
+                    fault_kits(mut t, .TimedOut, now)
+                }
+            }
+            .Err(error) => {
+                t.ask = .None
+                fault_kits(mut t, error, now)
+            }
+        }
+    }
+    if t.ask.is_some() || now < t.next_ask { return }
+    let wanted = t.survey != 0
+    for f in t.feeds { if kit_active(f) && now >= f.wait_until { wanted = true } }
+    if !wanted { return }
+    t.next_ask = now + KIT_CHECK_NS
+    match (try freemix.devices.ScreenKit.refresh()) {
+        .Ok(serial) => {
+            t.last_serial = serial
+            t.ask = .Some(KitAsk { serial, began: now })
+        }
+        .Err(error) => fault_kits(mut t, error, now),
+    }
+}
+
+/// Collects what one capture delivered since the last pass.
+priv fn take_kit(mut t: KitTable, at: u64, now: u64) needs { freemix.devices.ScreenKit } {
+    let .Some(id) = t.feeds[at].capture else { return }
+    let got = match (try freemix.devices.ScreenKit.take(id)) {
+        .Ok(got) => got,
+        .Err(error) => {
+            kit_fault(mut t.feeds[at], error, now)
+            return
+        }
+    }
+    if got.ended is .Some(error) {
+        kit_fault(mut t.feeds[at], error, now)
+        return
+    }
+    t.feeds[at].dropped += got.dropped
+    if got.picture.take() is .Some(picture) {
+        if t.feeds[at].proven && t.feeds[at].fresh.is_some() { t.feeds[at].dropped += 1 }
+        t.feeds[at].fresh = .Some(move picture)
+        if t.feeds[at].proof.is_none() {
+            // An inventory already under way began too early to prove this.
+            t.feeds[at].proof = .Some(t.last_serial + 1)
+            t.next_ask = now
+        }
+    } else if t.feeds[at].proof.is_none() && now > t.feeds[at].opened_at + KIT_FIRST_NS {
+        // Only the first picture is due: a still screen sends no others.
+        kit_fault(mut t.feeds[at], .TimedOut, now)
+        return
+    }
+    if t.feeds[at].spec.sound == .Off || !t.feeds[at].proven { return }
+    if got.bad_sound {
+        t.feeds[at].sound = .Failed
+        t.feeds[at].held = []
+        return
+    }
+    for x in got.pcm { t.feeds[at].held.push(x) }
+    let n = t.feeds[at].held.len()
+    // Old sound goes first, so a stalled reader does not add delay.
+    if n > TAP_LIMIT * 2 { t.feeds[at].held = t.feeds[at].held[n - TAP_LEAD * 2..].to_vec() }
+}
+
+priv fn kit_pcm(mut f: KitFeed, n: u64) -> Option<Vec<f32>> {
+    if !f.primed && f.held.len() < (n + TAP_LEAD) * 2 { return .None }
+    f.primed = f.held.len() >= n * 2
+    let out = Vec.filled(n * 2, 0.0f32)
+    let count = std.num.min<u64>(n * 2, f.held.len())
+    for i in 0..count { out[i] = f.held[i] }
+    f.held = f.held[count..].to_vec()
+    f.sound = .Live
+    .Some(out)
+}
+
+priv fn read_kit(mut f: KitFeed, n: u64) -> ScreenBlock fails { SourceError } {
+    if f.spec.sound != .Off && (n == 0 || n > MAX_READ) { fail SourceError.InvalidRead }
+    let block = ScreenBlock { state: if f.paused { .Paused } else { f.state }, generation: f.generation }
+    if f.paused || !f.proven { return block }
+    if f.fresh.take() is .Some(data) {
+        let c = f.spec.canvas
+        let pts = c.rate.pts_ns(f.frames_out)
+        block.image = .Some(freemix.types.RawVideo {
+            data: move data
+            format: freemix.types.VideoFormat {
+                dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+                rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+            }
+            pts_ns: pts
+            duration_ns: (c.rate.pts_ns(f.frames_out + 1) - pts).to_u64()
+        })
+    }
+    f.frames_out += 1
+    if f.spec.sound != .Off && f.sound != .Failed { block.audio = kit_pcm(mut f, n) }
+    block
+}
+
+/// The sound must be one the target's own capture can carry.
+priv fn kit_pairs(target: freemix.devices.KitTarget, sound: ScreenSound) -> bool {
+    match sound {
+        .Off => true,
+        .System => target is .Display { .. },
+        .Application => !(target is .Display { .. }),
+    }
+}
+
+priv fn open_kit(mut t: KitTable, spec: KitSpec) -> u64 needs { freemix.devices.ScreenKit } fails { SourceError } {
+    let c = spec.canvas
+    if c.width < 2 || c.height < 2 || c.width > 8192 || c.height > 8192 || c.width * c.height > 4096 * 2160 ||
+        c.rate.den == 0 || c.rate.den > 100_000 || c.rate.num < c.rate.den || c.rate.num > c.rate.den * 240 ||
+        spec.fps == 0 || spec.fps > 240 || !kit_pairs(spec.target, spec.sound) { fail SourceError.InvalidSpec }
+    if spec.crop is .Some(r) && (r.width < 2 || r.height < 2) { fail SourceError.InvalidSpec }
+    if t.feeds.len() >= MAX_SCREEN_FEEDS { fail SourceError.Capacity }
+    let sound = freemix.devices.ScreenKit.ready() catch { e => fail SourceError.Device(e) }
+    if spec.sound != .Off && !sound { fail SourceError.Device(.Unsupported) }
+    let id = t.next
+    t.next += 1
+    t.feeds.push(KitFeed { id, spec: spec.clone(), paused: spec.paused, sound: kit_sound_start(spec),
+        since: t.last_serial + 1 })
+    t.next_ask = 0
+    id
+}
+
+priv fn kit_index(t: KitTable, id: u64) -> u64 fails { SourceError } {
+    for i in 0..t.feeds.len() { if t.feeds[i].id == id { return i } }
+    fail SourceError.UnknownSource { id }
+}
+
+priv fn restart_kit(mut f: KitFeed, since: u64) needs { freemix.devices.ScreenKit } {
+    stop_kit(mut f)
+    f.since = since
+    f.attempts = 0
+    f.wait_until = 0
+    f.state = .Opening
+}
+
+priv fn close_kits(state: std.sync.Mutex<KitTable>) needs { freemix.devices.ScreenKit } {
+    state.with { mut t =>
+        for i in 0..t.feeds.len() { stop_kit(mut t.feeds[i]) }
+        t.feeds = []
+    }
+}
+
+pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clock } {
+    let state: std.sync.Mutex<KitTable> = std.sync.Mutex.new(KitTable {})
+    defer close_kits(state)
+
+    fn open(spec: KitSpec) -> u64 fails { SourceError } { state.with_try { mut t => open_kit(mut t, spec)? } }
+
+    fn survey() -> u64 fails { SourceError } {
+        state.with_try { mut t =>
+            let _ = freemix.devices.ScreenKit.ready() catch { e => fail SourceError.Device(e) }
+            t.survey = t.last_serial + 1
+            t.next_ask = 0
+            t.survey
+        }
+    }
+
+    fn targets(survey: u64) -> Option<freemix.devices.KitInventory> {
+        state.with { mut t =>
+            let .Some(list) = t.list else { return .None }
+            if list.serial >= survey { .Some(list.clone()) } else { .None }
+        }
+    }
+
+    fn poll() {
+        let now = std.sys.Clock.now()
+        state.with { mut t => pump_kits(mut t, now) }
+    }
+
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } {
+        state.with_try { mut t =>
+            let i = kit_index(t, id)?
+            read_kit(mut t.feeds[i], frames)?
+        }
+    }
+
+    fn pause(id: u64, paused: bool) fails { SourceError } {
+        state.with_try { mut t =>
+            let i = kit_index(t, id)?
+            if t.feeds[i].paused != paused {
+                t.feeds[i].paused = paused
+                // Pausing keeps a closed window closed.
+                if kit_ended(t.feeds[i]) { stop_kit(mut t.feeds[i]) } else { restart_kit(mut t.feeds[i], t.last_serial + 1) }
+            }
+        }
+    }
+
+    fn grant(id: u64, target: freemix.devices.KitTarget) fails { SourceError } {
+        state.with_try { mut t =>
+            let i = kit_index(t, id)?
+            if !kit_pairs(target, t.feeds[i].spec.sound) { fail SourceError.InvalidSpec }
+            t.feeds[i].spec.target = target.clone()
+            restart_kit(mut t.feeds[i], t.last_serial + 1)
+        }
+    }
+
+    fn status(id: u64) -> ScreenStatus fails { SourceError } {
+        state.with_try { mut t =>
+            let f = t.feeds[kit_index(t, id)?]
+            let (width, height) = if f.start is .Some(s) { (s.area.width, s.area.height) } else { (0u64, 0u64) }
+            ScreenStatus { id, state: if f.paused { .Paused } else { f.state }, sound: f.sound, width, height,
+                generation: f.generation, dropped: f.dropped, reopens: f.reopens }
+        }
+    }
+
+    fn close(id: u64) fails { SourceError } {
+        state.with_try { mut t =>
+            let i = kit_index(t, id)?
+            stop_kit(mut t.feeds[i])
+            let _ = t.feeds.try_remove(i)
+        }
+    }
+}

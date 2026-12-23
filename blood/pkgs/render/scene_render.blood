@@ -78,6 +78,9 @@ pub struct TitleRenderKey {
     pub template_id: u64
     pub revision: u64
     pub asset_revision: u64 = 0
+    /// Which of the cache's animations was drawn. Zero until the cache has
+    /// looked it up; a rendered entry never has zero.
+    pub animation: u64 = 0
     pub time_ms: u64
     pub phase: u8
     pub width: u64
@@ -119,18 +122,51 @@ pub struct TitleRenderCacheEntry {
     pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
 }
 
-/// Bounded title-frame cache keyed by title id, field revision, time, phase,
-/// and target size.
+/// One animation that cached frames were drawn with. Its frames share this
+/// copy, so playing a title copies its keyframes once, not once per frame.
+@derive(Eq, Show)
+priv struct TitleRenderAnimation {
+    id: u64
+    animation: freemix.titles.TitleAnimation
+}
+
+/// Bounded title-frame cache keyed by title id, field revision, animation,
+/// time, phase, and target size. An animation edit does not change the field
+/// revision, so animations are compared by value.
 @derive(Eq, Show)
 pub struct TitleRenderCache {
     pub entries: Vec<TitleRenderCacheEntry>
     pub max_entries: u64
     pub hits: u64
     pub renders: u64
+    priv animations: Vec<TitleRenderAnimation> = []
+    priv last_animation: u64 = 0
 }
 
 pub fn TitleRenderCache.new() -> TitleRenderCache {
     TitleRenderCache { entries: [], max_entries: 64u64, hits: 0u64, renders: 0u64 }
+}
+
+/// Compares in place, without a copy.
+priv fn find_title_animation(cache: TitleRenderCache, animation: freemix.titles.TitleAnimation) -> Option<u64> {
+    for known in cache.animations {
+        if known.animation == animation { return .Some(known.id) }
+    }
+    .None
+}
+
+/// Ids are never reused, so a dropped animation cannot revive old frames.
+priv fn keep_title_animation(mut cache: TitleRenderCache, animation: freemix.titles.TitleAnimation) -> u64 {
+    cache.last_animation += 1
+    let id = cache.last_animation
+    cache.animations.push(TitleRenderAnimation { id, animation: animation.clone() })
+    id
+}
+
+/// Drops the animations that no cached frame uses any more.
+priv fn drop_unused_title_animations(mut cache: TitleRenderCache) {
+    let used = cache.entries.map { e => e.key.animation }
+    cache.animations.retain { known => used.contains(known.id) }
 }
 
 pub fn TitleRenderCache.find(cache: TitleRenderCache, key: TitleRenderKey) -> Option<freemix.types.RawVideo> {
@@ -247,8 +283,10 @@ pub fn render_title_cached_with(
 ) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
     let key = title_render_key(scene, time_ms, phase, width, height)
     key.asset_revision = asset_revision
+    let known = find_title_animation(cache, scene.animation)
+    key.animation = known ?? 0
     for entry in cache.entries {
-        if entry.key == key && entry.clock_readings == clock_readings {
+        if known.is_some() && entry.key == key && entry.clock_readings == clock_readings {
             let frame = freemix.titles.TitleFrame { video: entry.frame.clone(), diagnostics: entry.diagnostics.clone() }
             cache.hits += 1u64
             return (move frame, true)
@@ -256,9 +294,13 @@ pub fn render_title_cached_with(
     }
     let frame = render_title_overlay_with(scene, assets, time_ms, phase, width, height)?
     cache.renders += 1u64
-    store_title(mut cache, TitleRenderCacheEntry {
-        key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
-    })
+    if cache.max_entries > 0 {
+        if known.is_none() { key.animation = keep_title_animation(mut cache, scene.animation) }
+        store_title(mut cache, TitleRenderCacheEntry {
+            key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
+        })
+        drop_unused_title_animations(mut cache)
+    }
     (move frame, false)
 }
 

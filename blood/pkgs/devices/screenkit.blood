@@ -1,0 +1,217 @@
+namespace freemix.devices
+
+// ScreenCaptureKit targets: one display, one application's windows on a
+// display, or one window. Window and process IDs are used again by macOS, so
+// a target is also bound to its owner's process and that process's start.
+
+pub const MAX_KIT_CAPTURES: u64 = 8
+
+/// Names and titles come from the desktop. Show only to the local operator.
+@derive(Eq, Show)
+pub struct KitApp {
+    pub pid: u64
+    /// Microseconds from 1970 to the start of the process.
+    pub started: u64
+    pub bundle: str
+    pub name: str
+}
+
+pub fn KitApp.same(a: KitApp, now: KitApp) -> bool {
+    a.pid == now.pid && a.started == now.started && a.bundle == now.bundle
+}
+
+@derive(Eq, Show)
+pub struct KitDisplay {
+    /// The key `displays` gives the same display.
+    pub key: str
+    /// Holds only until displays are plugged in or out.
+    pub id: u64
+    /// In points.
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show)
+pub struct KitWindow {
+    pub id: u64
+    pub app: KitApp
+    pub title: str
+    /// In points.
+    pub width: u64
+    pub height: u64
+    /// False while minimized, hidden or on another space.
+    pub visible: bool
+    /// False for menus, panels and other windows above the normal level.
+    pub normal: bool
+}
+
+@derive(Eq, Show)
+pub enum KitTarget {
+    Display { key: str }
+    /// All windows of one application, placed as on that display.
+    App { app: KitApp, display: str }
+    Window { window: KitWindow }
+}
+
+/// A display with a serial number may come back. An application or a window
+/// that ended needs a new grant.
+pub fn KitTarget.returns(t: KitTarget) -> bool {
+    match t { .Display { key } => !key.contains(":session:"), _ => false }
+}
+
+@derive(Eq, Show)
+pub struct KitInventory {
+    /// The number `refresh` gave.
+    pub serial: u64
+    pub displays: Vec<KitDisplay> = []
+    pub apps: Vec<KitApp> = []
+    pub windows: Vec<KitWindow> = []
+}
+
+/// A target as last measured, in points.
+@derive(Eq, Show)
+pub struct KitSight {
+    pub target: KitTarget
+    pub width: u64
+    pub height: u64
+    pub visible: bool
+}
+
+@derive(Eq, Show)
+pub struct KitStart {
+    pub target: KitTarget
+    /// In points, from the target's top left corner.
+    pub area: ScreenRegion
+    /// The whole target is captured, so no crop is set.
+    pub whole: bool
+    /// The size of the picture inside the canvas.
+    pub width: u64
+    pub height: u64
+    pub canvas_width: u64
+    pub canvas_height: u64
+    pub cursor: bool
+    pub fps: u64
+    pub sound: bool
+}
+
+pub struct KitDelivery {
+    /// The newest unread picture: RGBA, canvas size, centred on transparent.
+    pub picture: Option<Vec<u8>> = .None
+    /// Interleaved stereo at 48 kHz.
+    pub pcm: Vec<f32> = []
+    /// Pictures lost since the last delivery.
+    pub dropped: u64 = 0
+    /// Sound came in a form that cannot be used.
+    pub bad_sound: bool = false
+    /// The system or the user ended the capture. Close it.
+    pub ended: Option<DeviceError> = .None
+}
+
+/// Nothing here asks for permission or waits for the system.
+pub service ScreenKit {
+    /// Whether application and system sound can be captured (macOS 13).
+    /// Fails `Unsupported` before macOS 12.3 and `Denied` without the
+    /// operator's Screen Recording permission.
+    fn ready() -> bool fails { DeviceError }
+    /// Begins an inventory unless one is under way, and returns its number.
+    fn refresh() -> u64 fails { DeviceError }
+    /// The inventory that ended since the last call.
+    fn inventory() -> Option<KitInventory> fails { DeviceError }
+    fn running(app: KitApp) -> bool
+    /// Only for a target checked against the newest inventory.
+    fn start(spec: KitStart) -> u64 fails { DeviceError }
+    fn take(id: u64) -> KitDelivery fails { DeviceError }
+    /// Nothing is delivered after this returns.
+    fn stop(id: u64)
+}
+
+/// For systems without ScreenCaptureKit.
+pub layer ScreenKit.Absent: ScreenKit {
+    fn ready() -> bool fails { DeviceError } { fail DeviceError.Unsupported }
+    fn refresh() -> u64 fails { DeviceError } { fail DeviceError.Unsupported }
+    fn inventory() -> Option<KitInventory> fails { DeviceError } { fail DeviceError.Unsupported }
+    fn running(app: KitApp) -> bool { false }
+    fn start(spec: KitStart) -> u64 fails { DeviceError } { fail DeviceError.Unsupported }
+    fn take(id: u64) -> KitDelivery fails { DeviceError } { fail DeviceError.Unsupported }
+    fn stop(id: u64) {}
+}
+
+priv fn kit_display(inventory: KitInventory, key: str) -> KitDisplay fails { DeviceError } {
+    let found: Option<KitDisplay> = .None
+    for d in inventory.displays {
+        if d.key != key { continue }
+        // Two equal displays without a difference in serial number.
+        if found.is_some() { fail DeviceError.Ambiguous }
+        found = .Some(d.clone())
+    }
+    let .Some(d) = found else { fail DeviceError.Lost }
+    d
+}
+
+/// The granted target in a fresh inventory. Fails `Lost` when it is gone,
+/// whatever carries its ID now.
+pub fn kit_sight(target: KitTarget, inventory: KitInventory) -> KitSight needs { ScreenKit } fails { DeviceError } {
+    match target {
+        .Display { key } => {
+            let d = kit_display(inventory, key)?
+            KitSight { target: target.clone(), width: d.width, height: d.height, visible: true }
+        }
+        .App { app, display } => {
+            let listed = false
+            for a in inventory.apps { if app.same(a) { listed = true } }
+            // An application without windows may be left out of the list.
+            if !listed && !ScreenKit.running(app) { fail DeviceError.Lost }
+            let d = kit_display(inventory, display)?
+            KitSight { target: target.clone(), width: d.width, height: d.height, visible: listed }
+        }
+        .Window { window } => {
+            for w in inventory.windows {
+                if w.id != window.id { continue }
+                if !window.app.same(w.app) { fail DeviceError.Lost }
+                return KitSight { target: .Window { window: w.clone() }, width: w.width, height: w.height, visible: w.visible }
+            }
+            fail DeviceError.Lost
+        }
+    }
+}
+
+/// The crop, cut to the target. None when nothing is left.
+pub fn kit_area(sight: KitSight, crop: Option<ScreenRegion>) -> Option<ScreenRegion> {
+    let c = crop ?? ScreenRegion { x: 0, y: 0, width: sight.width, height: sight.height }
+    if c.x >= sight.width || c.y >= sight.height { return .None }
+    let width = std.num.min<u64>(c.width, sight.width - c.x)
+    let height = std.num.min<u64>(c.height, sight.height - c.y)
+    if width < 2 || height < 2 { return .None }
+    .Some(ScreenRegion { x: c.x, y: c.y, width, height })
+}
+
+/// The largest even size with the area's shape that fits the canvas.
+pub fn kit_fit(area: ScreenRegion, width: u64, height: u64) -> (u64, u64) {
+    let (w, h) = (width, height)
+    if area.width * height > area.height * width { h = width * area.height / area.width }
+        else { w = height * area.width / area.height }
+    (std.num.max<u64>(w / 2 * 2, 2), std.num.max<u64>(h / 2 * 2, 2))
+}
+
+priv fn kit_key(vendor: u32, model: u32, serial: u32, id: u32) -> str {
+    if serial == 0 { "cg:${vendor}:${model}:session:${id}" } else { "cg:${vendor}:${model}:${serial}" }
+}
+
+/// SCStreamErrorCode. A stop from the menu bar counts as a refusal, so that
+/// nothing starts the capture again without the operator.
+priv fn kit_error(code: i64) -> DeviceError {
+    if code == -3801 || code == -3803 || code == -3817 { return .Denied }
+    if code == -3812 { return .InvalidFormat }
+    if code == -3815 { return .Lost }
+    .CaptureFailed
+}
+
+/// Desktop text without line breaks and control bytes.
+priv fn kit_label(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { break }
+        out.push(if bytes[i] < 32 || bytes[i] == 127 { ' ' } else { bytes[i] })
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
