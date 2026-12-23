@@ -105,6 +105,8 @@ test "logical outputs round trip forward cell references, sparse slots, overlay 
     p.scenes = [freemix.model.Scene {}]
     let first = freemix.types.OutputId { value: 99 }
     p.outputs = [freemix.model.Output { id: first, name: "Rehearsal" }, freemix.model.Output {}]
+    p.fade_to_black_curve = .Smoothstep
+    p.fade_to_black_output_durations = [freemix.model.FadeToBlackDuration { output: first, frames: 5 }]
     p.logical_outputs = [
         freemix.model.LogicalOutputConfig {
             slot: freemix.model.LogicalOutputSlot(1), output: first,
@@ -119,7 +121,9 @@ test "logical outputs round trip forward cell references, sparse slots, overlay 
     ]
     let show = freemix.engine.from_project(p)?
     assert show.switcher.logical_output(2).is_none()
-    assert project_from_show(p, pt_step(show, .Cut)).logical_outputs == p.logical_outputs
+    let saved = project_from_show(p, pt_step(show, .Cut))
+    assert saved.logical_outputs == p.logical_outputs && saved.fade_to_black_curve == .Smoothstep
+    assert show.outputs[0].fade_duration == .Some(5) && show.outputs[1].fade_duration.is_none()
     p.logical_outputs[1].source = .Mix { number: freemix.model.MixBankIndex(3) }
     assert (try freemix.engine.from_project(p)).is_err()
 }

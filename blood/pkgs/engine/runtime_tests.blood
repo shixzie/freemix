@@ -154,6 +154,27 @@ test "fade completes in exactly the configured number of tick frames" {
     }
 }
 
+test "logical output fade durations stay independent when held or reversed after Main settles" {
+    let show = ShowState.demo()
+    let id = freemix.switcher.output(7)
+    show.outputs = [ShowOutput { id, fade_duration: .Some(6) }]
+    show = r_ok(show, .SetFadeToBlack { active: true, duration_frames: 2 })
+    for frame in 1..=2 { show = tick_frame(show, EngineRuntime.new(), frame, frame * 33).show }
+    let main = show.switcher.mixes[0].fade_to_black
+    let delayed = show.output_fade(id, main)
+    assert main.position == 65535 && delayed.position == 21845
+    assert show.output_fade(freemix.switcher.output(11), main) == main
+    show = r_ok(show, .SetFadeToBlack { active: true, duration_frames: 4 })
+    assert show.outputs[0].fade == delayed
+    show = r_ok(show, .SetFadeToBlack { active: false, duration_frames: 1 })
+    assert show.outputs[0].fade.position == delayed.position
+    show = tick_frame(show, EngineRuntime.new(), 3, 99).show
+    assert show.switcher.mixes[0].fade_to_black.position == 0
+    assert show.outputs[0].fade.position > 0 && show.outputs[0].fade.position < delayed.position
+    for frame in 4..=8 { show = tick_frame(show, EngineRuntime.new(), frame, frame * 33).show }
+    assert show.outputs[0].fade == freemix.switcher.FadeToBlackController.default()
+}
+
 test "tick completes fade-to-black after duration frames" {
     let s = ShowState.demo()
     let show = r_ok(s, .SetFadeToBlack { active: true, duration_frames: 3 })

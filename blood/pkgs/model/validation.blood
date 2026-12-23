@@ -459,7 +459,14 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
             errors.push(ValidationError { entity: Option.None, field: "audio_monitor_output.device", kind: ValidationErrorKind.OutOfRange })
         }
     }
-    for assignment in project.output_aux_buses {
+    for i in 0..project.output_aux_buses.len() {
+        let assignment = project.output_aux_buses[i]
+        for j in 0..i {
+            if project.output_aux_buses[j].output == assignment.output {
+                errors.push(ValidationError { entity: .Some(EntityRef.output(assignment.output)), field: "output_aux_buses", kind: .DuplicateReference })
+                break
+            }
+        }
         if !has_output(project, assignment.output) {
             errors.push(ValidationError { entity: Option.None, field: "output_aux_buses", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(assignment.output) } })
         }
@@ -467,7 +474,14 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
             errors.push(ValidationError { entity: Option.None, field: "output_aux_buses", kind: ValidationErrorKind.OutOfRange })
         }
     }
-    for assignment in project.output_mix_minus {
+    for i in 0..project.output_mix_minus.len() {
+        let assignment = project.output_mix_minus[i]
+        for j in 0..i {
+            if project.output_mix_minus[j].output == assignment.output {
+                errors.push(ValidationError { entity: .Some(EntityRef.output(assignment.output)), field: "output_mix_minus", kind: .DuplicateReference })
+                break
+            }
+        }
         if !has_output(project, assignment.output) {
             errors.push(ValidationError { entity: Option.None, field: "output_mix_minus", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(assignment.output) } })
         }
@@ -480,7 +494,14 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
             errors.push(ValidationError { entity: Option.None, field: "fade_to_black_excluded_outputs", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(output) } })
         }
     }
-    for duration in project.fade_to_black_output_durations {
+    for i in 0..project.fade_to_black_output_durations.len() {
+        let duration = project.fade_to_black_output_durations[i]
+        for j in 0..i {
+            if project.fade_to_black_output_durations[j].output == duration.output {
+                errors.push(ValidationError { entity: .Some(EntityRef.output(duration.output)), field: "fade_to_black_output_durations", kind: .DuplicateReference })
+                break
+            }
+        }
         if !has_output(project, duration.output) {
             errors.push(ValidationError { entity: Option.None, field: "fade_to_black_output_durations", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(duration.output) } })
         }
@@ -816,6 +837,11 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
         }
     }
     try { validate_logical_outputs(project.logical_outputs.clone(), project.output_ids(), project.input_ids(), project.bus_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "logical_outputs")) }
+    for route in project.logical_outputs {
+        if !output_mixes_present(project, route.source) {
+            errors.push(ValidationError { entity: .Some(EntityRef.output(route.output)), field: "logical_outputs.source.mix", kind: .OutOfRange })
+        }
+    }
     try { validate_secondary_mixes(project.secondary_mixes.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "secondary_mixes")) }
     if project.stream_targets.len() > MAX_STREAM_TARGETS {
         errors.push(ValidationError { entity: .None, field: "stream_targets", kind: .OutOfRange })
@@ -1180,6 +1206,20 @@ pub fn has_bus(project: Project, id: freemix.types.BusId) -> bool {
         if bus.id == id { return true }
     }
     false
+}
+
+priv fn output_mixes_present(project: Project, source: LogicalOutputSource) -> bool {
+    if source is .Mix { number } {
+        return number == 1 || (project.secondary_mixes.any { m => m.number == number })
+    }
+    if source is .MultiView { cells } {
+        for cell in cells {
+            if cell is .Mix { number } && number != 1 && !(project.secondary_mixes.any { m => m.number == number }) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 pub fn has_output(project: Project, id: freemix.types.OutputId) -> bool {

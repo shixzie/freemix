@@ -74,6 +74,16 @@ test "output: overlay policies choose channels and secondary mixes carry none" {
     assert rgb(out(show, project, 1)?, 4, 4) == red
 }
 
+test "output: independent fade keeps moving after Main reaches black" {
+    let (show, p) = out_rig([(.Program, .Clean), (.Program, .Clean)])
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    show.outputs = [freemix.engine.ShowOutput { id: oid(2), fade_duration: .Some(4) }]
+    show = freemix.engine.step(show, .SetFadeToBlack { active: true, duration_frames: 2 }).show
+    for n in 1..=2 { show = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), n, n * 33).show }
+    assert rgb(out(show, p, 1)?, 3, 3) == (0u8, 0u8, 0u8)
+    assert rgb(out(show, p, 2)?, 3, 3) == (100u8, 20u8, 20u8)
+}
+
 test "output: fade to black follows the mix, spares excluded outputs and settled feeds" {
     let (show, project) = out_rig([(.Program, .All), (.Program, .All), (.Preview, .All), (grid([.Program, .Preview, .Output { slot: 1 }, .Output { slot: 2 }]), .All)])
     show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))

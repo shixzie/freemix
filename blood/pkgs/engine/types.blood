@@ -827,6 +827,10 @@ pub struct ShowOutput {
     pub name: str = "Output"
     pub aux_bus: Option<u8> = .None
     pub mix_minus: Option<freemix.types.InputId> = .None
+    /// Only the override has an independent clock. The project stores
+    /// duration and exclusion; position is live state and starts clear.
+    pub fade_duration: Option<u32> = .None
+    pub fade: freemix.switcher.FadeToBlackController = freemix.switcher.FadeToBlackController.default()
 }
 
 pub fn ShowState.has_output(show: ShowState, id: freemix.types.OutputId) -> bool {

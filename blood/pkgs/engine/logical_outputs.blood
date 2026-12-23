@@ -1,5 +1,39 @@
 namespace freemix.engine
 
+/// An output's own Main fade continues even when its source is changed or
+/// the slot is disabled. Secondary mixes keep their own controllers.
+pub fn ShowState.output_fade(show: ShowState, id: freemix.types.OutputId,
+    main: freemix.switcher.FadeToBlackController) -> freemix.switcher.FadeToBlackController {
+    for row in show.outputs {
+        if row.id == id && row.fade_duration.is_some() { return row.fade }
+    }
+    main
+}
+
+priv fn step_output_fades(mut rows: Vec<ShowOutput>, command: freemix.switcher.SwitcherCommand)
+    -> Result<(), freemix.command.Rejection> {
+    match command {
+        .FadeToBlack { mix: 1, active, curve, .. } => {
+            let code = freemix.switcher.fade_curve_code(curve)
+            let target: freemix.switcher.FadeToBlackTarget = if active { .Black } else { .Live }
+            for row in mut rows {
+                let .Some(duration) = row.fade_duration else { continue }
+                match freemix.switcher.fade_to_black_request(row.fade, target, duration, code) {
+                    .Ok((next, _)) => row.fade = next,
+                    .Err(reason) => return .Err(reject_switcher_refusal(reason)),
+                }
+            }
+        },
+        .Tick => {
+            for row in mut rows {
+                if row.fade.automatic.is_some() { row.fade = freemix.switcher.fade_to_black_advance(row.fade).controller }
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
 /// A project stores a sparse list with refined slot and mix numbers. The
 /// switcher keeps four positions so that dependencies survive a slot clear.
 priv fn loaded_cell(cell: freemix.model.LogicalMultiViewCell) -> freemix.switcher.MultiViewCell {

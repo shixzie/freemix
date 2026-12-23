@@ -147,6 +147,7 @@ pub fn apply_switcher(
     let outcome = freemix.switcher.step(show.switcher.clone(), command)
     match outcome.result {
         .Applied { events: emitted } => {
+            step_output_fades(mut show.outputs, command)?
             show.switcher = outcome.state.clone()
             for ev in emitted {
                 events.push(EngineEvent.Switcher(ev))

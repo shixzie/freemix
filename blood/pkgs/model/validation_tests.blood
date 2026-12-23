@@ -62,6 +62,23 @@ test "duplicate input ids and names are reported" {
     assert report_has_field_kind(report2, "name", ValidationErrorKind.DuplicateName)
 }
 
+test "logical output validation checks mix membership and rejects ambiguous assignments" {
+    let p = sample_project()?
+    p.logical_outputs[0].source = .MultiView { cells: [.Mix { number: MixBankIndex(1) }, .Mix { number: MixBankIndex(2) }] }
+    assert p.validate().is_valid()
+    p.secondary_mixes.clear()
+    assert report_has_field_kind(p.validate(), "logical_outputs.source.mix", .OutOfRange)
+    p.logical_outputs[0].source = .Mix { number: MixBankIndex(3) }
+    assert report_has_field_kind(p.validate(), "logical_outputs.source.mix", .OutOfRange)
+    p.output_aux_buses = [OutputAuxAssignment { bus: AuxBusNumber(1) }, OutputAuxAssignment { bus: AuxBusNumber(2) }]
+    p.output_mix_minus = [OutputMixMinus {}, OutputMixMinus { input: iid(3) }]
+    p.fade_to_black_output_durations = [FadeToBlackDuration {}, FadeToBlackDuration { frames: 10 }]
+    let report = p.validate()
+    for field in ["output_aux_buses", "output_mix_minus", "fade_to_black_output_durations"] {
+        assert report_has_field_kind(report, field, .DuplicateReference)
+    }
+}
+
 test "missing references across inputs, scenes, buses, outputs, cues and grading" {
     let p = sample_project()?
     // Scene input naming a missing scene.

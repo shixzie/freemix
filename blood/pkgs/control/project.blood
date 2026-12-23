@@ -197,6 +197,7 @@ pub fn project_from_show(
     project.name = show.name.clone()
     project.settings.frame_rate = show.frame_rate
     project.settings.video.rate = show.frame_rate
+    project.fade_to_black_curve = freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve)
     project.live_lan = show.live_lan.clone()
     project.replay = show.replay_settings.clone()
     project.multiviews = show.multiviews.clone()

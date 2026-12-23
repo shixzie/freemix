@@ -358,6 +358,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     } catch {
         _ => fail EngineLoadError.SwitcherRefused { token: "refusal" }
     }
+    switcher.fade_to_black_curve = freemix.switcher.fade_curve_code(project.fade_to_black_curve)
     // The project validator checks the whole directed graph. Loading one
     // AddMix at a time would incorrectly refuse forward references.
     for mix in project.secondary_mixes {
@@ -400,6 +401,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         let row = ShowOutput { id: out.id, name: out.name.clone() }
         for a in project.output_aux_buses { if a.output == out.id { row.aux_bus = .Some(a.bus.to_u8()) } }
         for a in project.output_mix_minus { if a.output == out.id { row.mix_minus = .Some(a.input) } }
+        for a in project.fade_to_black_output_durations { if a.output == out.id { row.fade_duration = .Some(a.frames) } }
         outputs.push(move row)
     }
     let scripts: Vec<ShowScript> = []

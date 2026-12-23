@@ -55,7 +55,9 @@ priv fn feed_frame(
     let black: u32 = 0
     let out = match bus {
         .Program | .Mix(_) => {
-            if !project.fade_to_black_excluded_outputs.contains(id) { black = mix.fade_to_black.position }
+            if !project.fade_to_black_excluded_outputs.contains(id) {
+                black = if number == 1 { show.output_fade(id, mix.fade_to_black).position } else { mix.fade_to_black.position }
+            }
             switched(mut cache, c, show, project, sources, mix, 0)?
         }
         .Preview => {
@@ -172,8 +174,8 @@ priv fn output_grid(
 /// Routing is read from `project`, live switching from `show`: pass a project
 /// whose logical outputs hold the current edits. A missing source refuses the
 /// whole output, including from inside a MultiView, rather than airing a hole.
-/// Outputs in `fade_to_black_excluded_outputs` stay live; all others follow
-/// their mix's one Fade-to-Black position.
+/// Outputs in `fade_to_black_excluded_outputs` stay live. Main feeds use
+/// their output's override when one is configured.
 ///
 /// Keep one `Cache` per output, as for `render_multiview_local`.
 pub fn render_output_local(
