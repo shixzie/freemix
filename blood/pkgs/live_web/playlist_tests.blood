@@ -1,0 +1,31 @@
+namespace freemix.live_web
+
+test "playlist: local health follows only an approved rendition in the original directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("playlist")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let dir = "${base}/dest"
+        std.sys.Fs.make_dir_all("${dir}/0")?
+        let id = std.sys.Fs.lstat(dir)?.file_id()
+        let media = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000000,\nseg-000004.ts\n#EXTINF:1.98,\nseg-000005.ts\n"
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\n"
+        let health = PlaylistHealth { segments: 2, target_duration_ms: 2000 }
+        assert playlist_health(dir, id) is .None
+        std.sys.write_text("${dir}/index.m3u8", media)?
+        assert playlist_health(dir, id) == .Some(health)
+        assert playlist_health(dir, std.sys.Fs.lstat(base)?.file_id()) is .None
+        std.sys.write_text("${dir}/index.m3u8", "${master}0/index.m3u8\n")?
+        assert playlist_health(dir, id) is .None
+        std.sys.write_text("${dir}/0/index.m3u8", media)?
+        assert playlist_health(dir, id) == .Some(health)
+        for name in ["../index.m3u8", "0/../index.m3u8", "8/index.m3u8", "file:///x/index.m3u8"] {
+            std.sys.write_text("${dir}/index.m3u8", "${master}${name}\n")?
+            assert playlist_health(dir, id) is .None
+        }
+        std.sys.write_text("${dir}/index.m3u8", "${media}#EXTINF:2,\n../seg-000006.ts\n")?
+        assert playlist_health(dir, id) is .None
+        std.sys.write_text("${dir}/index.m3u8", "not a playlist")?
+        assert playlist_health(dir, id) is .None
+    }
+}

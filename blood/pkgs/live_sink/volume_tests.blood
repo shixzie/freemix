@@ -1,0 +1,25 @@
+namespace freemix.live_sink
+
+test "volume: statvfs uses unprivileged blocks, fragment units and checked multiplication" {
+    let linux = [65536u64, 4096, 120, 65, 60]
+    assert volume_bytes(linux, false) == .Some(245_760)
+    let darwin = [65536u64, 4096, (65u64 << 32) | 120, (77u64 << 32) | 60, 3]
+    assert volume_bytes(darwin, true) == .Some(245_760)
+    assert volume_bytes([1, 0, 10, 3, 2], false) is .None
+    assert volume_bytes([1, 4096, 10, 2, 11], false) is .None
+    assert volume_bytes([1, 4096, 10, 2, 0], false) == .Some(0)
+    assert volume_bytes([1, 3, 0xffffffffffffffffu64, 0, 0xffffffffffffffffu64], false) is .None
+}
+
+test "volume: live measurement works on the temp volume and never guesses for a missing path" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { HostRig, VolumeSys, Volume.Posix } {
+        let dir = std.test.TempDir.with_prefix("free space")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.path(dir)
+        assert Volume.available(path) is .Some(_)
+        assert Volume.available("${path}/no-such-directory") is .None
+        assert Volume.available("${path}\0bad") is .None
+        assert Volume.available("") is .None
+    }
+}

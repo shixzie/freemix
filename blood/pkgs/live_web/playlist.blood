@@ -1,0 +1,46 @@
+namespace freemix.live_web
+
+/// Health for the exact playlist the local listener would serve. A missing,
+/// oversized or malformed file is an absent sample, never an encoder error.
+@derive(Copy, Eq, Show)
+pub struct PlaylistHealth {
+    pub segments: u32
+    pub target_duration_ms: u32
+}
+
+priv fn read_playlist(root: Root, rung: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some((raw, len)) = open_media(root, rung, "index.m3u8") else { return .None }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    if len == 0 || len > freemix.network.HLS_MAX_M3U8_BYTES { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    if (try std.sys.Fs.read_at(fd, 0, len, mut bytes)).is_err() || bytes.len() != len { return .None }
+    match (try bytes.to_str()) { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+pub fn playlist_health(directory: str, expected: Option<std.sys.FileId>) -> Option<PlaylistHealth> needs { std.sys.Fs } {
+    let .Some(root) = approve(directory) else { return .None }
+    if expected is .Some(_) && root.id != expected { return .None }
+    let .Some(text) = read_playlist(root, .None) else { return .None }
+    if text.contains("#EXT-X-STREAM-INF:") {
+        let .Ok(master) = (try freemix.network.HlsMasterPlaylist.parse_m3u8(text)) else { return .None }
+        if master.variants.is_empty() { return .None }
+        for variant in master.variants {
+            let (rung, leaf) = split_rung(variant.playlist_uri)
+            if rung is .None || leaf != "index.m3u8" { return .None }
+        }
+        let (rung, _) = split_rung(master.variants[0].playlist_uri)
+        let .Some(media) = read_playlist(root, rung) else { return .None }
+        text = media
+    }
+    let id = freemix.network.HlsRenditionId { value: 1 }
+    let .Ok(list) = (try freemix.network.HlsPlaylistMetadata.parse_m3u8(text, id, 1)) else { return .None }
+    if list.target_duration_ns > 3_600_000_000_000 { return .None }
+    for segment in list.segments {
+        if media_type(segment.uri) != .Some("video/mp2t") { return .None }
+    }
+    .Some(PlaylistHealth {
+        segments: list.segments.len().to_u32(),
+        target_duration_ms: (list.target_duration_ns / 1_000_000).to_u32(),
+    })
+}

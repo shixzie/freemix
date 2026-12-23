@@ -1,0 +1,42 @@
+namespace freemix.live_sink
+
+/// Bytes available to an ordinary process, excluding the filesystem's reserve.
+/// An unavailable measurement is distinct from an exhausted volume.
+pub service Volume {
+    fn available(directory: str) -> Option<u64>
+}
+
+pub extern service VolumeSys {
+    @target(os: "macos")
+    priv fn darwin_stats(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs";
+    @target(os: "linux")
+    priv fn linux_stats(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs";
+}
+
+priv fn volume_bytes(words: [u64], darwin: bool) -> Option<u64> {
+    let unit = words[1]
+    // On 64-bit Darwin fsblkcnt_t is unsigned int. f_blocks and f_bfree
+    // occupy word 2, f_bavail occupies the low half of word 3. Linux
+    // LP64 uses one word for each of these three counts.
+    let blocks = if darwin { words[2] & 0xffffffff } else { words[2] }
+    let available = if darwin { words[3] & 0xffffffff } else { words[4] }
+    if unit == 0 || available > blocks || available > 0xffffffffffffffffu64 / unit { return .None }
+    .Some(unit * available)
+}
+
+pub layer Volume.Posix: Volume needs { VolumeSys } {
+    fn available(directory: str) -> Option<u64> {
+        if directory.is_empty() { return .None }
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(directory) catch { _ => return .None }
+            // Aligned native storage with room for the reserved tail on Linux.
+            let words: [u64; 32] = [0u64; 32]
+            let result = match std.os.target() {
+                .MacOs => VolumeSys.darwin_stats(path, mut words),
+                .Linux => VolumeSys.linux_stats(path, mut words),
+                _ => return .None,
+            }
+            if result == 0 { volume_bytes(words, std.os.macos()) } else { .None }
+        }
+    }
+}
