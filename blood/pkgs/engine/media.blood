@@ -126,6 +126,17 @@ pub fn media_reload_required(slot: ShowMedia, settings: freemix.model.MediaPlayb
         || (playback.end_action == .Loop) != (settings.end_action == .Loop) || playback.selected_audio != audio
 }
 
+/// A Stinger starts at the trim-in, plays once and owns its transport.
+/// Edits to the ordinary cursor, end trigger or loop leave it armed.
+pub fn stinger_settings(settings: freemix.model.MediaPlaybackSettings) -> freemix.model.MediaPlaybackSettings {
+    let clip = settings
+    clip.start_frame = clip.trim_in
+    clip.end_action = .Hold
+    clip.end_trigger_lead_frames = 0
+    clip.idle_completion_refreshes = 0
+    clip
+}
+
 /// Media inputs whose running source does not yet use the saved settings.
 pub fn ShowState.media_reload_inputs(show: ShowState) -> Vec<freemix.types.InputId> {
     let out: Vec<freemix.types.InputId> = []
@@ -184,6 +195,17 @@ fn apply_media_settings(
     } catch { _ => false }
     if !valid || (settings.trim_out is .Some(end) && settings.start_frame >= end) {
         return .Err(reject_invalid("settings", "invalid_settings", "playback settings are out of range"))
+    }
+    // Revoke readiness in the same draft as the edit. A command arriving
+    // before the next tick must never fire an earlier generation. The
+    // switcher rejects this atomically if even one shared slot is on air.
+    if show.inputs[row].playback is .Some(old) && stinger_settings(old) != stinger_settings(settings) {
+        for i in 0..show.switcher.stingers.len() {
+            let slot = show.switcher.stingers[i]
+            if slot.preload_state == .Ready && slot.descriptor is .Some(desc) && desc.media_input == input {
+                apply_switcher(mut show, .PreloadStinger { slot: (i+1).to_u8(), media_available: false }, mut events)?
+            }
+        }
     }
     if show.media_index(input) is .Some(i) {
         let slot = show.media[i].clone()

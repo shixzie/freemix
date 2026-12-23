@@ -31,7 +31,7 @@ pub enum VideoError {
 }
 
 /// One cache per loaded show. Replace on project reload (title IDs and
-/// revision numbers are show-local). Provider frames are never retained.
+/// revision numbers are show-local). Ordinary provider frames are borrowed.
 pub struct Cache {
     priv titles: freemix.render.TitleRenderCache
     priv assets: freemix.titles.TitleAssets
@@ -43,6 +43,7 @@ pub struct Cache {
     // Shared across consumers, even when their resolution-specific rasters
     // are swapped out. Only the frame clock advances this history.
     priv mixes: MixPictures = MixPictures {}
+    priv stingers: Vec<StingerPictures> = []
 }
 
 pub fn Cache.new() -> Cache {
@@ -305,22 +306,32 @@ priv fn source_frame(
             .Scene { scene } => scene_frame(mut cache, c, show, project, sources, scene, depth + 1)?
             .Title => {
                 let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
-                let runtime = show.titles[t].runtime
-                let time = if runtime.phase() == .Hold { runtime.scene_time_ms() } else { runtime.playback.phase_elapsed_ms }
-                let (picture, _) = try {
-                    freemix.render.render_title_cached_with(
-                        mut cache.titles, runtime.scene, cache.assets, cache.asset_revision, time, runtime.phase(), c.width, c.height,
-                    )?
-                } catch { e => fail VideoError.Render(e) }
-                for d in move picture.diagnostics {
-                    if cache.diagnostics.len() >= 1024 { break }
-                    cache.diagnostics.push(move d)
-                }
-                move picture.video
+                title_picture(mut cache, c, show.titles[t].runtime.scene, show.titles[t].runtime.playback)?
             }
             _ => fail VideoError.ProviderRequired(id.value)
         }
     }
+    grade_source(mut cache, show, id, move raw)?
+}
+
+priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleScene, playback: freemix.titles.TitlePlayback)
+    -> freemix.types.RawVideo fails { VideoError } {
+    let phase = playback.animation_phase()
+    let time = if phase == .Hold { playback.scene_time_ms } else { playback.phase_elapsed_ms }
+    let (picture, _) = try {
+        freemix.render.render_title_cached_with(
+            mut cache.titles, scene, cache.assets, cache.asset_revision, time, phase, c.width, c.height,
+        )?
+    } catch { e => fail VideoError.Render(e) }
+    for d in move picture.diagnostics {
+        if cache.diagnostics.len() >= 1024 { break }
+        cache.diagnostics.push(move d)
+    }
+    move picture.video
+}
+
+priv fn grade_source(mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.InputId,
+    move raw: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
     for item in show.grading.inputs {
         if item.input == id {
             let grades = freemix.render.GradeSet.new()

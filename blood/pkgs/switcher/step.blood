@@ -236,13 +236,15 @@ fn start_transition(
                             duration_frames,
                         })
                     }
-                    state.mixes[mix_index].transition = .Some(TransitionRun.for_stinger(
+                    let run = TransitionRun.for_stinger(
                         slot,
                         from,
                         to,
                         duration_frames,
                         descriptor.cut_point_frames,
-                    ))
+                    )
+                    run.first_picture_pending = state.stinger_on_next_tick
+                    state.mixes[mix_index].transition = .Some(run)
                     state.stingers[slot_index].phase = .PlayingBeforeCut
                     let events: Vec<SwitcherEvent> = [SwitcherEvent.TransitionStarted {
                         mix: mix.number,
@@ -1152,7 +1154,8 @@ fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
         match mix.transition {
             .Some(run) => {
                 let r = run
-                r.elapsed_frames = r.elapsed_frames + 1
+                if r.first_picture_pending { r.first_picture_pending = false }
+                else { r.elapsed_frames += 1 }
                 let keep = true
                 match r.kind {
                     .Stinger { slot } => {

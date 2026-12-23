@@ -1,5 +1,29 @@
 namespace freemix.switcher
 
+test "frame-driven Stingers present ordinal zero exactly once and swap at either duration boundary" {
+    for cut in [0u32, 1, 3] {
+        let state = with_secondary_mixes()
+        state.stinger_on_next_tick = true
+        let slot = StingerDescriptor { media_input: input(3), preload: true, cut_point_frames: cut,
+            audio_policy: .Muted, missing_media_fallback: .KeepProgram }
+        let cfg = step(state, .ConfigureStinger { slot: 2, descriptor: slot })
+        let armed = step(cfg.state, .PreloadStinger { slot: 2, media_available: true })
+        let live = step(armed.state, .ApplyMixEffect { targets: [1, 2], effect: .Stinger { slot: 2, duration_frames: 3 } })
+        assert live.accepted()
+        for n in 0..=3 {
+            live = step(live.state, .Tick)
+            assert clean(live.state)
+            for i in 0..2 {
+                let mix = live.state.mixes[i]
+                let before = state.mixes[i]
+                assert mix.program == (if n < cut.to_u64() { before.program } else { before.preview ?? before.program })
+                if n < 3 { assert mix.transition is .Some(r) && !r.first_picture_pending && r.elapsed_frames.to_u64() == n }
+                else { assert mix.is_idle() }
+            }
+        }
+    }
+}
+
 test "secondary keys: group effects roll back on the last target and preserve Main's channel configuration" {
     let state = with_secondary_mixes()
     let _ = state.overlays[2].enqueue(input(3))

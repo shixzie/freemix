@@ -58,6 +58,9 @@ pub struct SwitcherState {
     pub mixes: Vec<MixState>
     pub overlays: Vec<OverlayChannelState>
     pub stingers: Vec<StingerSlotState>
+    /// A frame-driven host calls Tick before it can acquire the first
+    /// picture. Direct users can render the command result at frame zero.
+    pub stinger_on_next_tick: bool = false
     pub logical_outputs: Vec<Option<LogicalOutputConfig>>
     pub streams: Vec<StreamState>
     pub recorders: Vec<RecorderState>

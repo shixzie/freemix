@@ -132,7 +132,7 @@ priv fn switched(
         // the media input's frame at the requested clip position.
         let side = if plan.base() == .Program { from } else { to }
         let base = bus_source(mut cache, c, show, project, sources, side, depth + 1)?
-        let media = source_frame(mut cache, c, show, project, sources, desc.media_input, depth + 1)?
+        let media = stinger_frame(mut cache, c, show, project, sources, desc.media_input, num, den, depth + 1)?
         media.data = try { freemix.video.premultiply_rgba8(media.data, c.width.to_u32(), c.height.to_u32())? }
             catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
         return try { freemix.compositor.execute_stinger_frame(plan, base, base, media)? }

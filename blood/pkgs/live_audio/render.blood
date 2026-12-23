@@ -144,12 +144,15 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
 }
 
 priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix.audio.BusReturnRoute],
-    gains: [f32; 8], mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    gains: [f32; 8], mut block: [f32], mut scratch: [f32], cue: Option<ClipCue>, tracks: [StingerSound]) fails { RenderError } {
     let n = block.len()
     for bus in order {
         let k = bus.index()
         let base = k * n
         for i in 0..n { block[i] = mix.samples[base+i] }
+        // Include aux returns in the base first, then apply the Stinger
+        // policy exactly once before Master processing, mute and gain.
+        if k == 0 && cue is .Some(c) { mix_clip(mut block, mix.minus, c, tracks, mut scratch) }
         process(mut mix.processors[k], mut block, mut scratch)?
         if gains[k] != 1.0 { freemix.audio.apply_gain_simd(mut block, gains[k]) }
         for i in 0..n { mix.samples[base+i] = block[i] }
@@ -166,9 +169,20 @@ priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix
 /// sources provide silence. Reject malformed blocks before touching history.
 /// Call master(), aux(), monitor() and output() for zero-copy stereo views.
 pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock]) -> RenderReport fails { RenderError } {
+    render_sources(mut a, show, sources, [], false)?
+}
+
+pub fn LiveAudio.render_with_stingers(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
+    tracks: [StingerSound]) -> RenderReport fails { RenderError } {
+    render_sources(mut a, show, sources, tracks, true)?
+}
+
+priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
+    tracks: [StingerSound], generated: bool) -> RenderReport fails { RenderError } {
     let frames = a.next_frames()
     let n = frames * 2
     let indices = check_sources(a, sources, n)?
+    a.bank.cues = clip_cues(a, show, tracks, n, generated)?
     let solo = sync_controls(mut a, show)?
     let gains = a.gains
     gains[0] = if show.master_muted { 0.0 } else { freemix.audio.db_to_linear(show.master_gain_millidb) }
@@ -196,10 +210,14 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
             mut a.mixes, mut a.lanes, mut a.monitor[0..n], a.solo, solo, gate)?
     }
     for mix in mut a.mixes {
-        finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n])?
+        finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?
     }
     a.fade = program_fade(show)
     for lane in mut a.lanes {
+        if lane.feed is .Mix(number) && number <= 16 && a.bank.cues[number.to_u64()] is .Some(cue) {
+            let minus = lane.minus
+            mix_clip(mut lane.samples[0..n], minus, cue, tracks, mut a.scratch[0..n])
+        }
         let ramp = lane.fade
         apply_ramp(mut lane.samples[0..n], ramp)
     }

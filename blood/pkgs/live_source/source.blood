@@ -233,6 +233,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
         video = video && found.video
         audio = audio && found.audio
+        if s.spec.require_video && !video { fail SourceError.MissingStream }
         if s.spec.growth is .Some(g) {
             let .Some(next) = growing_span(s, g, clips[0], video || audio) else {
                 s.stage = .Waiting { until: now + EDGE_POLL_NS }
@@ -306,6 +307,9 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
         match read_port(child, .Stdout, mut s.partial[s.filled..])? {
             .Blocked => break,
             .Closed => {
+                if s.spec.require_video && (s.filled != 0 || frames_in(s) == s.run_frames) {
+                    fail SourceError.Truncated
+                }
                 s.video_done = true
                 moved = true
                 if !live && s.spec.audio {
@@ -346,6 +350,7 @@ priv fn read_audio(mut s: Source, child: u64, now: u64) -> bool
         match read_port(child, .Extra, mut buf)? {
             .Blocked => break,
             .Closed => {
+                if s.spec.require_video && s.sound.len() % SAMPLE != 0 { fail SourceError.Truncated }
                 s.audio_done = true
                 moved = true
             }

@@ -1,0 +1,80 @@
+namespace freemix.live_audio
+
+/// A complete, immutable clip-local stereo track at 48 kHz. Adjacent
+/// transitions and different banks can read it at unrelated positions.
+pub struct StingerSound {
+    pub input: freemix.types.InputId
+    pub samples: Vec<f32>
+}
+
+@derive(Copy)
+priv struct ClipCue {
+    input: freemix.types.InputId
+    solo: bool
+    track: Option<u64>
+    tone: u64
+    first: u64
+}
+
+// The start of the take need not coincide with sample phase zero. Work
+// backwards from the mixer's exact fractional carry to find how many
+// samples this take has played. No sample is duplicated at 30000/1001.
+priv fn clip_cues(a: LiveAudio, show: freemix.engine.ShowState, tracks: [StingerSound], n: u64,
+    generated: bool) -> [Option<ClipCue>; 17] fails { RenderError } {
+    if tracks.len() > 8 { fail RenderError.Capacity }
+    let cues: [Option<ClipCue>; 17] = [.None; 17]
+    for mix in show.switcher.mixes {
+        if mix.number < 1 || mix.number > 16 { fail RenderError.Routing }
+        let .Some(run) = mix.transition else { continue }
+        let .Stinger { slot } = run.kind else { continue }
+        if run.elapsed_frames >= run.duration_frames { continue }
+        if run.elapsed_frames > 3600 { fail RenderError.Routing }
+        let .Some(state) = show.switcher.stinger_slot(slot) else { fail RenderError.Routing }
+        let .Some(desc) = state.descriptor else { fail RenderError.Routing }
+        if desc.audio_policy == .Muted { continue }
+        let input = desc.media_input
+        let .Some(k) = show.input_index(input) else { fail RenderError.Source { input } }
+        let first = (run.elapsed_frames.to_u64() * RATE * a.rate.den + a.rate.num - 1 - a.remainder) / a.rate.num
+        let track: Option<u64> = .None
+        let tone = 0u64
+        if show.inputs[k].source is .Media { .. } {
+            for j in 0..tracks.len() {
+                if tracks[j].input != input { continue }
+                if track.is_some() || tracks[j].samples.len() % 2 != 0 { fail RenderError.Source { input } }
+                track = .Some(j)
+                let start = std.num.min(first * 2, tracks[j].samples.len())
+                let end = std.num.min(start + n, tracks[j].samples.len())
+                for v in tracks[j].samples[start..end] {
+                    if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE {
+                        fail RenderError.Source { input }
+                    }
+                }
+            }
+            if track.is_none() { fail RenderError.Source { input } }
+        } else if generated {
+            if k >= a.channels.len() || a.channels[k].id != input { fail RenderError.Topology }
+            tone = a.channels[k].tone
+        } else {
+            // Direct callers may supply a test generator via its ordinary strip.
+            continue
+        }
+        cues[mix.number.to_u64()] = .Some(ClipCue { input, track, tone, first, solo: desc.audio_policy == .StingerOnly })
+    }
+    cues
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_clip(mut dst: [f32], minus: Option<freemix.types.InputId>, cue: ClipCue,
+    tracks: [StingerSound], mut scratch: [f32]) {
+    if cue.solo { for i in 0..dst.len() { dst[i] = 0.0 } }
+    if minus == .Some(cue.input) { return }
+    if cue.track is .Some(j) {
+        let start = cue.first * 2
+        if start >= tracks[j].samples.len() { return }
+        let len = std.num.min(dst.len(), tracks[j].samples.len() - start)
+        freemix.audio.mix_accumulate_simd(tracks[j].samples[start..start+len], 1.0, mut dst[0..len])
+    } else if cue.tone != 0 {
+        synth(mut scratch, cue.tone, cue.first)
+        freemix.audio.mix_accumulate_simd(scratch, 1.0, mut dst)
+    }
+}

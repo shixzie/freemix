@@ -201,10 +201,40 @@ test "stinger media is composited from frame zero over the correct side of the c
     assert cut.data[0] == 100 && cut.data[1] == 120
 }
 
-test "title intro, hold and outro sample phase-local time and reuse unchanged raster" {
+test "Stinger picture cache uses independent clip ordinals, repeats after EOF and never borrows the ordinary reader" {
     let cache = Cache.new()
     let show = test_show()
     let project = freemix.model.Project {}
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Media { asset_uri: "asset://key.mkv" }
+    let c = Canvas { width: 64, height: 32, design: project.settings.video.dims, rate: show.frame_rate, frame: 0 }
+    let plain = [freemix.render.SourceFrame { input: 3, frame: solid(c, 255, 0, 0, 255) }].to_vec()
+    let frames = [solid(c, 0, 255, 0, 128), solid(c, 0, 0, 190, 255)].to_vec()
+    assert cache.install_stinger(id, move frames)
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: id, preload: true, cut_point_frames: 1, audio_policy: .Muted, missing_media_fallback: .Cut,
+    })
+    let run = freemix.switcher.TransitionRun.for_stinger(1,
+        .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 5, 1)
+    show.switcher.mixes[0].preview = .Some(.Input(id))
+    for n in [0u32, 1, 4, 0, 0] {
+        show.current_frame += 1
+        run.elapsed_frames = n
+        show.switcher.mixes[0].transition = .Some(run)
+        for width in [64u64, 32] {
+            let image = render(mut cache, show, project, plain, .Program, width, width/2)?
+            assert image.data[0] == 0
+            if n == 0 { assert image.data[1] == 128 && image.data[2] == 0 }
+            else { assert image.data[1] == 0 && image.data[2] == 190 }
+        }
+        assert render(mut cache, show, project, plain, .Preview, 64, 32)?.data[0] == 255
+        assert !cache.install_stinger(id, [])
+    }
+    cache.drop_stinger(id)
+    assert (try render(mut cache, show, project, plain, .Program, 64, 32)).is_err()
+}
+
+priv fn animated_tag() -> freemix.titles.TitleRuntime fails { freemix.titles.InstantiateError } {
     let shape = freemix.titles.ShapeStyle {
         kind: .Rectangle, fill: freemix.titles.COLOR_WHITE, stroke: freemix.titles.COLOR_TRANSPARENT,
         stroke_width_px: 0, corner_radius_px: 0
@@ -221,6 +251,43 @@ test "title intro, hold and outro sample phase-local time and reuse unchanged ra
     }
     let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
     runtime.take_air()
+    move runtime
+}
+
+test "Stinger titles take and leave on their own clock without restarting the ordinary title" {
+    let cache = Cache.new()
+    let show = test_show()
+    show.frame_rate = freemix.types.FPS_30
+    show.inputs[1].source = show.inputs[0].source.clone()
+    let project = freemix.model.Project {}
+    let id = freemix.switcher.input(3)
+    let runtime = animated_tag()?
+    let _ = runtime.advance(1200)
+    runtime.pause()
+    show.inputs[2].source = .Title
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .None })
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: id, preload: true, cut_point_frames: 45, audio_policy: .Muted, missing_media_fallback: .Cut,
+    })
+    let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(freemix.switcher.input(1)),
+        .Input(freemix.switcher.input(2)), 90, 45)
+    let p = (10u64 * 64 + 10) * 4
+    for n in [0u32, 15, 45, 75, 0] {
+        run.elapsed_frames = n
+        show.switcher.mixes[0].transition = .Some(run)
+        let frame = render(mut cache, show, project, [], .Program, 64, 32)?
+        if n == 0 { assert frame.data[p] == 0 }
+        else if n == 45 { assert frame.data[p] == 255 }
+        else { assert frame.data[p] > 100 && frame.data[p] < 150 }
+        assert render(mut cache, show, project, [], .Input(id), 64, 32)?.data[p] == 255
+    }
+}
+
+test "title intro, hold and outro sample phase-local time and reuse unchanged raster" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let runtime = animated_tag()?
     let id = freemix.switcher.input(3)
     show.inputs[2].source = .Title
     show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .Some(1) })

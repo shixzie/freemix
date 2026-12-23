@@ -89,6 +89,9 @@ pub struct Growth {
 pub struct SourceSpec {
     pub input: Input
     pub video: Option<Canvas> = .None
+    /// Refuse audio-only files, cover art and incomplete decodes instead of
+    /// synthesizing pictures. For independently armed, finite video clips.
+    pub require_video: bool = false
     pub audio: bool = false
     pub paused: bool = false
     /// False ends playback after each clip, whatever `repeat` says; `seek` starts another.
@@ -205,6 +208,10 @@ pub service Sources {
     /// starts over, or repeats its clip without `auto_next`. A growing file is measured afresh.
     fn restart(id: u64) fails { SourceError }
     fn status(id: u64) -> SourceStatus fails { SourceError }
+    /// Account for clip data transferred out of the decoder queues. A refused
+    /// resize leaves the previous reservation intact. The owner releases its
+    /// whole pool by passing zero.
+    fn reserve_stinger_bytes(bytes: u64) fails { SourceError }
     fn list() -> Vec<u64>
     fn close(id: u64) fails { SourceError }
 }

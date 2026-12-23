@@ -3,6 +3,7 @@ namespace freemix.live_source
 priv struct Table {
     next: u64 = 1
     sources: Vec<Source> = []
+    stinger_bytes: u64 = 0
     /// Killed children the system had not ended yet.
     dead: Vec<u64> = []
 }
@@ -16,9 +17,17 @@ priv fn reserved(spec: SourceSpec) -> u64 { frame_bytes(spec) * (spec.buffer_fra
 
 /// Whether `spec` fits beside every source except `replaced`.
 priv fn check_budget(t: Table, spec: SourceSpec, replaced: u64) fails { SourceError } {
-    let total = reserved(spec)
+    let total = t.stinger_bytes + reserved(spec)
     for s in t.sources { if s.id != replaced { total += reserved(s.spec) } }
     if total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
+}
+
+priv fn reserve_clips(mut t: Table, bytes: u64) fails { SourceError } {
+    if bytes > MAX_VIDEO_BYTES { fail SourceError.Capacity }
+    let total = bytes
+    for s in t.sources { total += reserved(s.spec) }
+    if total > MAX_VIDEO_BYTES { fail SourceError.Capacity }
+    t.stinger_bytes = bytes
 }
 
 priv fn open_source(mut t: Table, spec: SourceSpec) -> u64 fails { SourceError } {
@@ -258,6 +267,10 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
             let i = index_of(t, id)?
             status_of(t.sources[i])
         }
+    }
+
+    fn reserve_stinger_bytes(bytes: u64) fails { SourceError } {
+        state.with_try { mut t => reserve_clips(mut t, bytes)? }
     }
 
     fn list() -> Vec<u64> {

@@ -96,6 +96,7 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes.
 priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
+    if spec.require_video { args.push("-xerror") }
     let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
@@ -280,6 +281,9 @@ priv fn classify(log: str, code: u8) -> SourceError {
 
 priv fn check_spec(spec: SourceSpec) fails { SourceError } {
     if spec.video is .None && !spec.audio { fail SourceError.InvalidSpec }
+    if spec.require_video && (spec.video.is_none() || !(spec.input is .Clips { .. }) || spec.growth.is_some()) {
+        fail SourceError.InvalidSpec
+    }
     if spec.speed_basis_points < 2500 || spec.speed_basis_points > 40000 ||
         spec.retry_delay_ms < 1 || spec.retry_delay_ms > 300_000 ||
         (spec.audio_stream is .Some(_) && !spec.audio) { fail SourceError.InvalidSpec }

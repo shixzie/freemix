@@ -1,0 +1,83 @@
+namespace freemix.live_video
+
+// The daemon transfers a complete, verified clip at EOF. All configured
+// slots for an input share the same immutable pictures. Only the transition
+// selects an ordinal; rendering extra monitors cannot advance a clip.
+priv struct StingerPictures {
+    input: freemix.types.InputId
+    frames: Vec<freemix.types.RawVideo>
+    bytes: u64
+}
+
+pub const STINGER_PICTURE_LIMIT: u64 = 512 * 1024 * 1024
+
+pub fn Cache.drop_stinger(mut cache: Cache, input: freemix.types.InputId) {
+    for i in 0..cache.stingers.len() {
+        if cache.stingers[i].input == input {
+            let _ = cache.stingers.try_remove(i)
+            return
+        }
+    }
+}
+
+pub fn Cache.install_stinger(mut cache: Cache, input: freemix.types.InputId,
+    move frames: Vec<freemix.types.RawVideo>) -> bool {
+    if input.value == 0 || frames.is_empty() || frames.len() > 3600 { return false }
+    let format = frames[0].format
+    let size = format.dims
+    if format.pixel != .Rgba8 || !valid_size(size.width, size.height) { return false }
+    let one = size.width * size.height * 4
+    let bytes = one * frames.len()
+    let occupied = 0u64
+    let count = 0u64
+    for clip in cache.stingers {
+        if clip.input != input { occupied += clip.bytes; count += 1 }
+    }
+    if count >= 8 || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
+    for f in frames { if f.format != format || f.data.len() != one { return false } }
+    cache.drop_stinger(input)
+    cache.stingers.push(StingerPictures { input, frames: move frames, bytes })
+    true
+}
+
+priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64)
+    -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let .Some(i) = show.input_index(input) else { fail VideoError.MissingInput(input.value) }
+    if show.inputs[i].source is .Title {
+        visit(mut cache, depth)?
+        let .Some(t) = show.title_index(input) else { fail VideoError.ProviderRequired(input.value) }
+        let playback = show.titles[t].runtime.playback
+        // Sample the intro from clip time zero, then fit the reverse outro
+        // against the take's end. Never seek or resume the live title.
+        if duration > 3600 || c.rate.den > 1_000_000_000 { fail VideoError.InvalidTime }
+        let at = ordinal.to_u64() * 1000 * c.rate.den / c.rate.num
+        let total = duration.to_u64() * 1000 * c.rate.den / c.rate.num
+        playback.take_air()
+        let _ = playback.advance(at)
+        let end = total.saturating_mul(playback.speed_permille) / 1000
+        let out = std.num.max(playback.in_duration_ms, end.saturating_sub(playback.out_duration_ms))
+        if playback.out_duration_ms > 0 && playback.scene_time_ms >= out {
+            playback.off_air()
+            playback.phase_elapsed_ms = playback.scene_time_ms - out
+        }
+        let frame = title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+        return grade_source(mut cache, show, input, move frame)?
+    }
+    if show.inputs[i].source is .Media { .. } {
+        visit(mut cache, depth)?
+        let picture: Option<freemix.types.RawVideo> = .None
+        for clip in cache.stingers {
+            if clip.input != input { continue }
+            let index = std.num.min(ordinal.to_u64(), clip.frames.len() - 1)
+            picture = .Some(scaled(c, clip.frames[index])?)
+            break
+        }
+        // Never substitute the ordinary (possibly paused or sought) reader.
+        let .Some(frame) = move picture else { fail VideoError.ProviderRequired(input.value) }
+        return grade_source(mut cache, show, input, move frame)?
+    }
+    let local = c
+    if show.inputs[i].source is .Bars { local.frame = ordinal.to_u64() }
+    source_frame(mut cache, local, show, project, sources, input, depth)?
+}

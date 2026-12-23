@@ -338,6 +338,70 @@ test "routes: Stinger audio policy and cut point choose the followed sources" {
     assert all_near(left(a, 1), [0.25f32; 4])
 }
 
+test "Stinger sound: independent Main and bank positions, mix-minus, muted policy and silent EOF" {
+    let show = left_show()
+    show.inputs[2].source = .Media { asset_uri: "asset://alpha.mov" }
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    let desc = freemix.switcher.StingerDescriptor { media_input: iid(3), preload: true, cut_point_frames: 1,
+        audio_policy: .StingerOnly, missing_media_fallback: .KeepProgram }
+    show.switcher.stingers[0].descriptor = .Some(desc)
+    let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(iid(1)), .Input(iid(2)), 4, 1)
+    show.switcher.mixes[0].transition = .Some(run)
+    run.elapsed_frames = 1
+    show.switcher.mixes[1].transition = .Some(run)
+    let src = freemix.model.LogicalOutputSource.Mix { number: 2 }
+    let p = routed([(.Program, .Master), (src.clone(), .FollowVideo), (src, .FollowVideo), (.Input { input: iid(3) }, .FollowVideo)])
+    p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(3), input: iid(3) })
+    let a = LiveAudio.new(p, show)?
+    let inputs = [constant(1, 0.5), constant(2, 0.25), constant(3, 0.125)]
+    let clips = [StingerSound { input: iid(3), samples: [
+        0.2, -0.2, 0.2, -0.2, 0.2, -0.2, 0.2, -0.2, 0.4, -0.4, 0.4, -0.4,
+    ] }]
+    assert (try a.render_with_stingers(show, inputs, [])).is_err()
+    let report = a.render_with_stingers(show, inputs, clips)?
+    assert report.first_sample == 0 && all_near(left(a, 1), [0.2f32; 4]) && near(a.master()[1], -0.2)
+    assert all_near(left(a, 2), [0.4f32, 0.4, 0.0, 0.0])
+    assert all_near(left(a, 3), [0.0f32; 4]) && all_near(left(a, 4), [0.125f32; 4])
+    desc.audio_policy = .MixWithProgram
+    show.switcher.stingers[0].descriptor = .Some(desc)
+    let _ = a.render_with_stingers(show, inputs, clips)?
+    assert all_near(left(a, 1), [1.075f32; 4])
+    assert all_near(left(a, 2), [0.65f32, 0.65, 0.25, 0.25]) && all_near(left(a, 3), [0.25f32; 4])
+    show.master_muted = true
+    let _ = a.render_with_stingers(show, inputs, clips)?
+    assert all_near(left(a, 1), [0.0f32; 4])
+    desc.audio_policy = .Muted
+    show.master_muted = false
+    show.switcher.stingers[0].descriptor = .Some(desc)
+    let _ = a.render_with_stingers(show, inputs, [])?
+    assert all_near(left(a, 1), [0.875f32; 4]) && all_near(left(a, 2), [0.25f32; 4])
+}
+
+test "Stinger sound: fractional retriggers start at sample zero at every output clock phase" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    show.inputs[2].source = .Media { asset_uri: "asset://alpha.mov" }
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: iid(3), preload: true, cut_point_frames: 1, audio_policy: .StingerOnly, missing_media_fallback: .Cut,
+    })
+    let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(iid(1)), .Input(iid(2)), 3, 1)
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let track = StingerSound { input: iid(3), samples: zeros(10000) }
+    for i in 0..5000 { track.samples[2*i] = (i % 253).to_f32() / 512.0 }
+    let clips = [track]
+    for _ in 0..5 {
+        let played = 0u64
+        for n in 0..3 {
+            run.elapsed_frames = n.to_u32()
+            show.switcher.mixes[0].transition = .Some(run)
+            let report = a.render_with_stingers(show, [], clips)?
+            for i in 0..report.frames { assert a.master()[2*i] == clips[0].samples[2*(played+i)] }
+            played += report.frames
+            show.current_frame += 1
+        }
+    }
+}
+
 test "routes: audio-follow-video ramps Master through a transition but not a Preview feed" {
     let show = left_show()
     let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(iid(1)), .Input(iid(2)), 2)

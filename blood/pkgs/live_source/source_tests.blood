@@ -91,6 +91,25 @@ priv fn clips(paths: Vec<str>, repeat: bool) -> Input {
     .Clips { clips: paths.map { p => Clip { path: p.clone() } }, repeat }
 }
 
+test "Stinger reservations and decoder buffer replacements share an atomic capacity limit" {
+    let t = Table {}
+    let spec = SourceSpec { input: clips(["key.mov"], false), video: .Some(SMALL), require_video: true }
+    let id = open_source(mut t, spec)?
+    let available = MAX_VIDEO_BYTES - reserved(spec)
+    reserve_clips(mut t, available)?
+    assert (try reserve_clips(mut t, std.u64.MAX)) is .Err(.Capacity)
+    assert (try reserve_clips(mut t, available + 1)) is .Err(.Capacity)
+    assert t.stinger_bytes == available && (try open_source(mut t, spec)) is .Err(.Capacity)
+    check_budget(t, spec, id)?
+    spec.buffer_frames += 1
+    assert (try check_budget(t, spec, id)) is .Err(.Capacity)
+    reserve_clips(mut t, 0)?
+    assert open_source(mut t, spec)? == id + 1
+    spec.video = .None
+    spec.audio = true
+    assert (try check_spec(spec)) is .Err(.InvalidSpec)
+}
+
 test "urls, paths and shapes are validated without opening anything" {
     for bad in ["", "file:///etc/passwd", "concat:a|b", "http://", "http:///x", "https://a b", "HTTP://x", "-i", "pipe:0",
         "tcp://h:1", "data:text/plain,x", "http://h/\n"] { assert protocols(bad) is .None }
@@ -174,6 +193,10 @@ test "clips play with exact counts, bounds, padding, looping, trim, seek and pau
         assert make_clip(mute, "0.4", "0")?
         let tone = std.path.join(std.test.TempDir.path(dir), "tone.wav")
         assert make_clip(tone, "0", "0.5")?
+        let absent = Sources.open(SourceSpec { input: clips([tone.clone()], false), video: .Some(SMALL),
+            require_video: true, audio: true })?
+        assert drain(absent, 1920, 20)?.state == .Failed { error: .MissingStream }
+        Sources.close(absent)?
 
         // One second at 25 fps is 25 frames and 48000 samples; the end is reported.
         let a = Sources.open(SourceSpec { input: clips([av.clone()], false), video: .Some(SMALL), audio: true })?

@@ -43,6 +43,34 @@ test "media settings: live fields apply, decoder fields wait for a reload and un
     let _ = refused(show, .MediaControl { input: input5(), operation: .Pause })
 }
 
+test "Stinger readiness changes atomically with media settings and history, never with ordinary seeks" {
+    let show = movie()
+    let descriptor = freemix.switcher.StingerDescriptor {
+        media_input: input5(), preload: true, cut_point_frames: 2, audio_policy: .StingerOnly,
+        missing_media_fallback: .KeepProgram,
+    }
+    for slot in [1u8, 8] {
+        show = ok(show, .ConfigureStinger { slot, descriptor }).show
+        show = ok(show, .PreloadStinger { slot, media_available: true }).show
+    }
+    let moved = ok(show, .MediaControl { input: input5(), operation: .Seek { frame: 42 } }).show
+    let settings = freemix.model.MediaPlaybackSettings { end_action: .Loop, start_frame: 12 }
+    let saved = ok(moved, .SetMediaPlayback { input: input5(), settings }).show
+    for i in [0u64, 7] { assert saved.switcher.stingers[i].preload_state == .Ready }
+    settings.trim_in = 6
+    let edit = EngineCommand.SetMediaPlayback { input: input5(), settings }
+    let fire = EngineCommand.FireStinger { slot: 8, duration_frames: 4 }
+    let on_air = ok(saved, fire).show
+    let _ = refused(on_air, edit)
+    let _ = refused(on_air, .SetInputLifecycle { edit: .SetClosed { input: input5(), closed: true } })
+    let next = ok(saved, edit).show
+    for i in [0u64, 7] { assert next.switcher.stingers[i].preload_state == .Missing }
+    assert ok(next, fire).show.switcher.mixes[0].is_idle()
+    let armed = ok(next, .PreloadStinger { slot: 8, media_available: true }).show
+    let undone = ok(armed, .Undo { expected_edit: .None }).show
+    assert undone.inputs[4].playback == saved.inputs[4].playback && undone.switcher.stingers[7].preload_state == .Missing
+}
+
 test "media lists: stepping needs a player, follows play order and stops or wraps at the ends" {
     let show = movie()
     let _ = refused(show, .MediaControl { input: input5(), operation: .Next })

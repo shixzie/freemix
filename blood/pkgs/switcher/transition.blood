@@ -211,6 +211,7 @@ pub struct TransitionRun {
     pub swapped: bool
     pub cut_point_frames: u32
     pub stinger_phase: Option<StingerPhase>
+    pub first_picture_pending: bool = false
 }
 
 pub fn TransitionRun.for_mix(kind: TransitionKind, from: MixSource, to: MixSource, duration_frames: u32) -> TransitionRun {

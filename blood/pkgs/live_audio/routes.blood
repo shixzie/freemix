@@ -59,6 +59,7 @@ priv struct Bank {
     state: Vec<u8>
     /// T-bars as last rendered. A lever move ramps from the position heard.
     bars: Vec<BarMark>
+    cues: [Option<ClipCue>; 17] = [.None; 17]
 }
 
 priv fn make_bank(show: freemix.engine.ShowState) -> Bank {
@@ -106,8 +107,8 @@ priv fn ratio(num: u32, den: u32) -> f32 {
     (num.to_f64() / den.to_f64()).to_f32()
 }
 
-// Same cut point and clip position as the picture. The clip plays from its
-// media input's strip.
+// Same cut point and clip position as the picture. A preloaded clip bypasses
+// the ordinary transport, its follow-video gate and the strip's fader.
 priv fn add_stinger(mut bank: Bank, show: freemix.engine.ShowState, row: u64, slot: u8,
     from: freemix.switcher.MixSource, to: freemix.switcher.MixSource, num: u32, cut: Option<u32>) {
     let desc: Option<freemix.switcher.StingerDescriptor> = .None
@@ -115,7 +116,10 @@ priv fn add_stinger(mut bank: Bank, show: freemix.engine.ShowState, row: u64, sl
     let point = if cut is .Some(c) { c } else if desc is .Some(d) { d.cut_point_frames } else { 0 }
     let base = true
     if desc is .Some(d) {
-        if !(d.audio_policy is .Muted) { add_source(mut bank, show, row, .Input(d.media_input), Ramp {}) }
+        let number = show.switcher.mixes[row].number.to_u64()
+        if !(d.audio_policy is .Muted) && bank.cues[number].is_none() {
+            add_source(mut bank, show, row, .Input(d.media_input), Ramp {})
+        }
         base = !(d.audio_policy is .StingerOnly)
     }
     if base { add_source(mut bank, show, row, if num < point { from } else { to }, Ramp {}) }
