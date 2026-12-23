@@ -134,9 +134,9 @@ pub fn save_session_manifest(path: str, project: freemix.model.Project) needs { 
 /// the engine ShowState via `freemix.engine.from_project`. Each CLI command
 /// calls this fresh from disk, so no in-memory state survives between
 /// invocations.
-pub fn load_session(path: str) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+pub fn load_session(path: str, heal: bool = false) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let recovered = try {
-        freemix.persistence.recover_bundle(path)?
+        freemix.persistence.recover_bundle(path, heal)?
     } catch {
         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
     }
@@ -256,6 +256,9 @@ pub fn apply_engine_command(
     payload: str,
 ) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let base_revision = session.revision
+    if session.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
+        fail CliFailure.domain("journal sequence or revision exhausted")
+    }
     let key = "cli-r${base_revision}-s${session.head_sequence + 1u64}"
     let command_id = "command-${key}"
     let receipt_log: Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>)> = []
@@ -305,7 +308,7 @@ pub fn apply_engine_command(
                         if mutation.sequence % 30 == 0 {
                             let _ = freemix.persistence.checkpoint_and_compact(path, updated_project, mutation.sequence)?
                         } else {
-                            freemix.persistence.save_project_at(path, updated_project, mutation.sequence)?
+                            freemix.persistence.save_project_at(path, updated_project, mutation.sequence, .Some(new_revision))?
                         }
                     } catch {
                         e => fail CliFailure.domain("revision ${new_revision} committed in the journal; manifest save failed: ${e.message()}")

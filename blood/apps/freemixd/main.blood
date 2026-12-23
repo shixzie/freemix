@@ -161,6 +161,18 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
 } {
+    if options.recover_to_checkpoint &&
+        (try std.sys.Fs.exists(freemix.persistence.manifest_path(options.bundle))) != .Ok(true) {
+        std.sys.Stdio.eprintln("freemixd: --recover-to-checkpoint requires an existing project.json")
+        return 1
+    }
+    let writer = freemix.persistence.lock_project_writer(options.bundle) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemixd: project writer lock failed: ${e.message()}")
+            return 1
+        }
+    }
+    defer std.sys.Fs.close_quiet(move writer)
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -178,6 +190,15 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         .LoadedExisting => "loaded existing",
     }
     std.sys.Stdio.eprintln("freemixd: ${bundle_status} bundle `${ready.root}` (schema ${ready.project.schema_version})")
+    if options.recover_to_checkpoint {
+        let report = freemix.persistence.abandon_to_checkpoint(ready.root) catch {
+            e => {
+                std.sys.Stdio.eprintln("freemixd: checkpoint recovery failed: ${e.message()}")
+                return 1
+            }
+        }
+        report_abandoned(report)
+    }
     let config = control_config_for(options, ready.project.clone()).with_now(std.sys.Clock.now() / 1_000_000)
     // A process starts with an empty in-memory durable event ring. Force a
     // fresh snapshot for clients holding a cursor from a previous process.

@@ -37,6 +37,7 @@ pub struct DaemonRuntimeOptions {
     pub keys: StaticDigests
     pub advertise: bool = false
     pub sim_mode: bool
+    pub recover_to_checkpoint: bool = false
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     pub headless: bool
     pub once: bool
@@ -129,6 +130,8 @@ pub fn daemon_help_text() -> str {
     out.push("  separate plain HTTP viewer on --live-lan-listen. Use a trusted network.\n")
     out.push("  MP4 recording supports automatic repair at startup and --record-fallback-dir.\n")
     out.push("  Supply distinct existing directories. A .mkv recorder writes directly to disk.\n")
+    out.push("  --recover-to-checkpoint archives the old journal in journal/ before discarding\n")
+    out.push("  uncheckpointed edits. It requires an existing, valid project manifest.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -192,11 +195,6 @@ priv fn resolve_serve(
             if file is .Some(movie) && !movie.ends_with(".mp4") {
                 fail freemix.daemon_arguments.ArgError { message: "--record-fallback-dir requires .mp4 recording outputs" }
             }
-        }
-    }
-    if config.recover_to_checkpoint {
-        fail freemix.daemon_arguments.ArgError {
-            message: "--recover-to-checkpoint is not supported by the pure-Blood control daemon; recovery replays the committed journal prefix"
         }
     }
     let listen_port = std.sys.SocketAddr.port(config.listen.clone())
@@ -320,6 +318,7 @@ priv fn resolve_serve(
         }
         advertise: config.web_listen is .Some(_) && web.advertises(listener_addr)
         sim_mode: !config.native_media
+        recover_to_checkpoint: config.recover_to_checkpoint
         native: if config.native_media { .Some(config.clone()) } else { .None }
         headless: config.headless
         once: config.once

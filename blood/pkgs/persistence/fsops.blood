@@ -73,6 +73,42 @@ pub fn write_text_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails 
     write_bytes_atomic(path, std.bytes.of_str(text))?
 }
 
+/// A project, autosave or splice may contain credentials. Stage it privately,
+/// flush before publishing the new name, and flush the directory afterwards.
+priv fn publish_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PersistenceError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600) catch { e => fail fs_io_detail(path, e) }
+    if (try std.sys.AtomicFile.write_all(staged, bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail fs_io_detail(path, e)
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Stable) catch { e => fail fs_io_detail(path, e) }
+}
+
+/// Hold across bootstrap, recovery, all appends and the final checkpoint.
+/// Locking the journal itself would release protection on the next rename.
+pub fn lock_project_writer(root: str) -> std.os.Fd needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    ensure_dir(root)?
+    let path = join_path(root, ".writer.lock")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch {
+        e => fail fs_io_detail(path, e)
+    }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.kind == .File {
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+            .Ok(_) => return move fd,
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                if e.kind == .WouldBlock {
+                    fail PersistenceError.Io { path, detail: "another writer holds this project" }
+                }
+                fail fs_io_detail(path, e)
+            },
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail PersistenceError.Io { path, detail: "invalid project lock file" }
+}
+
 pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { PersistenceError } {
     try {
         std.sys.Fs.make_dir_all(path)?
@@ -81,18 +117,18 @@ pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { PersistenceError
     }
 }
 
-/// Appends bytes with `OpenHow.Append`, flushes with `SyncMode.Stable`, and
+/// Appends to an existing single-writer log, flushes with `SyncMode.Stable`, and
 /// closes the linear descriptor on every path. A torn write is therefore
 /// possible on crash (and detected by the journal checksum), never silently
 /// acknowledged.
 pub fn append_bytes_durable(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { PersistenceError } {
     let fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        std.sys.Fs.open(path, .ReadWriteNoFollow)?
     } catch {
         e => fail fs_io_error(path, e)
     }
     let outcome: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, bytes.view_of())?
+        let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, bytes.view_of())?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
         Result<(), std.sys.IoError>.Ok(())
     } catch {

@@ -353,6 +353,12 @@ test "journal: crash-cut sweep over every byte prefix recovers a valid committed
         assert line_ends.len() == 3
         let cut_root = "cut.freemix"
         save_project_bundle(cut_root, project.clone())?
+        // The compacted log cannot belong to a standalone, sequence-0
+        // manifest. Copy its matching durable manifest for every crash cut.
+        std.sys.Fs.make_dir_all(journal_directory(cut_root))?
+        std.sys.Fs.write(journal_path(cut_root), raw)?
+        assert (try recover_bundle(cut_root)) is .Err(.JournalUnknownCheckpoint { .. })
+        save_project_at(cut_root, project, 1, .Some(1))?
         for cut in 0..=raw.len() {
             let prefix: Vec<u8> = Vec.new()
             for i in 0..cut {
@@ -401,6 +407,13 @@ test "journal: crash-cut sweep over every byte prefix recovers a valid committed
                     again.push(raw[i])
                 }
                 std.sys.Fs.write(journal_path(cut_root), again)?
+                if cut < line_ends[0] {
+                    // A torn checkpoint must not reset an acknowledged revision
+                    // to zero. Only explicit operator recovery may lose receipts.
+                    assert (try recover_bundle(cut_root)) is .Err(.JournalUnknownCheckpoint { .. })
+                    assert std.sys.Fs.read(journal_path(cut_root))? == again
+                    continue
+                }
                 let recovered = recover_bundle(cut_root)?
                 assert recovered.last_revision == expected_rev
                 let healed = scan_journal(cut_root)?
@@ -420,12 +433,9 @@ test "journal: crash-cut sweep over every byte prefix recovers a valid committed
                     assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
                     assert receipt_for_key(recovered.receipts.view_of(), "k2").is_some()
                     assert recovered.replayed_records == 1
-                } else if cut >= line_ends[0] {
+                } else {
                     assert recovered.receipts.len() == 1
                     assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
-                    assert recovered.replayed_records == 0
-                } else {
-                    assert recovered.receipts.len() == 0
                     assert recovered.replayed_records == 0
                 }
             }

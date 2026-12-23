@@ -1,0 +1,141 @@
+namespace freemix.persistence
+
+test "checkpoint recovery: interrupted compaction keeps all applied receipts and archives only once" {
+    provide { std.sys.MemFs } {
+        let root = "repair.freemix"
+        let a = freemix.model.Project { name: "A" }
+        let b = freemix.model.Project { name: "B" }
+        let c = freemix.model.Project { name: "C" }
+        let _ = append_project(root, 0, "key-a", "first", "edit", 0, a, b)?
+        let _ = append_irreversible(root, 1, "key-b", "sent", "play", 8)?
+        let _ = append_refusal(root, 1, "key-c", "rejected", "edit", "conflict", "not allowed", false)?
+        let _ = append_project(root, 1, "private-key", "retry-1-private-key", "private-content", 0, b, c)?
+        // Simulate a crash after publishing the new manifest, before the journal rename.
+        save_project_at(root, b, 3, .Some(1))?
+        assert recover_bundle(root)?.project == c
+        let raw = std.sys.Fs.read_text(journal_path(root))?
+        let report = abandon_to_checkpoint(root)?
+        assert report.sequence == 3 && report.revision == 1
+        assert report.receipts_kept == 3 && !report.receipts_lost
+        assert report.batches.len() == 1 && report.batches[0].line == 5
+        assert report.batches[0].sequence == .Some(4)
+        assert report.batches[0].command_sha256 == .Some(sha256_text("retry-1-private-key"))
+        assert !std.text.show(report).contains("private-")
+        let .Some(name) = report.archive else { assert false; return }
+        assert std.sys.Fs.read_text(join_path(journal_directory(root), name))? == raw
+        let recovered = recover_bundle(root)?
+        assert recovered.project == b && recovered.last_revision == 1 && recovered.head_sequence == 3
+        assert replay_receipt(recovered, "key-b") == .Some(receipt_accepted("key-b", "sent", 1, 8))
+        assert replay_receipt(recovered, "key-c") is .Some(_)
+        assert replay_receipt(recovered, "private-key") is .None
+        let again = abandon_to_checkpoint(root)?
+        assert again.batches.is_empty() && again.archive is .None
+        let next = append_project(root, 1, "private-key", "fresh", "edit", 0, b, c)?
+        assert next.sequence == 4 && next.revision == 2 && recover_bundle(root)?.project == c
+    }
+}
+
+test "checkpoint recovery: corrupt interior and torn tail are reported without reflecting payloads" {
+    provide { std.sys.MemFs } {
+        let root = "broken.freemix"
+        let a = freemix.model.Project { name: "A" }
+        let _ = append_project(root, 0, "one", "1", "edit", 0, a, a)?
+        let _ = checkpoint_and_compact(root, a, 1)?
+        let anchor = std.sys.Fs.read_text(journal_path(root))?
+        let record = encode_journal_entry(.Mutation(accepted_mutation(3, 2, "hidden-key", "3", "hidden-text", 0)))?
+        let raw = "${anchor}hidden-token\n${record}hidden-tail"
+        std.sys.write_text(journal_path(root), raw)?
+        assert (try recover_bundle(root)) is .Err(.JournalCorrupt { .. })
+        assert std.sys.Fs.read_text(journal_path(root))? == raw
+        let report = abandon_to_checkpoint(root)?
+        assert !report.receipts_lost && report.receipts_kept == 1
+        assert report.batches.len() == 3 && report.batches[0].sequence is .None
+        assert report.batches[1].sequence == .Some(3) && report.batches[2].sequence is .None
+        assert !std.text.show(report).contains("hidden")
+        assert std.sys.Fs.read_text(journal_path(root))? == anchor
+    }
+}
+
+test "checkpoint recovery: a damaged or missing anchor requires an independent revision watermark" {
+    provide { std.sys.MemFs } {
+        let root = "header.freemix"
+        let a = freemix.model.Project { name: "Saved" }
+        let _ = append_project(root, 0, "k", "1", "change", 0, a, a)?
+        let _ = append_irreversible(root, 1, "k2", "2", "take", 6)?
+        let _ = checkpoint_and_compact(root, a, 2)?
+        let raw = "bad header\n"
+        std.sys.write_text(journal_path(root), raw)?
+        assert (try recover_bundle(root)) is .Err(.JournalUnknownCheckpoint { .. })
+        assert std.sys.Fs.read_text(journal_path(root))? == raw
+        let report = abandon_to_checkpoint(root)?
+        assert report.receipts_lost && report.receipts_kept == 0 && report.archive is .Some(_)
+        let opened = recover_bundle(root)?
+        assert opened.head_sequence == 2 && opened.last_revision == 1 && opened.project == a
+        save_project_at(root, a, 2, .Some(2))?
+        assert (try recover_bundle(root)) is .Err(.JournalUnknownCheckpoint { .. })
+        std.sys.Fs.remove(journal_path(root))?
+        save_project_at(root, a, 2)?
+        assert (try abandon_to_checkpoint(root)) is .Err(.JournalUnknownCheckpoint { .. })
+        save_project_at(root, a, 2, .Some(1))?
+        let restored = abandon_to_checkpoint(root)?
+        assert restored.receipts_lost && restored.archive is .None && recover_bundle(root)?.last_revision == 1
+        assert (try save_project_at(root, a, 1, .Some(2))).is_err()
+    }
+}
+
+test "checkpoint recovery: symlinks to another bundle never authorize a read or rewrite" {
+    provide { std.sys.MemFs } {
+        let root = "/links.freemix"
+        let foreign = "/other.freemix"
+        let a = freemix.model.Project { name: "A" }
+        let _ = append_project(foreign, 0, "key", "first", "edit", 0, a, a)?
+        let raw = std.sys.Fs.read_text(journal_path(foreign))?
+        save_project_bundle(root, a)?
+        std.sys.Fs.symlink(journal_directory(foreign), journal_directory(root))?
+        assert (try abandon_to_checkpoint(root)).is_err()
+        assert (try append_project(root, 1, "key2", "second", "edit", 0, a, a)).is_err()
+        std.sys.Fs.remove(journal_directory(root))?
+        ensure_dir(journal_directory(root))?
+        std.sys.Fs.symlink(journal_path(foreign), journal_path(root))?
+        assert (try abandon_to_checkpoint(root)).is_err()
+        std.sys.Fs.remove(manifest_path(root))?
+        std.sys.Fs.symlink(manifest_path(foreign), manifest_path(root))?
+        assert (try load_project_bundle(root)).is_err()
+        assert std.sys.Fs.read_text(journal_path(foreign))? == raw
+    }
+}
+
+test "checkpoint recovery: every simulated disk failure leaves a recoverable journal or its private archive" {
+    let failures = 0u64
+    let completed = 0u64
+    for step in 1..48 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let root = "/crash.freemix"
+            let a = freemix.model.Project { name: "Saved" }
+            let b = freemix.model.Project { name: "New" }
+            let _ = append_project(root, 0, "key", "first", "edit", 0, a, b)?
+            let before = std.sys.Fs.read_text(journal_path(root))?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: step, space: 0, ordered_volatile: true })
+            let result = try abandon_to_checkpoint(root)
+            if result.is_err() { failures += 1 } else { completed += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            std.sim.Disk.crash(step)
+            let actual = recover_bundle(root)?
+            if actual.last_revision == 1 {
+                assert actual.project == b && result.is_err()
+                assert std.sys.Fs.read_text(journal_path(root))? == before
+            } else {
+                assert actual.project == a && actual.last_revision == 0
+                let found = false
+                for leaf in std.sys.Fs.list(journal_directory(root))? {
+                    if leaf.name.starts_with("abandoned-") {
+                        assert std.sys.Fs.read_text(join_path(journal_directory(root), leaf.name))? == before
+                        found = true
+                    }
+                }
+                assert found
+            }
+        }
+    }
+    assert failures > 3 && completed > 0
+}

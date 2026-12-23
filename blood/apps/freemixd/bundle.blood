@@ -82,6 +82,9 @@ pub fn ensure_daemon_bundle(root: str) -> BundleReady needs { std.sys.Fs } fails
         }
         return BundleReady { root: root.clone(), project, status: BundleStatus.LoadedExisting }
     }
+    if (try std.sys.Fs.exists(freemix.persistence.journal_path(root))) != .Ok(false) {
+        fail BootError.Persistence { detail: "the journal exists or is inaccessible, but project.json is missing" }
+    }
     let project = default_demo_project()?
     try {
         freemix.persistence.save_project_bundle(root.clone(), project.clone())?
@@ -89,6 +92,27 @@ pub fn ensure_daemon_bundle(root: str) -> BundleReady needs { std.sys.Fs } fails
         error => fail BootError.Persistence { detail: freemix.persistence.PersistenceError.message(error) }
     }
     BundleReady { root: root.clone(), project, status: BundleStatus.CreatedDefault }
+}
+
+priv fn journal_num(n: Option<u64>) -> str {
+    if n is .Some(v) { "${v}" } else { "unreadable" }
+}
+
+/// Audit only the command digest. Even a syntactically valid command ID can
+/// contain the private retry key supplied by an HTTP client.
+priv fn report_abandoned(report: freemix.persistence.AbandonReport) needs { std.sys.Stdio } {
+    for batch in report.batches {
+        let command = batch.command_sha256 ?? "unreadable"
+        let line = "FREEMIXD_JOURNAL\tv=1\tabandoned_batch=${journal_num(batch.sequence)}"
+        line.push("\tbase_revision=${journal_num(batch.base_revision)}\trevision=${journal_num(batch.revision)}")
+        line.push("\tcommand_sha256=${command}\tline=${batch.line}")
+        std.sys.Stdio.eprintln(line)
+    }
+    let summary = "FREEMIXD_JOURNAL\tv=1\trecover_to_checkpoint=1\tabandoned_batches=${report.batches.len()}"
+    summary.push("\tserving_revision=${report.revision}\tkept_receipts=${report.receipts_kept}")
+    summary.push("\treceipt_history_lost=${report.receipts_lost}")
+    if report.archive is .Some(archive) { summary.push("\tarchive=${archive}") }
+    std.sys.Stdio.eprintln(summary)
 }
 
 /// Builds the control-authority configuration attached to the daemon bundle.

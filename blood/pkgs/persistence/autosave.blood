@@ -96,7 +96,7 @@ pub fn write_autosave(root: str, project: freemix.model.Project, retain: u64) ->
         last + 1
     }
     let path = autosave_file_path(root, generation)?
-    write_text_atomic(path, manifest)?
+    publish_private(path, std.bytes.of_str(manifest))?
     let keep_existing: u64 = if retain > 0 { retain - 1 } else { 0 }
     let pruned: Vec<u64> = Vec.new()
     if existing.len() > keep_existing {

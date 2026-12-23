@@ -21,9 +21,10 @@ pub fn project_delta(
 ) -> ProjectDelta fails { PersistenceError } {
     let a = encode_project_document(previous)?
     let b = encode_project_document(next)?
-    // Allow space for the largest applied_sequence in a future checkpoint.
-    if b.len() > MAX_MANIFEST_BYTES - 19 {
-        fail PersistenceError.ManifestTooLarge { bytes: b.len() + 19, maximum: MAX_MANIFEST_BYTES }
+    // The longest checkpoint writes two 20-digit watermarks in place of
+    // the canonical standalone `0` and `null`.
+    if b.len() > MAX_MANIFEST_BYTES - 35 {
+        fail PersistenceError.ManifestTooLarge { bytes: b.len() + 35, maximum: MAX_MANIFEST_BYTES }
     }
     let limit = std.num.min<u64>(a.len(), b.len())
     let prefix = 0u64

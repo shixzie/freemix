@@ -110,6 +110,11 @@ test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
         }
         assert corrupt
         assert std.sys.Fs.read_text("corrupt.freemix/project.json")? == "not-json"
+        std.sys.Fs.make_dir_all("lost.freemix/journal")?
+        std.sys.write_text("lost.freemix/journal/journal.log", "surviving data")?
+        assert (try ensure_daemon_bundle("lost.freemix")).is_err()
+        assert !std.sys.Fs.exists("lost.freemix/project.json")?
+        assert std.sys.Fs.read_text("lost.freemix/journal/journal.log")? == "surviving data"
     }
 }
 

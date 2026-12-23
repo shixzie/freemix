@@ -2,7 +2,7 @@ namespace freemix.persistence
 
 /// A decoded `.freemix` bundle: its durable manifest plus the absolute root
 /// it lives at. `project.json` is the model's exact `ProjectDocument`
-/// (`schema_version` + `project`), schema 118.
+/// (schema 118, journal watermarks and project).
 @derive(Eq, Show)
 pub struct LoadedBundle {
     pub root: str
@@ -39,11 +39,16 @@ pub fn encode_project_document(project: freemix.model.Project) -> str fails { Pe
     encode_project_at(project, 0)?
 }
 
-priv fn encode_project_at(project: freemix.model.Project, sequence: u64) -> str fails { PersistenceError } {
+priv fn encode_project_at(project: freemix.model.Project, sequence: u64, revision: Option<u64> = .None)
+    -> str fails { PersistenceError } {
     validate_persistable_project(project)?
+    if revision is .Some(r) && r > sequence {
+        fail PersistenceError.InvalidRecord { detail: "project revision exceeds its applied sequence" }
+    }
     let doc = freemix.model.ProjectDocument {
         schema_version: PROJECT_SCHEMA_VERSION
         applied_sequence: sequence
+        applied_revision: revision
         project: project.clone()
     }
     std.json.encode(doc)
@@ -73,24 +78,26 @@ priv fn decode_manifest(source: str) -> freemix.model.ProjectDocument fails { Pe
     if doc.project.schema_version != PROJECT_SCHEMA_VERSION {
         fail PersistenceError.UnsupportedSchema { found: doc.project.schema_version, expected: PROJECT_SCHEMA_VERSION }
     }
+    if doc.applied_revision is .Some(r) && r > doc.applied_sequence {
+        fail PersistenceError.InvalidRecord { detail: "project revision exceeds its applied sequence" }
+    }
     validate_persistable_project(doc.project)?
     doc
 }
 
 /// Atomically saves `project` to `<root>/project.json`, creating the bundle
-/// directory if needed. `std.sys.Fs.write_atomic` stages a temporary sibling
-/// and renames it over the manifest, so readers observe either the old or
-/// the new valid JSON, never a partial write. A clean save clears any
-/// pending autosave generations.
+/// directory if needed. A private staged file is flushed and renamed over
+/// the manifest. A clean save clears any pending autosave generations.
 pub fn save_project_bundle(root: str, project: freemix.model.Project) needs { std.sys.Fs } fails { PersistenceError } {
     save_project_at(root, project, 0)?
 }
 
 /// Publish the new manifest before compacting its journal. If interrupted between
 /// the two renames, recovery skips the prefix already included in the manifest.
-pub fn save_project_at(root: str, project: freemix.model.Project, sequence: u64) needs { std.sys.Fs } fails { PersistenceError } {
+pub fn save_project_at(root: str, project: freemix.model.Project, sequence: u64, revision: Option<u64> = .None)
+    needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
-    let manifest = encode_project_at(project, sequence)?
+    let manifest = encode_project_at(project, sequence, revision)?
     let bytes = std.bytes.of_str(manifest)
     if bytes.len() > MAX_MANIFEST_BYTES {
         fail PersistenceError.ManifestTooLarge { bytes: bytes.len(), maximum: MAX_MANIFEST_BYTES }
@@ -114,7 +121,7 @@ pub fn save_project_at(root: str, project: freemix.model.Project, sequence: u64)
         .None => ensure_dir(root)?,
     }
     ensure_dir(root)?
-    write_text_atomic(manifest_path(root), manifest)?
+    publish_private(manifest_path(root), bytes)?
     clear_autosave_directory(root)?
 }
 
@@ -138,7 +145,7 @@ priv fn load_manifest(root: str) -> freemix.model.ProjectDocument needs { std.sy
     require_bundle_root(root)?
     let path = manifest_path(root)
     let manifest_stat = try {
-        std.sys.Fs.stat(path)?
+        std.sys.Fs.lstat(path)?
     } catch {
         e => match e.kind {
             std.sys.IoKind.NotFound => fail PersistenceError.NotABundle { path: root.clone() }
@@ -151,7 +158,12 @@ priv fn load_manifest(root: str) -> freemix.model.ProjectDocument needs { std.sy
     if manifest_stat.len > MAX_MANIFEST_BYTES {
         fail PersistenceError.ManifestTooLarge { bytes: manifest_stat.len, maximum: MAX_MANIFEST_BYTES }
     }
-    let manifest = read_text_bounded(path, MAX_MANIFEST_BYTES, "project manifest")?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_MANIFEST_BYTES) catch {
+        e => fail fs_io_error(path, e)
+    }
+    let manifest = std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => fail PersistenceError.MalformedManifest { detail: "file is not valid UTF-8" }
+    }
     decode_manifest(manifest)?
 }
 

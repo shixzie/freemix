@@ -45,11 +45,35 @@ fn path_exists_fs(path: str) -> bool needs { std.sys.Fs } fails { CliFailure } {
     }
 }
 
-pub fn cmd_new(path: str, name: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    if path_exists_fs(path)? {
+/// Only a writer may heal or compact a journal. Share the same advisory lock
+/// with the daemon for the whole local read/modify/write transaction.
+priv fn begin_local(path: str, create: bool) -> std.os.Fd needs { std.sys.Fs } fails { CliFailure } {
+    freemix.persistence.require_bundle_root(path) catch { e => fail CliFailure.domain(e.message()) }
+    if create {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { _ => fail CliFailure.domain("cannot create destination directory") }
+        }
+        std.sys.Fs.create_dir_mode(path, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => fail CliFailure.domain("destination bundle already exists: ${path}"),
+            _ => fail CliFailure.domain("cannot create bundle: ${path}"),
+        }
+    } else if !path_exists_fs(path)? {
+        fail CliFailure.domain("`${path}` does not exist")
+    } else if freemix.persistence.bundle_availability(path) != .Available {
+        fail CliFailure.domain("`${path}` is not a .freemix directory bundle containing project.json")
+    }
+    let fd = freemix.persistence.lock_project_writer(path) catch { e => fail CliFailure.domain(e.message()) }
+    if create && (try std.sys.Fs.exists(freemix.persistence.manifest_path(path))) != .Ok(false) {
+        std.sys.Fs.close_quiet(move fd)
         fail CliFailure.domain("destination bundle already exists: ${path}")
     }
+    move fd
+}
+
+pub fn cmd_new(path: str, name: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
     let project = default_project(name)?
+    let writer = begin_local(path, true)?
+    defer std.sys.Fs.close_quiet(move writer)
     save_session_manifest(path, project.clone())?
     let show = try {
         freemix.engine.from_project(project.clone())?
@@ -75,7 +99,9 @@ pub fn cmd_status(path: str, json: bool) -> CliOutcome needs { std.sys.Fs } fail
 }
 
 pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    let session = load_session(path)?
+    let writer = begin_local(path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let session = load_session(path, true)?
     let id = match resolve_input(session.show.clone(), input.clone()) {
         .Some(found) => found
         .None => fail CliFailure.domain("unknown input `${input}`")
@@ -95,7 +121,9 @@ pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { std.sys.Fs } fai
 }
 
 pub fn cmd_cut(path: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    let session = load_session(path)?
+    let writer = begin_local(path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let session = load_session(path, true)?
     let next = apply_engine_command(path, session, freemix.engine.EngineCommand.Cut, 0u32, "cut")?
     let program = program_value(next.show.clone())
     let name = show_input_name(next.show.clone(), input_id(program))
@@ -104,7 +132,9 @@ pub fn cmd_cut(path: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure 
 }
 
 pub fn cmd_fade(path: str, frames: u32) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    let session = load_session(path)?
+    let writer = begin_local(path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let session = load_session(path, true)?
     let payload = "fade frames=${frames}"
     let next = apply_engine_command(
         path,
@@ -133,10 +163,9 @@ pub fn cmd_render(
 }
 
 pub fn cmd_demo(path: str, output: Option<str>) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
-    if path_exists_fs(path)? {
-        fail CliFailure.domain("destination bundle already exists: ${path}")
-    }
     let project = default_project(DEMO_SHOW_NAME)?
+    let writer = begin_local(path, true)?
+    defer std.sys.Fs.close_quiet(move writer)
     save_session_manifest(path, project.clone())?
     let session = load_session(path)?
     let initial_status = build_status(session.project.clone(), session.show.clone(), session.revision)

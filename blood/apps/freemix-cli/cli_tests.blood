@@ -482,6 +482,27 @@ test "cli: status/render/preview/cut on missing or non-bundle paths fail cleanly
     }
 }
 
+test "cli: status is read-only while local edits respect the daemon writer lock" {
+    provide { std.sys.MemFs } {
+        let root = "busy.freemix"
+        assert run_cli(["new", root.clone()].to_vec()).exit_code == 0
+        assert run_cli(["preview", root.clone(), "2"].to_vec()).exit_code == 0
+        let path = freemix.persistence.journal_path(root)
+        let damaged = "${std.sys.Fs.read_text(path)?}torn"
+        std.sys.write_text(path, damaged)?
+        let writer = freemix.persistence.lock_project_writer(root)?
+        let status = run_cli(["status", root.clone()].to_vec())
+        let cut = run_cli(["cut", root.clone()].to_vec())
+        std.sys.Fs.close_quiet(move writer)
+        assert cut.exit_code == 1 && cut.stderr.contains("another writer")
+        assert status.exit_code == 0 && status.stdout.contains("revision=1")
+        assert std.sys.Fs.read_text(path)? == damaged
+        assert run_cli(["cut", root.clone()].to_vec()).exit_code == 0
+        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text(freemix.persistence.manifest_path(root))?)?
+        assert doc.applied_revision == .Some(2) && doc.applied_sequence == 2
+    }
+}
+
 test "cli: journal retains accepted and refused receipts with advances only on accepted" {
     provide { std.sys.MemFs } {
         assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8

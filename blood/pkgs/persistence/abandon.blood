@@ -1,0 +1,142 @@
+namespace freemix.persistence
+
+/// Only identifiers are kept for the startup audit. In particular a malformed
+/// line never crosses the diagnostics boundary, even as an error message.
+@derive(Eq, Show)
+pub struct AbandonedBatch {
+    pub line: u64
+    pub sequence: Option<u64> = .None
+    pub base_revision: Option<u64> = .None
+    pub revision: Option<u64> = .None
+    /// Some clients derive their command ID from a private retry key.
+    pub command_sha256: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AbandonReport {
+    pub sequence: u64
+    pub revision: u64
+    pub batches: Vec<AbandonedBatch> = []
+    pub receipts_kept: u64 = 0
+    pub receipts_lost: bool = false
+    /// A generated leaf below journal/, present only after a successful copy.
+    pub archive: Option<str> = .None
+}
+
+priv struct AbandonPlan {
+    report: AbandonReport
+    anchor: JournalCheckpoint = JournalCheckpoint {}
+    intact: bool = false
+}
+
+priv fn abandon_line(bytes: [u8], number: u64) -> Option<JournalEntry> {
+    if bytes.len() >= MAX_JOURNAL_CHECKPOINT_BYTES { return .None }
+    let .Ok(line) = (try std.text.from_utf8_slice(bytes)) else { return .None }
+    let .Ok(entry) = (try decode_journal_line(line, number)) else { return .None }
+    .Some(move entry)
+}
+
+/// A crash between the two checkpoint renames can leave an older anchor.
+/// Preserve receipts only if the contiguous, committed prefix reaches the
+/// exact sequence and revision published in the manifest.
+priv fn keep_applied(mut plan: AbandonPlan, record: JournalMutation) -> bool {
+    if !plan.intact || plan.anchor.sequence >= plan.report.sequence || !record.committed ||
+        record.sequence != plan.anchor.sequence + 1 || record.base_revision != plan.anchor.revision { return false }
+    plan.anchor.sequence = record.sequence
+    plan.anchor.revision = record.revision
+    if record.receipt is .Some(r) {
+        plan.anchor.receipts = insert_receipt(plan.anchor.receipts, r)
+    }
+    true
+}
+
+priv fn abandon_plan(raw: [u8], sequence: u64, revision: Option<u64>) -> AbandonPlan fails { PersistenceError } {
+    let plan = AbandonPlan { report: AbandonReport { sequence, revision: revision ?? 0 } }
+    let start = 0u64
+    let line = 0u64
+    while start < raw.len() {
+        line += 1
+        if line > MAX_UNAPPLIED_JOURNAL_BATCHES + 2 {
+            fail PersistenceError.UnappliedLimit { count: line - 1, bytes: raw.len() }
+        }
+        let end = start
+        while end < raw.len() && raw[end] != '\n' { end += 1 }
+        let complete = end < raw.len()
+        let entry = abandon_line(raw[start..end], line)
+        start = end + 1
+        if line == 1 && entry is .Some(.Checkpoint(anchor)) {
+            if complete && anchor.sequence <= sequence && anchor.revision <= anchor.sequence &&
+                (try validate_checkpoint(anchor)).is_ok() {
+                plan.anchor = anchor.clone()
+                plan.intact = true
+            }
+            continue
+        }
+        if entry is .Some(.Mutation(record)) && (try validate_mutation(record)).is_ok() {
+            if complete && keep_applied(mut plan, record) { continue }
+            plan.report.batches.push(AbandonedBatch {
+                line, sequence: .Some(record.sequence), base_revision: .Some(record.base_revision),
+                revision: .Some(record.revision), command_sha256: .Some(sha256_text(record.command_id)),
+            })
+        } else {
+            plan.report.batches.push(AbandonedBatch { line })
+        }
+        // A gap before the watermark invalidates all receipt provenance.
+        if plan.anchor.sequence < sequence { plan.intact = false }
+    }
+    let known = plan.intact && plan.anchor.sequence == sequence
+    if known && (revision is .None || revision == .Some(plan.anchor.revision)) {
+        plan.report.revision = plan.anchor.revision
+    } else {
+        if sequence != 0 && revision is .None {
+            fail PersistenceError.JournalUnknownCheckpoint { sequence }
+        }
+        plan.report.receipts_lost = sequence > 0
+        plan.anchor = JournalCheckpoint { sequence, revision: plan.report.revision }
+    }
+    plan.report.receipts_kept = plan.anchor.receipts.len()
+    move plan
+}
+
+/// A failed archive write must leave the live journal untouched. An exclusive
+/// copy also works when hard links are unavailable. No rotating overwrite.
+priv fn archive_journal(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("abandoned")
+    for attempt in 0..64 {
+        let name = "abandoned-${pid}-${nonce}-${attempt}.log"
+        let path = join_path(dir, name)
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            e => fail fs_io_detail(path, e),
+        }
+        let saved = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        let closed = try std.sys.Fs.close(move fd)
+        if saved is .Err(e) { fail fs_io_detail(path, e) }
+        if closed is .Err(e) { fail fs_io_detail(path, e) }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail fs_io_detail(dir, e) }
+        return name
+    }
+    fail PersistenceError.Io { path: dir.clone(), detail: "could not reserve a journal archive" }
+}
+
+/// Explicit operator recovery only. Caller holds the bundle writer lock.
+/// Loading, validating and archiving all precede the sole publication. A
+/// second call after success has no effect. Never replay discarded actions.
+pub fn abandon_to_checkpoint(root: str) -> AbandonReport needs { std.sys.Fs } fails { PersistenceError } {
+    let manifest = load_manifest(root)?
+    let raw = journal_image(root)?
+    let sequence = manifest.applied_sequence
+    let plan = abandon_plan(raw.view_of(), sequence, manifest.applied_revision)?
+    if raw.len() == 0 && sequence == 0 { return move plan.report }
+    let replacement = encode_journal_bytes(sequence, plan.report.revision, plan.anchor.receipts, [])?
+    if replacement.view_of() != raw.view_of() {
+        let dir = journal_directory(root)
+        ensure_dir(dir)?
+        if raw.len() > 0 { plan.report.archive = .Some(archive_journal(dir, raw.view_of())?) }
+        publish_private(journal_path(root), replacement)?
+    }
+    move plan.report
+}
