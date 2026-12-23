@@ -326,7 +326,28 @@ pub fn playlist_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {
 
 /// Persist elapsed time without moving a cursor beyond an uncommitted take.
 priv fn observe_playlist_position(mut p: freemix.model.Playlist, frame: u64) {
-    if !(p.state is .Playing { .. } | .Armed { .. } | .Paused { .. }) { return }
+    // Absolute schedules and scene animation use the same show clock even
+    // while the sheet is empty, stopped or finished.
     let bound = if p.due_frame() is .Some(due) { due.saturating_sub(1) } else { freemix.model.MAX_PLAYLIST_FRAME }
     p.observed_frame = std.num.max(p.observed_frame, std.num.min(frame, bound))
+}
+
+/// Automatic takes wait for the main picture to settle. A transition on
+/// an independent secondary bank never stalls the main playlist.
+pub fn ShowState.main_settled(show: ShowState) -> bool {
+    let .Some(main) = show.switcher.mix(1) else { return false }
+    if !main.is_idle() || main.fade_to_black.automatic.is_some() { return false }
+    for ch in show.switcher.overlays { if ch.automatic.is_some() { return false } }
+    for title in show.titles { if title.runtime.playback.state is .In | .Out { return false } }
+    true
+}
+
+pub fn ShowState.idle_boundary(show: ShowState) -> bool {
+    if !show.main_settled() || show.current_frame != show.playlist.observed_frame { return false }
+    for mix in show.switcher.mixes {
+        if !mix.is_idle() || mix.fade_to_black.automatic.is_some() { return false }
+        for key in mix.keys { if key is .Some(k) && k.fade.is_some() { return false } }
+    }
+    for output in show.outputs { if output.fade.automatic.is_some() { return false } }
+    true
 }

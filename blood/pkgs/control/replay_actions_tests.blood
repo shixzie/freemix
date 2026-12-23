@@ -2,10 +2,10 @@ namespace freemix.control
 
 priv layer NoReplayWrites: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence } {
     fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str,
-        retryable: bool) -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        retryable: bool, progress: Option<freemix.persistence.JournalProgress>) -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
         fail freemix.persistence.PersistenceError.InvalidRecord { detail: "write failed" }
     }
-    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64)
+    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<freemix.persistence.JournalProgress>)
         -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
         fail freemix.persistence.PersistenceError.InvalidRecord { detail: "write failed" }
     }

@@ -12,7 +12,7 @@ test "service: ProjectPersistence.Disk routes through std.sys.Fs and MemFs" {
             let recovered = ProjectPersistence.recover(root)?
             assert recovered.last_revision == 1
             assert receipt_for_key(recovered.receipts.view_of(), "svc-k1").is_some()
-            let irreversible = ProjectPersistence.append_irreversible(root, 1, "svc-k2", "svc-c2", "take", 5)?
+            let irreversible = ProjectPersistence.append_irreversible(root, 1, "svc-k2", "svc-c2", "take", 5, .None)?
             assert irreversible.revision == 1
             let project2 = freemix.model.Project.new(freemix.types.ProjectId { value: 2 }, "Service Show 2")?
             let report = ProjectPersistence.checkpoint(root, project2.clone(), 2)?

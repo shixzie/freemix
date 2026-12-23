@@ -1,5 +1,32 @@
 namespace freemix_cli_main
 
+test "CLI playlists: idle progress survives read-only status, a refused command and an unrelated edit" {
+    provide { std.sys.MemFs } {
+        for refusal in [false, true] {
+            let p = if refusal { "held.freemix" } else { "idle.freemix" }
+            assert run_cli(["new", p.clone()]).exit_code == 0
+            assert run_cli(["playlist-set", p.clone(), "off", "1:4:600"]).exit_code == 0
+            assert run_cli(["playlist-start", p.clone(), "at:300"]).exit_code == 0
+            let s = load_session(p)?
+            let pos = freemix.persistence.JournalProgress {
+                sequence: s.head_sequence, revision: s.revision, frame: 90,
+                project_sha256: freemix.persistence.project_digest(s.project)?,
+            }
+            freemix.persistence.write_journal_progress(p, pos)?
+            assert run_cli(["playlist-list", p.clone()]).stdout.contains("starts_in=210")
+            assert load_session(p)?.project == s.project
+            if refusal {
+                assert run_cli(["playlist-clear", p.clone()]).exit_code == 1
+                assert load_session(p)?.show.current_frame == 90
+            }
+            assert run_cli(["preview", p.clone(), "2"]).exit_code == 0
+            let saved = load_session(p)?
+            assert saved.project.playlist.observed_frame == 90 && saved.show.current_frame == 90
+            assert saved.progress.is_none() && saved.revision == 3
+        }
+    }
+}
+
 test "offline fades cannot fire an armed playlist or move its saved show clock" {
     provide { std.sys.MemFs } {
         let path = "armed.freemix"

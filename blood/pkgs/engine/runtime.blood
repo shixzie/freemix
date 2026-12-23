@@ -406,7 +406,7 @@ pub fn tick_frame(
     // 4. Rehearsal ticks apply the same operation locally. A persistent host
     // submits it through prepare / append / commit before acquiring pictures.
     observe_playlist_position(mut draft.playlist, frame)
-    if local_playlist && playlist_due(draft, frame) is .Some(operation) {
+    if local_playlist && draft.main_settled() && playlist_due(draft, frame) is .Some(operation) {
         if apply_playlist_control(mut draft, operation, frame, mut events) is .Err(rejection) {
             diagnostics.push(.RefusedWork { frame, detail: rejection.message.clone() })
         }

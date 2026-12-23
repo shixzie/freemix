@@ -1,0 +1,50 @@
+namespace freemix.control
+
+/// Sample only values which can change between authority commands. No
+/// manifest encoding or disk read is necessary on the sampling thread.
+priv fn journal_position(core: ControlCore) -> Option<freemix.persistence.JournalProgress>
+    fails { freemix.persistence.PersistenceError } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let frame = show.playlist.observed_frame
+    let movie = show.playlist_movie_position()
+    let base = core.project_template.playlist
+    if frame == base.observed_frame && movie == base.movie { return .None }
+    if core.project_sha256.is_empty() || core.uncertain_checkpoint.is_some() ||
+        base.state != show.playlist.state || base.next_take != show.playlist.next_take {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "unconfirmed journal position" }
+    }
+    let mark = freemix.persistence.JournalProgress {
+        sequence: core.journal_sequence, revision: core.revision(),
+        project_sha256: core.project_sha256.clone(), frame, movie,
+    }
+    freemix.persistence.verify_progress(core.project_template, mark)?
+    .Some(move mark)
+}
+
+pub fn ControlCore.idle_position(core: ControlCore) -> Option<freemix.persistence.JournalProgress>
+    fails { freemix.persistence.PersistenceError } {
+    if core.bundle_root.is_none() || !freemix.engine.authority_show_view(core.engine).idle_boundary() { return .None }
+    journal_position(core)?
+}
+
+/// Never publish a stage prepared before another command, receipt or save.
+/// Advance the splice base at rename, even if the later directory flush
+/// fails. Concurrent subsequent writes must confirm durability first.
+pub fn ControlCore.publish_idle(mut core: ControlCore, checkpoint: freemix.persistence.IdleCheckpoint)
+    -> bool needs { freemix.persistence.ProjectPersistence } fails { freemix.persistence.PersistenceError } {
+    let .Some(root) = core.bundle_root else { return false }
+    if core.uncertain_checkpoint.is_some() ||
+        !checkpoint.matches(root, core.journal_sequence, core.revision(), core.project_sha256) { return false }
+    let mark = checkpoint.position()
+    if mark.frame > core.now_frame { return false }
+    freemix.persistence.ProjectPersistence.publish_idle(checkpoint)?
+    core.project_template.playlist.observed_frame = mark.frame
+    core.project_template.playlist.movie = mark.movie
+    core.project_sha256 = checkpoint.digest()
+    core.pending_manifest_sync = true
+    true
+}
+
+pub fn ControlCore.idle_flushed(mut core: ControlCore, checkpoint: freemix.persistence.IdleCheckpoint) {
+    if core.project_sha256 == checkpoint.digest() { core.pending_manifest_sync = false }
+}

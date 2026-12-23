@@ -31,7 +31,7 @@ priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine
     }
     // Don't journal a missed transition or touch the T-bar. The following
     // frame rechecks this before taking the entry at its scheduled offset.
-    if tick.show.switcher.mix(1) is .Some(main) && !main.is_idle() { return }
+    if !tick.show.main_settled() { return }
     let revision = core.revision()
     let id = "playlist-clock-${revision}-${frame}"
     if core.playlist_retry is .Some(retry) && retry.revision == revision {

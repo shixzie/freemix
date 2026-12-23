@@ -415,6 +415,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
                     match core.bundle_root.clone() {
                         .Some(root) => {
+                            confirm_checkpoint(mut core, root)?
                             // Recovery uses the project delta, which already contains
                             // the private setting. Omit PINs and display selectors from the audit payload.
                             let payload_json = match cmd.origin {
@@ -440,6 +441,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 error => fail authority_error_from_persistence(error)
                             }
                             core.project_template = draft_project
+                            core.project_sha256 = if mutation.project_delta is .Some(delta) { delta.after.clone() } else { "" }
                             after_append(mut core, root, mutation.sequence, now_ms)
                         }
                         .None => {

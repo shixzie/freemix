@@ -148,6 +148,11 @@ pub struct ControlCore {
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
     pub batches: Vec<freemix.protocol.DurableEventBatch>
+    /// Digest of the exact journal splice base. Computed at open or save and
+    /// reused from the appended delta during ordinary control operations.
+    priv project_sha256: str = ""
+    priv uncertain_checkpoint: Option<str> = .None
+    priv pending_manifest_sync: bool = false
     pub runtime_events: Vec<freemix.engine.EngineRuntimeEvent>
     pub bundle_root: Option<str>
     pub journal_sequence: u64
@@ -181,6 +186,7 @@ pub fn ControlCore.new(
         runtime: freemix.engine.EngineRuntime.new(),
         server: config.server.clone(),
         project_template: template.clone(),
+        project_sha256: if config.bundle_root.is_some() { freemix.persistence.project_digest(template) ?? "" } else { "" },
         batches: Vec.new(),
         runtime_events: Vec.new(),
         bundle_root: config.bundle_root.clone(),

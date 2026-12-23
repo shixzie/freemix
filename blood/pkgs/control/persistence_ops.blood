@@ -118,10 +118,12 @@ pub fn recover_control_core(
         error => fail authority_error_from_persistence(error)
     }
     let show = try {
-        freemix.engine.from_project(recovered.project.clone())?
+        freemix.engine.from_project(recovered.realized_project())?
     } catch {
         _ => fail load_error_authority()
     }
+    let frame = show.current_frame
+    let digest = freemix.persistence.project_digest(recovered.project) catch { error => fail authority_error_from_persistence(error) }
     let receipts = restore_receipts_from_persisted(recovered.receipts.clone())
     let revision = freemix.command.Revision.new(recovered.last_revision)
     let event_sequence = freemix.command.EventSequence.new(recovered.last_revision)
@@ -143,13 +145,14 @@ pub fn recover_control_core(
         runtime: freemix.engine.EngineRuntime.new()
         server: config.server.clone()
         project_template: recovered.project.clone()
+        project_sha256: digest
         batches: Vec.new()
         runtime_events: Vec.new()
         bundle_root: Option.Some(root.clone())
         journal_sequence: recovered.head_sequence
         commits_since_checkpoint: recovered.last_revision.saturating_sub(recovered.checkpoint_revision)
         last_checkpoint_ms: config.now_ms
-        now_frame: recovered.project.playlist.observed_frame
+        now_frame: frame
         now_ms: config.now_ms
         retained_limit: limit
         checkpoint_interval_commits: config.checkpoint_interval_commits
@@ -206,6 +209,33 @@ pub fn new_control_project(
     }
 }
 
+/// A save may fail *after* the atomic manifest rename, including during
+/// journal compaction. Resolve which base won before accepting another edit.
+/// Keep the live show, in-flight work and retry table intact.
+priv fn confirm_checkpoint(mut core: ControlCore, root: str)
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    if core.pending_manifest_sync {
+        freemix.persistence.ProjectPersistence.sync_manifest(root) catch { e => fail authority_error_from_persistence(e) }
+        core.pending_manifest_sync = false
+    }
+    let .Some(candidate) = core.uncertain_checkpoint else { return }
+    let disk = freemix.persistence.ProjectPersistence.recover(root) catch { e => fail authority_error_from_persistence(e) }
+    let digest = freemix.persistence.project_digest(disk.project) catch { e => fail authority_error_from_persistence(e) }
+    if disk.last_revision != core.revision() || disk.head_sequence != core.journal_sequence ||
+        (digest != candidate && digest != core.project_sha256) {
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "journal changed during a failed checkpoint; reopen the project" }
+    }
+    if digest == candidate {
+        // Recovering the new file proves the rename was visible. A failed
+        // directory sync may still lose it on power failure, so retry the
+        // flush before allowing a delta against that file.
+        freemix.persistence.ProjectPersistence.sync_manifest(root) catch { e => fail authority_error_from_persistence(e) }
+    }
+    core.project_template = move disk.project
+    core.project_sha256 = move digest
+    core.uncertain_checkpoint = .None
+}
+
 /// Persists the current show state into the bundle: `checkpoint` (manifest +
 /// journal compaction) when accepted journal records exist, otherwise a plain
 /// manifest save.
@@ -218,25 +248,39 @@ pub fn save_control_project(
             detail: "no bundle root is attached to this authority".clone()
         },
     }
-    let project = project_from_show(core.project_template.clone(), core.show())
-    if core.journal_sequence > 0 {
-        let _ = try {
-            freemix.persistence.ProjectPersistence.checkpoint(
-                root.clone(),
-                project.clone(),
-                core.journal_sequence,
-            )?
-        } catch {
-            error => fail authority_error_from_persistence(error)
+    confirm_checkpoint(mut core, root)?
+    let project = project_from_show(core.project_template, freemix.engine.authority_show_view(core.engine))
+    let digest = freemix.persistence.project_digest(project) catch { e => fail authority_error_from_persistence(e) }
+    try {
+        if core.journal_sequence > 0 {
+            let _ = freemix.persistence.ProjectPersistence.checkpoint(root, project, core.journal_sequence)?
+        } else {
+            freemix.persistence.ProjectPersistence.save_project(root, project)?
         }
-    } else {
-        let _ = try {
-            freemix.persistence.ProjectPersistence.save_project(root.clone(), project.clone())?
-        } catch {
-            error => fail authority_error_from_persistence(error)
+    } catch {
+        error => {
+            core.checkpoint_error = .Some(error.message())
+            if core.project_sha256 != digest && core.journal_sequence > 0 {
+                core.uncertain_checkpoint = .Some(digest.clone())
+            } else if core.journal_sequence == 0 {
+                // A failed first save may have left no manifest at all. An
+                // existing manifest still needs reconciliation on retry.
+                match (try freemix.persistence.ProjectPersistence.load_project(root)) {
+                    .Ok(saved) if saved == project => {
+                        core.project_template = project.clone()
+                        core.project_sha256 = digest.clone()
+                        core.pending_manifest_sync = true
+                    }
+                    .Ok(saved) if saved == core.project_template => (),
+                    .Err(.NotFound { .. } | .NotABundle { .. }) => (),
+                    _ => core.uncertain_checkpoint = .Some(digest.clone()),
+                }
+            }
+            fail authority_error_from_persistence(error)
         }
     }
     core.project_template = project
+    core.project_sha256 = move digest
     core.checkpoint_error = Option.None
     core.commits_since_checkpoint = 0
     core.last_checkpoint_ms = core.now_ms

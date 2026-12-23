@@ -28,6 +28,7 @@ pub struct CliSession {
     pub show: freemix.engine.ShowState
     pub revision: u64
     pub head_sequence: u64
+    pub progress: Option<freemix.persistence.JournalProgress> = .None
     pub prior: Option<freemix.persistence.PersistedReceipt> = .None
 }
 
@@ -143,7 +144,7 @@ pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -
         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
     }
     let show = try {
-        freemix.engine.from_project(recovered.project.clone())?
+        freemix.engine.from_project(recovered.realized_project())?
     } catch {
         e => fail CliFailure.domain("cannot load show from project: ${std.text.show(e)}")
     }
@@ -152,6 +153,7 @@ pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -
         show
         revision: recovered.last_revision
         head_sequence: recovered.head_sequence
+        progress: recovered.progress.clone()
         prior: if retry is .Some(key) { freemix.persistence.replay_receipt(recovered, key) } else { .None }
     }
 }
@@ -261,12 +263,7 @@ pub fn apply_engine_command(
     )
     let prepared_outcome = freemix.engine.prepare(authority, envelope, 0u64)
     match prepared_outcome {
-        .Replayed { .. } => CliSession {
-            project: session.project.clone()
-            show: session.show.clone()
-            revision: base_revision
-            head_sequence: session.head_sequence
-        },
+        .Replayed { .. } => session.clone(),
         .Prepared { prepared } => {
             let receipt = prepared.receipt()
             match receipt {
@@ -279,7 +276,6 @@ pub fn apply_engine_command(
                     let updated_project = match command {
                         .SetPlaylist { .. } | .PlaylistControl { .. } => {
                             let next = session.project.clone()
-                            next.playlist = staged_show.playlist.clone()
                             if staged_show.playlist.next_take != session.show.playlist.next_take {
                                 if staged_show.destination() is .Some(mix) { next.main_mix = .Some(mix) }
                                 else { next = project_with_switcher(next, staged_show)? }
@@ -309,6 +305,10 @@ pub fn apply_engine_command(
                         }
                         _ => project_with_switcher(session.project, staged_show)?,
                     }
+                    // The marker belongs only to the restored show until the
+                    // next edit. Keep session.project as the exact splice base.
+                    updated_project.playlist = staged_show.playlist.clone()
+                    updated_project.playlist.movie = staged_show.playlist_movie_position()
                     let mutation = try {
                         freemix.persistence.append_project(
                             path,
@@ -359,6 +359,7 @@ pub fn apply_engine_command(
                             code.clone(),
                             receipt_message,
                             rejected.retryable,
+                            session.progress,
                         )?
                     } catch {
                         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))

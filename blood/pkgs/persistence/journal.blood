@@ -93,6 +93,9 @@ pub struct JournalMutation {
     pub command_id: str
     pub payload: str
     pub project_delta: Option<ProjectDelta> = Option.None
+    /// A receipt advances the sequence even when the project revision is
+    /// unchanged. Carry the preceding position across that head change.
+    pub progress: Option<JournalProgress> = .None
     pub receipt: Option<PersistedReceipt> = Option.None
     pub committed: bool = true
 }
@@ -245,6 +248,11 @@ pub fn validate_mutation(mutation: JournalMutation) fails { PersistenceError } {
     }
     if mutation.payload.len() > MAX_JOURNAL_RECORD_BYTES {
         fail PersistenceError.RecordTooLarge { bytes: mutation.payload.len(), maximum: MAX_JOURNAL_RECORD_BYTES }
+    }
+    if mutation.progress is .Some(mark) && (mutation.effect == .DeclarativeMutation || mutation.sequence == 0 ||
+        mutation.sequence - 1 != mark.sequence || mutation.base_revision != mark.revision ||
+        mark.frame > freemix.model.MAX_PLAYLIST_FRAME || mark.project_sha256.len() != 64) {
+        fail PersistenceError.InvalidRecord { detail: "invalid receipt position" }
     }
     match mutation.effect {
         .DeclarativeMutation => {
@@ -848,12 +856,14 @@ pub fn append_irreversible(
     command_id: str,
     payload: str,
     target_frame: u64,
+    progress: Option<JournalProgress> = .None,
 ) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     let scan = scan_journal(root)?
     if scan.head_sequence == 0xffffffffffffffffu64 {
         fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" }
     }
     let mutation = irreversible_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
+    mutation.progress = progress.clone()
     require_bundle_root(root)?
     append_scanned_record(root, mutation, scan)?
     mutation
@@ -869,12 +879,14 @@ pub fn append_refusal(
     code: str,
     message: str,
     retryable: bool,
+    progress: Option<JournalProgress> = .None,
 ) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     let scan = scan_journal(root)?
     if scan.head_sequence == 0xffffffffffffffffu64 {
         fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" }
     }
     let mutation = rejected_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, code, message, retryable)
+    mutation.progress = progress.clone()
     require_bundle_root(root)?
     append_scanned_record(root, mutation, scan)?
     mutation
@@ -985,6 +997,11 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
         if record.sequence > manifest.applied_sequence {
             if record.project_delta is .Some(delta) {
                 project = apply_project_delta(project, delta)?
+            } else if record.progress is .Some(mark) {
+                if project_digest(project)? != mark.project_sha256 { fail invalid_progress() }
+                verify_progress(project, mark)?
+                project.playlist.observed_frame = mark.frame
+                project.playlist.movie = mark.movie
             }
         }
         if record.effect is JournalEffect.IrreversibleActionOutcome {

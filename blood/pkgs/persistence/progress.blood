@@ -53,12 +53,14 @@ pub fn write_journal_progress(root: str, progress: JournalProgress) needs { std.
     require_bundle_root(root)?
     if progress.revision > progress.sequence || progress.project_sha256.len() != 64 ||
         progress.frame > freemix.model.MAX_PLAYLIST_FRAME { fail invalid_progress() }
-    let _ = progress_exists(root)?
+    let replacing = progress_exists(root)?
     ensure_dir(journal_directory(root))?
     let checksum = sha256_text(std.json.encode(progress))
     let bytes = std.bytes.of_str(std.json.encode(ProgressDocument { progress: progress.clone(), checksum }))
     if bytes.len() > MAX_JOURNAL_PROGRESS_BYTES { fail invalid_progress() }
     publish_private(journal_progress_path(root), bytes)?
+    // The first idle sample can create journal/ before the first command.
+    if !replacing { sync_manifest_directory(root)? }
 }
 
 priv fn discard_progress(root: str) needs { std.sys.Fs } fails { PersistenceError } {

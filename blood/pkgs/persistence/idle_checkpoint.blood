@@ -1,0 +1,64 @@
+namespace freemix.persistence
+
+/// Prepared on the disk worker. Only publication (a guarded rename) needs
+/// the writer's authority. The worker owns the staging name until then.
+pub struct IdleCheckpoint {
+    priv root: str
+    priv stage: str
+    priv identity: std.sys.Stat
+    priv base: JournalProgress
+    priv digest: str
+}
+
+pub fn IdleCheckpoint.matches(c: IdleCheckpoint, root: str, sequence: u64, revision: u64, digest: str) -> bool {
+    c.root == root && c.base.sequence == sequence && c.base.revision == revision && c.base.project_sha256 == digest
+}
+
+pub fn IdleCheckpoint.position(c: IdleCheckpoint) -> JournalProgress { c.base.clone() }
+
+pub fn IdleCheckpoint.digest(c: IdleCheckpoint) -> str { c.digest.clone() }
+
+/// Re-read the base off the frame thread instead of cloning a large project
+/// under the authority mutex. A newer append may have made this job obsolete.
+pub fn stage_idle_checkpoint(root: str, position: JournalProgress)
+    -> Option<IdleCheckpoint> needs { std.sys.Fs } fails { PersistenceError } {
+    let recovered = recover_bundle(root, false)?
+    let .Some(current) = recovered.progress else { return .None }
+    if current != position { return .None }
+    let next = recovered.realized_project()
+    let digest = project_digest(next)?
+    let path = manifest_path(root)
+    let encoded = encode_project_at(next, position.sequence, .Some(position.revision))?
+    if encoded.len() > MAX_MANIFEST_BYTES {
+        fail PersistenceError.ManifestTooLarge { bytes: encoded.len(), maximum: MAX_MANIFEST_BYTES }
+    }
+    let staged = std.sys.AtomicFile.create(path, 0o600) catch { e => fail fs_io_detail(path, e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer { let _ = try std.sys.Fs.remove_os(tmp) }
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(encoded))?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.stat_fd(fd)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if closed is .Err(e) { fail fs_io_detail(path, e) }
+    let .Ok(identity) = written else { fail PersistenceError.Io { path, detail: "cannot prepare idle checkpoint" } }
+    let stage = tmp.to_str() catch { _ => fail invalid_progress() }
+    .Some(IdleCheckpoint { root: root.clone(), stage, identity, base: position.clone(), digest })
+}
+
+/// Remove an abandoned staging file only if it is still ours.
+pub fn discard_idle_checkpoint(c: IdleCheckpoint) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(c.stage)) is .Ok(st) && st == c.identity { let _ = try std.sys.Fs.remove(c.stage) }
+}
+
+priv fn publish_idle_checkpoint(c: IdleCheckpoint) needs { std.sys.Fs } fails { PersistenceError } {
+    let st = std.sys.Fs.lstat(c.stage) catch { e => fail fs_io_error(c.stage, e) }
+    if st.kind != .File || st != c.identity { fail invalid_progress() }
+    let path = manifest_path(c.root)
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(c.stage), std.path.OsPath.from_str(path)) catch { e => fail fs_io_detail(path, e) }
+}
+
+pub fn sync_manifest_directory(root: str) needs { std.sys.Fs } fails { PersistenceError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root)) catch { e => fail fs_io_detail(root, e) }
+}

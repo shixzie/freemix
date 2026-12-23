@@ -32,16 +32,30 @@ priv fn write_decision(
     mut core: ControlCore, permit: ReplayPermit, key: str, error: Option<freemix.protocol.CommandResult>, now_ms: u64,
 ) -> bool needs { freemix.persistence.ProjectPersistence } {
     let .Some(root) = core.bundle_root.clone() else { return false }
+    if (try confirm_checkpoint(mut core, root)).is_err() { return false }
+    let .Ok(mark) = (try journal_position(core)) else { return false }
+    let digest = ""
+    if mark is .Some(position) {
+        let projected = core.project_template.clone()
+        projected.playlist.observed_frame = position.frame
+        projected.playlist.movie = position.movie
+        digest = freemix.persistence.project_digest(projected) catch { _ => return false }
+    }
     let written = try {
         if error is .Some(.Rejected { code, message, retryable, .. }) {
             freemix.persistence.ProjectPersistence.append_refusal(root, core.revision(), key, permit.id,
-                permit.operation, code, message, retryable)?
+                permit.operation, code, message, retryable, mark)?
         } else {
             freemix.persistence.ProjectPersistence.append_irreversible(root, core.revision(), key,
-                permit.id, permit.operation, 0)?
+                permit.id, permit.operation, 0, mark)?
         }
     }
     let .Ok(mutation) = written else { return false }
+    if mark is .Some(position) {
+        core.project_template.playlist.observed_frame = position.frame
+        core.project_template.playlist.movie = position.movie
+        core.project_sha256 = move digest
+    }
     after_append(mut core, root, mutation.sequence, now_ms)
     let .Some(receipt) = mutation.receipt else { return false }
     let records = restore_receipts_from_persisted([receipt.clone()])
