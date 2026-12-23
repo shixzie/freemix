@@ -1,0 +1,62 @@
+namespace freemix.control
+
+/// Dry-run exactly the normalized catalogue change that would be journaled.
+/// The caller holds the authority, but the worker will only receive grants
+/// for these original ordinals. No receipt, history, or revision is consumed.
+/// An existing receipt is a final answer and never authorizes a second copy.
+pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    -> Result<Vec<u64>, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let revision = core.revision()
+    let invalid = simple_rejected(cmd.id, "invalid_command", "expected a guarded media import",
+        revision, false, .Some(.InvalidCommand))
+    let .Inputs { operation } = cmd.payload else { return .Err(invalid) }
+    if !(operation is .Import { .. } | .Replace { source: .Media { .. }, .. }) || operation.requests_import() ||
+        (try cmd.validate()).is_err() { return .Err(invalid) }
+    if caller.role != .Admin || authorize_submit(caller, cmd.payload).is_err() {
+        return .Err(forbidden_result(cmd.id, revision, "host media imports require local Admin"))
+    }
+    let key = freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone())
+    if freemix.engine.authority_receipt(core.engine, key) is .Some(receipt) {
+        return .Err(command_result_from_receipt(receipt))
+    }
+    if cmd.expected_revision.is_none() { return .Err(invalid) }
+    let plan = match catalogue_plan(operation) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refused_result(cmd.id, refusal, revision)),
+    }
+    let envelope = submission_envelope(cmd.id, cmd.idempotency_key, plan.commands[0].clone(),
+        cmd.expected_revision, cmd.deadline_ms)
+    let prepared = match freemix.engine.prepare(core.engine, move envelope, now_ms) {
+        .Prepared { prepared } => prepared,
+        .Replayed { outcome } => return .Err(command_result_from_receipt(outcome.receipt)),
+    }
+    let receipt = prepared.receipt()
+    let .Accepted { acceptance, .. } = receipt else { return .Err(command_result_from_receipt(receipt)) }
+    let draft = prepared.draft()
+    if replay_restriction(core, draft) is .Some(refusal) {
+        return .Err(refused_result(cmd.id, refusal, revision))
+    }
+    if native_input_restriction(core, draft) is .Some(refusal) {
+        return .Err(refused_result(cmd.id, refusal, revision))
+    }
+    let project = project_from_show(core.project_template, draft)
+    if catalogue_admission(core.project_template, project, draft, core.server, acceptance.revision.value,
+        prepared.events()) is .Err(refusal) { return .Err(refused_result(cmd.id, refusal, revision)) }
+    if operation is .Replace { .. } { return .Ok([0]) }
+    let .Import { items } = operation else { return .Err(invalid) }
+    for evt in prepared.events() {
+        if evt.payload is .CatalogueChanged { operation: .Import, refused, .. } {
+            let accepted: Vec<u64> = []
+            for i in 0..items.len() {
+                if !(refused.any { row => row.index == i }) { accepted.push(i) }
+            }
+            return .Ok(move accepted)
+        }
+    }
+    .Err(invalid)
+}
+
+/// A failed append may have committed the project even though the authority
+/// could not publish a receipt. Keep its staged media for recovery.
+pub fn ControlCore.append_uncertain(core: ControlCore) -> bool { core.uncertain_checkpoint.is_some() }

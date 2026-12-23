@@ -4,6 +4,20 @@ priv fn import_row(id: u64, uri: str) -> ImportItem {
     ImportItem { input: freemix.switcher.input(id), uri: uri.clone() }
 }
 
+test "host import: original filenames use only accepted earlier names while retaining every refusal" {
+    let show = ShowState.demo()
+    let labels = freemix.engine.import_labels(show.clone(), [
+        import_row(1, "asset://imports/digest1.mov"), import_row(5, "asset://imports/digest2.mov"),
+        import_row(6, "asset://imports/digest2.mov"), import_row(6, "asset://news/Intro.mp4"),
+        import_row(7, "asset://imports/digest3.mov"),
+    ], [.Some("Intro"), .Some("Intro"), .Some("Intro"), .None, .Some("Intro")])
+    assert labels[1].name == .Some("Intro") && labels[4].name == .Some("Intro 3")
+    let outcome = ok(show, .Catalogue { edit: .Import { items: labels } })
+    assert outcome.show.inputs[5].name == "Intro 2"
+    assert outcome.events[0] is .CatalogueChanged { refused: issues, .. } &&
+        issues.len() == 2 && issues[0].index == 0 && issues[1].index == 2
+}
+
 test "catalogue: import screens each entry in order and undo and redo touch exactly the accepted IDs" {
     let show = ShowState.demo()
     let items = [

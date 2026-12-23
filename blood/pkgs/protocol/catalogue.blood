@@ -85,13 +85,33 @@ priv fn source_valid(source: WireInputSource) -> bool {
     }
 }
 
+/// Absolute locators are requests to the local import service. They must
+/// never be interpreted by a media reader or stored in a project.
+pub fn InputCommand.requests_import(cmd: InputCommand) -> bool {
+    match cmd {
+        .Replace { source: .Media { uri }, .. } => uri.starts_with("/"),
+        .Import { items } => items.any { item => item.uri.starts_with("/") },
+        _ => false,
+    }
+}
+
+pub fn valid_import_path(uri: str) -> bool {
+    if !uri.starts_with("/") || !valid_label(uri, MAX_INPUT_SOURCE_BYTES) || uri.contains("\\") { return false }
+    let relative: str = uri[1..].clone()
+    for part in relative.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
 pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
     let valid = match cmd {
         .Create { input, name, source } => input.value != 0 && valid_label(name, 128) && source_valid(source),
         .Rename { input, name } => input.value != 0 && valid_label(name, 128),
         .Duplicate { source, input, name } => source.value != 0 && input.value != 0 && source != input &&
             (name.is_none() || (name is .Some(label) && valid_label(label, 128))),
-        .Replace { input, source } => input.value != 0 && source_valid(source),
+        .Replace { input, source } => input.value != 0 && (source_valid(source) ||
+            (source is .Media { uri } && valid_import_path(uri))),
         .Category { input, category } => input.value != 0 && category != .Some(0),
         .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } => input.value != 0,
         .Categories { categories } => categories_valid(categories),

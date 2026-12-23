@@ -209,6 +209,24 @@ priv fn import_name(show: ShowState, item: ImportItem) -> Result<str, ImportIssu
     .Ok(move name)
 }
 
+/// Resolve original basenames before the host replaces private paths with
+/// opaque bundle keys. Reserve names only for rows the same ordered import
+/// predicate would admit. Return one item per original ordinal, including
+/// refusals, so replaying the plan preserves the exact refusal reasons.
+pub fn import_labels(move draft: ShowState, move items: Vec<ImportItem>, bases: [Option<str>]) -> Vec<ImportItem> {
+    if items.len() != bases.len() || items.len() > freemix.model.MAX_BATCH_IMPORT_ITEMS { return move items }
+    for i in 0..items.len() {
+        if items[i].name.is_none() && bases[i] is .Some(base) {
+            let name = freemix.model.unique_input_name(base, draft.inputs.map { row => row.name.clone() })
+            items[i].name = .Some(move name)
+        }
+        if import_name(draft, items[i]) is .Ok(name) {
+            draft.inputs.push(ShowInput.initial(items[i].input, name, .Media { asset_uri: items[i].uri.clone() }))
+        }
+    }
+    move items
+}
+
 priv fn check_batch_size(count: u64) -> Result<(), freemix.command.Rejection> {
     if count == 0 || count > freemix.model.MAX_BATCH_IMPORT_ITEMS {
         return .Err(reject_invalid("inputs", "bounds_exceeded", "choose between one and 64 inputs"))

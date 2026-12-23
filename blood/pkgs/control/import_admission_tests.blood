@@ -1,0 +1,48 @@
+namespace freemix.control
+
+test "host import: preflight enforces policy, clock, ordered refusals and retry without touching authority" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = pc_new_project()?
+        let core = ControlCore.from_project(ControlConfig.demo(), p)?
+        let admin = pc_caller(.Admin)
+        let cmd = input_cmd("ordered", .Import { items: [
+            freemix.protocol.WireImportItem { input: pc_id(4), uri: "asset://a.mov" },
+            freemix.protocol.WireImportItem { input: pc_id(5), uri: "asset://a.mov" },
+            freemix.protocol.WireImportItem { input: pc_id(6), uri: "asset://a.mov" },
+            freemix.protocol.WireImportItem { input: pc_id(6), uri: "asset://b.mov" },
+        ] })
+        assert import_admission(core, admin, cmd, 1) is .Err(.Rejected { .. })
+        cmd.expected_revision = .Some(1)
+        assert import_admission(core, admin, cmd, 1) is .Err(.Rejected { reason: .Some(.RevisionConflict), .. })
+        cmd.expected_revision = .Some(0)
+        cmd.deadline_ms = .Some(10)
+        assert import_admission(core, admin, cmd, 11) is .Err(.Rejected { reason: .Some(.DeadlineExceeded), .. })
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Replay, .Graphics] {
+            assert import_admission(core, pc_caller(role), cmd, 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
+        }
+        assert import_admission(core, admin, cmd, 1) == .Ok([1, 3])
+        assert core.revision() == 0 && core.project_template == p && core.batches.is_empty() && core.show().history.undo.is_empty()
+        let result = control_submit_at(mut core, admin, cmd, 2)?
+        assert result is .Accepted { revision: 1, .. }
+        assert import_admission(core, admin, cmd, 11) == .Err(result)
+        assert core.revision() == 1 && core.show().inputs.len() == 6
+    }
+}
+
+test "host import: an on-air replacement and an over-capacity native batch never reach the worker" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        assert core.bind_native_inputs([], [])
+        let admin = pc_caller(.Admin)
+        let replace = input_cmd("change", .Replace { input: pc_id(1), source: .Media { uri: "asset://a.mov" } })
+        replace.expected_revision = .Some(0)
+        assert import_admission(core, admin, replace, 0) is .Err(.Rejected { reason: .Some(.Conflict), .. })
+        replace.payload = .Inputs { operation: .Replace { input: pc_id(3), source: .Media { uri: "asset://a.mov" } } }
+        assert import_admission(core, admin, replace, 0) == .Ok([0])
+        let items: Vec<freemix.protocol.WireImportItem> = []
+        for i in 5..=65 { items.push(freemix.protocol.WireImportItem { input: pc_id(i), uri: "asset://in${i}.mkv" }) }
+        replace.payload = .Inputs { operation: .Import { items } }
+        assert import_admission(core, admin, replace, 0) is .Err(.Rejected { reason: .Some(.ResourceExhausted), .. })
+        assert !core.append_uncertain()
+    }
+}

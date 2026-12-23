@@ -27,6 +27,22 @@ test "input availability: only bounded unique runtime faults may cross the wire"
     assert (try validate_catalogue([item.row], [])).is_err()
 }
 
+test "host import: absolute files require the import service and never qualify as ordinary create sources" {
+    for path in ["/épisode.mov", "/one/Clip 2.mxf"] {
+        let op = InputCommand.Replace { input: id1(), source: .Media { uri: path.clone() } }
+        assert op.requests_import()
+        let msg = ClientMessage.Command(media_command(.Inputs { operation: op }))
+        assert decode_client_line(encode_client_line(msg)?)? == msg
+        assert (try InputCommand.Create { input: id2(), name: "X", source: .Media { uri: path.clone() } }.validate()).is_err()
+    }
+    for path in ["/", "//etc/a.mov", "/tmp/../a.mov", "/dir/./a.mov", "/a\nb.mov", "/a\\b.mov", "/a.mov/"] {
+        assert (try InputCommand.Replace { input: id1(), source: .Media { uri: path.clone() } }.validate()).is_err()
+    }
+    let batch = InputCommand.Import { items: [WireImportItem { input: id2(), uri: "/file.mp4" }] }
+    assert batch.requests_import()
+    assert !InputCommand.Replace { input: id1(), source: .Media { uri: "asset://a.mov" } }.requests_import()
+}
+
 test "input catalogue: round-trip typed commands, preserve 64-bit categories and leave per-item validation to the planner" {
     let cat = InputCategoryStatus { id: 0x100000111, name: "Météo" }
     let cases: Vec<InputCommand> = [
