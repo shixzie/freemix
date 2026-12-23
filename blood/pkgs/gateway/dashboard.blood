@@ -1,0 +1,149 @@
+namespace freemix.gateway
+
+priv fn form_start(ctx: Context, revision: u64) -> str {
+    let auto = if ctx.live { "1" } else { "0" }
+    "<form method='post' action='${esc(url("/action", ctx.es, false))}'>${hidden("csrf", ctx.csrf)}${hidden("page", ctx.path)}${hidden("live", auto)}${hidden("revision", "${revision}")}"
+}
+
+priv fn button(op: str, label: str) -> str {
+    "<button name='op' value='${op}'>${label}</button>"
+}
+
+priv fn source(state: freemix.api.ApiStatusView, id: u64) -> str {
+    for input in state.inputs {
+        if input.id == id { return "#${id} · ${esc(input.name)}" }
+    }
+    "#${id}"
+}
+
+priv fn monitors(es: bool, state: freemix.api.ApiStatusView) -> str {
+    let out = "<div class='monitors'>"
+    for bus in ["preview", "program"] {
+        let pgm = bus == "program"
+        let id = if pgm { state.realized_program } else { state.realized_preview }
+        let requested = if pgm { state.desired_program } else { state.desired_preview }
+        let name = if pgm { tr(es, "Program", "Programa") } else { tr(es, "Preview", "Vista previa") }
+        out.push("<section class='${bus}'><h2>${name} · ${source(state, id)}</h2><img src='/monitor/${bus}' alt='${name} · ${source(state, id)}'>")
+        if requested != id {
+            out.push("<p>${tr(es, "Requested", "Solicitada")}: ${source(state, requested)}</p>")
+        }
+        out.push("</section>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn switcher(es: bool, start: str) -> str {
+    let cut = button("cut", tr(es, "Cut", "Corte"))
+    let fade = button("fade", tr(es, "Fade", "Fundido"))
+    "<section class='row'>${start}${cut}</form>${start}<label>${tr(es, "Duration", "Duración")} (ms) <input name='ms' type='number' min='1' max='10000' required value='500'></label>${fade}</form></section>"
+}
+
+priv fn outputs(es: bool, start: str) -> str {
+    let out = "<p>${tr(es, "Configure and arm outputs before starting.", "Configura y arma las salidas antes de iniciar.")}</p><div class='monitors'><section><h2>${tr(es, "Recording", "Grabación")}</h2>${start}"
+    out.push("<label>${tr(es, "Recorder", "Grabador")} <select name='slot'><option>1</option><option>2</option></select></label>")
+    out.push(button("record", tr(es, "Record", "Grabar")))
+    out.push(button("stop-record", tr(es, "Stop recording", "Detener grabación")))
+    out.push("</form></section><section><h2>${tr(es, "Streaming", "Transmisión")}</h2>${start}")
+    out.push("<label>${tr(es, "Target", "Destino")} <input type='number' name='slot' min='1' max='255' required value='1'></label>")
+    out.push(button("stream", tr(es, "Go live", "Transmitir")))
+    out.push(button("stop-stream", tr(es, "Stop stream", "Detener transmisión")))
+    out.push("</form></section></div>")
+    out
+}
+
+priv fn overlays(es: bool, state: freemix.api.ApiStatusView, start: str, edit: bool) -> str {
+    let out = "<section><h2>${tr(es, "Overlays", "Superposiciones")}</h2><div class='row'>"
+    for layer in state.overlays {
+        let selected = match layer.source {
+            .Some(id) => source(state, id),
+            .None => "—",
+        }
+        let label = if layer.active { tr(es, "On", "Activa") } else { tr(es, "Off", "Inactiva") }
+        let class = if layer.active { "hot" } else { "badge" }
+        out.push("<span class='${class}'>${layer.channel} · ${label} ${selected}</span>")
+    }
+    out.push("</div>")
+    if edit {
+        out.push("${start}<label>${tr(es, "Channel", "Canal")} <select name='slot'>")
+        for ch in 1..=8 { out.push("<option>${ch}</option>") }
+        out.push("</select></label><label>${tr(es, "Source", "Fuente")} <select name='input'>")
+        for input in state.inputs {
+            out.push("<option value='${input.id}'>#${input.id} · ${esc(input.name)}</option>")
+        }
+        out.push("</select></label>${button("show", tr(es, "Show", "Mostrar"))}${button("hide", tr(es, "Hide", "Ocultar"))}</form>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool) -> str {
+    let es = ctx.es
+    let out = "<h2>${title("/inputs", es)} · ${state.inputs.len()}</h2><div class='grid'>"
+    let position: u64 = 0
+    for item in state.inputs {
+        position += 1
+        let pgm = state.realized_program == item.id
+        let pvw = state.realized_preview == item.id
+        let class = if pgm { "program" } else if pvw { "preview" } else { "idle" }
+        let label = if pgm { tr(es, "On air", "Al aire") } else if pvw { tr(es, "Preview", "Vista previa") } else { tr(es, "Standby", "En espera") }
+        let name = esc(item.name)
+        out.push("<section class='${class}'><b>${label}</b><h3>#${item.id} · ${name}</h3>")
+        if pgm && pvw { out.push("<p>${tr(es, "Also in preview", "También en vista previa")}</p>") }
+        for layer in state.overlays {
+            if layer.active && layer.source == .Some(item.id) {
+                out.push("<p class='hot'>${tr(es, "Overlay", "Superposición")} ${layer.channel}</p>")
+            }
+        }
+        if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
+        if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
+        if item.offline is .Some(_) { out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>") }
+        let begin = "${start}${hidden("input", "${item.id}")}"
+        if operate {
+            out.push("${begin}<button name='op' value='preview'>${tr(es, "Preview", "Vista previa")} #${item.id}</button></form>")
+        }
+        if ctx.path == "/inputs" {
+            out.push("<p>${esc(item.category)} · ${esc(item.color_label)}</p>")
+            if edit {
+                out.push(begin)
+                if position > 1 { out.push(button("up", tr(es, "Move up", "Subir"))) }
+                if position < state.inputs.len() { out.push(button("down", tr(es, "Move down", "Bajar"))) }
+                out.push("</form>")
+                out.push("<details><summary>${tr(es, "Rename", "Cambiar nombre")}</summary>${begin}<label>${tr(es, "Name", "Nombre")} <input name='name' maxlength='128' value='${name}' required></label>${button("rename", tr(es, "Save", "Guardar"))}</form></details>")
+            }
+        }
+        out.push("</section>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn flag(es: bool, name: str, active: bool) -> str {
+    let class = if active { "hot" } else { "badge" }
+    let value = if active { tr(es, "On", "Sí") } else { tr(es, "Off", "No") }
+    "<span class='${class}'>${name}: ${value}</span>"
+}
+
+priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.api.ApiWhoAmI) -> http.Response {
+    let es = ctx.es
+    let operator = ctx.path == "/operator"
+    let can_mix = who.role == "operator" || who.role == "admin"
+    let can_edit = who.role == "admin" || who.role == "graphics"
+    let start = form_start(ctx, state.revision)
+    let out = "<div class='row'><strong>${esc(state.show_name)}</strong><span>Rev. ${state.revision}</span>"
+    out.push(flag(es, tr(es, "Recording", "Grabación"), state.recording_active))
+    out.push(flag(es, tr(es, "Stream", "Transmisión"), state.streaming_active))
+    out.push(flag(es, tr(es, "Black", "Negro"), state.fade_to_black_active))
+    out.push("</div>")
+    if operator || ctx.path == "/status" { out.push(monitors(es, state)) }
+    if operator && can_mix { out.push(switcher(es, start)) }
+    if ctx.path == "/status" {
+        out.push("<section><h2>${tr(es, "Show details", "Detalles de producción")}</h2><p>${state.frame_rate_num}/${state.frame_rate_den} fps · ${state.inputs.len()} ${title("/inputs", es)}</p><p>${tr(es, "Undo", "Deshacer")}: ${state.undo_depth} · ${tr(es, "Redo", "Rehacer")}: ${state.redo_depth}</p></section>")
+    } else {
+        let controls = operator || ctx.path == "/inputs"
+        out.push(inputs(ctx, state, start, controls && can_mix, controls && can_edit))
+    }
+    if ctx.path != "/inputs" { out.push(overlays(es, state, start, operator && can_mix)) }
+    if operator && can_mix { out.push(outputs(es, start)) }
+    shell(ctx, out)
+}

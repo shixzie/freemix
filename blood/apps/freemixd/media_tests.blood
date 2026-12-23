@@ -1,0 +1,62 @@
+namespace freemixd_main
+
+priv fn monitor_request(path: str) -> http.TestReq {
+    http.TestReq.get(path).header("Authorization", "Bearer dev-viewer-token")
+}
+
+test "daemon: monitors serve the committed bus even between clock ticks and the mixer meters real samples" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let project = default_demo_project()?
+        project.inputs[0].kind = .Simulated {
+            video: .Bars, audio: .Sine { frequency_hz: 1000 }, video_format: freemix.model.SimulatedVideoFormat {},
+        }
+        let options = daemon_options("meters.freemix")?
+        let config = control_config_for(options, project)
+        let core = freemix.control.ControlCore.from_project(config, project)?
+        provide {
+            freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DaemonControlLayer(core),
+            freemix.api.TokenAuthenticator.Memory(auth_bindings(options)),
+            freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        } {
+            provide { MonitorRoutes } {
+                provide { freemix.gateway.Browser } {
+                    provide { http.Exchange.FromApp } {
+                        let server = http.TestServer.new()?
+                        let pgm = "/api/monitor/program"
+                        let pvw = "/api/monitor/preview"
+                        let levels = "/api/audio/meters"
+                        for path in [pgm.clone(), pvw.clone(), levels.clone()] {
+                            assert server.get(path).status == 401
+                            assert server.call(http.TestReq.get(path).header("Authorization", "Bearer bad")).status == 401
+                        }
+                        let before = server.call(monitor_request(pgm))
+                        let red = server.call(monitor_request(pvw))
+                        assert red.status == 200 && before.status == 200
+                        assert red.header("Content-Type") == .Some("image/png")
+                        let decoded = image.decode(red.body, image.Caps.default())?
+                        assert decoded.w == 320 && decoded.h == 180
+                        assert decoded.pixels[0] == 200 && decoded.pixels[1] == 40 && decoded.pixels[2] == 40
+                        assert before.body != red.body
+                        assert before.body == server.call(monitor_request(pgm)).body
+                        let _ = freemix.api.ControlApi.switch_cut(freemix.api.ApiCutRequest {}, .Some("Bearer dev-token"))?
+                        let after = server.call(monitor_request(pgm))
+                        assert after.header("X-FreeMix-Frame") == .Some("0")
+                        assert after.header("X-FreeMix-Revision") == .Some("1")
+                        assert after.body == red.body
+                        for i in 1..=13 { let _ = DaemonMaintenance.tick(i, i * 33) }
+                        let audio = server.call(monitor_request(levels)).json<AudioStatus>()?
+                        assert audio.error is .None
+                        assert audio.samples_processed == 20_800 && audio.frames == 1600
+                        assert audio.peak_dbfs > -30.0 && audio.peak_dbfs < -15.0
+                        assert audio.momentary_lufs is .Some(_)
+                        assert audio.inputs.len() == 4 && audio.inputs[1].peak_dbfs == -120.0
+                        let _ = DaemonMaintenance.tick(17, 566)
+                        assert DaemonMaintenance.meters().skipped_ticks == 3
+                        assert server.get("/operator").status == 200
+                        assert server.get("/monitor/program").status == 401
+                    }
+                }
+            }
+        }
+    }
+}

@@ -114,12 +114,11 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
                 defer { handle.release() }
                 std.sys.Stdio.eprintln("freemixd: serving HTTP on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
                 let started_ms = std.sys.Clock.now() / 1_000_000
-                provide {
-                    http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
-                    DaemonTicker(timebase, started_ms, options.stop_after_ms),
-                } {
-                    provide { SessionTicker } {
-                        server.run_on_signals(watcher)?
+                provide { MonitorRoutes, DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
+                    provide { freemix.gateway.Browser, SessionTicker } {
+                        provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                            server.run_on_signals(watcher)?
+                        }
                     }
                 }
                 Result.Ok(())

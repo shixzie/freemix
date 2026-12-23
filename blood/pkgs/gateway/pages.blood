@@ -1,0 +1,100 @@
+namespace freemix.gateway
+
+priv struct Context {
+    path: str
+    es: bool
+    live: bool
+    csrf: str
+}
+
+priv fn tr(es: bool, english: str, spanish: str) -> str {
+    if es { spanish.clone() } else { english.clone() }
+}
+
+priv fn esc(text: str) -> str {
+    let s = std.text.replace(text, "&", "&amp;")
+    let t = std.text.replace(std.text.replace(s, "<", "&lt;"), ">", "&gt;")
+    std.text.replace(std.text.replace(t, "'", "&#39;"), "\"", "&quot;")
+}
+
+priv fn url(path: str, es: bool, live: bool) -> str {
+    let lang = tr(es, "en", "es")
+    let auto = if live { "1" } else { "0" }
+    "${path}?lang=${lang}&live=${auto}"
+}
+
+priv fn title(path: str, es: bool) -> str {
+    match path {
+        "/inputs" => tr(es, "Inputs", "Entradas"),
+        "/whoami" => tr(es, "My session", "Mi sesión"),
+        "/status" => tr(es, "Status", "Estado"),
+        "/tally" => tr(es, "Tally", "Señalización"),
+        _ => tr(es, "Operator", "Operador"),
+    }
+}
+
+priv fn document(status: u16, es: bool, heading: str, live: bool, body: str) -> http.Response {
+    let lang = tr(es, "en", "es")
+    let refresh = if live { "<meta http-equiv='refresh' content='3'>" } else { "" }
+    let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${refresh}<title>${heading} · FreeMix</title><style>${style()}</style></head><body>${body}</body></html>"
+    http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn problem(status: u16, es: bool) -> http.Response {
+    let msg = match status {
+        401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),
+        403 => tr(es, "Access denied. Check your role and reload the page.", "Acceso denegado. Verifica tu rol y recarga la página."),
+        409 => tr(es, "State conflict. Refresh and check the preview or output settings.", "Conflicto de estado. Actualiza y comprueba la vista previa o la configuración de salida."),
+        503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
+        _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
+    }
+    document(status, es, msg, false, "<main class='narrow'><b>FreeMix / ${status}</b><h1 role='alert'>${msg}</h1><a href='${esc(url("/", es, false))}'>${title("/operator", es)}</a></main>")
+}
+
+priv fn hidden(key: str, value: str) -> str {
+    "<input type='hidden' name='${key}' value='${esc(value)}'>"
+}
+
+priv fn lang_link(path: str, es: bool, live: bool) -> str {
+    "<a lang='${tr(es, "en", "es")}' href='${esc(url(path, !es, live))}'>${tr(es, "Español", "English")}</a>"
+}
+
+priv fn signin(es: bool, csrf: str, path: str, live: bool) -> http.Response {
+    let heading = tr(es, "Sign in", "Iniciar sesión")
+    let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link(path, es, live)}</header><h1>${heading}</h1>"
+    body.push("<p>${tr(es, "Use HTTPS or localhost. Your session lasts eight hours.", "Usa HTTPS o localhost. Tu sesión dura ocho horas.")}</p>")
+    body.push("<form method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}")
+    body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button>${heading}</button></form></main>")
+    document(200, es, heading, false, body)
+}
+
+priv fn shell(ctx: Context, content: str) -> http.Response {
+    let es = ctx.es
+    let heading = title(ctx.path, es)
+    let out = "<a class='skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
+    for path in ["/operator", "/inputs", "/tally", "/status", "/whoami"] {
+        let active = if path == ctx.path { "aria-current='page'" } else { "" }
+        out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
+    }
+    out.push("</nav>${lang_link(ctx.path, es, ctx.live)}<form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
+    out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
+    if ctx.path != "/whoami" {
+        let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
+        out.push("<a href='${esc(url(ctx.path, es, !ctx.live))}'>${label}</a><a href='${esc(url(ctx.path, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
+    }
+    out.push("</div>${content}</main>")
+    document(200, es, heading, ctx.live && ctx.path != "/whoami", out)
+}
+
+priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {
+    let es = ctx.es
+    let role = match who.role {
+        "viewer" => tr(es, "Viewer", "Espectador"),
+        "operator" => tr(es, "Operator", "Operador"),
+        "graphics" => tr(es, "Graphics", "Gráficos"),
+        "admin" => tr(es, "Administrator", "Administrador"),
+        "replay" => tr(es, "Replay", "Repetición"),
+        _ => esc(who.role),
+    }
+    shell(ctx, "<section><h2>${tr(es, "Account", "Cuenta")} #${who.principal_id}</h2><p>${tr(es, "Role", "Rol")}: ${role}</p><p>${tr(es, "Authority session", "Sesión de control")}: ${who.session_id}</p></section>")
+}

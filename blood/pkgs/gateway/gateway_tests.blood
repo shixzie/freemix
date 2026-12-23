@@ -1,0 +1,175 @@
+namespace freemix.gateway
+
+priv fn post(path: str, jar: str, body: str, origin: str = "https://localhost") -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", jar).header("Origin", origin)
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+
+priv fn get(path: str, jar: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", jar)
+}
+
+priv fn extract(res: http.TestRes, name: str) -> str {
+    for value in res.headers_all("Set-Cookie") {
+        if std.text.starts_with(value, "${name}=") {
+            return std.text.split(value, ";")[0].clone()
+        }
+    }
+    ""
+}
+
+priv fn csrf_value(res: http.TestRes) -> str {
+    let body = res.body_text() ?? ""
+    let parts = std.text.split(body, "name='csrf' value='")
+    if parts.len() < 2 { return "" }
+    std.text.split(parts[1], "'")[0].clone()
+}
+
+priv fn authenticate(server: http.TestServer, token: str) -> http.TestRes needs { http.Exchange } {
+    let form = server.get("/operator")
+    server.call(post("/login", extract(form, CHALLENGE), "token=${token}&csrf=${csrf_value(form)}&page=%2Foperator"))
+}
+
+priv layer MonitorFixture: http.App needs { http.App, freemix.api.TokenAuthenticator } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path == "/api/monitor/program" || path == "/api/monitor/preview" {
+            let token = req.bearer() ?? ""
+            if freemix.api.TokenAuthenticator.authenticate(token) is .None { return http.Response.status(401) }
+            return http.Response.ok("frame-${path}").with_content_type("image/png")
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+priv fn bindings() -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: "secret+key", caller: freemix.ingress.CallerContext { role: .Operator, principal_id: 7, session_id: 9 } },
+        freemix.api.TokenBinding { token: "read-only", caller: freemix.ingress.CallerContext { role: .Viewer, principal_id: 8, session_id: 10 } },
+        freemix.api.TokenBinding { token: "editor", caller: freemix.ingress.CallerContext { role: .Graphics, principal_id: 12, session_id: 13 } },
+    ].to_vec()
+}
+
+test "gateway: session, browser actions, monitors and API isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { MonitorFixture } {
+            provide { Browser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let first = server.get("/tally?lang=es")
+                    assert first.status == 200
+                    assert std.text.contains(first.body_text()?, "Iniciar sesión")
+                    assert first.has_header("Content-Security-Policy")
+                    assert server.call(post("/login", extract(first, CHALLENGE), "token=secret%2Bkey&csrf=${csrf_value(first)}", "https://evil.test")).status == 403
+                    assert authenticate(server, "wrong").status == 401
+                    assert server.get("/monitor/program").status == 401
+                    let login = authenticate(server, "secret%2Bkey")
+                    assert login.status == 303
+                    let jar = extract(login, COOKIE)
+                    assert jar.len() == COOKIE.len() + 65
+                    assert !std.text.contains(jar, "secret")
+                    assert std.text.contains(login.headers_all("Set-Cookie")[0], "Secure; HttpOnly; SameSite=Strict")
+                    let home = server.call(get("/operator", jar))
+                    assert home.status == 200
+                    let html = home.body_text()?
+                    assert !std.text.contains(html, "secret+key")
+                    assert !std.text.contains(html, jar)
+                    assert std.text.contains(html, "Demo ShowState")
+                    assert std.text.contains(html, "value='cut'")
+                    assert std.text.contains(html, "/monitor/preview")
+                    assert server.call(get("/monitor/program", jar)).body_text()? == "frame-/api/monitor/program"
+                    assert server.call(get("/monitor/preview", jar)).body_text()? == "frame-/api/monitor/preview"
+                    assert server.call(get("/api/monitor/program", jar)).status == 401
+                    assert server.call(get("/api/status", jar)).status == 401
+                    assert server.call(http.TestReq.get("/api/status").bearer("secret+key")).status == 200
+                    let csrf = csrf_value(home)
+                    let body = "revision=0&op=preview&input=3&csrf=${csrf}"
+                    assert server.call(post("/action", jar, body, "https://other")).status == 403
+                    assert server.call(post("/action", jar, "revision=0&op=cut")).status == 403
+                    assert server.call(post("/action", jar, body)).status == 303
+                    assert freemix.ingress.Authority.snapshot()?.desired_preview.value == 3
+                    assert server.call(post("/action", jar, "revision=0&op=cut&csrf=${csrf}")).status == 409
+                    assert server.call(post("/action", jar, "revision=1&op=cut&csrf=${csrf}")).status == 303
+                    assert freemix.ingress.Authority.snapshot()?.desired_program.value == 3
+                    let tally = server.call(get("/tally?lang=es", jar)).body_text()?
+                    assert std.text.contains(tally, "Al aire")
+                    assert std.text.contains(tally, "http-equiv='refresh'")
+                    assert !std.text.contains(tally, "value='cut'")
+                    assert !std.text.contains(server.call(get("/inputs", jar)).body_text()?, "Rename")
+                    assert std.text.contains(server.call(get("/status", jar)).body_text()?, "Show details")
+                    assert std.text.contains(server.call(get("/whoami?lang=es", jar)).body_text()?, "Rol: Operador")
+                    assert server.call(post("/logout", jar, "csrf=${csrf}")).status == 303
+                    assert server.call(get("/monitor/program", jar)).status == 401
+                    let viewer = extract(authenticate(server, "read-only"), COOKIE)
+                    let view_page = server.call(get("/operator", viewer))
+                    assert !std.text.contains(view_page.body_text()?, "value='cut'")
+                    assert server.call(post("/action", viewer, "revision=2&op=cut&csrf=${csrf_value(view_page)}")).status == 403
+                    assert freemix.ingress.Authority.snapshot()?.revision == 2
+                }
+            }
+        }
+    }
+}
+
+test "gateway: capacity, expiry and rotation" {
+    provide { std.sys.Random.Live } {
+        let sessions: Vec<Session> = []
+        for i in 0..LIMIT {
+            let key = nonce() ?? ""
+            assert key.len() == 64
+            assert install(mut sessions, Session { key, csrf: "", host: "localhost", token: "", issued: i }, "")
+        }
+        let key = sessions[0].key.clone()
+        let new_key = nonce() ?? ""
+        let more = Session { key: new_key.clone(), csrf: "", host: "localhost", token: "", issued: LIMIT }
+        assert !install(mut sessions, more, "")
+        assert install(mut sessions, more, key)
+        assert find_session(sessions, key, "localhost") is .None
+        assert find_session(sessions, new_key, "localhost") is .Some(_)
+        assert find_session(sessions, new_key, "elsewhere") is .None
+        purge(mut sessions, TTL + LIMIT - 1, "")
+        assert sessions.len() == 1
+        purge(mut sessions, TTL + LIMIT, "")
+        assert sessions.len() == 0
+    }
+}
+
+test "gateway: editor, overlay, outputs and fade through control policy" {
+    let show = freemix.engine.ShowState.demo()
+    let recording = freemix.engine.step(show, .ArmRecorder { slot: 1, armed: true })
+    let stream = freemix.engine.step(recording.show, .AddStream { target: 1, name: "Primary" })
+    let ready = freemix.engine.step(stream.show, .SetStreamArmed { target: 1, armed: true })
+    let config = freemix.control.ControlConfig.demo().with_initial_show(ready.show)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlLive(config),
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let inputs = server.call(get("/inputs", editor))
+                assert std.text.contains(inputs.body_text()?, "Rename")
+                let key = csrf_value(inputs)
+                assert server.call(post("/action", editor, "revision=0&op=rename&input=1&name=%3Cscript%3E%27&csrf=${key}")).status == 303
+                let updated = server.call(get("/inputs", editor)).body_text()?
+                assert std.text.contains(updated, "&lt;script&gt;&#39;")
+                assert !std.text.contains(updated, "<script>")
+                assert server.call(post("/action", editor, "revision=1&op=down&input=1&csrf=${key}")).status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs[0].input.value == 2
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let csrf = csrf_value(server.call(get("/", jar)))
+                assert server.call(post("/action", jar, "revision=2&op=record&slot=257&csrf=${csrf}")).status == 400
+                let rev: u64 = 2
+                for action in ["show&slot=1&input=3", "hide&slot=1", "record&slot=1", "stop-record&slot=1", "stream&slot=1", "stop-stream&slot=1", "fade&ms=500"] {
+                    let result = server.call(post("/action", jar, "revision=${rev}&op=${action}&csrf=${csrf}"))
+                    assert result.status == 303
+                    rev += 1
+                    assert freemix.ingress.Authority.snapshot()?.revision == rev
+                }
+            }
+        }
+    }
+}

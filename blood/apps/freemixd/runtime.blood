@@ -23,6 +23,8 @@ pub service DaemonMaintenance {
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError }
     fn autosave() -> freemix.persistence.AutosaveWrite fails { freemix.ingress.AuthorityError }
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
+    fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
+    fn meters() -> AudioStatus
 }
 
 /// Production single-writer authority layer over a recovered/created
@@ -30,6 +32,7 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress.Authority, DaemonMaintenance needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
 
     fn handshake(
         caller: freemix.ingress.CallerContext,
@@ -71,6 +74,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
             let result = freemix.control.tick_control(mut core, frame, now_ms)
+            update_media(media, result.show, core.project_template)
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)
@@ -79,6 +83,14 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore): freemix.ingress
                 runtime_events: result.runtime_events.len()
             }
         }
+    }
+
+    fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError } {
+        state.with_try { core => read_monitor(media, core, bus)? }
+    }
+
+    fn meters() -> AudioStatus {
+        media.with { live => live.meters.clone() }
     }
 }
 

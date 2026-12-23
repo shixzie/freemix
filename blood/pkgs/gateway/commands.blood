@@ -1,0 +1,68 @@
+namespace freemix.gateway
+
+priv fn bad_form() -> freemix.api.ApiError {
+    freemix.api.ApiError.BadRequest { detail: "Invalid form" }
+}
+
+priv fn number(form: str, key: str) -> u64 fails { freemix.api.ApiError } {
+    let n = std.num.parse_u64(field(form, key)) ?? 0
+    if n == 0 { fail bad_form() }
+    n
+}
+
+priv fn slot(form: str) -> u8 fails { freemix.api.ApiError } {
+    let n = number(form, "slot")?
+    if n > 255 { fail bad_form() }
+    n.to_u8()
+}
+
+priv fn command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
+    let op = field(form, "op")
+    match op {
+        "cut" => .Cut,
+        "fade" => {
+            let ms = number(form, "ms")?
+            if ms > 10000 { fail bad_form() }
+            let rate = freemix.types.FrameRate { num: state.frame_rate_num, den: state.frame_rate_den }
+            .Fade { duration_frames: freemix.api.api_ms_to_frames(ms.to_u32(), rate)? }
+        }
+        "preview" => .SelectPreview { input: freemix.api.require_input_id(number(form, "input")?)? },
+        "rename" => {
+            let name = field(form, "name")
+            if std.text.trim(name).len() == 0 || name.len() > 128 { fail bad_form() }
+            .RenameInput { input: freemix.api.require_input_id(number(form, "input")?)?, name }
+        }
+        "up" | "down" => {
+            let id = number(form, "input")?
+            let inputs: Vec<freemix.protocol.WireInputId> = []
+            let index = state.inputs.len()
+            for item in state.inputs {
+                if item.id == id { index = inputs.len() }
+                inputs.push(freemix.api.require_input_id(item.id)?)
+            }
+            if index >= inputs.len() { fail bad_form() }
+            if op == "up" {
+                if index == 0 { fail bad_form() }
+                inputs.swap(index, index - 1)
+            } else {
+                if index + 1 >= inputs.len() { fail bad_form() }
+                inputs.swap(index, index + 1)
+            }
+            .ReorderInputs { inputs }
+        }
+        "show" | "hide" => {
+            let source: Option<freemix.protocol.WireInputId> = if op == "show" {
+                .Some(freemix.api.require_input_id(number(form, "input")?)?)
+            } else { .None }
+            .SetOverlay {
+                channel: freemix.api.require_overlay_channel(slot(form)?)?,
+                active: op == "show", source, duration_frames: 1,
+            }
+        }
+        "record" => .RecordStart { recorder: freemix.api.require_recorder(slot(form)?)? },
+        "stop-record" => .RecordStop { recorder: freemix.api.require_recorder(slot(form)?)? },
+        "stream" => .StreamStart { target: freemix.api.require_stream_target(slot(form)?)? },
+        "stop-stream" => .StreamStop { target: freemix.api.require_stream_target(slot(form)?)? },
+        _ => fail bad_form(),
+    }
+}

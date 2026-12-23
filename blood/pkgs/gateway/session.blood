@@ -1,0 +1,112 @@
+namespace freemix.gateway
+
+priv const COOKIE: str = "__Host-freemix"
+priv const CHALLENGE: str = "__Host-freemix-login"
+priv const TTL: u64 = 28800
+priv const LIMIT: u64 = 64
+
+// Secrets live only in this layer's in-memory table. No Show or JSON derives.
+priv struct Session {
+    key: str
+    csrf: str
+    token: str
+    host: str
+    issued: u64
+}
+
+priv fn nonce() -> Option<str> needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => return .None }
+    if bytes.len() != 32 { return .None }
+    .Some(std.enc.hex_str(bytes.view_of()))
+}
+
+priv fn equal_secret(a: str, b: str) -> bool {
+    if a.len() != 64 || b.len() != 64 { return false }
+    let diff: u8 = 0
+    for i in 0..64 {
+        diff |= std.text.byte(a, i) ^ std.text.byte(b, i)
+    }
+    diff == 0
+}
+
+priv fn cookie(req: http.Request, name: str) -> str {
+    let raw = req.header("Cookie") ?? ""
+    let prefix = "${name}="
+    let value: str = ""
+    for part in std.text.split(raw, ";") {
+        let pair = std.text.trim(part)
+        if std.text.starts_with(pair, prefix) {
+            if value.len() != 0 || pair.len() != prefix.len() + 64 { return "" }
+            value = pair[prefix.len()..pair.len()].clone()
+        }
+    }
+    value
+}
+
+priv fn set_cookie(move res: http.Response, name: str, value: str, age: u64) -> http.Response {
+    res.with_added_header("Set-Cookie", "${name}=${value}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Strict")
+}
+
+priv fn purge(mut sessions: Vec<Session>, now: u64, remove: str) {
+    let i = sessions.len()
+    while i > 0 {
+        i -= 1
+        let start = sessions[i].issued
+        // A concurrent sign-in may have acquired the mutex after we sampled now.
+        if (now >= start && now - start >= TTL) || equal_secret(sessions[i].key, remove) {
+            let _ = try std.Vec.swap_remove(mut sessions, i)
+        }
+    }
+}
+
+priv fn find_session(sessions: Vec<Session>, key: str, host: str) -> Option<Session> {
+    for s in sessions {
+        if equal_secret(s.key, key) && s.host == host { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn install(mut sessions: Vec<Session>, session: Session, previous: str) -> bool {
+    purge(mut sessions, session.issued, previous)
+    if sessions.len() >= LIMIT { return false }
+    for s in sessions {
+        if equal_secret(s.key, session.key) { return false }
+    }
+    sessions.push(session.clone())
+    true
+}
+
+// Strict browser origin on every POST, including sign-in. Never trust proxy headers.
+priv fn same_site(req: http.Request, host: str) -> bool {
+    if freemix.api.sanitized_host(host) is .None { return false }
+    let site = req.header("Sec-Fetch-Site") ?? "same-origin"
+    if site != "same-origin" { return false }
+    let origin = req.header("Origin") ?? ""
+    if origin == "https://${host}" { return true }
+    let name = freemix.api.gateway_host_name(host) ?? ""
+    (name == "localhost" || name == "127.0.0.1" || name == "::1") && origin == "http://${host}"
+}
+
+priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>) -> http.Response
+    needs { std.sys.Random, std.sys.Clock, freemix.api.TokenAuthenticator } {
+    if !equal_secret(cookie(req, CHALLENGE), field(form, "csrf")) { return problem(403, es) }
+    let token = field(form, "token")
+    if token.len() == 0 || token.len() > 1024 { return problem(401, es) }
+    for byte in 0..token.len() {
+        let c = std.text.byte(token, byte)
+        if c <= 32 || c >= 127 { return problem(401, es) }
+    }
+    if freemix.api.TokenAuthenticator.authenticate(token) is .None { return problem(401, es) }
+    let .Some(key) = nonce() else { return problem(503, es) }
+    let .Some(csrf) = nonce() else { return problem(503, es) }
+    let session = Session { key: key.clone(), csrf, token, host: host.clone(), issued: seconds() }
+    let previous = cookie(req, COOKIE)
+    let ok = store.with { mut sessions => install(mut sessions, session, previous) }
+    if !ok { return problem(503, es) }
+    let res = set_cookie(redirect(destination(form, es)), COOKIE, key, TTL)
+    set_cookie(move res, CHALLENGE, "", 0)
+}
+
+priv fn seconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000
+}

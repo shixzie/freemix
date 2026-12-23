@@ -1,0 +1,177 @@
+namespace freemixd_main
+
+/// One PNG and the authority stamp it depicts. The revision can change
+/// between ticks, so a frame number alone is insufficient as a cache key.
+pub struct MonitorFrame {
+    pub revision: u64
+    pub frame: u64
+    pub png: Vec<u8>
+}
+
+@derive(Copy, Show, std.Json)
+pub struct InputMeter {
+    pub input: u64
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub muted: bool
+}
+
+/// A null loudness measurement denotes silence or an incomplete window.
+@derive(Show, std.Json)
+pub struct AudioStatus {
+    pub frame: u64 = 0
+    pub sample_rate: u64 = 48000
+    pub frames: u64 = 0
+    pub samples_processed: u64 = 0
+    pub skipped_ticks: u64 = 0
+    pub peak_dbfs: f32 = -120.0
+    pub rms_dbfs: f32 = -120.0
+    pub integrated_lufs: Option<f64> = .None
+    pub momentary_lufs: Option<f64> = .None
+    pub short_term_lufs: Option<f64> = .None
+    pub true_peak_dbtp: Option<f64> = .None
+    pub inputs: Vec<InputMeter> = []
+    pub error: Option<str> = .None
+}
+
+priv struct MediaState {
+    video: freemix.live_video.Cache
+    program: Option<MonitorFrame>
+    preview: Option<MonitorFrame>
+    audio: Option<freemix.live_audio.LiveAudio>
+    meters: AudioStatus
+}
+
+priv fn new_media() -> MediaState {
+    MediaState {
+        video: freemix.live_video.Cache.new(), program: .None, preview: .None,
+        audio: .None, meters: AudioStatus {},
+    }
+}
+
+// The authority lock is always acquired first. A render borrows that
+// generation of the project without retaining a second project tree.
+priv fn update_media(
+    media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project,
+) {
+    media.with { mut live => advance_media(mut live, show, project) }
+}
+
+priv fn read_monitor(
+    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, bus: freemix.live_video.Bus,
+) -> MonitorFrame fails { freemix.live_video.VideoError } {
+    media.with_try { mut live =>
+        media_image(mut live, freemix.engine.authority_show_view(core.engine), core.project_template, core.revision(), bus)?
+    }
+}
+
+priv fn media_image(
+    mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    revision: u64, bus: freemix.live_video.Bus,
+) -> MonitorFrame fails { freemix.live_video.VideoError } {
+    let frame = show.current_frame
+    if bus == .Program {
+        if live.program is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
+    } else {
+        if live.preview is .Some(p) && p.revision == revision && p.frame == frame { return p.clone() }
+    }
+    let png = freemix.live_video.monitor_png(mut live.video, show, project, [], bus)?
+    let image = MonitorFrame { revision, frame, png: move png }
+    if bus == .Program { live.program = .Some(image.clone()) }
+    else { live.preview = .Some(image.clone()) }
+    move image
+}
+
+priv fn render_audio(
+    mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+) fails { freemix.live_audio.RenderError } {
+    let mixer = match live.audio.take() {
+        .Some(current) => current,
+        .None => freemix.live_audio.LiveAudio.new(project, show)?,
+    }
+    // Preserve delay lines, meters and filters across ordinary commands.
+    // Only a structural edit requires rebuilding the strip graph.
+    let report = try {
+        mixer.render(show, [])?
+    } catch {
+        freemix.live_audio.RenderError.Topology => {
+            mixer = freemix.live_audio.LiveAudio.new(project, show)?
+            mixer.render(show, [])?
+        },
+        error => fail error,
+    }
+    let status = live.meters
+    status.frames = report.frames
+    status.samples_processed = status.samples_processed.saturating_add(report.frames)
+    status.peak_dbfs = report.master.peak_db()
+    status.rms_dbfs = report.master.rms_db()
+    status.integrated_lufs = report.loudness.integrated_lufs
+    status.momentary_lufs = report.loudness.momentary_lufs
+    status.short_term_lufs = report.loudness.short_term_lufs
+    status.true_peak_dbtp = report.loudness.true_peak_dbtp
+    status.error = .None
+    status.inputs.clear()
+    for row in show.inputs {
+        if mixer.strip_meter(row.id) is .Some(m) {
+            status.inputs.push(InputMeter {
+                input: row.id.value, muted: row.strip.muted, peak_dbfs: m.peak_db(), rms_dbfs: m.rms_db(),
+            })
+        }
+    }
+    live.meters = move status
+    live.audio = .Some(move mixer)
+}
+
+priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) {
+    let previous = live.meters.frame
+    let gap = show.current_frame.saturating_sub(previous).saturating_sub(1)
+    live.meters.skipped_ticks = live.meters.skipped_ticks.saturating_add(gap)
+    live.meters.frame = show.current_frame
+    if (try render_audio(mut live, show, project)) is .Err(error) {
+        live.meters = AudioStatus {
+            frame: show.current_frame, skipped_ticks: live.meters.skipped_ticks,
+            samples_processed: live.meters.samples_processed, error: .Some(std.text.show(error)),
+        }
+    }
+}
+
+priv fn monitor_image(bus: freemix.live_video.Bus) -> http.Response needs { DaemonMaintenance } {
+    match (try DaemonMaintenance.monitor(bus)) {
+        .Ok(image) => {
+            let stamp = "${image.frame}"
+            let revision = "${image.revision}"
+            http.Response.bytes(200, move image.png).with_content_type("image/png")
+                .with_header("X-FreeMix-Frame", stamp).with_header("X-FreeMix-Revision", revision)
+        },
+        .Err(_) => http.Response.text(503, "Monitor unavailable"),
+    }
+}
+
+/// Browser sessions redispatch only the two monitor images through this
+/// bearer boundary. Studio accesses them and the meters directly.
+priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.api.TokenAuthenticator } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        for path in ["/api/monitor/program", "/api/monitor/preview", "/api/audio/meters"] {
+            b.add(.Get, path, b.len().to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path != "/api/monitor/program" && path != "/api/monitor/preview" && path != "/api/audio/meters" {
+            return http.App.handle(mut req)
+        }
+        if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
+        let .Some(token) = req.bearer() else { return http.Response.status(401) }
+        if freemix.api.TokenAuthenticator.authenticate(token) is .None { return http.Response.status(401) }
+        let response = match path {
+            "/api/monitor/program" => monitor_image(.Program),
+            "/api/monitor/preview" => monitor_image(.Preview),
+            _ => http.Response.json(200, DaemonMaintenance.meters()),
+        }
+        response.with_header("Cache-Control", "private, no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Cross-Origin-Resource-Policy", "same-origin")
+    }
+}
