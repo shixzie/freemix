@@ -144,6 +144,15 @@ priv fn mark_program(show: freemix.engine.ShowState, mix: freemix.switcher.MixSt
         mark_feeds(show, run.from, mut out)
         mark_feeds(show, run.to, mut out)
     }
+    if mix.number == 1 {
+        for ch in show.switcher.overlays {
+            if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { mark_feeds(show, .Input(id), mut out) }
+        }
+    } else {
+        for key in mix.keys {
+            if key is .Some(k) && k.opacity > 0 { mark_feeds(show, k.source, mut out) }
+        }
+    }
 }
 
 /// Resolve visible scene layers using the render clock. The separate work
@@ -230,9 +239,6 @@ priv fn overlay_state(
 ) -> freemix.compositor.MultiviewOverlayState {
     let on_air: Vec<freemix.switcher.MixSource> = [freemix.switcher.MixSource.Mix(1)].to_vec()
     mark_program(show, main, mut on_air)
-    for ch in show.switcher.overlays {
-        if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { mark_feeds(show, .Input(id), mut on_air) }
-    }
     let ready: Vec<freemix.switcher.MixSource> = []
     if main.preview is .Some(source) { mark_feeds(show, source, mut ready) }
     mark_scenes(c, show, mut on_air)

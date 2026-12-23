@@ -50,7 +50,7 @@ test "output: single feeds equal their buses and unrouted outputs show their sce
     assert out(show, project, 2)? == out(show, project, 1)?
 }
 
-test "output: overlay policies choose channels and secondary mixes carry none" {
+test "output: overlay policies choose channels without leaking Main keys onto secondary mixes" {
     let (show, project) = out_rig([(.Program, .All), (.Program, .Clean), (.Preview, .Channels { channels: [2] }), (.Program, .Routed)])
     show.switcher.overlays[0].take(freemix.switcher.input(3))
     show.switcher.overlays[0].position = .TopLeft
@@ -72,6 +72,37 @@ test "output: overlay policies choose channels and secondary mixes carry none" {
     show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(freemix.switcher.input(2)) }))
     project.logical_outputs[0].source = .Mix { number: 2 }
     assert rgb(out(show, project, 1)?, 4, 4) == red
+}
+
+test "output: secondary keys respect channel order, fades, routed inclusion, clean cells and nested tally" {
+    let source: freemix.model.LogicalOutputSource = .Mix { number: 2 }
+    let (show, p) = out_rig([(source.clone(), .All), (source.clone(), .Channels { channels: [1] }),
+        (source.clone(), .Routed), (grid([.Mix { number: 2 }, .Output { slot: 1 }]), .All)])
+    let bg = freemix.switcher.input(1)
+    let red = freemix.switcher.input(2)
+    let green = freemix.switcher.input(3)
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(bg) }))
+    show.switcher.overlays[0].set_output_inclusion(oid(3), true)
+    show.switcher.overlays[7].set_output_inclusion(oid(1), true)
+    let on = freemix.switcher.step(show.switcher, .SetMixOverlay { mix: 2, channel: 1, source: .Some(.Input(red)), duration_frames: 2 })
+    assert on.accepted()
+    show.switcher = freemix.switcher.step(on.state, .Tick).state
+    let half = rgb(out(show, p, 1)?, 4, 4)
+    assert half == (100u8, 20u8, 20u8)
+    let top = freemix.switcher.step(show.switcher, .SetMixOverlay { mix: 2, channel: 8, source: .Some(.Input(green)), duration_frames: 0 })
+    assert top.accepted()
+    show.switcher = move top.state
+    let full = out(show, p, 1)?
+    assert full == render(mut Cache.new(), show, p, [], .Mix(2), W, H)?
+    assert rgb(full, 4, 4) == rgb(render(mut Cache.new(), show, p, [], .Input(green), W, H)?, 4, 4)
+    assert rgb(out(show, p, 2)?, 4, 4) == half && rgb(out(show, p, 3)?, 4, 4) == half
+    let wall = out(show, p, 4)?
+    assert rgb(wall, 16, 16) == (0u8, 0u8, 0u8) && rgb(wall, 48, 16) == rgb(full, 4, 4)
+    let feeds: Vec<freemix.switcher.MixSource> = []
+    mark_feeds(show, .Mix(2), mut feeds)
+    assert feeds.contains(.Input(bg)) && feeds.contains(.Input(red)) && feeds.contains(.Input(green))
+    show.switcher.mixes[1].fade_to_black.position = 65535
+    assert rgb(out(show, p, 1)?, 4, 4) == (0u8, 0u8, 0u8)
 }
 
 test "output: independent fade keeps moving after Main reaches black" {

@@ -42,8 +42,8 @@ priv fn output_channels(
     move chosen
 }
 
-// Preview and inputs are settled and never fade. Overlay channels belong to
-// the main switcher, so a secondary mix has none to draw.
+// Preview and inputs are settled and never fade. Channel inclusion is shared
+// by number, but the pictures on those channels belong to the selected bank.
 priv fn feed_frame(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, bus: Bus, move channels: Vec<bool>,
@@ -67,7 +67,7 @@ priv fn feed_frame(
         .Input(input) => bus_source(mut cache, c, show, project, sources, .Input(input), 0)?
         .Scene(_) => fail VideoError.InvalidOutput(id.value)
     }
-    if number == 1 { out = overlays(mut cache, c, show, project, sources, .Some(move channels), move out)? }
+    out = keyed(mut cache, c, show, project, sources, mix, .Some(move channels), move out, 0)?
     out = program_graded(mut cache, show, move out)?
     fade(mut out, black)?
     stamp(c, mut out)

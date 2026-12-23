@@ -138,16 +138,17 @@ priv fn render_on(
             move out
         }
         .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?
-        .Mix(number) if number != 1 => bus_source(mut cache, c, show, project, sources, .Mix(number), 0)?
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
             bus_source(mut cache, c, show, project, sources, source, 0)?
         }
         .Program | .Mix(_) => {
-            let base = switched(mut cache, c, show, project, sources, mix, 0)?
-            let out = overlays(mut cache, c, show, project, sources, .None, move base)?
+            let number = if bus is .Mix(n) { n } else { 1u8 }
+            let .Some(selected) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+            let base = switched(mut cache, c, show, project, sources, selected, 0)?
+            let out = keyed(mut cache, c, show, project, sources, selected, .None, move base, 0)?
             out = program_graded(mut cache, show, move out)?
-            fade(mut out, mix.fade_to_black.position)?
+            fade(mut out, selected.fade_to_black.position)?
             move out
         }
     }

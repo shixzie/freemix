@@ -40,7 +40,8 @@ priv fn bus_source(
         }
         .Mix(number) => {
             let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
-            let frame = switched(mut cache, c, show, project, sources, mix, depth + 1)?
+            let base = switched(mut cache, c, show, project, sources, mix, depth + 1)?
+            let frame = keyed(mut cache, c, show, project, sources, mix, .None, move base, depth + 1)?
             fade(mut frame, mix.fade_to_black.position)?
             move frame
         }
@@ -228,6 +229,28 @@ priv fn paint_overlay(
             }
         }
     }
+}
+
+// Preserve straight alpha until the last blend. Reading an input through
+// bus_source here would put opaque black behind a transparent graphic.
+priv fn keyed(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
+    only: Option<Vec<bool>>, move base: freemix.types.RawVideo, depth: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    if mix.number == 1 { return overlays(mut cache, c, show, project, sources, only, move base)? }
+    let layer = freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height }
+    for n in 0..mix.keys.len() {
+        let .Some(key) = mix.keys[n] else { continue }
+        if key.opacity == 0 { continue }
+        if only is .Some(chosen) && (n >= chosen.len() || !chosen[n]) { continue }
+        let frame = match key.source {
+            .Input(id) => source_frame(mut cache, c, show, project, sources, id, depth + 1)?
+            .Mix(_) => bus_source(mut cache, c, show, project, sources, key.source, depth + 1)?
+        }
+        paint_overlay(mut base.data, frame.data, c, layer, key.opacity)
+    }
+    move base
 }
 
 // `only` picks channels by position; none means every channel.
