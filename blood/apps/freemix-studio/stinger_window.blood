@@ -1,0 +1,186 @@
+namespace freemix_studio_main
+
+priv struct StingerPage {
+    root: Ref
+    rows: Vec<TextLine>
+    slot: Ref
+    media: Picker<u64>
+    preload: Ref
+    cut: Ref
+    sound: Picker<freemix.protocol.StingerAudioPolicy>
+    fallback: Picker<freemix.protocol.StingerMissingMediaFallback>
+    edit: EditButtons
+    targets: Vec<Ref>
+    duration: Ref
+    fire: Ref
+    reason: TextLine
+    number: u8 = 0
+    initial: Option<freemix.protocol.BankCommand> = .None
+}
+
+priv fn build_stinger_page(root: Ref, picks: Ref) -> StingerPage needs { OutputKit } {
+    heading(root, 65.0, "Stinger slots")
+    caption_at(root, 370.0, 65.0, 290.0, "Readiness comes from the live daemon")
+    let rows: Vec<TextLine> = []
+    for i in 0..8 { rows.push(text_line(root, 20.0, 91.0 + i.to_f64()*21.0, 640.0)) }
+    let slot = pop_up(root, "Stinger slot to edit and fire", spot(16.0, 275.0, 108.0, 26.0))
+    for i in 1..=8 { OutputKit.add_choice(slot, words("Slot ${i}")) }
+    OutputKit.tip(slot, words("Load saved settings for this slot. / Cargar la configuración guardada."))
+    let media = picker<u64>(root, "Stinger media input", "Choose a movie, still, title or generator. / Elige un vídeo, imagen, título o generador.",
+        130.0, 275.0, 373.0)
+    let preload = check_box(root, picks, "Preload media", spot(514.0, 276.0, 149.0, 22.0))
+    OutputKit.tip(preload, words("Arm the slot before taking it. / Preparar antes de lanzar."))
+    caption_at(root, 20.0, 317.0, 75.0, "Cut frame")
+    let cut = route_field(root, "Cut frame", "Swap at this frame, starting at zero. / Cambio desde el fotograma cero.",
+        99.0, 315.0, 64.0)
+    caption_at(root, 180.0, 317.0, 47.0, "Audio")
+    let sound = picker<freemix.protocol.StingerAudioPolicy>(root, "Stinger audio", "Audio during the take. / Audio durante la transición.",
+        230.0, 313.0, 166.0)
+    fill_picker(mut sound, [(freemix.protocol.StingerAudioPolicy.Muted, "Mute clip"), (.MixWithProgram, "Mix with Program"),
+        (.StingerOnly, "Clip only")].to_vec())
+    caption_at(root, 407.0, 317.0, 77.0, "If missing")
+    let fallback = picker<freemix.protocol.StingerMissingMediaFallback>(root, "Missing media policy",
+        "Applies to automation and API takes. / Para automatización y API.", 489.0, 313.0, 174.0)
+    fill_picker(mut fallback, [(freemix.protocol.StingerMissingMediaFallback.KeepProgram, "Keep Program"),
+        (.Cut, "Cut"), (.Fade, "Fade")].to_vec())
+    let edit = edit_buttons(root, picks, "Slot", SAVE_STINGER, 352.0)
+    heading(root, 406.0, "Take on selected mixes")
+    let targets = target_boxes(root, picks, 431.0, "Stinger")
+    OutputKit.set_state(targets[0], 1)
+    caption_at(root, 20.0, 502.0, 135.0, "Duration in frames")
+    let duration = route_field(root, "Stinger duration", "1–3600 frames, including the cut point. / Duración en fotogramas.",
+        153.0, 500.0, 82.0)
+    OutputKit.set_text(duration, words("30"))
+    let fire = push_button(root, picks, "Fire Stinger", FIRE_STINGER, spot(249.0, 497.0, 173.0, 28.0))
+    OutputKit.tip(fire, words("Take all selected Preview buses together. / Lanzar en todos los previos seleccionados."))
+    let reason = text_line(root, 20.0, 539.0, 641.0)
+    caption_at(root, 20.0, 574.0, 640.0, "Studio requires a ready clip and idle Preview buses. Automation uses the saved fallback.")
+    StingerPage { root, rows, slot, media, preload, cut, sound, fallback, edit, targets, duration, fire, reason }
+}
+
+priv fn stinger_summary(view: freemix.studio_admin.OutputView, n: u8) -> str {
+    if !view.online { return "${n}     —" }
+    let .Some(s) = stinger_at(view, n) else { return "${n}     Empty" }
+    let state = match s.readiness { .Ready => "Ready", .NotRequested => "Not armed", .Missing => "Unavailable" }
+    let live: Vec<str> = []
+    if view.main_stinger == .Some(s.slot) { live.push("Main") }
+    for bank in view.secondary_mix_states {
+        if bank.kind is .Some(.Stinger { slot, .. }) && slot == s.slot {
+            live.push("${bank.number.number} (${bank.numerator}/${bank.denominator})")
+        }
+    }
+    let status = if live.is_empty() { state.clone() } else { "On air: ${std.text.join(live, ", ")}" }
+    let name = mix_bus_label(view, .Some(.Input(s.media_input)))
+    let audio = match s.audio_policy { .Muted => "Clip muted", .StingerOnly => "Clip only", .MixWithProgram => "Mixed audio" }
+    "${n}     ${status}   ·   Cut at ${s.cut_point_frames}   ·   ${audio}   ·   ${name}"
+}
+
+priv fn read_stinger(p: StingerPage) -> Option<freemix.protocol.BankCommand> needs { OutputKit } {
+    let .Some(id) = selected(p.media) else { return .None }
+    let .Some(cut_point_frames) = take_duration(field_text(p.cut), true) else { return .None }
+    let .Some(audio_policy) = selected(p.sound) else { return .None }
+    let .Some(missing_media_fallback) = selected(p.fallback) else { return .None }
+    if id == 0 || p.number == 0 { return .None }
+    .Some(.ConfigureStinger { slot: freemix.protocol.WireStingerSlotId { number: p.number },
+        media_input: freemix.protocol.WireInputId { value: id }, preload: OutputKit.state(p.preload) == 1,
+        cut_point_frames, audio_policy, missing_media_fallback })
+}
+
+priv fn load_stinger(mut p: StingerPage, view: freemix.studio_admin.OutputView,
+    n: u8, row: Option<freemix.protocol.StingerStatus>) needs { OutputKit } {
+    p.number = n
+    let choices: Vec<(u64, str)> = [(0, "Choose an input…")]
+    for input in view.inputs { choices.push((input.id, "${input.id} · ${input.name}")) }
+    fill_picker(mut p.media, choices)
+    if row is .Some(s) {
+        pick_value(p.media, s.media_input.value)
+        OutputKit.set_state(p.preload, if s.preload { 1 } else { 0 })
+        OutputKit.set_text(p.cut, words("${s.cut_point_frames}"))
+        pick_value(p.sound, s.audio_policy)
+        pick_value(p.fallback, s.missing_media_fallback)
+    } else {
+        pick_value(p.media, 0u64)
+        OutputKit.set_state(p.preload, 1)
+        OutputKit.set_text(p.cut, words("15"))
+        pick_value(p.sound, freemix.protocol.StingerAudioPolicy.Muted)
+        pick_value(p.fallback, freemix.protocol.StingerMissingMediaFallback.KeepProgram)
+    }
+    reset_edit(mut p.edit, view.revision)
+    p.initial = read_stinger(p)
+}
+
+priv fn fire_refusal(p: StingerPage, view: freemix.studio_admin.OutputView) -> Option<str> needs { OutputKit } {
+    if !view.online { return .Some("Waiting for the daemon.") }
+    if !view.can_take_mix { return .Some("This role cannot take transitions.") }
+    if view.busy { return .Some("Waiting for the previous command.") }
+    if p.edit.revision != view.revision { return .Some("The show changed. Reload this slot.") }
+    let .Some(s) = stinger_at(view, p.number) else { return .Some("Save a clip in this slot before firing.") }
+    if read_stinger(p) != .Some(slot_settings(s)) { return .Some("Save or reload the edited slot before firing.") }
+    freemix.ui.stinger_take_problem(s.slot, take_duration(field_text(p.duration)) ?? 0, read_targets(p.targets),
+        view.main_mix_busy, view.secondary_mix_states, view.stingers)
+}
+
+priv fn paint_stingers(mut p: StingerPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+    if view.online && p.number == 0 && !view.stingers.is_empty() {
+        OutputKit.choose(p.slot, view.stingers[0].slot.number.to_i64()-1)
+    }
+    let n = (picked(p.slot)+1).to_u8()
+    for i in 0..8 {
+        let number = (i+1).to_u8()
+        let text = stinger_summary(view, number)
+        if text != p.rows[i].text {
+            let colors = OutputKit.color_class()
+            let slot = freemix.protocol.WireStingerSlotId { number }
+            let ink = if view.online && freemix.ui.slot_in_use(view.main_stinger, view.secondary_mix_states, slot) {
+                OutputKit.red(colors)
+            } else if view.online && stinger_at(view, number) is .Some(s) && s.readiness == .Missing {
+                OutputKit.orange(colors)
+            } else { OutputKit.plain_color(colors) }
+            OutputKit.ink(p.rows[i].view, ink)
+            tool_line(mut p.rows[i], text)
+        }
+    }
+    let row = stinger_at(view, n)
+    let saved: Option<freemix.protocol.BankCommand> = if row is .Some(s) { .Some(slot_settings(s)) } else { .None }
+    let draft = read_stinger(p)
+    if view.online && (n != p.number || p.edit.reload_next || (p.edit.revision != view.revision &&
+        (draft == p.initial || (saved.is_some() && saved == draft) ||
+            (saved.is_none() && p.edit.sent_at.is_some() && !view.busy && view.tone == .Good)))) {
+        load_stinger(mut p, view, n, row)
+        draft = p.initial.clone()
+    }
+    let slot = freemix.protocol.WireStingerSlotId { number: n }
+    let locked = freemix.ui.slot_in_use(view.main_stinger, view.secondary_mix_states, slot)
+    let edit = view.online && !view.busy && view.edit_refusal.is_none() && !locked
+    for item in [p.media.view, p.cut, p.sound.view, p.preload, p.fallback.view] { OutputKit.enable(item, edit) }
+    let retry = row is .Some(s) && s.preload && s.readiness == .Missing && saved == draft
+    let issue = if locked { "Slot in use. Editing locked." }
+        else if draft.is_none() { "Choose input and cut frame (0–3600)" } else { "" }
+    paint_edit(mut p.edit, view, now, saved.is_some() && !locked, draft != saved || retry, issue,
+        if retry { "Retry a failed preload" } else if draft == saved { "Matches saved slot" } else { "Save to update this slot" })
+    OutputKit.title(p.edit.save, words(if retry { "Retry Preload" } else { "Save Slot" }))
+    paint_targets(p.targets, view)
+    OutputKit.enable(p.duration, view.online && view.can_take_mix)
+    let reason = fire_refusal(p, view)
+    OutputKit.enable(p.fire, reason.is_none())
+    OutputKit.title(p.fire, words("Fire Stinger ${n}"))
+    put(mut p.reason, reason ?? "Ready. Fire takes every checked Preview bus at the saved cut frame.")
+}
+
+priv fn stinger_button(mut p: StingerPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if tag == LOAD_STINGER { p.edit.reload_next = true }
+    if !view.online || view.busy || p.edit.revision != view.revision || picked(p.slot)+1 != p.number.to_u64() { return .None }
+    let slot = freemix.protocol.WireStingerSlotId { number: p.number }
+    if tag == FIRE_STINGER {
+        if fire_refusal(p, view).is_some() { return .None }
+        let op = group_operation(view, .MixStinger { targets: read_targets(p.targets), slot,
+            duration_frames: take_duration(field_text(p.duration)) ?? 0 })
+        return inspected_bank(view, op)
+    }
+    if tag != SAVE_STINGER && tag != CLEAR_STINGER { return .None }
+    if view.edit_refusal.is_some() || freemix.ui.slot_in_use(view.main_stinger, view.secondary_mix_states, slot) { return .None }
+    let op: Option<freemix.protocol.BankCommand> = if tag == SAVE_STINGER { read_stinger(p) } else { .Some(.RemoveStinger { slot }) }
+    if op.is_none() || !edit_click(mut p.edit, tag == SAVE_STINGER, now) { return .None }
+    inspected_bank(view, op)
+}

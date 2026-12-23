@@ -42,6 +42,16 @@ pub extern service OutputKit {
     priv fn button_class() -> Ref;
     @objc_class("NSPopUpButton")
     priv fn popup_class() -> Ref;
+    @objc_class("NSSlider")
+    priv fn slider_class() -> Ref;
+    @objc("sliderWithValue:minValue:maxValue:target:action:")
+    priv fn slider(cls: Ref, value: f64, low: f64, high: f64, target: Ref, action: Ref) -> Ref;
+    @objc("setContinuous:")
+    priv fn continuous(slider: Ref, value: bool);
+    @objc("setIntegerValue:")
+    priv fn set_integer(obj: Ref, value: i64);
+    @objc("integerValue")
+    priv fn integer(obj: Ref) -> i64;
     @objc_class("NSMutableArray")
     priv fn array_class() -> Ref;
     @objc_class("NSMenu")

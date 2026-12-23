@@ -22,9 +22,9 @@ priv fn check_routes() -> bool needs { OutputKit } fails { OutputsError } {
         settings: .Some(freemix.protocol.DisplaySettings { revision: 5, saved: [], overridden: false }),
     }
     paint_board(mut b, view, 0)
-    OutputKit.click(b.pages, .None)
+    OutputKit.choose(b.pages, 1)
     let _ = take_input(mut b, view, 1)
-    if !b.routing || OutputKit.visible(b.win) { return false }
+    if b.page != .Routing || OutputKit.visible(b.win) { return false }
     paint_board(mut b, view, 2, .Some(info.clone()))
     OutputKit.choose(b.panel.routes.slot, 3)
     OutputKit.choose(b.panel.screens.slot, 1)

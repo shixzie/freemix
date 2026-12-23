@@ -1,0 +1,141 @@
+namespace freemix_studio_main
+
+// The native controls collect values. Resolve the complete operation against
+// the inspected picture, then let the session check it again before sending.
+priv const SAVE_MIX: i64 = 70
+priv const CLEAR_MIX: i64 = 71
+priv const LOAD_MIX: i64 = 72
+priv const MIX_PREVIEW: i64 = 73
+priv const MIX_CUT: i64 = 74
+priv const MIX_AUTO: i64 = 75
+priv const MIX_BLACK: i64 = 76
+priv const MIX_LIVE: i64 = 77
+priv const MIX_START: i64 = 78
+priv const MIX_POSITION: i64 = 79
+priv const MIX_COMMIT: i64 = 80
+priv const MIX_CANCEL: i64 = 81
+priv const MIX_ON: i64 = 82
+priv const MIX_OFF: i64 = 83
+priv const SAVE_STINGER: i64 = 90
+priv const CLEAR_STINGER: i64 = 91
+priv const LOAD_STINGER: i64 = 92
+priv const FIRE_STINGER: i64 = 93
+
+priv fn mix_config_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<freemix.protocol.WireSecondaryMixConfig> {
+    for c in view.secondary_mixes { if c.number.number == n { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn mix_state_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<freemix.protocol.WireSecondaryMixState> {
+    for s in view.secondary_mix_states { if s.number.number == n { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn stinger_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<freemix.protocol.StingerStatus> {
+    for row in view.stingers { if row.slot.number == n { return .Some(row) } }
+    .None
+}
+
+priv fn slot_settings(s: freemix.protocol.StingerStatus) -> freemix.protocol.BankCommand {
+    .ConfigureStinger { slot: s.slot, media_input: s.media_input, preload: s.preload,
+        cut_point_frames: s.cut_point_frames, audio_policy: s.audio_policy, missing_media_fallback: s.missing_media_fallback }
+}
+
+priv fn take_duration(text: str, allow_zero: bool = false) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? 3601
+    if n > 3600 || (!allow_zero && n == 0) { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn active_source(view: freemix.studio_admin.OutputView, s: freemix.protocol.WireSecondaryMixSource) -> bool {
+    match s {
+        .Input(id) => view.inputs.any { row => row.id == id.value },
+        .Mix(m) => view.mix_numbers.contains(m.number),
+    }
+}
+
+priv fn mix_referenced(view: freemix.studio_admin.OutputView, number: freemix.protocol.WireMixNumber) -> bool {
+    let n = number.number
+    if (try freemix.protocol.edited_secondary_mixes(view.secondary_mixes, number, .None)).is_err() { return true }
+    for route in view.routes {
+        if route.source == .Mix(n) { return true }
+        if route.source is .MultiView(cells) && cells.contains(.Mix(n)) { return true }
+    }
+    for wall in view.multiviews { if wall.definition.sources.contains(.Mix(n)) { return true } }
+    for s in view.secondary_mix_states {
+        for source in [s.program, s.preview, s.destination] { if source == .Some(.Mix(number)) { return true } }
+        if (s.overlays.any { key => key.source == .Mix(number) }) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv struct MixTake {
+    number: u8
+    source: Option<freemix.protocol.WireSecondaryMixSource> = .None
+    kind: freemix.protocol.AutoTransitionKind = .Fade
+    duration: Option<u32> = .None
+    position: i64 = 0
+}
+
+priv fn take_operation(view: freemix.studio_admin.OutputView, tag: i64, take: MixTake) -> Option<freemix.protocol.BankCommand> {
+    if !view.online || view.busy || (if tag == MIX_PREVIEW { !view.can_preview_mix } else { !view.can_take_mix }) {
+        return .None
+    }
+    let .Some(state) = mix_state_at(view, take.number) else { return .None }
+    let number = state.number
+    let kind = take.kind
+    let duration_frames = take.duration ?? 0
+    if tag == MIX_BLACK || tag == MIX_LIVE {
+        let active = tag == MIX_BLACK
+        if active == state.fade_to_black.target_active || duration_frames == 0 { return .None }
+        return .Some(.SecondaryMixFadeToBlack { number, active, duration_frames })
+    }
+    if state.manual {
+        if tag == MIX_COMMIT { return .Some(.SecondaryMixCommitTBar { number }) }
+        if tag == MIX_CANCEL { return .Some(.SecondaryMixCancelTBar { number }) }
+        if tag != MIX_POSITION || take.position < 0 || take.position > 10000 { return .None }
+        let position = freemix.protocol.ManualTransitionPosition { basis_points: take.position.to_u16() }
+        return .Some(.SecondaryMixSetTBarPosition { number, position })
+    }
+    if state.kind.is_some() { return .None }
+    if state.preview.is_some() {
+        if tag == MIX_CUT { return .Some(.SecondaryMixCut { number }) }
+        if tag == MIX_START { return .Some(.SecondaryMixStartTBar { number, kind }) }
+        if tag == MIX_AUTO && duration_frames > 0 { return .Some(.SecondaryMixTransition { number, kind, duration_frames }) }
+        if tag != MIX_PREVIEW || state.preview == take.source { return .None }
+    }
+    let .Some(source) = take.source else { return .None }
+    if !source.valid_for(number) || !active_source(view, source) || state.program == take.source { return .None }
+    if state.preview.is_some() { return .Some(.SecondaryMixSelectPreview { number, source }) }
+    if tag == MIX_CUT { return .Some(.SecondaryMixCutTo { number, source }) }
+    if tag == MIX_AUTO && duration_frames > 0 {
+        return .Some(.SecondaryMixTransitionTo { number, source, kind, duration_frames })
+    }
+    .None
+}
+
+priv fn group_operation(view: freemix.studio_admin.OutputView, op: freemix.protocol.BankCommand)
+    -> Option<freemix.protocol.BankCommand> {
+    if !view.online || view.busy || !view.can_take_mix || (try op.validate()).is_err() { return .None }
+    match op {
+        .SetMixOverlay { targets, source, .. } => {
+            if source is .Some(s) && !active_source(view, s) { return .None }
+            for n in targets { if !view.mix_numbers.contains(n.number) { return .None } }
+        }
+        .MixStinger { targets, slot, duration_frames } => {
+            if freemix.ui.stinger_take_problem(slot, duration_frames, targets, view.main_mix_busy,
+                view.secondary_mix_states, view.stingers).is_some() { return .None }
+        }
+        _ => return .None,
+    }
+    .Some(op.clone())
+}
+
+priv fn inspected_bank(view: freemix.studio_admin.OutputView, operation: Option<freemix.protocol.BankCommand>)
+    -> Option<freemix.studio_admin.OutputAction> {
+    let .Some(op) = operation else { return .None }
+    if !view.online || view.busy || (try op.validate()).is_err() { return .None }
+    if op.action() == .Edit && view.edit_refusal.is_some() { return .None }
+    .Some(.Bank { operation: op.clone(), revision: view.revision })
+}

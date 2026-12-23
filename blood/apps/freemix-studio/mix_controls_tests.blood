@@ -1,0 +1,88 @@
+namespace freemix_studio_main
+
+test "mix controls: directed and Preview takes use distinct commands, the inspected revision and full input IDs" {
+    let v = mix_check_view()
+    let target = freemix.protocol.WireSecondaryMixSource.Input(freemix.protocol.WireInputId { value: 5000000000 })
+    let take = MixTake { number: 5, kind: .FlyRotate, duration: take_duration("3600"), source: .Some(target) }
+    let n = freemix.protocol.WireMixNumber { number: 5 }
+    let op = take_operation(v, MIX_PREVIEW, take)
+    assert inspected_bank(v, op) == .Some(.Bank { operation: .SecondaryMixSelectPreview { number: n, source: target }, revision: 9 })
+    assert take_operation(v, MIX_CUT, take) == .Some(.SecondaryMixCut { number: n })
+    assert take_operation(v, MIX_AUTO, take) == .Some(.SecondaryMixTransition { number: n, kind: .FlyRotate, duration_frames: 3600 })
+    assert take_operation(v, MIX_START, take) == .Some(.SecondaryMixStartTBar { number: n, kind: .FlyRotate })
+    take.number = 16
+    n.number = 16
+    assert take_operation(v, MIX_PREVIEW, take).is_none() && take_operation(v, MIX_START, take).is_none()
+    assert take_operation(v, MIX_CUT, take) == .Some(.SecondaryMixCutTo { number: n, source: target })
+    assert take_operation(v, MIX_AUTO, take) == .Some(.SecondaryMixTransitionTo { number: n, source: target, kind: .FlyRotate, duration_frames: 3600 })
+    take.source = .Some(.Mix(n))
+    assert take_operation(v, MIX_CUT, take).is_none()
+    take.source = .Some(.Mix(freemix.protocol.WireMixNumber { number: 5 }))
+    v.secondary_mix_states[1].kind = .Some(.Slide)
+    assert take_operation(v, MIX_CUT, take).is_none()
+    assert take_operation(v, MIX_BLACK, take) == .Some(.SecondaryMixFadeToBlack { number: n, active: true, duration_frames: 3600 })
+    assert take_operation(v, MIX_LIVE, take).is_none()
+    v.can_take_mix = false
+    assert take_operation(v, MIX_BLACK, take).is_none()
+    for invalid in ["-1", "", "0", "3601", "99999999999999999999999", "12fps"] { assert take_duration(invalid).is_none() }
+    assert take_duration("0", true) == .Some(0)
+}
+
+test "mix controls: held T-bar accepts exact endpoints and refuses stale moves after release" {
+    let v = mix_check_view()
+    let n = freemix.protocol.WireMixNumber { number: 5 }
+    let take = MixTake { number: 5 }
+    assert take_operation(v, MIX_COMMIT, take).is_none()
+    v.secondary_mix_states[0].manual = true
+    v.secondary_mix_states[0].kind = .Some(.Fade)
+    for position in [0i64, 1, 4957, 10000] {
+        take.position = position
+        let .Some(.SecondaryMixSetTBarPosition { number, position: pos }) = take_operation(v, MIX_POSITION, take) else {
+            assert false
+            return
+        }
+        assert number == n && pos.basis_points == position.to_u16()
+    }
+    for position in [-1i64, 10001] {
+        take.position = position
+        assert take_operation(v, MIX_POSITION, take).is_none()
+    }
+    assert take_operation(v, MIX_COMMIT, take) == .Some(.SecondaryMixCommitTBar { number: n })
+    assert take_operation(v, MIX_CANCEL, take) == .Some(.SecondaryMixCancelTBar { number: n })
+    assert take_operation(v, MIX_CUT, take).is_none()
+    take.position = 4000
+    v.busy = true
+    assert take_operation(v, MIX_POSITION, take).is_none()
+    v.busy = false
+    v.secondary_mix_states[0].manual = false
+    assert take_operation(v, MIX_POSITION, take).is_none()
+}
+
+test "mix controls: groups refuse partial target lists, busy buses, unready slots and protected removals" {
+    let v = mix_check_view()
+    let n = freemix.protocol.WireMixNumber { number: 5 }
+    let slot = v.stingers[0].slot
+    let targets = freemix.routing.mix_targets("1,5")?
+    let op = freemix.protocol.BankCommand.MixStinger { targets: targets.clone(), slot, duration_frames: 12 }
+    assert group_operation(v, op) == .Some(op.clone())
+    for t in ["16", "5,16", "1,7", "4,5"] {
+        assert group_operation(v, .MixStinger { targets: freemix.routing.mix_targets(t)?, slot, duration_frames: 26 }).is_none()
+    }
+    assert !mix_referenced(v, n)
+    let key = freemix.protocol.WireMixOverlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 },
+        source: .Mix(n), opacity: 100, target_active: false }
+    v.secondary_mix_states[1].overlays.push(key)
+    assert mix_referenced(v, n)
+    let overlay = freemix.protocol.BankCommand.SetMixOverlay { targets, channel: key.channel, source: .None, duration_frames: 0 }
+    assert group_operation(v, overlay).is_some()
+    v.main_mix_busy = true
+    assert group_operation(v, op).is_none()
+    assert group_operation(v, .MixStinger { targets: [n], slot, duration_frames: 12 }).is_some()
+    v.main_mix_busy = false
+    v.stingers[0].readiness = .Missing
+    assert group_operation(v, op).is_none()
+    v.mix_numbers = [1,16]
+    assert group_operation(v, overlay).is_none()
+    v.edit_refusal = .Some("project locked")
+    assert inspected_bank(v, .Some(slot_settings(v.stingers[0]))).is_none()
+}

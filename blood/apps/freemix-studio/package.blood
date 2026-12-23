@@ -26,6 +26,7 @@ Package {
             "NSView", "setToolTip:",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",
             "NSSecureTextField", "NSButton", "NSPopUpButton", "NSMutableArray", "NSMenu", "NSMenuItem", "NSDate",
+            "NSSlider", "sliderWithValue:minValue:maxValue:target:action:", "setContinuous:", "setIntegerValue:", "integerValue",
             "NSFont", "NSColor", "NSDictionary", "alloc", "autorelease", "initWithBytes:length:encoding:",
             "getCString:maxLength:encoding:", "sharedApplication", "setActivationPolicy:", "finishLaunching",
             "activateIgnoringOtherApps:", "initWithContentRect:styleMask:backing:defer:", "setReleasedWhenClosed:",

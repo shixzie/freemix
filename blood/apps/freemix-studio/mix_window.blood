@@ -1,0 +1,308 @@
+namespace freemix_studio_main
+
+// The group boxes always denote the same mix number. Keep a removed target
+// selected until the operator unchecks it: never send a smaller group silently.
+priv fn target_boxes(root: Ref, picks: Ref, top: f64, what: str) -> Vec<Ref> needs { OutputKit } {
+    let boxes: Vec<Ref> = []
+    for i in 0..16 {
+        let title = if i == 0 { "Main" } else { "${i+1}" }
+        let box = check_box(root, picks, title, spot(20.0 + 80.0 * (i%8).to_f64(), top + 24.0 * (i/8).to_f64(), 78.0, 22.0))
+        OutputKit.speak(box, words("${what} on mix ${i+1}"))
+        OutputKit.tip(box, words("Apply to mix ${i+1}. / Aplicar a la mezcla ${i+1}."))
+        boxes.push(box)
+    }
+    move boxes
+}
+
+priv fn paint_targets(boxes: [Ref], view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    for i in 0..boxes.len() {
+        let available = view.mix_numbers.contains((i+1).to_u8())
+        OutputKit.enable(boxes[i], view.online && view.can_take_mix && (available || OutputKit.state(boxes[i]) == 1))
+    }
+}
+
+priv fn read_targets(boxes: [Ref]) -> Vec<freemix.protocol.WireMixNumber> needs { OutputKit } {
+    let out: Vec<freemix.protocol.WireMixNumber> = []
+    for i in 0..boxes.len() {
+        if OutputKit.state(boxes[i]) == 1 { out.push(freemix.protocol.WireMixNumber { number: (i+1).to_u8() }) }
+    }
+    move out
+}
+
+priv fn mix_choices(view: freemix.studio_admin.OutputView, except: u8) -> Vec<(str, str)> {
+    let sources: Vec<(str, str)> = [("", "Choose a source…")]
+    for row in view.inputs { sources.push(("input:${row.id}", "${row.id} · ${row.name}")) }
+    for n in view.mix_numbers {
+        if n == except { continue }
+        let name = if mix_config_at(view, n) is .Some(c) { c.name.clone() } else { "Main" }
+        sources.push(("mix:${n}", "Mix ${n} · ${name}"))
+    }
+    move sources
+}
+
+priv fn mix_pick(p: Picker<str>) -> Option<freemix.protocol.WireSecondaryMixSource> needs { OutputKit } {
+    let .Some(text) = selected(p) else { return .None }
+    match (try freemix.routing.mix_source(text)) { .Ok(value) => .Some(value), .Err(_) => .None }
+}
+
+priv fn mix_bus_label(view: freemix.studio_admin.OutputView, source: Option<freemix.protocol.WireSecondaryMixSource>) -> str {
+    if source is .Some(.Input(id)) {
+        for row in view.inputs { if row.id == id.value { return "${row.id} · ${row.name}" } }
+    }
+    if source is .Some(.Mix(n)) {
+        if n.is_main() { return "Mix 1 · Main" }
+        if mix_config_at(view, n.number) is .Some(c) { return "Mix ${n.number} · ${c.name}" }
+    }
+    freemix.routing.mix_source_text(source)
+}
+
+priv fn tool_line(mut line: TextLine, title: str) needs { OutputKit } {
+    if line.text != title { OutputKit.tip(line.view, words(title)) }
+    put(mut line, title)
+}
+
+priv struct MixPage {
+    root: Ref
+    bank: Ref
+    program: TextLine
+    preview: TextLine
+    progress: TextLine
+    source: Picker<str>
+    buttons: Vec<Ref>
+    style: Picker<freemix.protocol.AutoTransitionKind>
+    duration: Ref
+    bar: Ref
+    position: TextLine
+    keys: TextLine
+    targets: Vec<Ref>
+    channel: Ref
+    key: Picker<str>
+    fade: Ref
+    on: Ref
+    off: Ref
+    overlay_hint: TextLine
+    name: Ref
+    mode: Ref
+    first: Picker<str>
+    second: Picker<str>
+    edit: EditButtons
+    number: u8 = 0
+    inspected: u64 = 0
+    initial: Option<freemix.protocol.WireSecondaryMixConfig> = .None
+}
+
+priv fn build_mix_page(root: Ref, picks: Ref) -> MixPage needs { OutputKit } {
+    let bank = pop_up(root, "Secondary mix", spot(16.0, 65.0, 140.0, 26.0))
+    OutputKit.tip(bank, words("Select the live bank and load its saved buses. / Selecciona una mezcla y carga sus buses."))
+    for n in 2..=16 { OutputKit.add_choice(bank, words("Mix ${n}")) }
+    let program = text_line(root, 165.0, 69.0, 243.0, true)
+    let preview = text_line(root, 416.0, 69.0, 244.0, true)
+    OutputKit.ink(program.view, OutputKit.red(OutputKit.color_class()))
+    OutputKit.ink(preview.view, OutputKit.green(OutputKit.color_class()))
+    let progress = text_line(root, 20.0, 96.0, 640.0)
+    let source = picker<str>(root, "Live source", "Send to Preview or take directly on an output-only mix. / Fuente en directo.",
+        16.0, 123.0, 306.0)
+    let buttons: Vec<Ref> = []
+    buttons.push(push_button(root, picks, "Set Preview", MIX_PREVIEW, spot(324.0, 122.0, 136.0, 28.0)))
+    buttons.push(push_button(root, picks, "Cut", MIX_CUT, spot(460.0, 122.0, 98.0, 28.0)))
+    buttons.push(push_button(root, picks, "Auto", MIX_AUTO, spot(559.0, 122.0, 106.0, 28.0)))
+    let style = picker<freemix.protocol.AutoTransitionKind>(root, "Transition", "Auto and T-bar effect. / Transición automática o manual.",
+        16.0, 158.0, 175.0)
+    fill_picker(mut style, [(freemix.protocol.AutoTransitionKind.Fade, "Fade"), (.AlphaFade, "Alpha fade"),
+        (.Wipe, "Wipe"), (.VerticalWipe, "Vertical wipe"), (.Slide, "Slide"), (.VerticalSlide, "Vertical slide"),
+        (.Zoom, "Zoom"), (.Fly, "Fly"), (.FlyRotate, "Fly and rotate"), (.Cube, "Cube"), (.CubeZoom, "Cube zoom"),
+        (.CrossZoom, "Cross zoom"), (.Merge, "Merge")].to_vec())
+    let duration = route_field(root, "Transition frames", "1–3600 frames, also for black. / 1–3600 fotogramas.", 200.0, 160.0, 67.0)
+    OutputKit.set_text(duration, words("30"))
+    caption_at(root, 274.0, 162.0, 65.0, "frames")
+    buttons.push(push_button(root, picks, "Fade to Black", MIX_BLACK, spot(341.0, 157.0, 151.0, 28.0)))
+    buttons.push(push_button(root, picks, "Return to Live", MIX_LIVE, spot(493.0, 157.0, 172.0, 28.0)))
+    buttons.push(push_button(root, picks, "Start T-bar", MIX_START, spot(14.0, 192.0, 125.0, 28.0)))
+    let bar = OutputKit.slider(OutputKit.slider_class(), 0.0, 0.0, 10000.0, picks, select_name("addObject:"))
+    OutputKit.set_tag(bar, MIX_POSITION)
+    OutputKit.frame(bar, spot(148.0, 195.0, 230.0, 22.0))
+    OutputKit.continuous(bar, false)
+    OutputKit.speak(bar, words("Manual transition position in basis points"))
+    OutputKit.tip(bar, words("Move the T-bar, then commit or cancel. / Mueve la barra, confirma o cancela."))
+    OutputKit.add(root, bar)
+    buttons.push(bar)
+    let position = text_line(root, 385.0, 197.0, 64.0)
+    buttons.push(push_button(root, picks, "Commit", MIX_COMMIT, spot(451.0, 192.0, 108.0, 28.0)))
+    buttons.push(push_button(root, picks, "Cancel", MIX_CANCEL, spot(560.0, 192.0, 105.0, 28.0)))
+    heading(root, 239.0, "Overlay targets")
+    let keys = text_line(root, 162.0, 239.0, 499.0)
+    let targets = target_boxes(root, picks, 264.0, "Overlay")
+    let channel = pop_up(root, "Overlay channel", spot(16.0, 320.0, 116.0, 26.0))
+    for n in 1..=8 { OutputKit.add_choice(channel, words("Key ${n}")) }
+    let key = picker<str>(root, "Key source", "Choose an input or an upstream mix. / Elige una entrada u otra mezcla.",
+        136.0, 320.0, 242.0)
+    let fade = route_field(root, "Overlay frames", "0 for a cut, up to 3600. / 0 para corte, hasta 3600.", 387.0, 322.0, 58.0)
+    OutputKit.set_text(fade, words("0"))
+    caption_at(root, 451.0, 324.0, 54.0, "frames")
+    let on = push_button(root, picks, "On", MIX_ON, spot(510.0, 319.0, 77.0, 28.0))
+    let off = push_button(root, picks, "Off", MIX_OFF, spot(588.0, 319.0, 77.0, 28.0))
+    let overlay_hint = text_line(root, 20.0, 356.0, 640.0)
+    heading(root, 397.0, "Saved mix settings")
+    caption_at(root, 20.0, 431.0, 72.0, "Name")
+    let name = route_field(root, "Mix name", "Up to 128 UTF-8 bytes. / Hasta 128 bytes UTF-8.", 100.0, 429.0, 286.0)
+    let mode = pop_up(root, "Bus mode", spot(396.0, 427.0, 267.0, 26.0))
+    OutputKit.add_choice(mode, words("Preview and Program"))
+    OutputKit.add_choice(mode, words("Output only"))
+    caption_at(root, 20.0, 470.0, 76.0, "Program")
+    let first = picker<str>(root, "Saved Program", "Initial Program. / Programa inicial.", 96.0, 466.0, 236.0)
+    caption_at(root, 345.0, 470.0, 70.0, "Preview")
+    let second = picker<str>(root, "Saved Preview", "Initial Preview. / Previo inicial.", 421.0, 466.0, 242.0)
+    let edit = edit_buttons(root, picks, "Mix", SAVE_MIX, 507.0)
+    caption_at(root, 20.0, 557.0, 640.0, "Saving a new bus assignment changes the live picture. Cuts and fades leave saved buses intact.")
+    caption_at(root, 20.0, 580.0, 640.0, "Each upstream mix adds one frame of delay. Use Routing & Displays to send a mix to an output.")
+    MixPage { root, bank, program, preview, progress, source, buttons, style, duration, bar, position,
+        keys, targets, channel, key, fade, on, off, overlay_hint, name, mode, first, second, edit }
+}
+
+priv fn read_mix_edit(p: MixPage) -> Option<freemix.protocol.WireSecondaryMixConfig> needs { OutputKit } {
+    let .Some(name) = deck_typed(p.name) else { return .None }
+    let .Some(program) = mix_pick(p.first) else { return .None }
+    let preview: Option<freemix.protocol.WireSecondaryMixSource> = if picked(p.mode) == 0 { mix_pick(p.second) } else { .None }
+    let c = freemix.protocol.WireSecondaryMixConfig {
+        number: freemix.protocol.WireMixNumber { number: p.number }, name, program, preview,
+        mode: if picked(p.mode) == 0 { .PreviewProgram } else { .OutputOnly },
+    }
+    if c.is_valid() { .Some(move c) } else { .None }
+}
+
+priv fn paint_mix_edit(mut p: MixPage, view: freemix.studio_admin.OutputView, n: u8, now: u64) needs { OutputKit } {
+    let saved = mix_config_at(view, n)
+    let draft = read_mix_edit(p)
+    if view.online && (n != p.number || p.edit.reload_next ||
+        (p.edit.revision != view.revision && (draft == p.initial || (saved.is_some() && saved == draft)
+            || (saved.is_none() && p.edit.sent_at.is_some() && !view.busy && view.tone == .Good)))) {
+        p.number = n
+        let choices = mix_choices(view, n)
+        fill_picker(mut p.first, choices)
+        fill_picker(mut p.second, choices)
+        if saved is .Some(c) {
+            OutputKit.set_text(p.name, words(c.name))
+            OutputKit.choose(p.mode, if c.preview.is_some() { 0 } else { 1 })
+            pick_value(p.first, freemix.routing.mix_source_text(.Some(c.program)))
+            pick_value(p.second, if c.preview.is_some() { freemix.routing.mix_source_text(c.preview) } else { "" })
+        } else {
+            OutputKit.set_text(p.name, words("Mix ${n}"))
+            OutputKit.choose(p.mode, 0)
+            OutputKit.choose(p.first.view, if choices.len() > 1 { 1 } else { 0 })
+            OutputKit.choose(p.second.view, if choices.len() > 2 { 2 } else { 0 })
+        }
+        draft = read_mix_edit(p)
+        p.initial = draft.clone()
+        reset_edit(mut p.edit, view.revision)
+    }
+    let editing = view.online && !view.busy && view.edit_refusal.is_none()
+    for v in [p.name, p.mode, p.first.view] { OutputKit.enable(v, editing) }
+    OutputKit.enable(p.second.view, editing && picked(p.mode) == 0)
+    let number = freemix.protocol.WireMixNumber { number: n }
+    let moving = mix_state_at(view, n) is .Some(s) && s.kind.is_some()
+    let used = saved.is_some() && mix_referenced(view, number)
+    let issue = if moving { "Wait for the transition to finish" }
+        else if draft.is_none() { "Check name and distinct bus sources" }
+        else if (try freemix.protocol.edited_secondary_mixes(view.secondary_mixes, number, draft)).is_err() {
+            "Check upstream mix dependencies"
+        } else { "" }
+    paint_edit(mut p.edit, view, now, saved.is_some() && !used && !moving, draft != saved, issue,
+        if draft != saved { "Save applies this mix immediately" } else if used { "Mix in use. Clear disabled." } else { "Matches saved buses" })
+}
+
+priv fn read_take(p: MixPage) -> MixTake needs { OutputKit } {
+    MixTake { number: p.number, source: mix_pick(p.source), kind: selected(p.style) ?? .Fade,
+        duration: take_duration(field_text(p.duration)), position: OutputKit.integer(p.bar) }
+}
+
+priv fn read_overlay(p: MixPage, view: freemix.studio_admin.OutputView, on: bool)
+    -> Option<freemix.protocol.BankCommand> needs { OutputKit } {
+    let .Some(duration_frames) = take_duration(field_text(p.fade), true) else { return .None }
+    let source: Option<freemix.protocol.WireSecondaryMixSource> = if on { mix_pick(p.key) } else { .None }
+    if on && source.is_none() { return .None }
+    group_operation(view, .SetMixOverlay { targets: read_targets(p.targets), source, duration_frames,
+        channel: freemix.protocol.WireOverlayChannelId { number: (picked(p.channel)+1).to_u8() } })
+}
+
+priv fn paint_mixes(mut p: MixPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+    if view.online && p.number == 0 && !view.secondary_mixes.is_empty() {
+        OutputKit.choose(p.bank, view.secondary_mixes[0].number.number.to_i64()-2)
+    }
+    let n = (picked(p.bank)+2).to_u8()
+    if view.online && (n != p.number || p.inspected != view.revision) {
+        fill_picker(mut p.source, mix_choices(view, n))
+        fill_picker(mut p.key, mix_choices(view, 0))
+        if n != p.number {
+            OutputKit.choose(p.source.view, 0)
+            for box in p.targets { OutputKit.set_state(box, 0) }
+            if view.mix_numbers.contains(n) { OutputKit.set_state(p.targets[n.to_u64()-1], 1) }
+        }
+        p.inspected = view.revision
+    }
+    paint_mix_edit(mut p, view, n, now)
+    let state = mix_state_at(view, n)
+    let direct = state is .Some(c) && c.preview.is_none()
+    let position = 0u32
+    let keys: Vec<str> = []
+    if view.online && state is .Some(s) {
+        tool_line(mut p.program, "Program   ${mix_bus_label(view, s.program)}")
+        tool_line(mut p.preview, if direct { "Output only" } else { "Preview   ${mix_bus_label(view, s.preview)}" })
+        let label = if mix_config_at(view, n) is .Some(c) { c.name.clone() } else { "Mix ${n}" }
+        let fade = s.fade_to_black
+        let black = if fade.target_active { "To black" } else { "Live" }
+        let pct = 100 * fade.position.numerator.to_u64() / 65535
+        let hint = if direct && s.kind.is_none() { "Choose a direct destination" } else { freemix.routing.mix_progress(s) }
+        tool_line(mut p.progress, "${label}   ·   ${black} (${pct}% black)   ·   ${hint}")
+        if s.manual { position = s.numerator }
+        for k in s.overlays {
+            let direction = if k.target_active { "" } else { " off" }
+            keys.push("${k.channel.number}: ${freemix.routing.mix_source_text(.Some(k.source))} ${k.opacity}/255${direction}")
+        }
+    } else {
+        tool_line(mut p.program, "Program   —")
+        tool_line(mut p.preview, "Preview   —")
+        tool_line(mut p.progress, if view.online { "Unassigned. Save settings below to create mix ${n}." } else { "Waiting for the daemon" })
+    }
+    tool_line(mut p.keys, if keys.is_empty() { "No active keys on mix ${n}" } else { std.text.join(keys, "   ·   ") })
+    if OutputKit.integer(p.bar) != position.to_i64() { OutputKit.set_integer(p.bar, position.to_i64()) }
+    put(mut p.position, "${position/100}.${(position/10)%10}%")
+    let take = read_take(p)
+    for button in p.buttons {
+        let tag = OutputKit.tag(button)
+        OutputKit.enable(button, take_operation(view, tag, take).is_some())
+        if tag == MIX_CUT { OutputKit.title(button, words(if direct { "Cut To" } else { "Cut" })) }
+        if tag == MIX_AUTO { OutputKit.title(button, words(if direct { "Auto To" } else { "Auto" })) }
+    }
+    let enabled = view.online && view.can_take_mix
+    for control in [p.channel, p.key.view, p.fade] { OutputKit.enable(control, enabled) }
+    for control in [p.style.view, p.duration] { OutputKit.enable(control, enabled && state.is_some()) }
+    OutputKit.enable(p.source.view, view.online && state.is_some() && (if direct { view.can_take_mix } else { view.can_preview_mix }))
+    paint_targets(p.targets, view)
+    let on = read_overlay(p, view, true).is_some()
+    let off = read_overlay(p, view, false).is_some()
+    OutputKit.enable(p.on, on)
+    OutputKit.enable(p.off, off)
+    put(mut p.overlay_hint, if !enabled { "Live overlay controls are unavailable." }
+        else if !off { "Select available targets and a duration of 0–3600 frames." }
+        else if !on { "Choose an input or another mix. Main accepts input keys only." }
+        else { "On and Off apply together to every checked mix. Zero frames cuts the key." })
+}
+
+priv fn mix_button(mut p: MixPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if tag == LOAD_MIX { p.edit.reload_next = true }
+    if !view.online || view.busy || p.inspected != view.revision || picked(p.bank)+2 != p.number.to_u64() { return .None }
+    if tag == SAVE_MIX || tag == CLEAR_MIX {
+        if p.edit.revision != view.revision || view.edit_refusal.is_some() { return .None }
+        let number = freemix.protocol.WireMixNumber { number: p.number }
+        let op: freemix.protocol.BankCommand = if tag == SAVE_MIX {
+            let .Some(config) = read_mix_edit(p) else { return .None }
+            .SetSecondaryMix { number, config }
+        } else { .ClearSecondaryMix { number } }
+        if !edit_click(mut p.edit, tag == SAVE_MIX, now) { return .None }
+        return inspected_bank(view, .Some(move op))
+    }
+    if tag == MIX_ON || tag == MIX_OFF { return inspected_bank(view, read_overlay(p, view, tag == MIX_ON)) }
+    if tag < MIX_PREVIEW || tag > MIX_CANCEL { return .None }
+    inspected_bank(view, take_operation(view, tag, read_take(p)))
+}

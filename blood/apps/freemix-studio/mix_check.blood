@@ -1,0 +1,122 @@
+namespace freemix_studio_main
+
+// A private, offscreen board exercises the native selectors and actions.
+// No transport is mounted while these commands are inspected.
+priv fn mix_check_view() -> freemix.studio_admin.OutputView {
+    let a = freemix.protocol.WireSecondaryMixSource.Input(freemix.protocol.WireInputId { value: 1 })
+    let b = freemix.protocol.WireSecondaryMixSource.Input(freemix.protocol.WireInputId { value: 2 })
+    let c = freemix.protocol.WireSecondaryMixConfig { number: freemix.protocol.WireMixNumber { number: 5 },
+        name: "Floor", mode: .PreviewProgram, program: a, preview: .Some(b) }
+    let d = freemix.protocol.WireSecondaryMixConfig { number: freemix.protocol.WireMixNumber { number: 16 },
+        name: "Direct", mode: .OutputOnly, program: a, preview: .None }
+    let cfg = [c, d].to_vec()
+    let slot = freemix.protocol.StingerStatus { slot: freemix.protocol.WireStingerSlotId { number: 8 },
+        media_input: freemix.protocol.WireInputId { value: 5000000000 }, preload: true,
+        cut_point_frames: 12, audio_policy: .MixWithProgram, missing_media_fallback: .KeepProgram, readiness: .Ready }
+    freemix.studio_admin.OutputView {
+        online: true, role: "admin", revision: 9, can_take_mix: true, can_preview_mix: true,
+        inputs: [freemix.studio_admin.OutputChoice { id: 1, name: "One" }, freemix.studio_admin.OutputChoice { id: 2, name: "One" },
+            freemix.studio_admin.OutputChoice { id: 5000000000, name: "Cortinilla" }],
+        mix_numbers: [1, 5, 16], secondary_mixes: cfg.clone(), stingers: [slot],
+        secondary_mix_states: cfg.map { m => freemix.protocol.WireSecondaryMixState {
+            number: m.number, program: .Some(m.program), preview: m.preview } },
+    }
+}
+
+priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit } {
+    OutputKit.choose(b.pages, 2)
+    let _ = take_input(mut b, view, 1)
+    paint_board(mut b, view, 2)
+    if b.page != .Mixes || b.mixes.number != 5 || !b.mixes.program.text.contains("1 · One") { return false }
+    pick_value(b.mixes.source, "input:5000000000")
+    paint_board(mut b, view, 3)
+    OutputKit.click(b.mixes.buttons[0], .None)
+    let first = take_input(mut b, view, 4)
+    if first.actions.len() != 1 { return false }
+    let .Bank { revision: 9, operation: .SecondaryMixSelectPreview { number, source: .Input(id) } } = first.actions[0] else { return false }
+    if number.number != 5 || id.value != 5000000000 { return false }
+    let manual = view.clone()
+    manual.secondary_mix_states[0].manual = true
+    manual.secondary_mix_states[0].kind = .Some(.Wipe)
+    manual.secondary_mix_states[0].destination = manual.secondary_mix_states[0].preview
+    manual.secondary_mix_states[0].numerator = 3111
+    manual.secondary_mix_states[0].denominator = 10000
+    paint_board(mut b, manual, 5)
+    if !OutputKit.enabled(b.mixes.bar) || OutputKit.integer(b.mixes.bar) != 3111 || OutputKit.enabled(b.mixes.buttons[1]) { return false }
+    OutputKit.set_integer(b.mixes.bar, 7201)
+    let .Some(.Bank { operation: .SecondaryMixSetTBarPosition { position, .. }, .. }) =
+        mix_button(mut b.mixes, manual, MIX_POSITION, 6) else { return false }
+    if position.basis_points != 7201 { return false }
+    OutputKit.choose(b.mixes.bank, 14)
+    paint_board(mut b, view, 7)
+    if OutputKit.enabled(b.mixes.bar) || OutputKit.enabled(b.mixes.buttons[0]) || OutputKit.enabled(b.mixes.buttons[1]) { return false }
+    pick_value(b.mixes.source, "mix:5")
+    pick_value(b.mixes.key, "input:2")
+    OutputKit.set_state(b.mixes.targets[0], 1)
+    OutputKit.choose(b.mixes.channel, 7)
+    paint_board(mut b, view, 8)
+    OutputKit.click(b.mixes.buttons[1], .None)
+    OutputKit.click(b.mixes.on, .None)
+    let second = take_input(mut b, view, 9)
+    if second.actions.len() != 2 { return false }
+    let .Bank { operation: .SecondaryMixCutTo { number: to, source: .Mix(from) }, revision: 9 } = second.actions[0] else { return false }
+    if to.number != 16 || from.number != 5 { return false }
+    let .Bank { operation: .SetMixOverlay { targets, channel, .. }, .. } = second.actions[1] else { return false }
+    if targets.len() != 2 || !targets[0].is_main() || targets[1].number != 16 || channel.number != 8 { return false }
+    OutputKit.set_text(b.mixes.name, words("Direct rename"))
+    paint_board(mut b, view, 10)
+    if !OutputKit.enabled(b.mixes.edit.save) { return false }
+    let changed = view.clone()
+    changed.revision = 10
+    paint_board(mut b, changed, 11)
+    !OutputKit.enabled(b.mixes.edit.save) && deck_typed(b.mixes.name) == .Some("Direct rename")
+}
+
+priv fn check_mix_pages() -> bool needs { OutputKit } fails { OutputsError } {
+    let b = build_board()?
+    defer {
+        OutputKit.close(b.win)
+        OutputKit.release(b.win)
+    }
+    let view = mix_check_view()
+    if !check_live_pages(mut b, view) { return false }
+    OutputKit.choose(b.pages, 3)
+    let _ = take_input(mut b, view, 12)
+    paint_board(mut b, view, 13)
+    if b.page != .Stingers || b.stingers.number != 8 || !OutputKit.enabled(b.stingers.fire) || OutputKit.visible(b.win) { return false }
+    OutputKit.set_state(b.stingers.targets[15], 1)
+    paint_board(mut b, view, 14)
+    if OutputKit.enabled(b.stingers.fire) { return false }
+    OutputKit.set_state(b.stingers.targets[15], 0)
+    OutputKit.set_state(b.stingers.targets[4], 1)
+    OutputKit.set_text(b.stingers.duration, words("11"))
+    paint_board(mut b, view, 15)
+    if OutputKit.enabled(b.stingers.fire) { return false }
+    OutputKit.set_text(b.stingers.duration, words("12"))
+    paint_board(mut b, view, 16)
+    OutputKit.click(b.stingers.fire, .None)
+    let out = take_input(mut b, view, 17)
+    if out.actions.len() != 1 { return false }
+    let .Bank { operation: .MixStinger { targets, slot, duration_frames: 12 }, revision: 9 } = out.actions[0] else { return false }
+    if slot.number != 8 || targets.len() != 2 || !targets[0].is_main() || targets[1].number != 5 { return false }
+    view.main_mix_busy = true
+    view.main_stinger = .Some(slot)
+    paint_board(mut b, view, 18)
+    if OutputKit.enabled(b.stingers.fire) || OutputKit.enabled(b.stingers.edit.clear) { return false }
+    view.main_mix_busy = false
+    view.main_stinger = .None
+    view.stingers[0].readiness = .Missing
+    paint_board(mut b, view, 19)
+    if OutputKit.enabled(b.stingers.fire) || !OutputKit.enabled(b.stingers.edit.save) { return false }
+    OutputKit.click(b.stingers.edit.clear, .None)
+    if !take_input(mut b, view, 20).actions.is_empty() { return false }
+    paint_board(mut b, view, 21)
+    OutputKit.click(b.stingers.edit.clear, .None)
+    let remove = take_input(mut b, view, 22)
+    if remove.actions.len() != 1 || (remove.actions[0] != .Bank { operation: .RemoveStinger { slot }, revision: 9 }) { return false }
+    view.edit_refusal = .Some("read-only")
+    view.can_take_mix = false
+    view.stingers[0].readiness = .Ready
+    paint_board(mut b, view, 23)
+    !OutputKit.enabled(b.stingers.media.view) && !OutputKit.enabled(b.stingers.fire) && !OutputKit.enabled(b.stingers.edit.clear)
+}

@@ -18,6 +18,18 @@ pub enum StudioCliCommand {
     Run(StudioCliOptions)
 }
 
+@derive(Copy, Eq, Show)
+pub enum OutputPage { Controls, Routing, Mixes, Stingers }
+
+priv fn output_page(arg: str) -> OutputPage {
+    match arg {
+        "--routing" | "--routing-snapshot" => .Routing,
+        "--mixes" | "--mixes-snapshot" => .Mixes,
+        "--stingers" | "--stingers-snapshot" => .Stingers,
+        _ => .Controls,
+    }
+}
+
 /// Operator console connection and session options.
 @derive(Eq, Show)
 pub struct StudioCliOptions {
@@ -39,7 +51,7 @@ pub struct StudioCliOptions {
     pub control: Option<str> = .None,
     pub outputs: bool = false,
     pub outputs_snapshot: Option<str> = .None,
-    pub routing: bool = false,
+    pub page: OutputPage = OutputPage.Controls,
     /// The Multiview window, over the same control session.
     pub multiview: bool = false,
     pub multiview_snapshot: Option<str> = .None,
@@ -244,7 +256,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let control: Option<str> = .None
     let outputs = false
     let outputs_snapshot: Option<str> = .None
-    let routing = false
+    let page = OutputPage.Controls
     let multiview = false
     let multiview_snapshot: Option<str> = .None
     let replay = false
@@ -307,16 +319,18 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             admin_control = .Some(args[at + 1].clone())
             at += 2
-        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--routing-snapshot" || arg == "--multiview-snapshot" || arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
+        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--routing-snapshot" ||
+            arg == "--mixes-snapshot" || arg == "--stingers-snapshot" || arg == "--multiview-snapshot" ||
+            arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
                 fail StudioUsageError { message: "missing value for ${arg}" }
             }
             let value = args[at + 1].clone()
             match arg {
                 "--control" => control = .Some(value),
-                "--outputs-snapshot" | "--routing-snapshot" => {
+                "--outputs-snapshot" | "--routing-snapshot" | "--mixes-snapshot" | "--stingers-snapshot" => {
                     if outputs_snapshot.is_some() { fail StudioUsageError { message: "choose one Outputs snapshot" } }
-                    routing = arg == "--routing-snapshot"
+                    page = output_page(arg)
                     outputs_snapshot = .Some(value)
                 },
                 "--multiview-snapshot" => multiview_snapshot = .Some(value),
@@ -325,9 +339,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
                 _ => daemon = .Some(value),
             }
             at += 2
-        } else if arg == "--outputs" || arg == "--routing" {
-            if outputs { fail StudioUsageError { message: "choose --outputs or --routing" } }
-            routing = arg == "--routing"
+        } else if arg == "--outputs" || arg == "--routing" || arg == "--mixes" || arg == "--stingers" {
+            if outputs { fail StudioUsageError { message: "choose one Outputs page: --outputs, --routing, --mixes or --stingers" } }
+            page = output_page(arg)
             outputs = true
             at += 1
         } else if arg == "--multiview" {
@@ -397,7 +411,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     for chosen in [outputs, outputs_snapshot is .Some(_), multiview, multiview_snapshot is .Some(_), replay, replay_snapshot is .Some(_)] { if chosen { panels += 1 } }
     let console = panels > 0
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
-        fail StudioUsageError { message: "--outputs, --multiview, --replay and their snapshots open one window and cannot be combined with other modes" }
+        fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
     if project is .Some(path) {
         if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
@@ -413,7 +427,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             fail StudioUsageError { message: "daemon options such as --daemon, --native-media, --live-lan-listen, --record-program and --allow-replay require --project" }
         }
         if console && control is .None && admin_control is .None {
-            fail StudioUsageError { message: "--outputs, --multiview and --replay require --control 127.0.0.1:PORT or --project" }
+            fail StudioUsageError { message: "operator panels require --control 127.0.0.1:PORT or --project" }
         }
     }
     let supervised = project is .Some(_)
@@ -428,7 +442,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, routing, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, page, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -463,6 +477,10 @@ pub fn help_text() -> str {
     out.push("                     FREEMIX_VIEWER_TOKEN, in that order\n")
     out.push("  --outputs          Open the macOS Outputs window\n")
     out.push("  --routing          Open Outputs on the logical routes and fullscreen displays page\n")
+    out.push("  --mixes            Switch secondary mixes, ride a T-bar and key group overlays\n")
+    out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")
+    out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
+    out.push("                     Save the chosen live page offscreen without sending commands\n")
     out.push("  --routing-snapshot <png>\n")
     out.push("                     Save that page offscreen. Editor screenshots include display names.\n")
     out.push("  --outputs-snapshot <png>\n")
