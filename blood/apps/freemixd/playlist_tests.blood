@@ -7,6 +7,69 @@ priv fn movie_action(mut core: freemix.control.ControlCore, key: str, operation:
     (try freemix.control.control_submit_at(mut core, bun_operator(), cmd, now)) is .Ok(.Accepted { .. })
 }
 
+test "native playlist: a clean decoder end follows the matching take once, after any final measurement, never across a seek or stop" {
+    for growing in [false, true] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "decoder.freemix"
+            let p = test_list_project()?
+            p.media_lists.clear()
+            let input = p.inputs[0].id
+            p.playlist.entries = [
+                freemix.model.PlaylistEntry { input, id: 1, follow_media: true },
+                freemix.model.PlaylistEntry { input: p.inputs[2].id, id: 2, duration_frames: 30 },
+            ]
+            let cfg = control_config_for(daemon_options(root)?, p).with_checkpoint_cadence(0, 0)
+            let core = freemix.control.ControlCore.from_project(cfg, p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let clock = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+                source_rate: p.settings.frame_rate, output_rate: p.settings.frame_rate,
+                available_frames: if growing { 4 } else { 90 }, complete: !growing, audio_tracks: [], selected_audio: .None,
+            })?
+            core.engine.runtime_update { mut show =>
+                show.media.push(freemix.engine.ShowMedia { input, playback: clock.clone(), provider_clock: true })
+            }
+            let media = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            assert movie_action(mut core, "start", .Start { at: .Now, from: .None })
+            let _ = freemix.control.tick_control(mut core, 1, 33)
+            let id = freemix.protocol.WireInputId { value: input.value }
+            let seek = bun_command("seek", "seek", .Media { input: id, operation: .Seek { frame: 2 } })
+            assert freemix.control.control_submit_at(mut core, bun_operator(), seek, 38)? is .Accepted { .. }
+            let stale = [MediaStep.Ended { input, cue: 1 }, .Delivered { input, cue: 1 }]
+            assert commit_media_steps(mut core, media, stale) == 0
+            assert core.show().playlist_end.is_none() && core.show().media[0].playback.position().value == 2
+            let stop = bun_command("stop", "stop", .Media { input: id, operation: .Stop })
+            assert freemix.control.control_submit_at(mut core, bun_operator(), stop, 42)? is .Accepted { .. }
+            let eof = [MediaStep.Ended { input, cue: 3 }]
+            assert commit_media_steps(mut core, media, eof) == 0 && core.show().playlist_end.is_none()
+            let held = freemix.control.recover_control_core(cfg, root)?.show().playlist.movie
+            assert held is .Some(m) && m.held && m.units == 0 && !m.end_pending
+            let resume = bun_command("play", "play", .Media { input: id, operation: .Play })
+            assert freemix.control.control_submit_at(mut core, bun_operator(), resume, 45)? is .Accepted { .. }
+            for frame in 2..=5 {
+                let _ = freemix.control.tick_control(mut core, frame, frame*33)
+                assert commit_media_steps(mut core, media, [MediaStep.Delivered { input, cue: 3 }]) == 0
+            }
+            assert core.show().playlist_end.is_none()
+            if growing {
+                assert core.show().media[0].playback.state == .Waiting
+                assert commit_media_steps(mut core, media, eof) == 0 && core.show().playlist_end.is_none()
+                assert commit_media_steps(mut core, media, [MediaStep.Measured { input, available: 4, complete: true }]) == 0
+            }
+            assert commit_media_steps(mut core, media, eof) == 0
+            assert core.show().playlist_end == .Some(1) && core.show().media[0].playback.output_tick == 4
+            let .Some(mark) = core.idle_position()? else { assert false; return }
+            assert mark.movie is .Some(m) && m.end_pending && m.held && m.units == 3
+            freemix.persistence.write_journal_progress(root, mark)?
+            let back = freemix.control.recover_control_core(cfg, root)?
+            let cut = freemix.control.tick_control(mut back, 6, 198)
+            assert cut.show.playlist.state is .Playing { entry: 2, take: 2, started_frame: 6, .. }
+            assert cut.show.current_program() == .Some(p.inputs[2].id) && back.revision() == 5
+            assert freemix.control.recover_control_core(cfg, root)?.show().playlist == cut.show.playlist
+        }
+    }
+}
+
 test "native playlist: re-cue an ended movie twice, hold on pause and advance only on delivered end triggers" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {

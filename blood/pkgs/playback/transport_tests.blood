@@ -403,6 +403,44 @@ test "media playback trim validation and growing live edge" {
     assert (try m.seek(FrameIndex.new(9))).is_err()
 }
 
+test "media playback: clean early EOF holds the last delivered picture without an extra audio tick" {
+    let m = MediaPlayback.new(media_config(50, true))?
+    m.set_trim(FrameIndex.new(3), .Some(FrameIndex.new(45)))?
+    m.set_rate(PlaybackRate.new(3, 4)?)?
+    m.set_end_trigger_lead(.Some(2))
+    m.play()
+    for _ in 0..6 { let _ = m.tick() }
+    assert m.last_presented == .Some(6) && m.output_tick == 6 && m.position().value == 7
+    let events = m.source_ended()
+    assert events == [MediaEvent.EndTrigger { remaining_frames: 0 }, .Ended { action: .HoldLastFrame }].to_vec()
+    assert m.position().value == 6 && m.state == .Ended && m.output_tick == 6
+    assert m.source_ended().is_empty()
+    m.seek(FrameIndex.new(25))?
+    assert m.source_ended().is_empty() && m.state == .Paused
+    m.play()
+    m.set_end_action(.Stop)
+    let _ = m.source_ended()
+    assert m.position().value == 3 && m.state == .Stopped && m.output_tick == 6
+}
+
+test "media playback: completion at the growing edge ends once even without another delivery" {
+    let m = MediaPlayback.new(media_config(3, false))?
+    m.play()
+    for _ in 0..3 { let _ = m.tick() }
+    assert m.state == .Waiting && m.source_ended().is_empty()
+    m.update_source(3, true)?
+    let looped = m.clone()
+    looped.set_end_action(.Loop)
+    assert looped.source_ended().len() == 2
+    assert looped.loop_count() == 1 && looped.position().value == 0 && looped.output_tick == 3
+    assert m.source_ended() == [MediaEvent.Ended { action: .HoldLastFrame }].to_vec()
+    assert m.output_tick == 3 && m.position().value == 2 && m.source_ended().is_empty()
+    let too_big = MediaPlayback.new(media_config(3, false))?
+    too_big.set_rate(PlaybackRate.new(3, 4)?)?
+    assert (try too_big.update_source(std.u64.MAX, true)) is .Err(.TimelineOverflow)
+    assert !too_big.complete && too_big.available == 3
+}
+
 test "growing playback can cue ahead of initial measurement without relaxing seek" {
     let m = MediaPlayback.new(media_config(1, false))?
     m.set_live_edge_offset(2)

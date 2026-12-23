@@ -65,6 +65,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
 pub enum MediaStep {
     Stinger { slot: u8, available: bool }
     Delivered { input: freemix.types.InputId, cue: u64 }
+    Ended { input: freemix.types.InputId, cue: u64 }
     Reloaded { input: freemix.types.InputId, playback: freemix.playback.MediaPlayback }
     Measured { input: freemix.types.InputId, available: u64, complete: bool }
     Advance { input: freemix.types.InputId, from: u32 }
@@ -172,8 +173,9 @@ priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freem
             feed.speed = speed
             feed.muted_at_speed = mute
         }
-        let rewind = playback.live_edge_offset > 0 && playback.loop_count() != feed.loops
-        if feed.cue != slot.cue_generation || rewind || (playback.state == .Stopped && feed.status.state == "playing") {
+        let rewind = input.playback is .Some(settings) && settings.is_growing() && playback.loop_count() != feed.loops
+        let stopped = playback.state == .Stopped && (feed.status.state == "playing" || feed.status.state == "ended")
+        if feed.cue != slot.cue_generation || rewind || stopped {
             let frame = playback.position().value.saturating_sub(playback.trim_in)
             let at = source_ms(frame, playback.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
             freemix.live_source.Sources.seek(feed.handle, 0, at)?
@@ -293,6 +295,9 @@ priv fn receive(
     if show.media_index(id) is .Some(i) {
         if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
         if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
+        if block.state == .Ended && !feed.paused && feed.movie.is_some() {
+            delivered.push(.Ended { input: id, cue: feed.cue })
+        }
         if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }
         if block.state == .Buffering && status.growth is .Some(g) && g.refreshes > 0 && !g.complete &&
             show.media[i].playback.position().value + 1 >= show.media[i].playback.playable_end().value {

@@ -44,6 +44,12 @@ priv fn commit_media_steps(
                         freemix.engine.observe_playlist_media(mut show, input, cue, tick.events)
                     }
                 },
+                .Ended { input, cue } => {
+                    if show.media_index(input) is .Some(i) && show.media[i].provider_clock && show.media[i].cue_generation == cue {
+                        let events = show.media[i].playback.source_ended()
+                        freemix.engine.observe_playlist_media(mut show, input, cue, events)
+                    }
+                },
                 .ListEnded(id) => {
                     if show.media_list_index(id) is .Some(i) { show.media_lists[i].ended = true }
                 },

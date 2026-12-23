@@ -709,6 +709,7 @@ pub fn MediaPlayback.new(config: MediaSourceConfig) -> MediaPlayback fails { Med
         .None => {},
     }
     let fraction = step_fraction(NORMAL_PLAYBACK_RATE, config.source_rate, config.output_rate)?
+    if config.available_frames > std.u64.MAX / fraction.1 { fail MediaControlError.TimelineOverflow }
     let state = MediaPlayback {
         source_rate: config.source_rate,
         output_rate: config.output_rate,
@@ -940,6 +941,9 @@ pub fn MediaPlayback.update_source(
     available_frames: u64,
     complete: bool,
 ) -> () fails { MediaControlError } {
+    if m.denominator == 0 || available_frames > std.u64.MAX / m.denominator {
+        fail MediaControlError.TimelineOverflow
+    }
     if available_frames < m.available {
         fail MediaControlError.SourceTruncated {
             previous_frames: m.available,
@@ -1037,6 +1041,31 @@ priv fn MediaPlayback.advance(mut m: MediaPlayback, end: u64, mut events: Vec<Me
         events.push(MediaEvent.LiveEdgeReached { frame: FrameIndex.new(end) })
         return
     }
+    m.finish(end, mut events)
+}
+
+/// A clean decoder EOF may precede the container duration, or arrive after
+/// a growing reader consumed its last frame and entered Waiting. Resolve it
+/// without inventing another video frame or consuming an audio block.
+pub fn MediaPlayback.source_ended(mut m: MediaPlayback) -> Vec<MediaEvent> {
+    let events: Vec<MediaEvent> = []
+    if !(m.state is .Playing | .Waiting) || !m.end_is_final() { return events }
+    let end = m.end_frame()
+    if end <= m.trim_in { return events }
+    let last = if !m.pending_discontinuity && m.last_presented is .Some(frame) {
+        frame
+    } else { m.frame_of(m.units) }
+    let actual = std.num.min(end, std.num.max(m.trim_in, last).saturating_add(1))
+    if m.end_trigger_lead.is_some() && !m.lead_fired {
+        events.push(.EndTrigger { remaining_frames: 0 })
+    }
+    m.units = actual * m.denominator
+    m.state = .Playing
+    m.finish(actual, mut events)
+    events
+}
+
+priv fn MediaPlayback.finish(mut m: MediaPlayback, end: u64, mut events: Vec<MediaEvent>) {
     events.push(MediaEvent.Ended { action: m.end_action })
     m.audio_cursor = Option.None
     m.lead_fired = false
