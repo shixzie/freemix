@@ -1,0 +1,80 @@
+namespace freemix.control
+
+priv layer NoReplayWrites: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence } {
+    fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str,
+        retryable: bool) -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "write failed" }
+    }
+    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64)
+        -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "write failed" }
+    }
+    ..
+}
+
+test "replay: a worker crash leaves an unknown outcome; a completed action survives checkpoint without changing the show" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "desk.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Replay)
+        let cmd = pc_cmd("mark", "private-retry", .Replay { operation: .CaptureMarks { name: .Some("private name") } })
+        assert reserve_replay_action(mut core, pc_caller(.Viewer), cmd, 1) is .Err(.Rejected { code: "forbidden", .. })
+        let stale = cmd.clone()
+        stale.expected_revision = .Some(2)
+        assert reserve_replay_action(mut core, op, stale, 1) is .Err(.Rejected { code: "revision_conflict", .. })
+        stale.expected_revision = .None
+        stale.deadline_ms = .Some(1)
+        assert reserve_replay_action(mut core, op, stale, 2) is .Err(.Rejected { code: "deadline_exceeded", .. })
+        assert core.journal_sequence == 0
+        let .Ok(permit) = reserve_replay_action(mut core, op, cmd, 3) else { assert false; return }
+        let audit = std.sys.Fs.read_text(freemix.persistence.journal_path(root))?
+        assert !audit.contains("private-retry") && !audit.contains("private name")
+        let crashed = recover_control_core(cfg, root)?
+        assert crashed.journal_sequence == 1 && crashed.revision() == 0
+        assert reserve_replay_action(mut crashed, op, cmd, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert reserve_replay_action(mut core, op, cmd, 4) is .Err(.Rejected { code: "unavailable", .. })
+        let cut = pc_cmd("cut", "private-retry", .Cut)
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), cut, 5)?) == 1
+        let result = finish_replay_action(mut core, permit, .None, 6)
+        assert result is .Accepted { id: "mark", revision: 1, scheduled_frame: .None }
+        assert finish_replay_action(mut core, permit, .Some("late"), 7) == result
+        assert core.journal_sequence == 3 && core.revision() == 1
+        assert core.events_page(0, 10).batches.len() == 1
+        assert save_control_project(mut core)? == 1
+        let back = recover_control_core(cfg, root)?
+        assert reserve_replay_action(mut back, op, stale, 8) is .Err(saved) && saved == result
+        assert reserve_replay_action(mut back, pc_caller(.Viewer), cmd, 9) is .Err(.Rejected { code: "forbidden", .. })
+        let other = freemix.ingress.CallerContext { principal_id: 99, ..op }
+        let .Ok(permit) = reserve_replay_action(mut back, other, cmd, 10) else { assert false; return }
+        let rejected = finish_replay_action(mut back, permit, .Some("set both marks"), 11)
+        assert rejected is .Rejected { code: "conflict", message: "set both marks", .. }
+        let last = recover_control_core(cfg, root)?
+        assert reserve_replay_action(mut last, other, cmd, 12) is .Err(saved) && saved == rejected
+        assert last.revision() == 1 && last.journal_sequence == 5
+    }
+}
+
+test "replay: a failed reservation grants nothing and a lost completion can never repeat the side effect" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "exports.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(1, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Operator)
+        let cmd = pc_cmd("export", "job", .Reel { operation: .Export { job: 1, reel: 1, destination: "/exports/best.mp4" } })
+        provide { NoReplayWrites } {
+            assert reserve_replay_action(mut core, op, cmd, 1) is .Err(.Rejected { code: "unavailable", retryable: true, .. })
+            assert core.journal_sequence == 0
+        }
+        let .Ok(permit) = reserve_replay_action(mut core, op, cmd, 2) else { assert false; return }
+        assert core.journal_sequence == 1 && core.commits_since_checkpoint == 0
+        provide { NoReplayWrites } {
+            assert finish_replay_action(mut core, permit, .None, 3) is .Rejected { code: "unavailable", retryable: false, .. }
+        }
+        let back = recover_control_core(cfg, root)?
+        assert reserve_replay_action(mut back, op, cmd, 4) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert back.journal_sequence == 1 && back.revision() == 0
+    }
+}

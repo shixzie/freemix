@@ -64,7 +64,7 @@ pub fn new_authority(
     let state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>> =
         freemix.command.CommandState.new(show, epoch)
     match freemix.command.ReceiptLimit.check(MAX_RECEIPTS) {
-        .Some(limit) => state.with_receipt_limit(limit),
+        .Some(limit) => state.with_journal_limit(limit),
         .None => state,
     }
 }
@@ -86,7 +86,7 @@ pub fn restore_authority(
             receipts,
         )
     match freemix.command.ReceiptLimit.check(MAX_RECEIPTS) {
-        .Some(limit) => state.with_receipt_limit(limit),
+        .Some(limit) => state.with_journal_limit(limit),
         .None => state,
     }
 }

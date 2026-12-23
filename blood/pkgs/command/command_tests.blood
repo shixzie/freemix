@@ -1029,6 +1029,21 @@ test "bounded receipts rank rejections after the same revision then by key" {
     assert retained_keys(commands) == ["b-accepted", "c-rejected", "z-rejected"].to_vec()
 }
 
+test "journal order evicts a reservation before the final decision at the same revision" {
+    let state = CommandState.new<TestState, i32>(TestState { value: 0 }, StateEpoch.new(1)).with_journal_limit(2)
+    let pending: ApplyOutcome<i32, TestEvent> = state.apply(envelope("z", 0), 0, { s, v => rejecting_set(s, v) })
+    let done = CommandReceipt.Accepted {
+        command_id: CommandId.new("completed"),
+        acceptance: AcceptedReceipt { revision: Revision.new(0), result: 7i32 },
+    }
+    assert state.record_outcome(IdempotencyKey.new("a"), done.clone())
+    assert !state.record_outcome(IdempotencyKey.new("a"), pending.receipt.clone())
+    assert state.record_outcome(IdempotencyKey.new("b"), pending.receipt.clone())
+    assert state.receipt(IdempotencyKey.new("z")).is_none()
+    assert state.receipt(IdempotencyKey.new("a")) == .Some(done)
+    assert state.revision() == Revision.new(0) && state.event_sequence() == EventSequence.new(0)
+}
+
 test "bounded receipts never evict the receipt just recorded" {
     let limit: ReceiptLimit = 1
     let commands: CommandState<TestState, i32> =

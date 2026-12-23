@@ -136,6 +136,7 @@ priv struct ReceiptLog<R> {
     entries: Map<IdempotencyKey, CommandReceipt<R>>,
     order: Vec<IdempotencyKey>,
     limit: Option<u64>,
+    journal_order: bool = false,
 }
 
 priv fn receipt_rank_less<R>(
@@ -241,6 +242,11 @@ priv fn ReceiptLog.evict_beyond_limit<R: Clone>(
         .None => return ()
         .Some(limit) => {
             while log.entries.len() > limit {
+                if log.journal_order {
+                    let .Some(oldest) = log.order.try_remove(0) else { return }
+                    let _ = log.entries.remove(oldest)
+                    continue
+                }
                 let oldest_index: Option<u64> = .None
                 let oldest_key: Option<IdempotencyKey> = .None
                 let oldest_receipt: Option<CommandReceipt<R>> = .None
@@ -373,6 +379,21 @@ pub fn CommandState.receipt<S, R: Clone>(
     state.receipts.get(key)
 }
 
+/// Record a durable side-effect outcome without mutating the project, moving
+/// its revision, or emitting a project event. The authority has already
+/// appended this receipt; never overwrite an earlier decision for the key.
+pub fn CommandState.record_outcome<S, R: Clone>(
+    mut state: CommandState<S, R>, move key: IdempotencyKey, move receipt: CommandReceipt<R>,
+) -> bool {
+    let revision = match receipt {
+        .Accepted { acceptance, .. } => acceptance.revision,
+        .Rejected { rejection, .. } => rejection.current_revision,
+    }
+    if revision != state.revision || state.receipts.get(key).is_some() { return false }
+    state.receipts.insert(move key, move receipt)
+    true
+}
+
 /// Bounds idempotency receipt retention to the newest `limit` receipts.
 pub fn CommandState.with_receipt_limit<S, R: Clone>(
     move state: CommandState<S, R>,
@@ -381,6 +402,16 @@ pub fn CommandState.with_receipt_limit<S, R: Clone>(
     let receipts = state.receipts
     receipts.set_limit(limit)
     CommandState { receipts, ..state }
+}
+
+/// Match a durable journal's receipt window. A reservation and its final
+/// outcome can share a revision with hundreds of other commands. Ordering
+/// those by key or acceptance would discard final outcomes before reservations.
+pub fn CommandState.with_journal_limit<S, R: Clone>(
+    move state: CommandState<S, R>, limit: ReceiptLimit,
+) -> CommandState<S, R> {
+    state.receipts.journal_order = true
+    state.with_receipt_limit(limit)
 }
 
 pub fn CommandState.receipt_limit<S, R>(state: CommandState<S, R>) -> Option<u64> {
