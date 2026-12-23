@@ -58,7 +58,7 @@ priv fn new_media() -> MediaState {
 priv fn update_media(
     media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project,
     now_ms: u64,
-) -> Vec<freemix.types.InputId> needs { MediaDriver } {
+) -> Vec<MediaStep> needs { MediaDriver } {
     media.with { mut live => MediaDriver.advance(mut live, show, project, now_ms) }
 }
 

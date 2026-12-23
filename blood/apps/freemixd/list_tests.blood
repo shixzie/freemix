@@ -1,0 +1,106 @@
+namespace freemixd_main
+
+priv fn list_movie(path: str, color: str, tone: u64) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let file = av_tool("ffmpeg", [
+        "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=${color}:s=96x64:r=30:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=${tone}:sample_rate=48000:duration=1",
+        "-c:v", "ffv1", "-c:a", "pcm_s16le", path.clone(),
+    ], 4096)?
+    file.status == .Code(0)
+}
+
+priv fn test_list_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 64 }
+    p.inputs[0].kind = .Media { asset_uri: "asset://a.mkv", playback: freemix.model.MediaPlaybackSettings {} }
+    p.media_lists = [freemix.model.MediaListEntry {
+        list: freemix.model.MediaList {
+            active: 4,
+            items: [
+                freemix.model.MediaListItem { id: 4, asset_uri: "asset://a.mkv", mark_in: 3, mark_out: .Some(18) },
+                freemix.model.MediaListItem { id: 7, asset_uri: "asset://b.mkv", mark_out: .Some(15) },
+            ],
+            options: freemix.model.MediaListOptions {
+                auto_next: true, auto_first: true,
+                transition: freemix.model.MediaListTransition { kind: .Fade, duration_frames: 3 },
+            },
+        },
+    }]
+    p
+}
+
+test "native list: crossfade two readers, journal automatic steps, cue first paused, then navigate manually" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("freemix-list")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let root = "${std.test.TempDir.path(tmp)}/list.freemix"
+                std.sys.Fs.make_dir_all("${root}/assets")?
+                assert list_movie("${root}/assets/a.mkv", "blue", 540)?
+                assert list_movie("${root}/assets/b.mkv", "red", 760)?
+                let p = test_list_project()?
+                let options = opt_serve(["serve", root.clone(), "--native-media", "--port", "8113"])?
+                let config = control_config_for(options, p).with_checkpoint_cadence(0, 0)
+                let core = freemix.control.ControlCore.from_project(config, p)?
+                let _ = freemix.control.save_control_project(mut core)?
+                let live = prepare_media(mut core, options)?
+                assert core.show().media_lists[0].provider
+                assert freemix.live_source.Sources.list().len() == 2
+                let media = std.sync.Mutex.new(move live)
+                defer { let _ = std.sync.Mutex.into_inner(move media) }
+                provide { MediaDriver.Connected } {
+                    let purple = false
+                    let blue = false
+                    let red = false
+                    for i in 1..=140 {
+                        freemix.live_source.Sources.poll(10)
+                        let result = freemix.control.tick_control(mut core, i, i * 33)
+                        let steps = update_media(media, result.show, p, i * 33)
+                        assert commit_media_steps(mut core, media, steps.view_of()) == 0
+                        let color = media.with { live =>
+                            if live.frames.is_empty() { (0u8, 0u8) }
+                            else { (live.frames[0].frame.data[0], live.frames[0].frame.data[2]) }
+                        }
+                        if color.1 > 210 && color.0 < 35 { blue = true }
+                        if color.0 > 210 && color.1 < 35 { red = true }
+                        if color.0 > 100 && color.1 > 100 {
+                            assert core.revision() == 1
+                            assert media.with { live => live.meters.peak_dbfs > -50.0 }
+                            purple = true
+                        }
+                        if core.revision() == 2 { break }
+                    }
+                    assert blue && purple && red
+                    let first = core.show().media_lists[0]
+                    assert first.list.active == 4 && !first.playing && first.cue_generation == 2
+                    let saved = freemix.control.recover_control_core(config, root)?
+                    assert saved.revision() == 2 && saved.show().media_lists[0].list.active == 4
+                    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Operator }
+                    let next = freemix.protocol.CommandMessage {
+                        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "n", idempotency_key: "n",
+                        expected_revision: .Some(2), deadline_ms: .None,
+                        payload: .Media { input: freemix.protocol.WireInputId { value: 1 }, operation: .Next },
+                    }
+                    assert freemix.control.control_submit_at(mut core, caller, next, 5000)? is .Accepted { .. }
+                    for i in 150..200 {
+                        freemix.live_source.Sources.poll(10)
+                        let result = freemix.control.tick_control(mut core, i, i * 33)
+                        let _ = update_media(media, result.show, p, i * 33)
+                        if (media.with { live => live.feeds[0].status.buffered > 0 }) { break }
+                    }
+                    let status = media.with { live => describe_media(live) }
+                    assert status.inputs[0].item == .Some(7) && status.inputs[0].clip == 1
+                    assert status.inputs[0].state == "paused" && status.inputs[0].position_ms == 0
+                    assert media.with { live => live.frames[0].frame.data[0] > 210 }
+                    assert media.with { mut live => MediaDriver.service_io(mut live, true) }
+                    assert freemix.live_source.Sources.list().is_empty()
+                }
+            }
+        }
+    }
+}

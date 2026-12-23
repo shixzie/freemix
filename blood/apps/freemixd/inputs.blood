@@ -8,6 +8,9 @@ pub struct FeedStatus {
     pub fault: Option<str> = .None
     pub generation: u64 = 0
     pub clip: u64 = 0
+    pub item: Option<u32> = .None
+    pub transition_step: u32 = 0
+    pub advance_fault: bool = false
     pub position_ms: u64 = 0
     pub duration_ms: Option<u64> = .None
     pub buffered: u64 = 0
@@ -20,7 +23,6 @@ priv struct Feed {
     id: freemix.types.InputId
     handle: u64
     status: FeedStatus
-    local: bool
     video: bool
     paused: bool
     loss_slate: bool = true
@@ -31,6 +33,7 @@ priv struct Feed {
     closed: bool = false
     queue: Vec<freemix.types.RawVideo> = []
     delay: u64 = 0
+    list: Option<ListReader> = .None
 }
 
 priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fails { MediaError } {
@@ -164,7 +167,7 @@ priv fn open_feed(
     let handle = freemix.live_source.Sources.open(spec) catch { error => fail input_error(id, std.text.show(error)) }
     live.feeds.push(Feed {
         id, handle, status: FeedStatus { input: id.value, kind: kind.clone() },
-        local: spec.input is .Clips { .. }, video: spec.video is .Some(_),
+        video: spec.video is .Some(_),
         paused: spec.paused, loss_slate, speed: spec.speed_basis_points, muted_at_speed: spec.mute_at_speed,
     })
     handle
@@ -193,18 +196,14 @@ priv fn open_movie(
 }
 
 priv fn open_list(
-    mut live: MediaState, root: str, id: freemix.types.InputId, list: freemix.model.MediaList,
+    mut live: MediaState, root: str, mut slot: freemix.engine.ShowMediaList,
     paused: bool, canvas: freemix.live_source.Canvas,
 ) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
-    if list.options.transition.kind != .Cut { fail input_error(id, "list playback requires a cut transition") }
+    let id = slot.input
+    let list = slot.list
     let clips: Vec<freemix.live_source.Clip> = []
-    let order = freemix.model.media_list_play_order(list.items.len(), list.options.shuffle_seed, list.cycle)
     let .Some(active) = list.position() else { fail input_error(id, "missing active list item") }
-    let start = if list.options.auto_first { 0u64 } else { active }
-    let repeat = list.options.loop_list && list.options.auto_next
-    for i in 0..order.len() {
-        if !repeat && i < start { continue }
-        let item = list.items[order[i]]
+    for item in list.items {
         let path = asset_path(root, item.asset_uri, id)?
         let rate = canvas.rate
         if item.mark_in > 0 || item.mark_out is .Some(_) {
@@ -217,14 +216,17 @@ priv fn open_list(
             }
         }
         clips.push(clip_range(path, rate, item.mark_in, item.mark_out)?)
-        if !list.options.auto_next { break }
     }
-    let handle = open_feed(mut live, id, "list", freemix.live_source.SourceSpec {
-        input: .Clips { clips: move clips, repeat }, video: .Some(canvas), audio: true, paused,
-    }, true)?
-    if repeat && start > 0 {
-        freemix.live_source.Sources.seek(handle, start, 0) catch { _ => fail input_error(id, "invalid list position") }
+    let reader = ListReader {
+        clips: move clips, canvas, active: list.active, cycle: list.cycle, position: active,
+        next: list.forward(true),
     }
+    let spec = list_source(reader, list, list.active, paused) catch { _ => fail input_error(id, "unknown list item") }
+    let _ = open_feed(mut live, id, "list", spec, true)?
+    prime_next(mut reader, list) catch { error => fail input_error(id, std.text.show(error)) }
+    let last = live.feeds.len() - 1
+    live.feeds[last].list = .Some(move reader)
+    slot.provider = true
 }
 
 priv fn open_network(
@@ -277,15 +279,9 @@ priv fn prepare_inputs(
         match row.kind {
             .Color | .Simulated { .. } | .Scene { .. } => (),
             .Media { asset_uri, playback } => {
-                let found = false
-                for entry in p.media_lists {
-                    if entry.input == id {
-                        open_list(mut live, root, id, entry.list, paused, canvas)?
-                        found = true
-                        break
-                    }
-                }
-                if !found { open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas)? }
+                if show.media_list_index(id) is .Some(i) {
+                    open_list(mut live, root, mut show.media_lists[i], paused, canvas)?
+                } else { open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas)? }
             },
             .Image { config: picture } => {
                 still_bytes += canvas.width * canvas.height * 4

@@ -1,0 +1,50 @@
+namespace freemixd_main
+
+/// Called with the authority lock still held. Nothing can replace a list
+/// between the decoder reaching a mark and the command's revision check.
+priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let id = "advance-${core.server.log_id}-${input.value}-${core.now_frame}"
+    let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator }
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: id.clone(), idempotency_key: id,
+        expected_revision: .Some(core.revision()), deadline_ms: .None,
+        payload: .Media { input: freemix.protocol.WireInputId { value: input.value }, operation: .Advance { from } },
+    }
+    let now = core.now_ms
+    let before = core.revision()
+    let result = try freemix.control.control_submit_at(mut core, caller, cmd, now)
+    result is .Ok(.Accepted { .. }) && core.revision() > before
+}
+
+priv fn commit_media_steps(
+    mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, steps: [MediaStep],
+) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    if steps.is_empty() { return 0 }
+    core.engine.runtime_update { mut show =>
+        for step in steps {
+            match step {
+                .Delivered(id) => {
+                    if show.media_index(id) is .Some(i) && show.media[i].provider_clock {
+                        let _ = show.media[i].playback.tick()
+                    }
+                },
+                .ListEnded(id) => {
+                    if show.media_list_index(id) is .Some(i) { show.media_lists[i].ended = true }
+                },
+                .Advance { .. } => (),
+            }
+        }
+    }
+    let failures = 0u64
+    for step in steps {
+        if step is .Advance { input, from } && !auto_advance(mut core, input, from) {
+            failures += 1
+            media.with { mut live =>
+                for feed in mut live.feeds { if feed.id == input { feed.status.advance_fault = true } }
+            }
+        }
+    }
+    failures
+}

@@ -48,6 +48,10 @@ fn apply_list_control(
     match operation {
         .Play | .Pause => {
             slot.playing = operation == .Play
+            if slot.playing && slot.ended {
+                slot.cue_generation = slot.cue_generation.wrapping_add(1)
+                slot.ended = false
+            }
             events.push(EngineEvent.MediaStateChanged {
                 input: slot.input
                 state: if slot.playing { "playing" } else { "paused" }
@@ -55,6 +59,7 @@ fn apply_list_control(
         }
         .Restart => {
             slot.playing = true
+            slot.ended = false
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaStateChanged { input: slot.input, state: "playing" })
         }
@@ -68,6 +73,7 @@ fn apply_list_control(
             }
             slot.list.active = next.item
             slot.list.cycle = next.cycle
+            slot.ended = false
             if automatic { slot.playing = next.playing }
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
@@ -90,6 +96,7 @@ fn apply_list_control(
                 return .Err(reject_conflict("operation", "no_previous_item", "the first item is active"))
             }
             slot.list.active = order[to]
+            slot.ended = false
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
         }

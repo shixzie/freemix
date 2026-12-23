@@ -85,20 +85,12 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { mut core =>
             let result = freemix.control.tick_control(mut core, frame, now_ms)
             let delivered = update_media(media, result.show, core.project_template, now_ms)
-            if !delivered.is_empty() {
-                core.engine.runtime_update { mut show =>
-                    for slot in mut show.media {
-                        if slot.provider_clock && delivered.contains(slot.input) {
-                            let _ = slot.playback.tick()
-                        }
-                    }
-                }
-            }
+            let failures = commit_media_steps(mut core, media, delivered.view_of())
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)
                 events: result.events.len()
-                diagnostics: result.diagnostics.len()
+                diagnostics: result.diagnostics.len() + failures
                 runtime_events: result.runtime_events.len()
             }
         }

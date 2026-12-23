@@ -42,17 +42,25 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
     }
 }
 
+/// Feedback from a single frame. Automatic list steps go through the same
+/// persistence boundary as operator commands; clock updates are volatile.
+pub enum MediaStep {
+    Delivered(freemix.types.InputId)
+    Advance { input: freemix.types.InputId, from: u32 }
+    ListEnded(freemix.types.InputId)
+}
+
 /// The frame callback alone may consume media. Socket wakes can service the
 /// bounded queues without advancing playback or the mixer's sample clock.
 pub service MediaDriver default MediaDriver.Generated {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
-        now_ms: u64) -> Vec<freemix.types.InputId>
+        now_ms: u64) -> Vec<MediaStep>
     fn service_io(mut live: MediaState, draining: bool) -> bool
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
-        now_ms: u64) -> Vec<freemix.types.InputId> {
+        now_ms: u64) -> Vec<MediaStep> {
         advance_media(mut live, show, project, [])
         []
     }
@@ -79,6 +87,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     prepare_inputs(mut live, mut prepared, project, config)?
     core.engine.runtime_update { mut show =>
         show.media = prepared.media.clone()
+        show.media_lists = prepared.media_lists.clone()
         show.titles = prepared.titles.clone()
         show.next_title_id = prepared.next_title_id
         show.recording_desired = prepared.recording_desired.clone()
@@ -161,6 +170,7 @@ priv fn source_state(mut status: FeedStatus, state: freemix.live_source.SourceSt
 priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     if feed.closed { return }
     let _ = try freemix.live_source.Sources.close(feed.handle)
+    if feed.list.take() is .Some(reader) { close_spare(mut reader) }
     feed.closed = true
     feed.queue.clear()
     feed.status.state = "closed"
@@ -169,7 +179,7 @@ priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
 
 priv fn receive(
     mut feed: Feed, show: freemix.engine.ShowState, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
-    mut audio: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<freemix.types.InputId>,
+    mut audio: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<MediaStep>,
 ) needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
     if feed.closed { return }
     let id = feed.id
@@ -184,12 +194,19 @@ priv fn receive(
         if feed.video { clear_picture(mut frames, id.value) }
         return
     }
-    sync_reader(mut feed, show, input.lifecycle.paused)?
+    if feed.list is .None { sync_reader(mut feed, show, input.lifecycle.paused)? }
     if feed.hold {
         feed.status.state = "ended"
         return
     }
-    let block = freemix.live_source.Sources.read(feed.handle, samples)?
+    let block = if feed.list.take() is .Some(reader) {
+        let result = try list_block(mut reader, mut feed, show, input.lifecycle.paused, samples, frames.view_of(), mut delivered)
+        feed.list = .Some(move reader)
+        match result {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    } else { freemix.live_source.Sources.read(feed.handle, samples)? }
     let status = freemix.live_source.Sources.status(feed.handle)?
     source_state(mut feed.status, block.state)
     feed.status.generation = block.generation
@@ -200,7 +217,10 @@ priv fn receive(
     feed.status.underruns = status.underruns
     feed.status.dropped = status.dropped
     feed.status.reconnects = status.reconnects
-    if block.state == .Playing && feed.local { delivered.push(id) }
+    if show.media_index(id) is .Some(i) {
+        if block.state == .Playing { delivered.push(.Delivered(id)) }
+        if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }
+    }
     if block.audio.take() is .Some(data) {
         audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })
     }
@@ -227,10 +247,10 @@ priv fn receive(
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
-    -> Vec<freemix.types.InputId> needs { freemix.live_source.Sources } {
+    -> Vec<MediaStep> needs { freemix.live_source.Sources } {
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
-    let delivered: Vec<freemix.types.InputId> = []
+    let delivered: Vec<MediaStep> = []
     for feed in mut live.feeds {
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })
@@ -242,7 +262,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs { freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock } {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
-        now_ms: u64) -> Vec<freemix.types.InputId> {
+        now_ms: u64) -> Vec<MediaStep> {
         let delivered = source_tick(mut live, show, project)
         output_tick(mut live, show, project, now_ms)
         move delivered

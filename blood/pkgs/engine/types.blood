@@ -329,6 +329,7 @@ pub struct ShowMediaList {
     /// Until then transport commands are refused.
     pub provider: bool = false
     pub playing: bool = true
+    pub ended: bool = false
     /// Increments when the reader must start at the active item.
     pub cue_generation: u64 = 0
 }

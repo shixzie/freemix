@@ -1,0 +1,197 @@
+namespace freemixd_main
+
+/// At most two decoder slots per list, regardless of the number of items.
+/// A spare either pre-rolls the next item or plays out the previous one.
+priv struct ListReader {
+    clips: Vec<freemix.live_source.Clip>
+    canvas: freemix.live_source.Canvas
+    active: u32
+    cycle: u64
+    position: u64
+    next: Option<freemix.model.MediaListStep>
+    spare: Option<u64> = .None
+    fading: bool = false
+    held: Option<freemix.types.RawVideo> = .None
+    step: u32 = 0
+    played: u64 = 0
+    generation: u64 = 1
+    retry_frame: u64 = 0
+}
+
+/// Paths have already passed the bundle boundary. A change of shuffle
+/// cycle only changes the index, never the set of paths we may open.
+priv fn list_source(
+    reader: ListReader, list: freemix.model.MediaList, item: u32, paused: bool,
+) -> freemix.live_source.SourceSpec fails { freemix.live_source.SourceError } {
+    for i in 0..list.items.len() {
+        if list.items[i].id == item && i < reader.clips.len() {
+            return freemix.live_source.SourceSpec {
+                input: .Clips { clips: [reader.clips[i].clone()], repeat: false },
+                video: .Some(reader.canvas), audio: true, paused,
+            }
+        }
+    }
+    fail freemix.live_source.SourceError.InvalidSpec
+}
+
+priv fn close_spare(mut reader: ListReader) needs { freemix.live_source.Sources } {
+    if reader.spare.take() is .Some(handle) { let _ = try freemix.live_source.Sources.close(handle) }
+    reader.fading = false
+    reader.held = .None
+    reader.step = 0
+}
+
+priv fn prime_next(mut reader: ListReader, list: freemix.model.MediaList)
+    needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    if reader.spare is .Some(_) { return }
+    if reader.next is .Some(target) {
+        reader.spare = .Some(freemix.live_source.Sources.open(list_source(reader, list, target.item, false)?)?)
+    }
+}
+
+priv fn cue_list(
+    mut reader: ListReader, mut feed: Feed, slot: freemix.engine.ShowMediaList,
+    paused: bool, frames: [freemix.render.SourceFrame],
+) needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let list = slot.list
+    let .Some(position) = list.position() else { fail freemix.live_source.SourceError.InvalidSpec }
+    let changing = list.active != reader.active || list.cycle != reader.cycle
+    // Any interruption ends the earlier transition. Never mix three readers.
+    if reader.fading { close_spare(mut reader) }
+    let primed = false
+    if changing && reader.next is .Some(step) {
+        primed = step.item == list.active && step.cycle == list.cycle && reader.spare is .Some(_)
+    }
+    if !primed { close_spare(mut reader) }
+    let blend = changing && !paused && !feed.paused && list.options.transition.blend_frames() > 0
+    let handle = if reader.spare.take() is .Some(ready) {
+        ready
+    } else if !blend {
+        freemix.live_source.Sources.reconfigure(feed.handle, list_source(reader, list, list.active, false)?, 0, 0)?
+        feed.handle
+    } else {
+        freemix.live_source.Sources.open(list_source(reader, list, list.active, false)?)?
+    }
+    if blend {
+        reader.spare = .Some(feed.handle)
+        reader.fading = true
+        for f in frames {
+            if f.input == feed.id.value { reader.held = .Some(f.frame.clone()) }
+        }
+    } else if feed.handle != handle {
+        let _ = try freemix.live_source.Sources.close(feed.handle)
+    }
+    feed.handle = handle
+    feed.paused = false
+    feed.cue = slot.cue_generation
+    feed.queue.clear()
+    feed.status.advance_fault = false
+    reader.active = list.active
+    reader.cycle = list.cycle
+    reader.position = position
+    reader.next = list.forward(true)
+    reader.played = 0
+    reader.retry_frame = 0
+    reader.generation = reader.generation.wrapping_add(1)
+}
+
+priv fn mix_list_frame(
+    mut incoming: freemix.live_source.Block, outgoing: Option<freemix.types.RawVideo>,
+    previous: Option<Vec<f32>>, transition: freemix.model.MediaListTransition, step: u32,
+) fails { freemix.live_source.SourceError } {
+    let kind: freemix.video.ItemTransition = match transition.kind {
+        .Cut => .Cut, .Fade => .Mix, .Dip => .Dip, .Wipe => .Wipe,
+    }
+    let weight = transition.mix_basis_points(step).to_u16()
+    if outgoing is .Some(a) && incoming.image.take() is .Some(b) {
+        let size = b.format.dims
+        let pixels = Vec.zeroed_u8(b.data.len())
+        freemix.video.blend_items(kind, a.data.view_of(), b.data.view_of(), mut pixels,
+            size.width.to_u32(), size.height.to_u32(), size.width * 4, weight) catch {
+            _ => fail freemix.live_source.SourceError.InvalidRead
+        }
+        b.data = move pixels
+        incoming.image = .Some(move b)
+    }
+    if incoming.audio.take() is .Some(samples) {
+        let (a, b) = kind.audio_gains(weight)
+        for i in 0..samples.len() { samples[i] *= b }
+        if previous is .Some(data) {
+            for i in 0..std.num.min<u64>(samples.len(), data.len()) { samples[i] += data[i] * a }
+        }
+        incoming.audio = .Some(move samples)
+    }
+}
+
+priv fn read_transition(
+    mut reader: ListReader, mut incoming: freemix.live_source.Block,
+    transition: freemix.model.MediaListTransition, samples: u64,
+) needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let .Some(outgoing) = reader.spare else { return }
+    if incoming.state == .Paused {
+        // Preserve the picture of the last mixed frame while paused.
+        incoming.image = .None
+        return
+    }
+    if incoming.state != .Playing { return }
+    let prior = freemix.live_source.Sources.read(outgoing, samples)?
+    if prior.image.take() is .Some(image) { reader.held = .Some(move image) }
+    reader.step += 1
+    mix_list_frame(mut incoming, reader.held, prior.audio, transition, reader.step)?
+    if reader.step >= transition.blend_frames() { close_spare(mut reader) }
+}
+
+/// A primed reader is never consumed until the journal has accepted the
+/// advance. At the end of a non-looping list Auto First cues paused, so it
+/// waits for the final sample instead of starting a transition.
+priv fn list_due(
+    reader: ListReader, status: freemix.live_source.SourceStatus, transition: freemix.model.MediaListTransition,
+) -> bool {
+    let .Some(next) = reader.next else { return false }
+    if status.state == .Ended { return true }
+    if reader.played < 2 || !next.playing || transition.blend_frames() == 0 { return false }
+    let .Some(duration) = status.duration_ms else { return false }
+    let rate = reader.canvas.rate
+    let remaining = duration.saturating_sub(status.position_ms)
+    // Source positions are rounded down to ms. Allow the fractional ms
+    // lost at the boundary; the decoder still owns the exact sample clock.
+    remaining.saturating_sub(1).saturating_mul(rate.num) <= transition.blend_frames().to_u64() * rate.den * 1000
+}
+
+priv fn list_block(
+    mut reader: ListReader, mut feed: Feed, show: freemix.engine.ShowState, input_paused: bool, samples: u64,
+    frames: [freemix.render.SourceFrame], mut feedback: Vec<MediaStep>,
+) -> freemix.live_source.Block needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let .Some(i) = show.media_list_index(feed.id) else { fail freemix.live_source.SourceError.InvalidSpec }
+    let slot = show.media_lists[i]
+    let paused = input_paused || !slot.playing
+    if feed.cue != slot.cue_generation || reader.active != slot.list.active || reader.cycle != slot.list.cycle {
+        cue_list(mut reader, mut feed, slot, paused, frames)?
+    }
+    if paused != feed.paused {
+        if paused { freemix.live_source.Sources.pause(feed.handle)? }
+        else { freemix.live_source.Sources.resume(feed.handle)? }
+        feed.paused = paused
+    }
+    prime_next(mut reader, slot.list)?
+    let block = freemix.live_source.Sources.read(feed.handle, samples)?
+    let transition = slot.list.options.transition
+    if reader.fading { read_transition(mut reader, mut block, transition, samples)? }
+    if block.state == .Playing { reader.played += 1 }
+    block.clip = reader.position
+    block.generation = reader.generation
+    feed.status.item = .Some(reader.active)
+    feed.status.transition_step = reader.step
+    if !paused && !slot.ended && show.current_frame >= reader.retry_frame {
+        let status = freemix.live_source.Sources.status(feed.handle)?
+        if list_due(reader, status, transition) {
+            feedback.push(.Advance { input: feed.id, from: reader.active })
+            // A failed append leaves the current item active. Avoid retrying
+            // every frame when the journal is unavailable.
+            reader.retry_frame = show.current_frame.saturating_add(reader.canvas.rate.fps_nominal())
+        } else if status.state == .Ended {
+            feedback.push(.ListEnded(feed.id))
+        }
+    }
+    move block
+}
