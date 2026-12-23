@@ -1,0 +1,97 @@
+namespace freemix.studio_admin
+
+priv fn t_binding() -> freemix.protocol.DisplayBinding {
+    freemix.protocol.DisplayBinding {
+        slot: .Secondary, config: freemix.protocol.DisplayOutputConfig {
+            display: .IdOrName { id: "private-monitor", name: "Green room" },
+            source: .Output(freemix.protocol.WireOutputId { value: 4 }), mode: .Current, scaling: .Fit, hdr: .Off,
+        },
+    }
+}
+
+priv fn t_inventory(id: str) -> freemix.protocol.ServerMessage {
+    .DisplayInventory(freemix.protocol.DisplayInventoryMessage {
+        request_id: id.clone(), inventory: freemix.protocol.DisplayInventory {
+            presenter: false, error: .None, displays: [], settings: .Some(freemix.protocol.DisplaySettings {
+                revision: 5, saved: [t_binding()], overridden: false,
+            }),
+        },
+    })
+}
+
+test "display inventory is editor-only, request-scoped and absent from ordinary views" {
+    for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = start(role)?
+            assert !s.view().can_inspect && !s.request_inventory(3) && !s.inventory_pending()
+            assert !s.act(.Display { slot: .Primary, config: .Some(t_binding().config), revision: 5 }, 4)
+            inject(t_inventory("run1-screen1"))?
+            s.step(target()?, 5)
+            assert s.take_inventory().is_none() && t_sent()? is .None
+        }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        s.model.edit_locks_project = true
+        assert s.view().can_inspect && s.view().edit_refusal.is_some()
+        assert s.request_inventory(3) && !s.request_inventory(4) && !s.view().busy
+        let .Some(.DisplayInventoryRequest(req)) = t_sent()? else { assert false; return }
+        inject(t_inventory("unrelated"))?
+        s.step(target()?, 5)
+        assert s.inventory_pending() && s.take_inventory().is_none()
+        inject(t_inventory(req.request_id))?
+        s.step(target()?, 6)
+        assert !s.inventory_pending() && !"${s.view()}".contains("private-monitor")
+        assert s.take_inventory() is .Some(inv) && inv.settings is .Some(c) && c.saved[0] == t_binding()
+        assert s.take_inventory().is_none()
+        assert s.request_inventory(7)
+        s.step(target()?, 5_008)
+        assert !s.inventory_pending() && s.inventory_error().contains("timed out") && s.settled()
+        assert s.request_inventory(5_009)
+        s.close()
+        assert !s.view().online && !s.view().can_inspect && !s.inventory_pending()
+    }
+}
+
+test "Studio guards output edits against hidden selector changes and shows actual signal telemetry" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Admin)?
+        let binding = t_binding()
+        assert !s.act(.Display { slot: .Secondary, config: .Some(binding.config.clone()), revision: 4 }, 3)
+        assert s.view().note.contains("changed") && t_sent()? is .None
+        assert s.act(.Display { slot: .Secondary, config: .Some(binding.config.clone()), revision: 5 }, 4)
+        let c = last_command()?
+        assert c.expected_revision == .Some(5) && c.payload == .SetDisplayOutput { slot: .Secondary, config: binding.config.clone() }
+        answer(.Accepted { id: c.id.clone(), revision: 6, scheduled_frame: .None })?
+        inject(batch(6, .DisplayOutputChanged { slots: [binding.route()] }))?
+        let status = freemix.protocol.DisplayStatusMessage {
+            server: identity(), sequence: 9, slots: [freemix.protocol.DisplaySignalStatus {
+                slot: .Secondary, source: binding.config.source, signal: .Waiting(.DisplayAbsent),
+            }],
+        }
+        inject(.DisplayOutputStatus(status.clone()))?
+        status.sequence = 8
+        status.slots.clear()
+        inject(.DisplayOutputStatus(status))?
+        s.step(target()?, 5)
+        let v = s.view()
+        assert v.tone == .Good && v.displays == [binding.route()] && v.signals[0].signal == .Waiting(.DisplayAbsent)
+        assert !"${v}".contains("Green room") && !"${v}".contains("private-monitor")
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let slot = freemix.protocol.WireLogicalOutputSlot { number: 4 }
+        let route = freemix.protocol.WireLogicalOutputConfig {
+            slot, output: freemix.protocol.WireOutputId { value: 4 }, source: .Mix(2), overlays: .Clean, audio: .FollowVideo,
+        }
+        assert !s.act(.Route { slot, config: .Some(route.clone()), revision: 5 }, 3)
+        route.source = .Preview
+        assert s.act(.Route { slot, config: .Some(route.clone()), revision: 5 }, 4)
+        let c = last_command()?
+        assert c.expected_revision == .Some(5) && c.payload == .SetLogicalOutput { config: route.clone() }
+        answer(.Accepted { id: c.id.clone(), revision: 6, scheduled_frame: .None })?
+        inject(batch(6, .LogicalOutputChanged { slots: [route.clone()] }))?
+        s.step(target()?, 5)
+        assert s.view().routes.len() == 1 && s.view().routes[0] == route
+    }
+}

@@ -1,0 +1,68 @@
+namespace freemix.studio_admin
+
+// The private inventory never enters OutputView, the shared reducer or a
+// command note. At most one read is in flight, independent of click/command
+// receipts and multiview pictures. Drop answers on a connection change.
+priv struct ScreenFeed {
+    serial: u64 = 0
+    asked: Option<Sent> = .None
+    available: Option<freemix.protocol.DisplayInventory> = .None
+    error: str = ""
+}
+
+priv fn can_inspect(s: OutputSession) -> bool {
+    s.phase == .Live && s.model.connection == .Ready && s.model.has_view &&
+        (s.role == "admin" || s.role == "graphics")
+}
+
+priv fn reset_screens(mut f: ScreenFeed) {
+    f.asked = .None
+    f.available = .None
+    f.error = ""
+}
+
+priv fn screen_error(mut f: ScreenFeed, problem: str) {
+    reset_screens(mut f)
+    f.error = problem.clone()
+}
+
+pub fn OutputSession.inventory_pending(s: OutputSession) -> bool { s.screens.asked.is_some() }
+pub fn OutputSession.inventory_error(s: OutputSession) -> str { s.screens.error.clone() }
+
+pub fn OutputSession.request_inventory(mut s: OutputSession, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if s.inventory_pending() { return false }
+    if !can_inspect(s) {
+        screen_error(mut s.screens, "Display inventory requires an online graphics or admin session")
+        return false
+    }
+    reset_screens(mut s.screens)
+    s.screens.serial += 1
+    let id = "${s.nonce}-screen${s.screens.serial}"
+    let line = freemix.protocol.encode_client_line(.DisplayInventoryRequest(
+        freemix.protocol.DisplayInventoryRequest { request_id: id.clone() })) catch {
+        _ => {
+            screen_error(mut s.screens, "Invalid display inventory request")
+            return false
+        }
+    }
+    if !deliver(mut s, line) {
+        offline(mut s, "the control connection was lost", now_ms)
+        return false
+    }
+    s.screens.asked = .Some(Sent { id, label: "Display inventory", at: now_ms })
+    true
+}
+
+priv fn receive_screens(mut s: OutputSession, reply: freemix.protocol.DisplayInventoryMessage) {
+    let .Some(sent) = s.screens.asked else { return }
+    if !can_inspect(s) || sent.id != reply.request_id { return }
+    s.screens.asked = .None
+    s.screens.available = .Some(reply.inventory.clone())
+}
+
+/// Take the matching response once. A window must verify the settings'
+/// revision against its public show before editing a saved selector.
+pub fn OutputSession.take_inventory(mut s: OutputSession) -> Option<freemix.protocol.DisplayInventory> {
+    if !can_inspect(s) { return .None }
+    s.screens.available.take()
+}

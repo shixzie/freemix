@@ -24,6 +24,10 @@ pub enum OutputAction {
     /// Selects the input drawn at one pixel of a multiview picture. `grid` is
     /// the grid that picture was drawn from.
     Point { target: WallTarget, x: u16, y: u16, grid: freemix.protocol.WireMultiviewDefinition }
+    /// Physical selectors can change without the public route changing. An
+    /// editor must submit against the revision it inspected, even on reconnect.
+    Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
+    Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
     Undo
     Redo
 }
@@ -56,6 +60,7 @@ pub struct OutputSession {
     sent: Option<Sent> = .None
     accepted: u64 = 0
     wall: WallFeed = WallFeed {}
+    screens: ScreenFeed = ScreenFeed {}
 }
 
 /// `nonce` must be unique per process: the daemon answers a repeated
@@ -94,6 +99,12 @@ pub struct OutputView {
     pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {}
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None
     pub outputs: Vec<OutputChoice> = []
+    pub audio_buses: Vec<OutputChoice> = []
+    pub mix_numbers: Vec<u8> = []
+    pub routes: Vec<freemix.protocol.WireLogicalOutputConfig> = []
+    pub displays: Vec<freemix.protocol.DisplayRoute> = []
+    pub signals: Vec<freemix.protocol.DisplaySignalStatus> = []
+    pub can_inspect: bool = false
     pub recorders: Vec<RecorderRow> = []
     pub streams: Vec<StreamRow> = []
     pub inputs: Vec<OutputChoice> = []
@@ -126,7 +137,7 @@ pub fn OutputSession.refused(s: OutputSession) -> bool { s.phase == .Idle && s.d
 
 pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let m = s.model
-    let online = m.connection == .Ready && m.has_view
+    let online = s.phase == .Live && m.connection == .Ready && m.has_view
     let gate = freemix.ui.studio_gate(m)
     let run: Option<str> = match gate.control_refusal(.Transition) {
         .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
@@ -166,6 +177,9 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         online, link: s.link.clone(), role: s.role.clone(), show: m.show_name.clone(), revision: m.revision,
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
+        audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
+        mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(),
+        displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone() } },
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
@@ -193,6 +207,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
         say(mut s, .Bad, text)
     }
     s.sent = .None
+    reset_screens(mut s.screens)
     reset_wall(mut s.wall, "")
     s.phase = .Idle
     s.denied = slow
@@ -207,6 +222,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
 
 priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.phase = .Greeting
+    reset_screens(mut s.screens)
     let problem = s.wall.problem.clone()
     reset_wall(mut s.wall, problem)
     s.began_at = now_ms
@@ -252,6 +268,9 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
     if s.sent is .Some(sent) && now_ms >= sent.at + ANSWER_MS {
         return offline(mut s, "the daemon did not answer in time", now_ms)
     }
+    if s.screens.asked is .Some(req) && now_ms >= req.at + ANSWER_MS {
+        screen_error(mut s.screens, "Display inventory timed out")
+    }
     if now_ms >= s.heard_at + SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + ANSWER_MS) {
         return offline(mut s, "the daemon stopped responding", now_ms)
     }
@@ -266,6 +285,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
 
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
     freemix.client.ClientTransport.close()
+    reset_screens(mut s.screens)
     s.phase = .Idle
 }
 
@@ -300,8 +320,12 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             }
             .Error(error) => {
                 if s.phase == .Greeting { return offline(mut s, "the daemon refused the control session", now_ms, true) }
+                if s.screens.asked is .Some(req) && error.request_id == .Some(req.id.clone()) {
+                    return screen_error(mut s.screens, "The daemon refused display inventory")
+                }
                 refused_request(mut s, error, now_ms)
             }
+            .DisplayInventory(reply) => receive_screens(mut s, reply),
             .MultiviewResponse(answer) => pointed(mut s, answer),
             .MultiviewFrame(part) => take_part(mut s, part, now_ms),
             .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
@@ -410,6 +434,8 @@ priv fn label_of(action: OutputAction) -> str {
         .LiveLan { .. } => "LiveLAN settings",
         .Grid { slot, definition, .. } => if definition is .None { "Clear multiview ${slot}" } else { "Save multiview ${slot}" },
         .Point { target, .. } => "Preview from multiview ${target.slot}",
+        .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
+        .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -434,6 +460,16 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     }
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
+    let base_revision: Option<u64> = match action {
+        .Display { revision, .. } | .Route { revision, .. } => .Some(revision),
+        _ => .None,
+    }
+    if base_revision is .Some(revision) {
+        if revision != s.model.revision || s.resync || s.phase != .Live {
+            say(mut s, .Warn, "${label}: the show changed. Reload the settings and try again.")
+            return false
+        }
+    }
     let guarded = false
     let msg: freemix.ui.StudioMsg = match action {
         .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
@@ -448,6 +484,14 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         }
         .Undo => .History(.Undo),
         .Redo => .History(.Redo),
+        .Display { slot, config, .. } => {
+            guarded = true
+            .ConfigureDisplayOutput { slot, config: config.clone() }
+        }
+        .Route { slot, config, .. } => {
+            guarded = true
+            .ConfigureLogicalOutput { slot, config: config.clone() }
+        }
         .Grid { .. } | .Point { .. } => return false,
     }
     let step = freemix.ui.update(s.model, msg)
@@ -460,7 +504,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     let id = "${s.nonce}-${command.id}"
     command.id = id.clone()
     command.idempotency_key = id.clone()
-    // A LiveLAN edit replaces every setting, so it applies only to this revision.
+    // Each edit replaces a complete configuration at one observed revision.
     if guarded { command.expected_revision = .Some(s.model.revision) }
     let line = freemix.protocol.encode_client_line(.Command(command)) catch {
         _ => {
