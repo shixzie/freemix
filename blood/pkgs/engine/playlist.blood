@@ -291,10 +291,14 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
         events.push(.MediaStateChanged { input: slot.input, state: media_state_token(slot.playback.state) })
         show.media[index] = move slot
     }
-    if at.cue.is_some() || !(at.state is .Playing { .. } | .Paused { .. }) { show.playlist_end = .None }
+    if at.cue.is_some() || !(at.state is .Playing { .. } | .Paused { .. }) {
+        show.playlist_end = .None
+        show.playlist.movie = .None
+    }
     show.playlist.state = at.state
     show.playlist.next_take = at.next_take
     show.playlist.observed_frame = frame
+    show.playlist.movie = show.playlist_movie_position()
     .Ok(())
 }
 

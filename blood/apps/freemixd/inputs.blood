@@ -192,9 +192,14 @@ priv fn open_movie(
     let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
     let hold = paused || (show.playlist.state is .Paused { .. } && show.playlist.followed_movie() == .Some(id))
     let playback = transport(info, settings, canvas.rate, hold) catch { error => fail input_error(id, std.text.show(error)) }
+    freemix.engine.resume_playlist_movie(show.playlist, id, mut playback) catch {
+        _ => fail input_error(id, "the saved playlist position no longer fits this movie")
+    }
+    if playback.state != .Playing && playback.state != .Waiting { hold = true }
     let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
     if !settings.is_growing() && !same_movie(binding, id) { fail input_error(id, "asset changed during preparation") }
     let spec = movie_spec(binding, playback, settings, hold)?
+    spec.speed_basis_points = (playback.rate.numerator * 10_000 / playback.rate.denominator).to_u32()
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
     live.feeds[last].movie = .Some(move binding)

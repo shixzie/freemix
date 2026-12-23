@@ -69,6 +69,14 @@ test "native playlist: re-cue an ended movie twice, hold on pause and advance on
                         }
                         if s.playlist.state is .Paused { .. } {
                             assert s.media[0].playback.position().value == 9 && delivered[1] == 4
+                            if i == held + 1 {
+                                let restored = freemix.control.recover_control_core(config, root)?
+                                let reopened = prepare_media(mut restored, options)?
+                                let clock = restored.show().media[0].playback
+                                assert clock.position().value == 9 && clock.state == .Paused
+                                assert reopened.feeds[0].paused && restored.revision() == 3
+                                assert MediaDriver.service_io(mut reopened, true)
+                            }
                             if i == held + 5 { assert movie_action(mut core, "resume", .Resume) }
                         }
                         if s.playlist.state is .Playing { take: 3, started_frame, .. } {

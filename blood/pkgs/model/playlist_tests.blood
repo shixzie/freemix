@@ -1,5 +1,39 @@
 namespace freemix.model
 
+test "playlist movie checkpoints bind rational positions to one airing and cannot run during pause" {
+    let p = Playlist { entries: [PlaylistEntry { id: 7, follow_media: true }], next_take: 4, observed_frame: 20,
+        state: .Playing { entry: 7, take: 3, started_frame: 12 } }
+    let m = PlaylistMovie { input: iid(1), take: 3, source_rate: freemix.types.FPS_30,
+        speed_num: 3, speed_den: 4, units: 17, denominator: 4, held: false, end_pending: false }
+    p.movie = .Some(m)
+    p.validate()?
+    p.state = .Paused { entry: 7, take: 3, elapsed_frames: 8 }
+    assert (try p.validate()).is_err()
+    m.held = true
+    m.end_pending = true
+    p.movie = .Some(m)
+    p.validate()?
+    assert std.json.decode<Playlist>(std.json.encode(p))? == p
+    for i in 0..8 {
+        let invalid = m
+        match i {
+            0 => invalid.take = 2,
+            1 => invalid.input = iid(9),
+            2 => invalid.denominator = 0,
+            3 => invalid.units = std.u64.MAX,
+            4 => invalid.speed_num = std.u64.MAX,
+            5 => invalid.speed_den = std.u64.MAX,
+            6 => invalid.source_rate.den = std.u64.MAX,
+            _ => invalid.source_rate.num = 0,
+        }
+        p.movie = .Some(invalid)
+        assert (try p.validate()).is_err()
+    }
+    p.movie = .Some(m)
+    p.entries[0].follow_media = false
+    assert (try p.validate()).is_err()
+}
+
 test "playlist positions require a representable show clock and a movie for media end" {
     let p = sample_project()?
     p.playlist.entries = [PlaylistEntry { input: iid(2), follow_media: true }]

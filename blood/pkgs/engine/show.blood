@@ -429,6 +429,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         media: []
         media_lists: project.media_lists.map { entry => ShowMediaList { input: entry.input, list: entry.list.clone() } }
         playlist: project.playlist.clone()
+        playlist_end: if project.playlist.movie is .Some(m) && m.end_pending { .Some(m.take) } else { .None }
         cues: []
         scripts
         script_runs: []

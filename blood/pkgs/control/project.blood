@@ -288,6 +288,7 @@ pub fn project_from_show(
     project.scene_flatten = show.scene_flatten.clone()
     project.grading = show.grading.clone()
     project.playlist = show.playlist.clone()
+    project.playlist.movie = show.playlist_movie_position()
     project.recording_desired = show.recording_desired.clone()
     for target in mut project.stream_targets {
         if show.switcher.stream_state(target.id) is .Some(stream) {

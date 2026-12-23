@@ -185,6 +185,44 @@ test "playlist: each movie take cues its saved start, pause holds the reader, an
     assert s.playlist_end.is_none()
 }
 
+test "playlist movie: a checkpoint resumes the next fractional frame, held state and pending end of one take" {
+    let input = input5()
+    let s = movie()
+    let initial = s.media[0].playback.clone()
+    s = r_ok(s, .SetPlaylist { loop_mode: .Off, entries: [
+        freemix.model.PlaylistEntry { input, id: 7, follow_media: true },
+    ] })
+    s = transport(s, .Start, 4)
+    s = r_ok(s, .MediaControl { input, operation: .SetRate { numerator: 3, denominator: 4 } })
+    for _ in 0..5 { let _ = s.media[0].playback.tick() }
+    s = transport(s, .Pause, 9)
+    let .Some(m) = s.playlist.movie else { assert false; return }
+    assert m.held && !m.end_pending && m.units == 15 && m.denominator == 4
+    let player = initial.clone()
+    player.play()
+    resume_playlist_movie(s.playlist, input, mut player)?
+    assert player.state == .Paused && player.rate == s.media[0].playback.rate
+    player.play()
+    s = transport(s, .Resume, 12)
+    for _ in 0..6 {
+        assert player.tick().frame == s.media[0].playback.tick().frame
+        assert player.units == s.media[0].playback.units
+    }
+    let marker = s.playlist_movie_position()
+    observe_playlist_media(mut s, input, 1, [freemix.playback.MediaEvent.Ended { action: .HoldLastFrame }])
+    s.playlist.movie = s.playlist_movie_position()
+    assert marker != s.playlist.movie && s.playlist.movie is .Some(end) && end.end_pending
+    let bad = initial.clone()
+    bad.available = 3
+    let before = bad.clone()
+    assert (try resume_playlist_movie(s.playlist, input, mut bad)).is_err()
+    assert bad == before
+    bad = initial.clone()
+    bad.source_rate.num += 1
+    assert (try resume_playlist_movie(s.playlist, input, mut bad)).is_err()
+    assert transport(s, .Stop, 21).playlist.movie.is_none()
+}
+
 test "playlist: a late poll agrees with every intervening tick" (seed: u64, mut t: std.Tape) {
     let p = freemix.model.Playlist { state: .Armed { start_frame: 3 } }
     let count = t.uint_span(1, 15)

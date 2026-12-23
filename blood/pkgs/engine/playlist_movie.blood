@@ -1,0 +1,57 @@
+namespace freemix.engine
+
+/// Capture the position after the last delivered block, including a
+/// fractional source frame. Wall-clock ticks during buffering do not count.
+pub fn ShowState.playlist_movie_position(show: ShowState) -> Option<freemix.model.PlaylistMovie> {
+    let p = show.playlist
+    let .Some(input) = p.followed_movie() else { return .None }
+    let .Some(take) = p.movie_take() else { return .None }
+    let .Some(i) = show.media_index(input) else { return p.movie }
+    let slot = show.media[i]
+    if show.input_index(input) is .Some(idx) && show.inputs[idx].playback is .Some(settings) &&
+        slot.provider_clock && media_reload_required(slot, settings) {
+        // A setting change may have moved the trim across the live cursor.
+        // Recover the same position the replacement reader will open at.
+        let .Ok(next) = (try configured_playback(slot.playback, settings)) else { return .None }
+        return .Some(movie_position(input, take, next, show.playlist_end == .Some(take)))
+    }
+    .Some(movie_position(input, take, slot.playback, show.playlist_end == .Some(take)))
+}
+
+priv fn movie_position(input: freemix.types.InputId, take: u64, player: freemix.playback.MediaPlayback,
+    end_pending: bool) -> freemix.model.PlaylistMovie {
+    freemix.model.PlaylistMovie {
+        input, take, source_rate: player.source_rate, speed_num: player.rate.numerator, speed_den: player.rate.denominator,
+        units: player.units, denominator: player.denominator, end_pending,
+        held: player.state != .Playing && player.state != .Waiting,
+    }
+}
+
+/// Apply a checkpoint only to a newly probed, matching movie. Reopening
+/// a different source or a truncated asset must not silently skip its end.
+pub fn resume_playlist_movie(p: freemix.model.Playlist, input: freemix.types.InputId, mut player: freemix.playback.MediaPlayback)
+    fails { freemix.playback.MediaControlError } {
+    let .Some(saved) = p.movie else { return }
+    if saved.input != input { return }
+    if !saved.matches(p) || player.source_rate != saved.source_rate || player.output_tick != 0 {
+        fail freemix.playback.MediaControlError.NothingPlayable
+    }
+    let restored = player.clone()
+    let rate = freemix.playback.PlaybackRate.new(saved.speed_num, saved.speed_den)?
+    if rate != restored.rate { restored.set_rate(rate)? }
+    if restored.denominator != saved.denominator { fail freemix.playback.MediaControlError.TimelineOverflow }
+    let frame = freemix.playback.FrameIndex.new(saved.units / saved.denominator)
+    if restored.complete {
+        restored.seek(frame)?
+        if saved.held { restored.pause() } else { restored.play() }
+    } else {
+        restored.stop()
+        restored.cue_growing(frame)?
+        restored.play()
+        if saved.held { restored.pause() }
+    }
+    restored.units = saved.units
+    restored.lead_fired = saved.end_pending
+    restored.pending_events.clear()
+    player = move restored
+}

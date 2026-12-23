@@ -175,6 +175,23 @@ pub enum PlaylistRunState {
     Finished { last: Option<u64> = Option.None }
 }
 
+/// The next source position of the one decoder controlling the playlist.
+/// Fractional units survive repeats, speed changes and mismatched frame rates.
+/// A held movie and an end signal awaiting a durable take are distinct.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PlaylistMovie {
+    pub input: freemix.types.InputId
+    pub take: u64
+    pub source_rate: freemix.types.FrameRate
+    pub speed_num: u64
+    pub speed_den: u64
+    pub units: u64
+    pub denominator: u64
+    pub held: bool
+    pub end_pending: bool
+}
+
 @derive(Eq, Show, std.Json)
 pub struct Playlist {
     pub loop_mode: PlaylistLoop = PlaylistLoop.Off
@@ -182,6 +199,7 @@ pub struct Playlist {
     pub state: PlaylistRunState = PlaylistRunState.Stopped
     pub next_take: u64 = 1
     pub observed_frame: u64 = 0
+    pub movie: Option<PlaylistMovie> = .None
 }
 
 /// A restored frame becomes the source of every video PTS. Leave headroom
@@ -252,6 +270,22 @@ pub fn Playlist.followed_movie(p: Playlist) -> Option<freemix.types.InputId> {
     if p.entries[i].follow_media { .Some(p.entries[i].input) } else { .None }
 }
 
+pub fn Playlist.movie_take(p: Playlist) -> Option<u64> {
+    match p.state {
+        .Playing { take, .. } | .Paused { take, .. } => if p.followed_movie().is_some() { .Some(take) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn PlaylistMovie.matches(m: PlaylistMovie, p: Playlist) -> bool {
+    let rate = m.source_rate
+    m.input.value > 0 && p.followed_movie() == .Some(m.input) && p.movie_take() == .Some(m.take) &&
+        rate.den > 0 && rate.den <= 100_000 && rate.num >= rate.den && rate.num <= 1000 * rate.den &&
+        m.speed_den > 0 && m.speed_den <= 10_000 && m.speed_num <= m.speed_den * 4 && m.speed_num * 4 >= m.speed_den &&
+        m.denominator > 0 && m.units / m.denominator <= 4_294_967_295 &&
+        (m.held || !(p.state is .Paused { .. }))
+}
+
 pub fn Playlist.due_frame(p: Playlist) -> Option<u64> {
     match p.state {
         .Armed { start_frame, .. } => .Some(start_frame),
@@ -298,6 +332,9 @@ pub fn Playlist.validate(playlist: Playlist) -> () fails { ModelError } {
     }
     if playlist.observed_frame > MAX_PLAYLIST_FRAME || !valid_playlist_position(playlist) {
         fail ModelError.OutOfRange { field: "playlist.state" }
+    }
+    if playlist.movie is .Some(m) && !m.matches(playlist) {
+        fail ModelError.OutOfRange { field: "playlist.movie" }
     }
 }
 
