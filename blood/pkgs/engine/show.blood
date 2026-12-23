@@ -362,12 +362,10 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     // The project validator checks the whole directed graph. Loading one
     // AddMix at a time would incorrectly refuse forward references.
     for mix in project.secondary_mixes {
-        let source = loaded_mix_source(mix.program)
-        let config: freemix.switcher.MixConfig = match mix.preview {
-            .Some(target) => .PreviewProgram { program: source, preview: loaded_mix_source(target) },
-            .None => .OutputOnly { program: source },
-        }
-        switcher.mixes.push(freemix.switcher.MixState.new(mix.number.to_u8(), config))
+        switcher.mixes.push(freemix.switcher.MixState.new(mix.number.to_u8(), mix_config(mix)))
+    }
+    for saved in project.stingers {
+        switcher.stingers[saved.slot - 1].descriptor = .Some(stinger_descriptor(saved))
     }
     for route in project.logical_outputs {
         let slot: u64 = route.slot
@@ -418,6 +416,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         inputs
         categories: project.input_categories.clone()
         switcher
+        secondary_mixes: project.secondary_mixes.clone()
         buses
         master_gain_millidb: 0
         master_muted: false

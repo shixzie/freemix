@@ -416,6 +416,8 @@ pub fn control_submit_at(
                         .None => {
                             // In-memory hosts also render and hit-test the committed layout.
                             core.project_template.multiviews = draft_show.multiviews.clone()
+                            core.project_template.secondary_mixes = draft_show.secondary_mixes.clone()
+                            core.project_template.stingers = freemix.engine.saved_stingers(draft_show)
                             core.project_template.display_outputs = draft_show.display_outputs.clone()
                             if freemix.engine.saved_logical_outputs(draft_show) is .Some(routes) {
                                 core.project_template.logical_outputs = move routes

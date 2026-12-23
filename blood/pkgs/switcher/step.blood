@@ -506,11 +506,15 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
             }
             .Ok([SwitcherEvent.InputRemoved { input }])
         }
-        .AddMix { mix, config } => {
+        .AddMix { mix, config } | .ReconfigureMix { mix, config } => {
             if mix < 1 || mix > MIX_BANK_CAPACITY.to_u8() {
                 return .Err(Refusal.InvalidMix { mix })
             }
-            if mix_configured(state, mix) {
+            if cmd is .ReconfigureMix { .. } {
+                if mix == 1 { return .Err(.MainMixIsPermanent) }
+                let index = require_mix_index(state, mix)?
+                require_mix_idle(state, index)?
+            } else if mix_configured(state, mix) {
                 return .Err(Refusal.MixAlreadyExists { mix })
             }
             match config {
@@ -529,6 +533,14 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
                 }
             }
             let new_mix = MixState.new(mix, config)
+            if cmd is .ReconfigureMix { .. } {
+                let index = require_mix_index(state, mix)?
+                // Only replace the two buses; a key or fade on this bank
+                // must continue through a route edit.
+                state.mixes[index].program = new_mix.program
+                state.mixes[index].preview = new_mix.preview
+                return .Ok([.MixReconfigured { mix }])
+            }
             let new_mixes: Vec<MixState> = Vec.with_capacity(state.mixes.len() + 1)
             let inserted = false
             for i in 0..state.mixes.len() {

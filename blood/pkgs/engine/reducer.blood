@@ -170,6 +170,11 @@ fn check_input_open(show: ShowState, input: freemix.types.InputId) -> Result<(),
 }
 
 fn input_on_air(show: ShowState, input: freemix.types.InputId) -> bool {
+    // A live cut can temporarily take a saved Program source off air. The
+    // bundle must still be able to restore that bank with its input open.
+    for config in show.secondary_mixes {
+        if config.program is .Input { input: id } && id == input { return true }
+    }
     match freemix.switcher.input_usage_of(show.switcher.clone(), input) {
         .Some(.Program) | .Some(.Transition) | .Some(.ManualTransition) | .Some(.Overlay(_))
         | .Some(.OverlayQueue(_)) | .Some(.Stinger(_)) | .Some(.LogicalOutput(_)) => true,
@@ -340,6 +345,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.inputs = source.inputs.clone()
     target.categories = source.categories.clone()
     target.switcher = source.switcher.clone()
+    target.secondary_mixes = source.secondary_mixes.clone()
     target.buses = source.buses.clone()
     target.master_gain_millidb = source.master_gain_millidb
     target.master_muted = source.master_muted
@@ -553,6 +559,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .ConfigureStinger { slot, descriptor } => {
+            check_input_open(show, descriptor.media_input)?
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.ConfigureStinger { slot, descriptor },
@@ -573,20 +580,19 @@ fn apply_command_body(
             .Ok(.None)
         }
         .FireStinger { slot, duration_frames } => {
-            check_preview_target_open(show)?
-            apply_switcher(
-                mut show,
-                freemix.switcher.SwitcherCommand.StartStingerTBar { mix: 1, slot, duration_frames },
-                mut events,
-            )?
-            apply_switcher(
-                mut show,
-                freemix.switcher.SwitcherCommand.SetTBarPosition {
-                    mix: 1
-                    basis_points: freemix.switcher.T_BAR_MAX_BASIS_POINTS,
-                },
-                mut events,
-            )?
+            apply_effect(mut show, [1], .Stinger { slot, duration_frames }, mut events)?
+            .Ok(.None)
+        }
+        .ApplyMixEffect { targets, effect } => {
+            apply_effect(mut show, targets, effect, mut events)?
+            .Ok(.None)
+        }
+        .SetSecondaryMix { number, config } => {
+            edit_bank(mut show, number, config, mut events)?
+            .Ok(.None)
+        }
+        .SecondaryMix { number, action } => {
+            live_bank(mut show, number.to_u8(), action, mut events)?
             .Ok(.None)
         }
         .AddStream { target, name } => {
@@ -727,6 +733,11 @@ fn apply_command_body(
             let index = require_input_index(show, input)?
             if show.replay_settings.sources.contains(input) {
                 return .Err(reject_invalid("input", "replay_reference", "remove the input from replay recording first"))
+            }
+            for mix in show.secondary_mixes {
+                if mix_names(mix, input) {
+                    return .Err(reject_invalid("input", "secondary_mix_reference", "input is saved in mix ${mix.number.to_u8()}"))
+                }
             }
             for row in show.outputs {
                 if row.mix_minus == .Some(input) {

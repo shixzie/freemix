@@ -488,6 +488,7 @@ pub enum SwitcherEvent {
     InputAdded { input: freemix.types.InputId }
     InputRemoved { input: freemix.types.InputId }
     MixAdded { mix: u8 }
+    MixReconfigured { mix: u8 }
     MixRemoved { mix: u8 }
     ModeChanged { mix: u8, mode: MixMode }
     PreviewSelected { mix: u8, source: MixSource }
@@ -541,6 +542,7 @@ pub enum SwitcherCommand {
     AddInput { input: freemix.types.InputId }
     RemoveInput { input: freemix.types.InputId }
     AddMix { mix: u8, config: MixConfig }
+    ReconfigureMix { mix: u8, config: MixConfig }
     RemoveMix { mix: u8 }
     SelectPreview { mix: u8, source: MixSource }
     SelectTransition { mix: u8, kind: TransitionKind }

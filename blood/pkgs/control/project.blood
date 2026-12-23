@@ -200,6 +200,8 @@ pub fn project_from_show(
     project.fade_to_black_curve = freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve)
     project.live_lan = show.live_lan.clone()
     project.replay = show.replay_settings.clone()
+    project.secondary_mixes = show.secondary_mixes.clone()
+    project.stingers = freemix.engine.saved_stingers(show)
     project.multiviews = show.multiviews.clone()
     project.display_outputs = show.display_outputs.clone()
     if freemix.engine.saved_logical_outputs(show) is .Some(routes) { project.logical_outputs = move routes }

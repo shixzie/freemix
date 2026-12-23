@@ -1,0 +1,122 @@
+namespace freemix.engine
+
+priv fn bank_pair() -> freemix.model.SecondaryMixConfig {
+    freemix.model.SecondaryMixConfig {
+        number: 2, name: "Stage", program: .Input { input: input2() }, preview: .Some(.Input { input: input3() }),
+    }
+}
+
+test "secondary: saved buses stay independent of live effects, cuts, rename, locks and history" {
+    let base = ShowState.demo()
+    let pair = bank_pair()
+    let set = EngineCommand.SetSecondaryMix { number: 2, config: .Some(pair.clone()) }
+    let _ = h_refused(base, .SetSecondaryMix { number: 3, config: .Some(pair.clone()) })
+    let _ = h_refused(base, .SetSecondaryMix { number: 1, config: .None })
+    let _ = h_refused(base, .SecondaryMix { number: 1, action: .Cut })
+    base.project_locked = true
+    let _ = h_refused(base, set)
+    base.project_locked = false
+    let one = h_ok(base, set).show
+    let _ = h_refused(one, .SetInputLifecycle { edit: .SetClosed { input: input2(), closed: true } })
+    let cut = h_ok(one, .SecondaryMix { number: 2, action: .Cut }).show
+    assert cut.secondary_mixes[0] == pair && cut.history.undo.len() == 1
+    assert cut.switcher.mixes[1].program == .Input(input3()) && cut.current_program() == base.current_program()
+    cut.project_locked = true
+    let key = h_ok(cut, .ApplyMixEffect { targets: [2], effect: .Overlay {
+        channel: 4, source: .Some(.Input(input4())), duration_frames: 0 } }).show
+    assert key.switcher.mixes[1].keys[3].is_some()
+    let _ = h_refused(key, .SetSecondaryMix { number: 2, config: .None })
+    key.project_locked = false
+    let bar = h_ok(key, .SecondaryMix { number: 2, action: .StartTBar(.Wipe) }).show
+    let moved = h_ok(bar, .SecondaryMix { number: 2, action: .Position(4321) }).show
+    pair.name = "Right"
+    let renamed = h_ok(moved, .SetSecondaryMix { number: 2, config: .Some(pair.clone()) }).show
+    assert renamed.switcher == moved.switcher && renamed.secondary_mixes[0] == pair
+    pair.program = .Input { input: input4() }
+    let change = EngineCommand.SetSecondaryMix { number: 2, config: .Some(pair.clone()) }
+    let _ = h_refused(renamed, change)
+    let undo = h_ok(renamed, .Undo { expected_edit: .Some(2) }).show
+    assert undo.secondary_mixes == one.secondary_mixes && undo.switcher == moved.switcher
+    let end = h_ok(undo, .SecondaryMix { number: 2, action: .Commit }).show
+    assert end.switcher.mixes[1].program == .Input(input2()) && end.history.redo.len() == 1
+    let updated = h_ok(end, change).show
+    assert updated.switcher.mixes[1].program == .Input(input4()) && updated.switcher.mixes[1].keys[3].is_some()
+    let clear = h_ok(updated, .SetSecondaryMix { number: 2, config: .None }).show
+    assert clear.secondary_mixes.is_empty() && clear.switcher.mixes.len() == 1
+    let restored = h_ok(clear, .Undo { expected_edit: .None }).show
+    assert restored.secondary_mixes == updated.secondary_mixes && restored.switcher.mix(2).is_some()
+    let redo = h_ok(restored, .Redo { expected_edit: .None }).show
+    assert redo.secondary_mixes.is_empty()
+}
+
+test "secondary: guard both saved and live graphs, including sources hidden by a direct take" {
+    let base = ShowState.demo()
+    let config = freemix.model.SecondaryMixConfig {
+        number: 16, name: "Clean", mode: .OutputOnly, program: .Input { input: input4() },
+    }
+    let one = h_ok(base, .SetSecondaryMix { number: 16, config: .Some(config.clone()) }).show
+    let two = h_ok(one, .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    assert two.secondary_mixes[0].number == 2 && two.secondary_mixes[1].number == 16
+    let _ = h_refused(two, .SecondaryMix { number: 16, action: .Cut })
+    let switched = h_ok(two, .SecondaryMix { number: 16, action: .CutTo(.Mix(2)) }).show
+    let _ = h_refused(switched, .RemoveInput { input: input4() })
+    let _ = h_refused(switched, .SetInputLifecycle { edit: .SetClosed { input: input4(), closed: true } })
+    let _ = h_refused(switched, .SetSecondaryMix { number: 2, config: .None })
+    let back = bank_pair()
+    back.preview = .Some(.Mix { number: 16 })
+    let cycle = EngineCommand.SetSecondaryMix { number: 2, config: .Some(back.clone()) }
+    let _ = h_refused(switched, cycle)
+    let routed = h_ok(two, cycle).show
+    let _ = h_refused(routed, .SecondaryMix { number: 16, action: .CutTo(.Mix(2)) })
+    let _ = h_refused(routed, .SetSecondaryMix { number: 16, config: .None })
+    let live = h_ok(routed, .SecondaryMix { number: 2, action: .Preview(.Input(input1())) }).show
+    config.program = .Mix { number: 2 }
+    let _ = h_refused(live, .SetSecondaryMix { number: 16, config: .Some(config) })
+    let _ = h_refused(live, .SetSecondaryMix { number: 16, config: .None })
+    let hidden = h_ok(two, .SecondaryMix { number: 16, action: .CutTo(.Input(input1())) }).show
+    let clear = h_ok(hidden, .SetSecondaryMix { number: 16, config: .None }).show
+    let removed = h_ok(clear, .RemoveInput { input: input4() }).show
+    assert removed.history.undo.len() == 1
+}
+
+test "secondary: a closed Preview cannot go live and a referenced wall cannot lose its feed" {
+    let show = h_ok(ShowState.demo(), .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    let closed = h_ok(show, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } }).show
+    for action in [SecondaryAction.Cut, .StartTBar(.Fade), .Transition { kind: .Fade, duration_frames: 12 }] {
+        let _ = h_refused(closed, .SecondaryMix { number: 2, action })
+    }
+    let _ = h_refused(closed, .ApplyMixEffect { targets: [1, 2], effect: .Overlay {
+        channel: 1, source: .Some(.Input(input3())), duration_frames: 0 } })
+    let wall = freemix.model.MultiviewDefinition { sources: [.Program, .Mix(2)] }
+    let used = h_ok(closed, .SetMultiview { slot: 2, definition: .Some(wall) }).show
+    let _ = h_refused(used, .SetSecondaryMix { number: 2, config: .None })
+    let free = h_ok(used, .SetMultiview { slot: 2, definition: .None }).show
+    let _ = h_ok(free, .SetSecondaryMix { number: 2, config: .None })
+}
+
+test "secondary: a restored Stinger is unarmed until media arrives and a group fire follows the clip clock" {
+    let p = freemix.model.Project { name: "Stingers" }
+    for id in [input1(), input2(), input3(), input4()] {
+        p.inputs.push(freemix.model.Input { id, name: "Cam ${id.value}", kind: .Color })
+        p.input_audio_strips.push(freemix.model.InputAudioStrip { input: id })
+    }
+    p.secondary_mixes = [bank_pair()]
+    p.stingers = [freemix.model.StingerConfig { slot: 8, media_input: input4(), preload: true,
+        audio_policy: .MixWithProgram, cut_point_frames: 2, missing_media_fallback: .KeepProgram }]
+    let show = from_project(p)?
+    assert saved_stingers(show) == p.stingers
+    let cmd = EngineCommand.ApplyMixEffect { targets: [1, 2], effect: .Stinger { slot: 8, duration_frames: 4 } }
+    let fallback = h_ok(show, cmd).show
+    assert fallback.switcher == show.switcher
+    let ready = h_ok(show, .PreloadStinger { slot: 8, media_available: true }).show
+    let fired = h_ok(ready, cmd).show
+    let _ = h_refused(fired, .RemoveStinger { slot: 8 })
+    let swapped = fired.clone()
+    for n in 1..=4 {
+        swapped = tick_frame(swapped, EngineRuntime.new(), n, n*33).show
+        assert swapped.current_program() == .Some(if n < 2 { input1() } else { input2() })
+        assert swapped.switcher.mixes[1].program == .Input(if n < 2 { input2() } else { input3() })
+    }
+    let again = h_ok(swapped, .FireStinger { slot: 8, duration_frames: 4 }).show
+    assert again.switcher.mixes[0].transition.is_some() && again.switcher.mixes[0].t_bar.is_none()
+}

@@ -1,0 +1,25 @@
+namespace freemix.control
+
+test "secondary: save the configured buses and Stinger descriptors without live transport or readiness" {
+    let project = pc_new_project()?
+    let show = freemix.engine.from_project(project)?
+    let config = freemix.model.SecondaryMixConfig { number: 6, name: "Relay",
+        program: .Mix { number: 1 }, preview: .Some(.Input { input: project.inputs[2].id }) }
+    let slot = freemix.model.StingerConfig { slot: 7, media_input: project.inputs[3].id, preload: true,
+        cut_point_frames: 9, audio_policy: .StingerOnly, missing_media_fallback: .Fade }
+    for cmd in [
+        freemix.engine.EngineCommand.SetSecondaryMix { number: 6, config: .Some(config.clone()) },
+        .SecondaryMix { number: 6, action: .Cut },
+        .ConfigureStinger { slot: 7, descriptor: freemix.engine.stinger_descriptor(slot) },
+        .PreloadStinger { slot: 7, media_available: true },
+    ] {
+        let next = freemix.engine.step(show, cmd)
+        assert next.rejection.is_none()
+        show = next.show
+    }
+    let saved = project_from_show(project, show)
+    assert saved.secondary_mixes == [config] && saved.stingers == [slot]
+    let restored = freemix.engine.from_project(saved)?
+    assert restored.switcher.mixes[1].program == .Mix(1)
+    assert restored.switcher.stingers[6].preload_state == .NotRequested
+}

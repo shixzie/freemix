@@ -1,0 +1,165 @@
+namespace freemix.engine
+
+@derive(Copy, Eq, Show)
+pub enum SecondaryAction {
+    Preview(freemix.switcher.MixSource)
+    Cut
+    CutTo(freemix.switcher.MixSource)
+    Transition { kind: freemix.switcher.TransitionKind, duration_frames: u32 }
+    TransitionTo { source: freemix.switcher.MixSource, kind: freemix.switcher.TransitionKind, duration_frames: u32 }
+    FadeToBlack { active: bool, duration_frames: u32 }
+    StartTBar(freemix.switcher.TransitionKind)
+    Position(u64)
+    Commit
+    Cancel
+}
+
+priv fn configured_mix(show: ShowState, n: freemix.model.MixBankIndex) -> Option<freemix.model.SecondaryMixConfig> {
+    for config in show.secondary_mixes { if config.number == n { return .Some(config.clone()) } }
+    .None
+}
+
+priv fn mix_names(config: freemix.model.SecondaryMixConfig, input: freemix.types.InputId) -> bool {
+    let source = freemix.model.SecondaryMixSource.Input { input }
+    config.program == source || config.preview == .Some(source)
+}
+
+priv fn mix_config(c: freemix.model.SecondaryMixConfig) -> freemix.switcher.MixConfig {
+    let program = loaded_mix_source(c.program)
+    match c.preview {
+        .Some(s) => .PreviewProgram { program, preview: loaded_mix_source(s) },
+        .None => .OutputOnly { program },
+    }
+}
+
+priv fn source_open(show: ShowState, source: freemix.switcher.MixSource) -> Result<(), freemix.command.Rejection> {
+    if source is .Input(id) { check_input_open(show, id)? }
+    .Ok(())
+}
+
+priv fn edit_bank(mut show: ShowState, number: freemix.model.MixBankIndex,
+    config: Option<freemix.model.SecondaryMixConfig>, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let mix = number.to_u8()
+    if mix == 1 || (config is .Some(c) && c.number != number) {
+        return .Err(reject_invalid("number", "invalid_mix", "choose a matching secondary mix from 2 to 16"))
+    }
+    let prior = configured_mix(show, number)
+    if prior.is_none() && config.is_none() { return .Err(reject_switcher_refusal(.UnknownMix { mix })) }
+    let saved: Vec<freemix.model.SecondaryMixConfig> = []
+    let inserted = false
+    for row in show.secondary_mixes {
+        if !inserted && row.number >= number && config is .Some(next) {
+            saved.push(next.clone())
+            inserted = true
+        }
+        if row.number != number { saved.push(row.clone()) }
+    }
+    if !inserted && config is .Some(next) { saved.push(next.clone()) }
+    if (try freemix.model.validate_secondary_mixes(saved, show.switcher.inputs)).is_err() {
+        return .Err(reject_invalid("config", "invalid_secondary_mix", "check the name, mode, buses and source dependencies"))
+    }
+    // Validate both the saved graph (which will load after a restart) and
+    // the live graph (which also includes keys, takes and moving buses).
+    if config is .Some(next) {
+        let route = mix_config(next)
+        let unchanged = prior is .Some(old) && mix_config(old) == route
+        if !unchanged {
+            source_open(show, loaded_mix_source(next.program))?
+            if next.preview is .Some(p) { source_open(show, loaded_mix_source(p))? }
+            let cmd: freemix.switcher.SwitcherCommand = if prior.is_some() {
+                .ReconfigureMix { mix, config: route }
+            } else { .AddMix { mix, config: route } }
+            apply_switcher(mut show, cmd, mut events)?
+        }
+    } else {
+        for row in show.multiviews {
+            if row.definition.sources.contains(.Mix(mix)) {
+                return .Err(reject_conflict("number", "multiview_reference", "mix is on multiview ${row.slot}"))
+            }
+        }
+        apply_switcher(mut show, .RemoveMix { mix }, mut events)?
+    }
+    show.secondary_mixes = move saved
+    events.push(.SecondaryMixChanged { number: mix })
+    .Ok(())
+}
+
+priv fn check_pair(show: ShowState, mix: u8) -> Result<(), freemix.command.Rejection> {
+    let .Some(bank) = show.switcher.mix(mix) else { return .Err(reject_switcher_refusal(.UnknownMix { mix })) }
+    source_open(show, bank.program)?
+    if bank.preview is .Some(s) { source_open(show, s)? }
+    .Ok(())
+}
+
+priv fn live_bank(mut show: ShowState, mix: u8, action: SecondaryAction,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    if mix < 2 { return .Err(reject_switcher_refusal(.InvalidMix { mix })) }
+    let cmd: freemix.switcher.SwitcherCommand = match action {
+        .Preview(source) => {
+            source_open(show, source)?
+            .SelectPreview { mix, source }
+        }
+        .CutTo(source) => {
+            source_open(show, source)?
+            .CutTo { mix, source }
+        }
+        .TransitionTo { source, kind, duration_frames } => {
+            source_open(show, source)?
+            .TransitionTo { mix, source, kind, duration_frames }
+        }
+        .Cut => { check_pair(show, mix)?; .Cut { mix } }
+        .Transition { kind, duration_frames } => {
+            check_pair(show, mix)?
+            apply_switcher(mut show, .SetTransition { mix, kind, duration_frames }, mut events)?
+            .Auto { mix }
+        }
+        .FadeToBlack { active, duration_frames } => .FadeToBlack {
+            mix, active, duration_frames, curve: show.switcher.fade_to_black_curve_kind(),
+        }
+        .StartTBar(kind) => { check_pair(show, mix)?; .StartTBar { mix, kind } }
+        .Position(basis_points) => .SetTBarPosition { mix, basis_points }
+        .Commit => .CommitTBar { mix }
+        .Cancel => .CancelTBar { mix }
+    }
+    apply_switcher(mut show, cmd, mut events)
+}
+
+priv fn apply_effect(mut show: ShowState, targets: [u8], effect: freemix.switcher.MixEffect,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    if targets.is_empty() || targets.len() > freemix.switcher.MIX_BANK_CAPACITY {
+        return .Err(reject_switcher_refusal(.InvalidMixTargets))
+    }
+    if effect is .Overlay { source: .Some(source), .. } { source_open(show, source)? }
+    if effect is .Stinger { .. } { for n in targets { check_pair(show, n)? } }
+    apply_switcher(mut show, .ApplyMixEffect { targets: targets.to_vec(), effect }, mut events)
+}
+
+pub fn stinger_descriptor(c: freemix.model.StingerConfig) -> freemix.switcher.StingerDescriptor {
+    freemix.switcher.StingerDescriptor {
+        media_input: c.media_input, preload: c.preload, cut_point_frames: c.cut_point_frames,
+        audio_policy: match c.audio_policy {
+            .Muted => .Muted, .MixWithProgram => .MixWithProgram, .StingerOnly => .StingerOnly,
+        },
+        missing_media_fallback: match c.missing_media_fallback {
+            .Cut => .Cut, .Fade => .Fade, .KeepProgram => .KeepProgram,
+        },
+    }
+}
+
+pub fn saved_stingers(show: ShowState) -> Vec<freemix.model.StingerConfig> {
+    let out: Vec<freemix.model.StingerConfig> = []
+    for i in 0..show.switcher.stingers.len() {
+        let .Some(c) = show.switcher.stingers[i].descriptor else { continue }
+        let .Some(slot) = freemix.model.StingerSlot.check(i + 1) else { continue }
+        out.push(freemix.model.StingerConfig {
+            slot, media_input: c.media_input, preload: c.preload, cut_point_frames: c.cut_point_frames,
+            audio_policy: match c.audio_policy {
+                .Muted => .Muted, .MixWithProgram => .MixWithProgram, .StingerOnly => .StingerOnly,
+            },
+            missing_media_fallback: match c.missing_media_fallback {
+                .Cut => .Cut, .Fade => .Fade, .KeepProgram => .KeepProgram,
+            },
+        })
+    }
+    move out
+}

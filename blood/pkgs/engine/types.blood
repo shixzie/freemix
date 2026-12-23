@@ -584,6 +584,9 @@ pub enum EngineCommand {
     RecordStart { recorder: u8 }
     RecordStop { recorder: u8 }
     SetLogicalOutput { slot: u8, config: freemix.switcher.LogicalOutputConfig }
+    SetSecondaryMix { number: freemix.model.MixBankIndex, config: Option<freemix.model.SecondaryMixConfig> }
+    SecondaryMix { number: freemix.model.MixBankIndex, action: SecondaryAction }
+    ApplyMixEffect { targets: Vec<u8>, effect: freemix.switcher.MixEffect }
     DisableLogicalOutput { slot: u8 }
     SetLogicalOutputSource { slot: u8, source: freemix.switcher.OutputSource }
     SetLogicalOutputOverlays { slot: u8, overlays: freemix.switcher.OverlayPolicy }
@@ -712,6 +715,7 @@ pub enum EngineEvent {
     MediaSettingsChanged { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     LiveLanChanged
     MultiviewChanged { slot: u8 }
+    SecondaryMixChanged { number: u8 }
     DisplayOutputChanged { slot: freemix.model.DisplayOutputSlot }
     ReplayChanged
     ReplayConfigured
@@ -786,6 +790,8 @@ pub struct ShowState {
     pub inputs: Vec<ShowInput>
     pub categories: Vec<freemix.model.InputCategory>
     pub switcher: freemix.switcher.SwitcherState
+    /// Configured home positions. Live takes never overwrite the saved buses.
+    pub secondary_mixes: Vec<freemix.model.SecondaryMixConfig> = []
     pub buses: Vec<ShowBus>
     pub master_gain_millidb: i64
     pub master_muted: bool

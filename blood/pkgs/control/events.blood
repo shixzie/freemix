@@ -106,6 +106,7 @@ pub fn engine_event_to_payload(
         | .MediaSettingsChanged { .. }
         | .LiveLanChanged
         | .MultiviewChanged { .. }
+        | .SecondaryMixChanged { .. }
         | .DisplayOutputChanged { .. }
         | .ReplayChanged
         | .ReplayConfigured
@@ -283,6 +284,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MediaSettingsChanged { .. } => "media_settings_changed".clone(),
         .LiveLanChanged => "live_lan_changed",
         .MultiviewChanged { .. } => "multiview_changed",
+        .SecondaryMixChanged { .. } => "secondary_mix_changed",
         .DisplayOutputChanged { .. } => "display_output_changed",
         .ReplayChanged | .ReplayConfigured | .ReplayReturned { .. } => "replay_changed".clone(),
         .ClockChanged { .. } => "clock_changed".clone(),
