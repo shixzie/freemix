@@ -92,6 +92,14 @@ priv fn parse_bounded_u64(value: str, option: str, min: u64, max: u64) -> u64 fa
     n
 }
 
+priv fn grant(mut ids: Vec<u64>, name: str, value: str) fails { ArgError } {
+    let id = parse_bounded_u64(value, name, 1, std.u64.MAX)?
+    if ids.contains(id) || ids.len() >= 32 {
+        fail ArgError { message: "${name} accepts up to 32 distinct IDs" }
+    }
+    ids.push(id)
+}
+
 priv fn parse_output_id(value: str, option: str) -> u64 fails { ArgError } {
     let n = parse_u64_text(value, option, "a positive integer output id")?
     if n == 0 {
@@ -481,6 +489,18 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             parser.seen_once("--native-media")?
             parser.config.native_media = true
             at += 1
+        } else if name == "--allow-capture" || name == "--allow-network-input" || name == "--allow-stream" {
+            let (value, next) = next_value(args, at, inline, name, false)?
+            if name == "--allow-capture" { grant(mut parser.config.capture_inputs, name, value)? }
+            else if name == "--allow-network-input" { grant(mut parser.config.network_inputs, name, value)? }
+            else { grant(mut parser.config.stream_targets, name, value)? }
+            at = next
+        } else if name == "--record-on-start" || name == "--videotoolbox" {
+            reject_inline(inline, name)?
+            parser.seen_once(name)?
+            if name == "--record-on-start" { parser.config.record_on_start = true }
+            else { parser.config.video_toolbox = true }
+            at += 1
         } else if name == "--sim" {
             reject_inline(inline, name)?
             parser.seen_once("--sim")?
@@ -749,7 +769,7 @@ pub fn help_text() -> str {
     out.push("  --web-tls-cert PEM --web-tls-key PEM  operator certificate chain and key (aliases: --tls-cert, --tls-key)\n")
     out.push("  --web-state-dir DIR            gateway CA, certificate, and paired devices\n")
     out.push("  --web-host NAME                repeatable DNS name or address (at most 8)\n")
-    out.push("  --web-mdns-name NAME           advertise as NAME.local on a LAN listener\n")
+    out.push("  --web-mdns-name NAME           DNS-SD instance on a LAN listener (system .local host)\n")
     out.push("  --no-web-mdns                  advertise nothing over mDNS\n")
     out.push("  --status-listen ADDR           loopback operator status listener\n")
     out.push("  --hls-listen ADDR              loopback HLS listener (requires --native-media)\n")
@@ -760,6 +780,11 @@ pub fn help_text() -> str {
     out.push("  --once                         serve for one second, then checkpoint and exit\n")
     out.push("  --sim, --demo                  explicit simulated/demo mode (default without --native-media)\n")
     out.push("  --native-media                 opt into native media capture and encoding\n")
+    out.push("  --allow-capture INPUT          grant camera, microphone or screen access for one input\n")
+    out.push("  --allow-network-input INPUT    allow one project URL source to connect\n")
+    out.push("  --allow-stream TARGET          arm one project streaming destination\n")
+    out.push("  --videotoolbox                 use Apple's H.264 encoder instead of libx264\n")
+    out.push("  --record-on-start              start configured recorders when the clock starts\n")
     out.push("  --headless                     refuse windowed display options\n")
     out.push("  --config FILE                  record the configuration path\n")
     out.push("  --fullscreen-program           open the program output fullscreen (requires --native-media)\n")

@@ -164,6 +164,12 @@ pub struct DaemonConfig {
     pub vmix_http_listen: Option<std.sys.SocketAddr>
     pub once: bool
     pub native_media: bool
+    /// Explicit grants, never inherited from a project file.
+    pub capture_inputs: Vec<u64> = []
+    pub network_inputs: Vec<u64> = []
+    pub stream_targets: Vec<u64> = []
+    pub record_on_start: bool = false
+    pub video_toolbox: bool = false
     pub fullscreen_program: bool
     pub fullscreen_display: Option<u64>
     pub display_outputs: Vec<DisplayOutputConfig>
@@ -363,6 +369,13 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     }
     if config.simulate && config.native_media {
         fail ArgError { message: "--sim cannot be combined with --native-media" }
+    }
+    if !config.native_media && (config.capture_inputs.len() != 0 || config.network_inputs.len() != 0 ||
+        config.stream_targets.len() != 0 || config.video_toolbox || config.record_on_start) {
+        fail ArgError { message: "media grants, --videotoolbox and --record-on-start require --native-media" }
+    }
+    if config.record_on_start && config.record_program is .None && config.record_program_2 is .None {
+        fail ArgError { message: "--record-on-start requires at least one --record-program destination" }
     }
     if config.demo && config.native_media {
         fail ArgError { message: "--demo cannot be combined with --native-media" }

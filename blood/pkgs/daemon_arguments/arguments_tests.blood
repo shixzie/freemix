@@ -1,5 +1,15 @@
 namespace freemix.daemon_arguments
 
+test "native grants name distinct inputs and targets and never imply capture in simulation" {
+    let config = config_of(serve_words(["--native-media", "--allow-capture", "4", "--allow-network-input=3",
+        "--allow-stream", "5", "--allow-stream=7", "--record-program", "show.mp4", "--record-on-start", "--videotoolbox"].to_vec()))?
+    assert config.capture_inputs == [4u64].to_vec() && config.network_inputs == [3u64].to_vec()
+    assert config.stream_targets == [5u64, 7u64].to_vec() && config.record_on_start && config.video_toolbox
+    assert error_of(serve_words(["--allow-capture", "1"].to_vec())).contains("native-media")
+    assert error_of(serve_words(["--native-media", "--allow-stream", "4", "--allow-stream", "4"].to_vec())).contains("distinct")
+    assert error_of(serve_words(["--native-media", "--record-on-start"].to_vec())).contains("destination")
+}
+
 priv fn config_of(words: Vec<str>) -> DaemonConfig fails { ArgError } {
     match parse_args(words)? {
         .Serve { config } => config,

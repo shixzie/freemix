@@ -1,7 +1,7 @@
 namespace freemix.live_video
 
 @derive(Copy, Eq, Show)
-pub enum Bus { Program, Preview }
+pub enum Bus { Program, Preview, Scene(freemix.types.SceneId), Input(freemix.types.InputId) }
 
 @derive(Eq, Show)
 pub enum VideoError {
@@ -103,6 +103,12 @@ pub fn render(
     }
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {
+        .Scene(id) => {
+            let out = scene_frame(mut cache, c, show, project, sources, id, 0)?
+            over_black(mut out.data)
+            move out
+        }
+        .Input(id) => bus_source(mut cache, c, show, project, sources, .Input(id), 0)?
         .Preview => {
             let .Some(source) = mix.preview else { fail VideoError.MissingBus }
             bus_source(mut cache, c, show, project, sources, source, 0)?
