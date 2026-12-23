@@ -295,6 +295,29 @@ test "rotation applies to shapes, text, and clocks, including past the canvas" {
     }
 }
 
+test "title ownership: dropping the last user frees pixels and only the exact font weights in use survive" {
+    let assets = TitleAssets.empty()
+    assets.add_font("Test", .Regular, test_font(4))?
+    assets.add_font("Test", .Bold, test_font(12))?
+    assets.add_font("Other", .Bold, test_font(12))?
+    for name in ["a", "b"] {
+        assets.add_image(name, TitleImage.new(1, 1, [1, 2, 3, 255])?)?
+    }
+    let incoming = TitleAssets.empty()
+    incoming.add_image("b", TitleImage.new(1, 1, [9, 8, 7, 255])?)?
+    incoming.add_font("Test", .Bold, test_font(4))?
+    assets.extend_missing(move incoming)?
+    assets.retain_used(["b"], [TitleFontKey { family: "Test", weight: .Bold }])
+    assert assets.images.len() == 1 && assets.images[0].asset == "b" && assets.images[0].picture.rgba[0] == 1
+    assert assets.fonts.len() == 1 && assets.fonts[0].family == "Test" && assets.fonts[0].weight == .Bold
+    assets.retain_used([], [])
+    assert assets.images.is_empty() && assets.fonts.is_empty()
+    let replacement = TitleAssets.empty()
+    replacement.add_image("b", TitleImage.new(1, 1, [9, 8, 7, 255])?)?
+    assets.extend_missing(move replacement)?
+    assert assets.images[0].picture.rgba[0] == 9
+}
+
 test "supplied fonts draw their own outlines, advances, and Unicode" {
     for format in [4u64, 12u64] {
         let assets = TitleAssets.empty()

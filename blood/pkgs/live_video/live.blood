@@ -91,6 +91,15 @@ pub fn Cache.extend_assets(mut c: Cache, move assets: freemix.titles.TitleAssets
     c.diagnostics.clear()
 }
 
+/// Retiring a title invalidates even an empty asset set: a future scene
+/// may reuse the same title ID and field revision with a different design.
+pub fn Cache.retain_title_assets(mut c: Cache, images: [str], fonts: [freemix.titles.TitleFontKey]) {
+    c.assets.retain_used(images, fonts)
+    c.titles.entries.clear()
+    c.asset_revision = c.asset_revision.wrapping_add(1)
+    c.diagnostics.clear()
+}
+
 pub fn Cache.title_diagnostics(c: Cache) -> [freemix.titles.TitleDiagnostic] from { c } {
     c.diagnostics.view_of()
 }

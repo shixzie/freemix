@@ -88,6 +88,21 @@ pub fn TitleAssets.empty() -> TitleAssets {
     TitleAssets { images: [], fonts: [] }
 }
 
+/// Exact names used by the remaining live templates. A font substitution
+/// performed during rendering is not an ownership claim on another face.
+@derive(Eq)
+pub struct TitleFontKey {
+    pub family: str
+    pub weight: FontWeight
+}
+
+pub fn TitleAssets.retain_used(mut assets: TitleAssets, images: [str], fonts: [TitleFontKey]) {
+    assets.images.retain { item => images.any { name => name == item.asset } }
+    assets.fonts.retain { item =>
+        fonts.any { key => item.family == key.family && item.weight == key.weight }
+    }
+}
+
 /// Install an independently decoded set without replacing resources another
 /// title is using. Count the union before moving even one image or face.
 pub fn TitleAssets.extend_missing(mut assets: TitleAssets, move incoming: TitleAssets) fails { TitleAssetError } {
