@@ -1,0 +1,79 @@
+namespace freemix.live_video
+
+priv fn dims(width: u64, height: u64) -> freemix.types.VideoDimensions { freemix.types.VideoDimensions { width, height } }
+
+test "monitor size: widescreen stays 320 by 180 and portrait turns it" {
+    for canvas in [dims(1920, 1080), dims(3840, 2160), dims(1280, 720), dims(320, 180), dims(64, 36), dims(1366, 768)] {
+        assert monitor_png_size(canvas)? == dims(320, 180)
+        assert monitor_png_size(dims(canvas.height, canvas.width))? == dims(180, 320)
+    }
+    assert monitor_png_size(dims(1080, 1080))? == dims(240, 240)
+    assert monitor_png_size(dims(1440, 1080))? == dims(276, 207)
+    assert monitor_png_size(dims(1080, 1350))? == dims(214, 268)
+    assert monitor_png_size(dims(2560, 1080))? == dims(320, 135)
+    assert monitor_png_size(dims(16_384, 1))? == dims(320, 1)
+    for bad in [dims(0, 1080), dims(1920, 0), dims(16_385, 1080), dims(1080, 16_385)] {
+        assert (try monitor_png_size(bad)) is .Err(.InvalidCanvas)
+    }
+}
+
+test "monitor size: every canvas keeps its shape inside both limits" (seed: u64, mut t: std.Tape) {
+    for _ in 0..400 {
+        let canvas = dims(t.uint_span(1, 16_384), t.uint_span(1, 16_384))
+        let size = monitor_png_size(canvas)?
+        let long = std.num.max(size.width, size.height)
+        assert size.width >= 1 && size.height >= 1 && long <= MONITOR_PNG_SIDE
+        assert size.width * size.height <= MONITOR_PNG_PIXELS
+        // It uses one of the limits: no picture is needlessly small.
+        assert long == MONITOR_PNG_SIDE || (size.width + 1) * (size.height + 1) > MONITOR_PNG_PIXELS
+        // The short side is within half a pixel of exact.
+        let (short, a, b) = if canvas.width >= canvas.height { (size.height, canvas.height, canvas.width) }
+            else { (size.width, canvas.width, canvas.height) }
+        let exact = long * a
+        let got = short * b
+        let away = if got > exact { got - exact } else { exact - got }
+        assert short == 1 || away * 2 <= b
+        assert monitor_png_size(dims(canvas.height, canvas.width))? == dims(size.height, size.width)
+    }
+}
+
+test "monitor size: the PNG has the canvas shape and a square layer stays square" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Color { r: 0, g: 200, b: 0, a: 255 }
+    let id = freemix.types.SceneId { value: 90 }
+    show.scenes.push(freemix.model.Scene { id, layers: [freemix.model.Layer {
+        source: .Input { id: freemix.switcher.input(2) },
+        geometry: freemix.model.LayerGeometry { translation_x: 240, translation_y: 240, width: 480, height: 480 },
+    }].to_vec() })
+    let project = freemix.model.Project {}
+    for canvas in [dims(1080, 1920), dims(1920, 1080)] {
+        project.settings.video.dims = canvas
+        let cache = Cache.new()
+        let size = monitor_png_size(canvas)?
+        let png = monitor_png(mut cache, show, project, [], .Scene(id))?
+        let shown = image.decode(png, image.Caps.default())?
+        assert shown.w.to_u64() == size.width && shown.h.to_u64() == size.height
+        assert shown.pixels == render(mut cache, show, project, [], .Scene(id), size.width, size.height)?.data
+        let left = size.width
+        let right = 0u64
+        let top = size.height
+        let bottom = 0u64
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let at = (y * size.width + x) * 4
+                assert shown.pixels[at + 3] == 255
+                if shown.pixels[at + 1] > 100 {
+                    left = std.num.min(left, x)
+                    right = std.num.max(right, x + 1)
+                    top = std.num.min(top, y)
+                    bottom = std.num.max(bottom, y + 1)
+                }
+            }
+        }
+        // 480 of 1080 or 1920 canvas pixels, six to one in both directions.
+        assert left == 40 && top == 40 && right - left == 80 && bottom - top == 80
+    }
+    project.settings.video.dims = dims(1080, 0)
+    let cache = Cache.new()
+    assert (try monitor_png(mut cache, show, project, [], .Program)) is .Err(.InvalidCanvas)
+}

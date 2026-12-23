@@ -1,0 +1,43 @@
+namespace freemix.live_video
+
+/// The longest side of a PNG monitor picture.
+pub const MONITOR_PNG_SIDE: u64 = 320
+/// The most pixels in one: 320 by 180, whatever the shape.
+pub const MONITOR_PNG_PIXELS: u64 = 57_600
+
+/// The monitor picture size for a project canvas: the longest side that keeps
+/// the canvas shape to the nearest pixel within both limits. A 16:9 canvas of
+/// any size gives 320 by 180 and a 9:16 one 180 by 320. Extreme shapes keep at
+/// least one pixel across.
+pub fn monitor_png_size(canvas: freemix.types.VideoDimensions) -> freemix.types.VideoDimensions fails { VideoError } {
+    // The bounds `begin` sets on a project canvas.
+    if canvas.width == 0 || canvas.height == 0 || canvas.width > 16_384 || canvas.height > 16_384 {
+        fail VideoError.InvalidCanvas
+    }
+    let long = std.num.max(canvas.width, canvas.height)
+    let short = std.num.min(canvas.width, canvas.height)
+    let side = MONITOR_PNG_SIDE
+    let across = monitor_across(side, short, long)
+    // A square stops at 240, so this is at most 80 steps.
+    while side * across > MONITOR_PNG_PIXELS {
+        side -= 1
+        across = monitor_across(side, short, long)
+    }
+    if canvas.width >= canvas.height { freemix.types.VideoDimensions { width: side, height: across } }
+    else { freemix.types.VideoDimensions { width: across, height: side } }
+}
+
+priv fn monitor_across(side: u64, short: u64, long: u64) -> u64 {
+    std.num.max((side * short + long / 2) / long, 1)
+}
+
+/// One bus as an opaque PNG in the shape of the project canvas.
+pub fn canvas_monitor_png(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus,
+) -> Vec<u8> fails { VideoError } {
+    let size = monitor_png_size(project.settings.video.dims)?
+    let frame = render(mut cache, show, project, sources, bus, size.width, size.height)?
+    let picture = image.Image { w: size.width.to_u32(), h: size.height.to_u32(), pixels: move frame.data }
+    try { image.png_encode(picture)? } catch { _ => fail VideoError.Encode }
+}
