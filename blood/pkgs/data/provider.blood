@@ -1,0 +1,215 @@
+namespace freemix.data
+
+// Operator-granted data sources. A grant is made only when the daemon starts;
+// everything a remote controller can do afterwards names a grant by id, so
+// control traffic can never introduce a path, URL or secret.
+
+pub const PROVIDER_MAX_SOURCES: u64 = 32
+pub const PROVIDER_MAX_PAYLOAD_BYTES: u64 = 4_194_304
+pub const PROVIDER_MAX_ROWS: u64 = 10_000
+pub const PROVIDER_MAX_COLUMNS: u64 = 256
+pub const PROVIDER_MIN_FILE_INTERVAL_MS: u64 = 100
+pub const PROVIDER_MIN_HTTPS_INTERVAL_MS: u64 = 1_000
+pub const PROVIDER_MAX_INTERVAL_MS: u64 = 86_400_000
+pub const PROVIDER_MIN_PUSH_TOKEN_BYTES: u64 = 32
+pub const PROVIDER_MAX_PUSH_TOKEN_BYTES: u64 = 512
+
+/// Why a read or parse failed. It deliberately carries no path, URL, address,
+/// payload text or server message, so it can be shown to any controller.
+@derive(Copy, Eq, Show)
+pub enum ProviderFault {
+    Denied
+    NotFound
+    NotRegularFile
+    Unstable
+    TooLarge
+    Unreachable
+    Timeout
+    Tls
+    Redirected
+    HttpStatus { status: u16 }
+    SecretUnavailable
+    Encoding
+    Parse
+    Schema
+    TableLimit
+    Cancelled
+}
+
+pub fn ProviderFault.code(f: ProviderFault) -> str {
+    match f {
+        .Denied => "denied"
+        .NotFound => "not_found"
+        .NotRegularFile => "not_regular_file"
+        .Unstable => "changed_while_reading"
+        .TooLarge => "too_large"
+        .Unreachable => "unreachable"
+        .Timeout => "timeout"
+        .Tls => "tls"
+        .Redirected => "redirect_refused"
+        .HttpStatus { status } => "http_${status}"
+        .SecretUnavailable => "secret_unavailable"
+        .Encoding => "encoding"
+        .Parse => "parse"
+        .Schema => "schema"
+        .TableLimit => "table_limit"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// How bytes become rows.
+@derive(Eq, Show)
+pub enum ProviderFormat {
+    Table(SourceFormat)
+    /// XML elements selected by an XPath, one row each.
+    XmlRows { row_xpath: str }
+    /// The whole payload as one row with a single `text` column.
+    Text
+}
+
+/// Holds only the digest of a push token.
+pub struct ProviderPushKey {
+    priv digest: [u8; 32]
+}
+
+/// `None` unless the token is long enough to resist guessing.
+pub fn ProviderPushKey.from_token(token: str) -> Option<ProviderPushKey> {
+    if token.len() < PROVIDER_MIN_PUSH_TOKEN_BYTES || token.len() > PROVIDER_MAX_PUSH_TOKEN_BYTES { return .None }
+    .Some(ProviderPushKey { digest: std.crypto.sha256(token) })
+}
+
+priv fn provider_push_key_matches(key: ProviderPushKey, digest: [u8; 32]) -> bool {
+    std.crypto.ct_eq(key.digest, digest)
+}
+
+/// Where a grant may read. No `Show`: paths and URLs are private.
+pub enum ProviderOrigin {
+    /// `path` is relative to the absolute directory `root`.
+    File { root: str, path: str }
+    /// One exact HTTPS URL. A secret goes to this URL only, as a bearer token.
+    Https { url: str, secret: Option<SecretRefId> }
+    Push { key: ProviderPushKey }
+}
+
+pub struct ProviderGrant {
+    pub id: str
+    pub origin: ProviderOrigin
+    pub format: ProviderFormat
+    pub schema: Option<TableSchema> = .None
+    pub interval_ms: u64 = 5_000
+    pub stale_ttl_ms: u64 = 30_000
+    pub max_bytes: u64 = 1_048_576
+    pub retry: RetryPolicy = RetryPolicy { max_attempts: 5, initial_backoff_ms: 1_000, max_backoff_ms: 60_000, multiplier: 2 }
+}
+
+@derive(Eq, Show)
+pub enum ProviderGrantError {
+    TooMany { limit: u64 }
+    Duplicate { id: str }
+    /// `reason` never repeats the path or URL.
+    Invalid { id: str, reason: str }
+}
+
+/// A validated, immutable set of grants.
+pub struct ProviderGrants {
+    priv items: Vec<ProviderGrant>
+}
+
+pub fn ProviderGrants.none() -> ProviderGrants { ProviderGrants { items: [] } }
+
+pub fn ProviderGrants.len(g: ProviderGrants) -> u64 { g.items.len() }
+
+priv fn provider_https_problem(url: str) -> Option<str> {
+    if url.contains("#") { return .Some("the URL has a fragment") }
+    let parsed: http.Url = try { http.parse_url(url)? } catch { _ => return .Some("the URL is not valid") }
+    if !(parsed.scheme is .Https) { return .Some("the URL must use https") }
+    let host = std.text.ascii_lower_str(parsed.host)
+    if host.starts_with("[") { return .Some("IPv6 address literals are not supported") }
+    if host == "localhost" || host.ends_with(".localhost") || http.is_private(host) {
+        return .Some("the host is not public")
+    }
+    .None
+}
+
+priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
+    let shape = SourceSpec { id: grant.id.clone(), kind: .Push, format: .Json(ParseLimits.default()) }
+    let options = SourceValidationOptions { allow_http: false }
+    let minimum = PROVIDER_MIN_FILE_INTERVAL_MS
+    match grant.origin {
+        .File { root, path } => {
+            if !root.starts_with("/") && !(root.len() > 2 && root.byte(1) == ':') { return .Some("the root must be absolute") }
+            shape.kind = .File { path: path.clone() }
+            options.allowed_root = .Some(root.clone())
+        }
+        .Https { url, secret } => {
+            if provider_https_problem(url) is .Some(reason) { return .Some(reason) }
+            shape.kind = .Http { url: url.clone() }
+            shape.auth_secret = secret.clone()
+            minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
+        }
+        .Push { .. } => {}
+    }
+    if (try validate_source_spec(shape, options)).is_err() { return .Some("the id, path or URL is not valid") }
+    if grant.interval_ms < minimum || grant.interval_ms > PROVIDER_MAX_INTERVAL_MS { return .Some("the interval is out of range") }
+    if grant.stale_ttl_ms < grant.interval_ms { return .Some("the stale time is shorter than the interval") }
+    if grant.max_bytes == 0 || grant.max_bytes > PROVIDER_MAX_PAYLOAD_BYTES { return .Some("the size limit is out of range") }
+    if (try RetryPolicy.validate(grant.retry)).is_err() { return .Some("the retry policy is not valid") }
+    if grant.retry.max_backoff_ms > PROVIDER_MAX_INTERVAL_MS { return .Some("the retry delay is out of range") }
+    .None
+}
+
+pub fn ProviderGrants.build(move items: Vec<ProviderGrant>) -> ProviderGrants fails { ProviderGrantError } {
+    if items.len() > PROVIDER_MAX_SOURCES { fail ProviderGrantError.TooMany { limit: PROVIDER_MAX_SOURCES } }
+    let seen: Map<str, bool> = Map.new()
+    for grant in items {
+        if provider_grant_problem(grant) is .Some(reason) {
+            fail ProviderGrantError.Invalid { id: grant.id.clone(), reason }
+        }
+        if seen.contains_str(grant.id) { fail ProviderGrantError.Duplicate { id: grant.id.clone() } }
+        seen.insert(grant.id.clone(), true)
+    }
+    ProviderGrants { items }
+}
+
+priv fn provider_origin_name(origin: ProviderOrigin) -> str {
+    match origin {
+        .File { .. } => "file"
+        .Https { .. } => "https"
+        .Push { .. } => "push"
+    }
+}
+
+/// Parses one bounded payload, including binary workbooks.
+priv fn provider_parse(format: ProviderFormat, schema: Option<TableSchema>, bytes: [u8]) -> DataTable fails { ProviderFault } {
+    let table: DataTable = match format {
+        .Table(.Xlsx { sheet }) => match sheet {
+            .Some(name) => try { parse_xlsx_sheet(bytes, name)? } catch { _ => fail ProviderFault.Parse }
+            .None => try { parse_xlsx(bytes)? } catch { _ => fail ProviderFault.Parse }
+        }
+        .Table(.Ods { sheet }) => match sheet {
+            .Some(name) => try { parse_ods_sheet(bytes, name)? } catch { _ => fail ProviderFault.Parse }
+            .None => try { parse_ods(bytes)? } catch { _ => fail ProviderFault.Parse }
+        }
+        .Table(inner) => {
+            let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail ProviderFault.Encoding }
+            // The schema also types CSV cells, so it has to be given here.
+            try { parse_source_payload(inner, text, schema)? } catch {
+                DataError.Schema { .. } => fail ProviderFault.Schema
+                _ => fail ProviderFault.Parse
+            }
+        }
+        .XmlRows { row_xpath } => {
+            let document = try { parse_xml(bytes, ParseLimits.default())? } catch { _ => fail ProviderFault.Parse }
+            try { xml_rows(document, row_xpath)? } catch { _ => fail ProviderFault.Parse }
+        }
+        .Text => {
+            let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail ProviderFault.Encoding }
+            DataTable { headers: ["text"], rows: [[.String(std.text.trim(text))]] }
+        }
+    }
+    if table.rows.len() > PROVIDER_MAX_ROWS || table.headers.len() > PROVIDER_MAX_COLUMNS { fail ProviderFault.TableLimit }
+    if schema is .Some(required) {
+        if (try validate_table(required, table)).is_err() { fail ProviderFault.Schema }
+    }
+    table
+}

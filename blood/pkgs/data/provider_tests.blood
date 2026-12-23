@@ -1,0 +1,334 @@
+namespace freemix.data
+
+priv const PUSH_TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+priv fn file_grant() -> ProviderGrant {
+    ProviderGrant { id: "scores", origin: .File { root: "/show", path: "data/scores.csv" }, format: .Table(.Csv(CsvOptions.default())), interval_ms: 1_000, stale_ttl_ms: 5_000 }
+}
+
+priv fn web_grant(secret: Option<SecretRefId>) -> ProviderGrant {
+    ProviderGrant { id: "web", origin: .Https { url: "https://data.example.com/rows.json?key=hidden", secret: secret.clone() }, format: .Table(.Json(ParseLimits.default())), max_bytes: 200 }
+}
+
+priv fn push_grant() -> ProviderGrant fails { NotFound } {
+    ProviderGrant { id: "live", origin: .Push { key: ProviderPushKey.from_token(PUSH_TOKEN).get()? }, format: .Table(.Csv(CsvOptions.default())), interval_ms: 1_000, stale_ttl_ms: 5_000, max_bytes: 200 }
+}
+
+priv fn only(move grant: ProviderGrant) -> DataProvider fails { ProviderGrantError } {
+    DataProvider.new(ProviderGrants.build([grant])?, 0)
+}
+
+priv fn refused(move grant: ProviderGrant) -> bool { (try ProviderGrants.build([grant])).is_err() }
+
+priv fn read_due(mut p: DataProvider, now_ms: u64) -> u64 needs { ProviderIo } {
+    let accepted: u64 = 0
+    for job in p.due(now_ms, 8) {
+        if p.complete(job.run(), now_ms) { accepted += 1 }
+    }
+    accepted
+}
+
+priv fn name_link(selection: ProviderSelection) -> ProviderLinkSpec {
+    ProviderLinkSpec {
+        id: "lower", source_id: "live", title_id: "7"
+        bindings: [
+            TitleFieldBinding.new("1", DataPath.root().field("name"), .Text)
+            TitleFieldBinding.new("2", DataPath.root().field("score"), .Number)
+        ]
+        base_revision: 4, selection: selection.clone(), live: true
+    }
+}
+
+priv fn fault_of(p: DataProvider, now_ms: u64) -> Option<str> { p.summary(now_ms).sources[0].fault.clone() }
+
+priv layer HostSecrets: ProviderSecrets {
+    fn bearer(id: SecretRefId) -> Option<str> { if id.as_str() == "sheet" { .Some("s3cret-token") } else { .None } }
+}
+
+test "data provider: grants refuse unsafe origins and never repeat them" {
+    assert !refused(file_grant())
+    assert !refused(web_grant(.None))
+    for path in ["../x.csv", "/etc/passwd", "a//b", ""] {
+        let g = file_grant()
+        g.origin = .File { root: "/show", path: path.clone() }
+        assert refused(g)
+    }
+    let relative = file_grant()
+    relative.origin = .File { root: "show", path: "a.csv" }
+    assert refused(relative)
+    for url in ["http://data.example.com/", "https://u:p@example.com/", "https://127.0.0.1/", "https://10.0.0.4/x", "https://localhost/", "https://[::1]/", "https://example.com/#x", "file:///etc/passwd"] {
+        let g = web_grant(.None)
+        g.origin = .Https { url: url.clone(), secret: .None }
+        let built = try ProviderGrants.build([g])
+        match built {
+            .Err(.Invalid { reason, .. }) => { assert !reason.contains("example") && !reason.contains("passwd") }
+            _ => { assert false }
+        }
+    }
+    let fast = web_grant(.None)
+    fast.interval_ms = 200
+    assert refused(fast)
+    let large = file_grant()
+    large.max_bytes = PROVIDER_MAX_PAYLOAD_BYTES + 1
+    assert refused(large)
+    assert (try ProviderGrants.build([file_grant(), file_grant()])).is_err()
+    assert ProviderPushKey.from_token("short") is .None
+}
+
+test "data provider: files reread with change detection and survive bad content" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/show/data")?
+            std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\nAna,3\n")?
+            let p = only(file_grant())?
+            assert read_due(mut p, 0) == 1
+            assert p.summary(0).sources[0].source_revision == 1
+            assert p.due(999, 8).len() == 0
+            assert read_due(mut p, 1_000) == 1
+            assert p.summary(1_000).sources[0].source_revision == 1
+            std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\nAna,4\n")?
+            assert read_due(mut p, 2_000) == 1
+            assert p.summary(2_000).sources[0].source_revision == 2
+            std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\n\"Ana")?
+            assert read_due(mut p, 3_000) == 1
+            assert fault_of(p, 3_000) == .Some("parse")
+            assert p.summary(3_000).sources[0].status == "stale"
+            assert p.table("scores", 3_000).get()?.rows.len() == 1
+            assert p.table("scores", 7_001) is .None
+        }
+    }
+}
+
+test "data provider: files refuse links, directories, oversize and missing entries" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/show")?
+            std.sys.Fs.make_dir_all("/private")?
+            std.sys.Fs.write_atomic("/private/scores.csv", b"name\nsecret\n")?
+            let missing = only(file_grant())?
+            let _ = read_due(mut missing, 0)
+            assert (fault_of(missing, 0) ?? "none") == "not_found"
+            std.sys.Fs.symlink("/private", "/show/data")?
+            let linked = only(file_grant())?
+            let _ = read_due(mut linked, 0)
+            assert (fault_of(linked, 0) ?? "none") == "denied"
+            std.sys.Fs.make_dir_all("/show/real/dir")?
+            std.sys.Fs.symlink("/private/scores.csv", "/show/real/link.csv")?
+            std.sys.Fs.write_atomic("/show/real/big.csv", b"name\nabcdefghijklmnop\n")?
+            for (path, code) in [("real/dir", "not_regular_file"), ("real/link.csv", "denied"), ("real/big.csv", "too_large")] {
+                let g = file_grant()
+                g.origin = .File { root: "/show", path: path.clone() }
+                g.max_bytes = 10
+                let p = only(g)?
+                let _ = read_due(mut p, 0)
+                assert fault_of(p, 0) == .Some(code.clone())
+                assert p.table("scores", 0) is .None
+            }
+        }
+    }
+}
+
+test "data provider: https sends its bound secret once to the exact url" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), HostSecrets } {
+        provide { ProviderIo.Live } {
+            let url = "https://data.example.com/rows.json?key=hidden"
+            http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "[{\"name\":\"Ana\"}]")
+            let p = only(web_grant(.Some(SecretRefId.parse("sheet")?)))?
+            let _ = read_due(mut p, 0)
+            assert fault_of(p, 0) is .None
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && sent[0].url == url
+            assert sent[0].headers.get("Authorization") == .Some("Bearer s3cret-token")
+            assert sent[0].max_response_bytes == 200 && sent[0].timeout.total_ms == PROVIDER_TOTAL_TIMEOUT_MS
+            let shown = std.json.encode(p.summary(0))
+            assert !shown.contains("example") && !shown.contains("hidden") && !shown.contains("s3cret") && !shown.contains("Ana")
+            let unbound = only(web_grant(.Some(SecretRefId.parse("other")?)))?
+            let _ = read_due(mut unbound, 0)
+            assert fault_of(unbound, 0) == .Some("secret_unavailable")
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "data provider: https refuses redirects, errors, codings and long bodies" {
+    let long = std.text.repeat("x", 201)
+    for (status, body, code) in [(302u16, "", "redirect_refused"), (503u16, "", "http_503"), (200u16, long, "too_large")] {
+        provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+            provide { ProviderIo.Live } {
+                http.ClientStubCtrl.on(.Get, .Any, status, body)
+                let p = only(web_grant(.None))?
+                let _ = read_due(mut p, 0)
+                assert fault_of(p, 0) == .Some(code.clone())
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
+    }
+}
+
+test "data provider: failures back off and refresh cannot defeat it" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            http.ClientStubCtrl.on(.Get, .Any, 500, "")
+            let p = only(web_grant(.None))?
+            let now: u64 = 0
+            let gaps: Vec<u64> = []
+            for _ in 0..6 {
+                assert read_due(mut p, now) == 1
+                assert (try p.refresh("web", now)).is_err()
+                let next = p.next_due_ms(now).get()?
+                assert p.due(next - 1, 8).len() == 0
+                gaps.push(next - now)
+                now = next
+            }
+            assert gaps == [5_000, 5_000, 5_000, 8_000, 60_000, 5_000]
+            assert (try p.refresh("nope", now)).is_err()
+        }
+    }
+}
+
+test "data provider: lost workers are superseded and their late answers ignored" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            http.ClientStubCtrl.on(.Get, .Any, 200, "[{\"name\":\"Ana\"}]")
+            let p = only(web_grant(.None))?
+            let lost = p.due(0, 8)
+            assert lost.len() == 1 && p.due(PROVIDER_JOB_LEASE_MS - 1, 8).len() == 0
+            let again = p.due(PROVIDER_JOB_LEASE_MS, 8)
+            assert again.len() == 1
+            assert !p.complete(lost[0].run(), PROVIDER_JOB_LEASE_MS)
+            assert p.table("web", PROVIDER_JOB_LEASE_MS) is .None
+            assert p.complete(again[0].run(), PROVIDER_JOB_LEASE_MS)
+            assert !p.complete(again[0].run(), PROVIDER_JOB_LEASE_MS)
+            assert p.summary(PROVIDER_JOB_LEASE_MS).ignored_completions == 2
+        }
+    }
+}
+
+test "data provider: reads are bounded and take turns" {
+    let grants: Vec<ProviderGrant> = []
+    for i in 0..6 {
+        let g = web_grant(.None)
+        g.id = "s${i}"
+        grants.push(g)
+    }
+    let p = DataProvider.new(ProviderGrants.build(grants)?, 0)
+    assert p.due(0, 3).len() == 3
+    assert p.due(0, 8).len() == 1
+    assert p.due(0, 8).len() == 0
+    let waiting = p.summary(0)
+    assert !waiting.sources[4].reading && !waiting.sources[5].reading
+    let _ = p.due(PROVIDER_JOB_LEASE_MS, 2)
+    let after = p.summary(PROVIDER_JOB_LEASE_MS)
+    assert after.sources[4].reading && after.sources[5].reading
+}
+
+test "data provider: pushes need the token, a new sequence and a valid payload" {
+    let p = only(push_grant()?)?
+    let row = b"name,score\nAna,3\n"
+    assert (try p.push("live", "wrong", 1, row, 0)) == .Err(.Denied)
+    assert (try p.push("nope", PUSH_TOKEN, 1, row, 0)) == .Err(.Denied)
+    assert p.push("live", PUSH_TOKEN, 5, row, 0)? == ProviderPushReceipt { changed: true, source_revision: 1 }
+    assert (try p.push("live", PUSH_TOKEN, 6, row, 50)) == .Err(.TooSoon)
+    assert (try p.push("live", PUSH_TOKEN, 5, row, 100)) == .Err(.Replayed)
+    assert p.push("live", PUSH_TOKEN, 6, row, 100)? == ProviderPushReceipt { changed: false, source_revision: 1 }
+    assert (try p.push("live", PUSH_TOKEN, 7, b"name\n\"Ana", 200)) == .Err(.Rejected(.Parse))
+    assert p.table("live", 200).get()?.rows.len() == 1
+    assert (try p.push("live", PUSH_TOKEN, 7, std.text.repeat("x", 201), 300)) == .Err(.TooLarge)
+    assert p.summary(300).sources[0].refused_pushes == 1
+    assert p.due(9_999, 8).len() == 0
+}
+
+test "data provider: batches are ordered, atomic and guarded by title revision" {
+    let p = only(push_grant()?)?
+    p.link(name_link(.Row(0)))?
+    assert p.take_batches(0, 8).len() == 0
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,3\nBo,5\n", 0)?
+    let first = p.take_batches(0, 8)
+    assert first.len() == 1 && first[0].expected_revision == 4 && first[0].title_id == "7"
+    assert first[0].updates == [TitleTargetUpdate { field_id: "1", value: .Text("Ana") }, TitleTargetUpdate { field_id: "2", value: .Number(3) }]
+    assert p.take_batches(0, 8).len() == 0
+    assert p.settle(first[0].batch_id, .Applied { revision: 5 })
+    assert !p.settle(first[0].batch_id, .Applied { revision: 5 })
+    assert p.take_batches(0, 8).len() == 0
+    // One changed cell still carries every bound field.
+    let _ = p.push("live", PUSH_TOKEN, 2, b"name,score\nAna,4\nBo,5\n", 200)?
+    let second = p.take_batches(200, 8)
+    assert second[0].expected_revision == 5 && second[0].updates.len() == 2
+    assert p.settle(second[0].batch_id, .NotSubmitted)
+    let retry = p.take_batches(200, 8)
+    assert retry.len() == 1 && retry[0].batch_id != second[0].batch_id
+    assert p.settle(retry[0].batch_id, .Conflict)
+    assert p.navigate("lower", .Next, 200)? == 1
+    assert p.take_batches(200, 8).len() == 0
+    assert p.summary(200).links[0].state == "conflict"
+    p.resume_link("lower", 9)?
+    let resumed = p.take_batches(200, 8)
+    assert resumed[0].expected_revision == 9 && resumed[0].updates[0].value == .Text("Bo")
+}
+
+test "data provider: a bad field withholds the row and is diagnosed without its value" {
+    let p = only(push_grant()?)?
+    p.link(name_link(.Row(0)))?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,many\n", 0)?
+    assert p.take_batches(0, 8).len() == 0
+    let shown = p.summary(0).links[0].clone()
+    assert shown.state == "blocked"
+    assert shown.problems == [ProviderFieldDiagnostic { field: "2", status: "coercion" }]
+    let partial = name_link(.Row(0))
+    partial.allow_partial = true
+    let preview = p.preview_spec(partial, 0)?
+    assert preview.publishable && preview.updates.len() == 1
+    let image = name_link(.Row(0))
+    image.bindings = [TitleFieldBinding.new("3", DataPath.root().field("name"), .Image)]
+    let _ = p.push("live", PUSH_TOKEN, 2, b"name,score\nhttps://evil.example/x.png,1\n", 200)?
+    let refused_image = p.preview_spec(image, 200)?
+    assert !refused_image.publishable && refused_image.fields[0].status == "image_not_asset"
+    let _ = p.push("live", PUSH_TOKEN, 3, b"name,score\nflags/es.png,1\n", 400)?
+    assert p.preview_spec(image, 400)?.publishable
+}
+
+test "data provider: a keyed row follows reorders and a missing row uses its policy" {
+    let p = only(push_grant()?)?
+    let spec = name_link(.Key { column: "name", value: .String("Bo") })
+    spec.missing_row = .Clear
+    p.link(spec)?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,3\nBo,5\n", 0)?
+    let a = p.take_batches(0, 8)
+    assert a[0].row == .Some(1)
+    assert p.settle(a[0].batch_id, .Applied { revision: 5 })
+    let _ = p.push("live", PUSH_TOKEN, 2, b"name,score\nBo,5\nAna,3\n", 200)?
+    assert p.preview_link("lower", 200)?.row == .Some(0)
+    assert p.take_batches(200, 8).len() == 0
+    let _ = p.push("live", PUSH_TOKEN, 3, b"name,score\nBo,5\nBo,6\n", 400)?
+    let gone = p.take_batches(400, 8)
+    assert gone[0].stale && gone[0].row is .None
+    assert gone[0].updates == [TitleTargetUpdate { field_id: "1", value: .Text("") }]
+    assert (try p.navigate("lower", .First, 400)) == .Err(.AmbiguousKey)
+}
+
+test "data provider: an expired table keeps the last title and controllers cannot add sources" {
+    let p = only(push_grant()?)?
+    p.link(name_link(.Row(0)))?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,3\n", 0)?
+    let sent = p.take_batches(0, 8)
+    assert p.settle(sent[0].batch_id, .Applied { revision: 5 })
+    assert p.take_batches(5_001, 8).len() == 0
+    assert p.preview_link("lower", 5_001)?.stale
+    assert (try p.navigate("lower", .Next, 5_001)) == .Err(.Unavailable)
+    let other = name_link(.Row(0))
+    other.id = "other"
+    assert (try p.link(other)) is .Err(.TitleInUse)
+    other.source_id = "https://evil.example/"
+    assert (try p.link(other)) is .Err(.UnknownSource)
+    assert p.unlink("lower") && !p.unlink("lower")
+}
+
+test "data provider: xml, text and workbook payloads become rows" {
+    let xml = provider_parse(.XmlRows { row_xpath: "/r/p" }, .None, b"<r><p id=\"1\"><n>Ana</n></p><p id=\"2\"><n>Bo</n></p></r>")?
+    assert xml.rows.len() == 2
+    let text = provider_parse(.Text, .None, b"Breaking news\n")?
+    assert text.rows[0][0] == .String("Breaking news")
+    assert (try provider_parse(.Text, .None, [255u8])) == .Err(.Encoding)
+    let book = provider_parse(.Table(.Xlsx { sheet: .None }), .None, xlsx_package(true))?
+    assert book.rows.len() > 0
+}

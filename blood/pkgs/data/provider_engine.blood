@@ -1,0 +1,700 @@
+namespace freemix.data
+
+pub const PROVIDER_MAX_LINKS: u64 = 64
+pub const PROVIDER_MAX_IN_FLIGHT: u64 = 4
+/// A worker that has not answered by now is presumed lost.
+pub const PROVIDER_JOB_LEASE_MS: u64 = 30_000
+pub const PROVIDER_MIN_PUSH_INTERVAL_MS: u64 = 100
+
+/// Which row a link shows. A key keeps following its row when a refresh
+/// reorders the table; a missing or repeated key is treated as no row.
+@derive(Eq, Show)
+pub enum ProviderSelection {
+    Unselected
+    Row(u64)
+    Key { column: str, value: DataValue }
+}
+
+/// Binds one source row to one title. `title_id` and each binding's `field`
+/// are the caller's own names for the title input and its field.
+@derive(Eq, Show)
+pub struct ProviderLinkSpec {
+    pub id: str
+    pub source_id: str
+    pub title_id: str
+    pub bindings: Vec<TitleFieldBinding>
+    /// Title revision whose bound fields this link may replace.
+    pub base_revision: u64
+    pub coercion: CoercionPolicy = CoercionPolicy.default()
+    pub selection: ProviderSelection = .Unselected
+    pub edge: EdgeBehavior = .Stop
+    pub missing_row: RowOutOfRangePolicy = .KeepPrevious
+    /// Off: the link can be previewed but never publishes.
+    pub live: bool = false
+    /// Off: one bad field withholds the row, so rows are never mixed.
+    pub allow_partial: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ProviderLinkError {
+    InvalidId
+    TooMany { limit: u64 }
+    Duplicate
+    UnknownSource
+    UnknownLink
+    TitleInUse
+    Mapping(TitleMapperError)
+    Selection(RowSelectionError)
+    UnknownColumn
+    AmbiguousKey
+    Unavailable
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderFieldDiagnostic {
+    pub field: str
+    /// Stable code such as `mapped`, `missing` or `coercion`; never the value.
+    pub status: str
+}
+
+@derive(Eq, Show)
+pub struct ProviderPreview {
+    pub row: Option<u64>
+    pub source_revision: u64
+    pub stale: bool
+    /// False when a field error withholds the row.
+    pub publishable: bool
+    pub updates: Vec<TitleTargetUpdate>
+    pub fields: Vec<ProviderFieldDiagnostic>
+}
+
+/// Every mapped field of one title, in binding order, for one atomic write
+/// made against `expected_revision`. Unchanged fields are included so the
+/// title can report an operator edit to any bound field.
+@derive(Eq, Show)
+pub struct ProviderTitleBatch {
+    pub batch_id: u64
+    pub link_id: str
+    pub title_id: str
+    pub expected_revision: u64
+    pub source_revision: u64
+    pub row: Option<u64>
+    pub stale: bool
+    pub updates: Vec<TitleTargetUpdate>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderSettlement {
+    Applied { revision: u64 }
+    /// A bound field changed since `expected_revision`. The link holds until
+    /// [[DataProvider.resume_link]], so an operator's edit is not overwritten.
+    Conflict
+    /// The title refused the values. The link holds.
+    Refused
+    /// The batch never reached the title; it is offered again.
+    NotSubmitted
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderPushError {
+    /// Unknown source, not a push source, or wrong token: always the same answer.
+    Denied
+    TooSoon
+    TooLarge
+    Replayed
+    Rejected(ProviderFault)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProviderPushReceipt {
+    pub changed: bool
+    pub source_revision: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderRefreshError { UnknownSource, NotPolled, BackingOff, TooSoon }
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderSourceSummary {
+    pub id: str
+    pub kind: str
+    pub status: str
+    pub fault: Option<str>
+    pub source_revision: u64
+    pub rows: u64
+    pub columns: u64
+    pub age_ms: Option<u64>
+    pub refreshes: u64
+    pub failures: u64
+    pub refused_pushes: u64
+    pub reading: bool
+    pub next_read_ms: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderLinkSummary {
+    pub id: str
+    pub source_id: str
+    pub title_id: str
+    pub live: bool
+    /// `idle`, `current`, `pending`, `blocked`, `conflict` or `refused`.
+    pub state: str
+    pub title_revision: u64
+    pub problems: Vec<ProviderFieldDiagnostic>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProviderSummary {
+    pub sources: Vec<ProviderSourceSummary>
+    pub links: Vec<ProviderLinkSummary>
+    pub ignored_completions: u64
+}
+
+priv struct ProviderSource {
+    grant: ProviderGrant
+    config: FeedManagerConfig
+    state: FeedManagerState
+    digest: Option<[u8; 32]>
+    revision: u64
+    fault: Option<ProviderFault>
+    next_due_ms: u64
+    job: Option<u64>
+    started_ms: Option<u64>
+    push_sequence: Option<u64>
+    pushed_ms: Option<u64>
+    refused_pushes: u64
+}
+
+@derive(Copy, Eq)
+priv struct ProviderSeen { revision: u64, status: FeedStatus, selection: u64 }
+
+priv struct ProviderLink {
+    spec: ProviderLinkSpec
+    mapper: TitleMapper
+    source: u64
+    title_revision: u64
+    applied: Map<str, TitleFieldValue>
+    pending: Option<u64>
+    pending_updates: Vec<TitleTargetUpdate>
+    held: Option<str>
+    seen: Option<ProviderSeen>
+    selection_version: u64
+    problems: Vec<ProviderFieldDiagnostic>
+}
+
+/// The whole provider as plain state: every call is bounded and does no I/O.
+/// `now_ms` is any monotonic millisecond clock.
+pub struct DataProvider {
+    priv sources: Vec<ProviderSource>
+    priv links: Vec<ProviderLink>
+    priv next_job: u64
+    priv next_batch: u64
+    priv cursor: u64
+    priv ignored: u64
+}
+
+pub fn DataProvider.new(move grants: ProviderGrants, now_ms: u64) -> DataProvider {
+    let ProviderGrants { items } = move grants
+    let sources: Vec<ProviderSource> = []
+    for grant in move items {
+        // `format` is used only by `feed_manager_poll`, which this does not call.
+        let config = FeedManagerConfig.new(grant.id, .Json(ParseLimits.default()))
+        config.retry = grant.retry
+        config.stale_ttl_ms = grant.stale_ttl_ms
+        let state = FeedManagerState.new(grant.id)
+        sources.push(ProviderSource {
+            grant, config, state
+            digest: .None, revision: 0, fault: .None, next_due_ms: now_ms
+            job: .None, started_ms: .None, push_sequence: .None, pushed_ms: .None, refused_pushes: 0
+        })
+    }
+    DataProvider { sources, links: [], next_job: 1, next_batch: 1, cursor: 0, ignored: 0 }
+}
+
+priv fn provider_source_index(p: DataProvider, id: str) -> Option<u64> {
+    for i in 0..p.sources.len() {
+        if p.sources[i].grant.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn provider_link_index(p: DataProvider, id: str) -> Option<u64> {
+    for i in 0..p.links.len() {
+        if p.links[i].spec.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn provider_elapsed(since_ms: Option<u64>, now_ms: u64) -> u64 {
+    match since_ms {
+        .Some(at) => now_ms.saturating_sub(at)
+        .None => std.u64.MAX
+    }
+}
+
+priv fn provider_reading(s: ProviderSource, now_ms: u64) -> bool {
+    s.job is .Some(_) && provider_elapsed(s.started_ms, now_ms) < PROVIDER_JOB_LEASE_MS
+}
+
+/// Takes the reads that are due, at most `max` and never more than
+/// [[PROVIDER_MAX_IN_FLIGHT]] outstanding. Later sources get their turn first
+/// on the next call.
+pub fn DataProvider.due(mut p: DataProvider, now_ms: u64, max: u64) -> Vec<ProviderJob> {
+    let jobs: Vec<ProviderJob> = []
+    let count = p.sources.len()
+    let active: u64 = 0
+    for s in p.sources {
+        if provider_reading(s, now_ms) { active += 1 }
+    }
+    let first = p.cursor
+    for offset in 0..count {
+        if jobs.len() >= max || active >= PROVIDER_MAX_IN_FLIGHT { break }
+        let i = (first + offset) % count
+        if p.sources[i].grant.origin is .Push { .. } { continue }
+        if provider_reading(p.sources[i], now_ms) || now_ms < p.sources[i].next_due_ms { continue }
+        let id = p.next_job
+        p.next_job += 1
+        p.sources[i].job = .Some(id)
+        p.sources[i].started_ms = .Some(now_ms)
+        jobs.push(ProviderJob {
+            id
+            target: ProviderTarget { origin: p.sources[i].grant.origin.clone(), max_bytes: p.sources[i].grant.max_bytes }
+            format: p.sources[i].grant.format.clone()
+            schema: p.sources[i].grant.schema.clone()
+            known: p.sources[i].digest
+        })
+        active += 1
+        p.cursor = (i + 1) % count
+    }
+    jobs
+}
+
+/// Installs a parsed table and says whether its content changed.
+priv fn provider_accept(mut s: ProviderSource, table: DataTable, digest: [u8; 32], now_ms: u64) -> bool {
+    let changed = match s.state.last_good {
+        .Some(entry) => entry.table != table
+        .None => true
+    }
+    s.state = feed_manager_apply(s.state, s.config, now_ms, .Success(table.clone()))
+    s.digest = .Some(digest)
+    s.fault = .None
+    if changed { s.revision += 1 }
+    changed
+}
+
+priv fn provider_fail(mut s: ProviderSource, fault: ProviderFault, now_ms: u64) {
+    s.state = feed_manager_apply(s.state, s.config, now_ms, .Failure(fault.code()))
+    s.fault = .Some(fault)
+}
+
+/// Records a finished read. False when the job was superseded, in which case
+/// nothing changes.
+pub fn DataProvider.complete(mut p: DataProvider, completion: ProviderCompletion, now_ms: u64) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..p.sources.len() {
+        if p.sources[i].job == .Some(completion.job) { found = .Some(i) }
+    }
+    let .Some(i) = found else {
+        p.ignored += 1
+        return false
+    }
+    p.sources[i].job = .None
+    match completion.outcome {
+        .Loaded { table, digest } => { let _ = provider_accept(mut p.sources[i], table, digest, now_ms) }
+        .Unchanged => {
+            let same = p.sources[i].state.last_good.clone()
+            let digest = p.sources[i].digest
+            if same is .Some(entry) {
+                if digest is .Some(known) { let _ = provider_accept(mut p.sources[i], entry.table, known, now_ms) }
+            }
+        }
+        .Failed(fault) => provider_fail(mut p.sources[i], fault, now_ms)
+    }
+    // Backoff may lengthen the interval but never shorten it.
+    let regular = now_ms.saturating_add(p.sources[i].grant.interval_ms)
+    let retry = p.sources[i].state.next_attempt_at_ms ?? 0
+    p.sources[i].next_due_ms = if retry > regular { retry } else { regular }
+    true
+}
+
+/// Asks for an early read. It cannot shorten a backoff or outrun the minimum
+/// interval, so a controller cannot use it to flood an endpoint.
+pub fn DataProvider.refresh(mut p: DataProvider, source_id: str, now_ms: u64) fails { ProviderRefreshError } {
+    let .Some(i) = provider_source_index(p, source_id) else { fail ProviderRefreshError.UnknownSource }
+    if p.sources[i].grant.origin is .Push { .. } { fail ProviderRefreshError.NotPolled }
+    if provider_reading(p.sources[i], now_ms) { return }
+    if p.sources[i].fault is .Some(_) && now_ms < p.sources[i].next_due_ms { fail ProviderRefreshError.BackingOff }
+    if provider_elapsed(p.sources[i].started_ms, now_ms) < PROVIDER_MIN_HTTPS_INTERVAL_MS { fail ProviderRefreshError.TooSoon }
+    p.sources[i].next_due_ms = now_ms
+}
+
+/// Accepts an authenticated update. `sequence` must rise with every accepted
+/// push. A payload that does not parse keeps the last good table.
+pub fn DataProvider.push(mut p: DataProvider, source_id: str, token: str, sequence: u64, payload: [u8], now_ms: u64) -> ProviderPushReceipt
+    fails { ProviderPushError } {
+    if token.len() > PROVIDER_MAX_PUSH_TOKEN_BYTES { fail ProviderPushError.Denied }
+    let offered = std.crypto.sha256(token)
+    let .Some(i) = provider_source_index(p, source_id) else { fail ProviderPushError.Denied }
+    let allowed = match p.sources[i].grant.origin {
+        .Push { key } => provider_push_key_matches(key, offered)
+        _ => false
+    }
+    if !allowed {
+        p.sources[i].refused_pushes = p.sources[i].refused_pushes.saturating_add(1)
+        fail ProviderPushError.Denied
+    }
+    if provider_elapsed(p.sources[i].pushed_ms, now_ms) < PROVIDER_MIN_PUSH_INTERVAL_MS { fail ProviderPushError.TooSoon }
+    if payload.len() > p.sources[i].grant.max_bytes { fail ProviderPushError.TooLarge }
+    if p.sources[i].push_sequence is .Some(last) {
+        if sequence <= last { fail ProviderPushError.Replayed }
+    }
+    p.sources[i].pushed_ms = .Some(now_ms)
+    let table = try { provider_parse(p.sources[i].grant.format, p.sources[i].grant.schema, payload)? } catch {
+        fault => {
+            provider_fail(mut p.sources[i], fault, now_ms)
+            fail ProviderPushError.Rejected(fault)
+        }
+    }
+    p.sources[i].push_sequence = .Some(sequence)
+    let changed = provider_accept(mut p.sources[i], table, std.crypto.sha256(payload), now_ms)
+    ProviderPushReceipt { changed, source_revision: p.sources[i].revision }
+}
+
+/// The current table, or `None` once it is older than its stale time.
+pub fn DataProvider.table(p: DataProvider, source_id: str, now_ms: u64) -> Option<DataTable> {
+    let .Some(i) = provider_source_index(p, source_id) else { return .None }
+    feed_manager_serve(p.sources[i].state, p.sources[i].config, now_ms)
+}
+
+/// When the next read falls due, for a worker deciding how long to sleep.
+pub fn DataProvider.next_due_ms(p: DataProvider, now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in p.sources {
+        if s.grant.origin is .Push { .. } { continue }
+        let at = if provider_reading(s, now_ms) { (s.started_ms ?? now_ms).saturating_add(PROVIDER_JOB_LEASE_MS) } else { s.next_due_ms }
+        best = match best {
+            .Some(sooner) if sooner <= at => .Some(sooner)
+            _ => .Some(at)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------- rows
+
+priv fn provider_column(table: DataTable, name: str) -> Option<u64> {
+    for i in 0..table.headers.len() {
+        if table.headers[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn provider_key_row(table: DataTable, column: u64, value: DataValue) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..table.rows.len() {
+        if column < table.rows[i].len() && table.rows[i][column] == value {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn provider_row(s: ProviderSource, selection: ProviderSelection, now_ms: u64) -> Option<u64> {
+    if feed_manager_status(s.state, s.config, now_ms) is .Unavailable { return .None }
+    match s.state.last_good {
+        .Some(entry) => match selection {
+            .Unselected => .None
+            .Row(index) => if index < entry.table.rows.len() { .Some(index) } else { .None }
+            .Key { column, value } => match provider_column(entry.table, column) {
+                .Some(at) => provider_key_row(entry.table, at, value)
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Data may name an asset the show already has. It may not name a URL or a
+/// path, or a source could make the renderer fetch whatever it likes.
+priv fn provider_asset_reference(text: str) -> bool {
+    !text.starts_with("/") && !text.contains(":") && !text.contains("\\") && !text.contains("..") && !text.contains("//")
+}
+
+priv fn provider_status_code(status: TitleFieldStatus) -> str {
+    match status {
+        .Path(_) => "path"
+        .Transform(_) => "transform"
+        .Coercion(_) => "coercion"
+        plain => plain.message()
+    }
+}
+
+priv fn provider_map(s: ProviderSource, spec: ProviderLinkSpec, mapper: TitleMapper, applied: Map<str, TitleFieldValue>, now_ms: u64) -> ProviderPreview {
+    let row = provider_row(s, spec.selection, now_ms)
+    // Hand the mapper just the one row instead of copying the table.
+    let table = DataTable.empty()
+    if row is .Some(index) {
+        if s.state.last_good is .Some(entry) {
+            table = DataTable { headers: entry.table.headers.clone(), rows: [entry.table.rows[index].clone()] }
+        }
+    }
+    let result = TitleMapper.apply_row(mapper, table, 0, applied, spec.missing_row)
+    let updates: Vec<TitleTargetUpdate> = []
+    let fields: Vec<ProviderFieldDiagnostic> = []
+    let clean = true
+    for report in result.fields {
+        let status = provider_status_code(report.status)
+        let good = !report.status.is_error()
+        if result.values.get_cloned_str(report.field) is .Some(value) {
+            let usable = match value {
+                .Image(reference) => provider_asset_reference(reference)
+                _ => true
+            }
+            if usable {
+                updates.push(TitleTargetUpdate { field_id: report.field.clone(), value })
+            } else {
+                status = "image_not_asset"
+                good = false
+            }
+        }
+        if !good { clean = false }
+        fields.push(ProviderFieldDiagnostic { field: report.field.clone(), status })
+    }
+    // The mapper only omits cleared fields; blank the text so it leaves the screen.
+    if row is .None && spec.missing_row is .Clear {
+        for binding in mapper.bindings {
+            if binding.kind is .Text { updates.push(TitleTargetUpdate { field_id: binding.field.clone(), value: .Text("") }) }
+        }
+    }
+    ProviderPreview {
+        row
+        source_revision: s.revision
+        stale: row is .None || !(feed_manager_status(s.state, s.config, now_ms) is .Fresh)
+        publishable: updates.len() > 0 && (clean || spec.allow_partial)
+        updates, fields
+    }
+}
+
+// ---------------------------------------------------------------- links
+
+priv fn provider_link_prepare(p: DataProvider, spec: ProviderLinkSpec) -> (u64, TitleMapper) fails { ProviderLinkError } {
+    if spec.id.len() == 0 || spec.id.len() > 128 || text_has_control(spec.id) { fail ProviderLinkError.InvalidId }
+    if spec.title_id.len() == 0 || spec.title_id.len() > 128 || text_has_control(spec.title_id) { fail ProviderLinkError.InvalidId }
+    let .Some(source) = provider_source_index(p, spec.source_id) else { fail ProviderLinkError.UnknownSource }
+    let mapper = try { TitleMapper.new(spec.bindings, spec.coercion)? } catch { e => fail ProviderLinkError.Mapping(e) }
+    (source, mapper)
+}
+
+/// Adds a mapping onto a granted source. One title takes one link.
+pub fn DataProvider.link(mut p: DataProvider, spec: ProviderLinkSpec) fails { ProviderLinkError } {
+    if p.links.len() >= PROVIDER_MAX_LINKS { fail ProviderLinkError.TooMany { limit: PROVIDER_MAX_LINKS } }
+    let (source, mapper) = provider_link_prepare(p, spec)?
+    for other in p.links {
+        if other.spec.id == spec.id { fail ProviderLinkError.Duplicate }
+        if other.spec.title_id == spec.title_id { fail ProviderLinkError.TitleInUse }
+    }
+    p.links.push(ProviderLink {
+        spec: spec.clone(), mapper, source
+        title_revision: spec.base_revision
+        applied: Map.new(), pending: .None, pending_updates: [], held: .None
+        seen: .None, selection_version: 0, problems: []
+    })
+}
+
+/// Removes a link. A batch still outstanding for it can no longer be settled.
+pub fn DataProvider.unlink(mut p: DataProvider, link_id: str) -> bool {
+    let .Some(i) = provider_link_index(p, link_id) else { return false }
+    (try p.links.remove(i)).is_ok()
+}
+
+pub fn DataProvider.set_link_live(mut p: DataProvider, link_id: str, live: bool) fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    p.links[i].spec.live = live
+    p.links[i].seen = .None
+}
+
+/// Releases a held link and lets it replace the bound fields as they stand at
+/// `title_revision`.
+pub fn DataProvider.resume_link(mut p: DataProvider, link_id: str, title_revision: u64) fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    p.links[i].held = .None
+    p.links[i].title_revision = title_revision
+    p.links[i].applied = Map.new()
+    p.links[i].seen = .None
+}
+
+priv fn provider_set_selection(mut link: ProviderLink, selection: ProviderSelection) {
+    link.spec.selection = selection.clone()
+    link.selection_version += 1
+}
+
+pub fn DataProvider.select(mut p: DataProvider, link_id: str, selection: ProviderSelection) fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    provider_set_selection(mut p.links[i], selection)
+}
+
+/// Moves to another row of the current table and answers its index. A link
+/// that follows a key moves to the new row's key.
+pub fn DataProvider.navigate(mut p: DataProvider, link_id: str, navigation: RowNavigation, now_ms: u64) -> u64 fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    let source = p.links[i].source
+    let .Some(table) = feed_manager_serve(p.sources[source].state, p.sources[source].config, now_ms) else { fail ProviderLinkError.Unavailable }
+    let cursor = RowCursor {
+        len: table.rows.len()
+        selected: provider_row(p.sources[source], p.links[i].spec.selection, now_ms)
+        edge: p.links[i].spec.edge
+    }
+    let index = try { RowCursor.navigate(mut cursor, navigation)? } catch { e => fail ProviderLinkError.Selection(e) }
+    let next: ProviderSelection = match p.links[i].spec.selection {
+        .Key { column, .. } => {
+            let .Some(at) = provider_column(table, column) else { fail ProviderLinkError.UnknownColumn }
+            let value = table.rows[index][at].clone()
+            if provider_key_row(table, at, value) is .None { fail ProviderLinkError.AmbiguousKey }
+            .Key { column: column.clone(), value }
+        }
+        _ => .Row(index)
+    }
+    provider_set_selection(mut p.links[i], next)
+    index
+}
+
+/// What an existing link would write now, without writing it.
+pub fn DataProvider.preview_link(p: DataProvider, link_id: str, now_ms: u64) -> ProviderPreview fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    provider_map(p.sources[p.links[i].source], p.links[i].spec, p.links[i].mapper, p.links[i].applied, now_ms)
+}
+
+/// Tries a mapping that has not been added.
+pub fn DataProvider.preview_spec(p: DataProvider, spec: ProviderLinkSpec, now_ms: u64) -> ProviderPreview fails { ProviderLinkError } {
+    let (source, mapper) = provider_link_prepare(p, spec)?
+    provider_map(p.sources[source], spec, mapper, Map.new(), now_ms)
+}
+
+/// Takes at most `max` title writes, in the order links were added. A link has
+/// one batch outstanding until [[DataProvider.settle]].
+pub fn DataProvider.take_batches(mut p: DataProvider, now_ms: u64, max: u64) -> Vec<ProviderTitleBatch> {
+    let out: Vec<ProviderTitleBatch> = []
+    for i in 0..p.links.len() {
+        if out.len() >= max { break }
+        if !p.links[i].spec.live || p.links[i].pending is .Some(_) || p.links[i].held is .Some(_) { continue }
+        if p.links[i].spec.selection is .Unselected { continue }
+        let source = p.links[i].source
+        // Nothing has ever loaded: leave the title as the operator set it.
+        if p.sources[source].revision == 0 { continue }
+        let seen = ProviderSeen {
+            revision: p.sources[source].revision
+            status: feed_manager_status(p.sources[source].state, p.sources[source].config, now_ms)
+            selection: p.links[i].selection_version
+        }
+        if p.links[i].seen == .Some(seen) { continue }
+        let mapped = provider_map(p.sources[source], p.links[i].spec, p.links[i].mapper, p.links[i].applied, now_ms)
+        p.links[i].seen = .Some(seen)
+        p.links[i].problems = provider_problems(mapped.fields)
+        if !mapped.publishable { continue }
+        let changed = false
+        for update in mapped.updates {
+            if p.links[i].applied.get_cloned_str(update.field_id) != .Some(update.value.clone()) { changed = true }
+        }
+        if !changed { continue }
+        let id = p.next_batch
+        p.next_batch += 1
+        p.links[i].pending = .Some(id)
+        p.links[i].pending_updates = mapped.updates.clone()
+        out.push(ProviderTitleBatch {
+            batch_id: id
+            link_id: p.links[i].spec.id.clone()
+            title_id: p.links[i].spec.title_id.clone()
+            expected_revision: p.links[i].title_revision
+            source_revision: mapped.source_revision
+            row: mapped.row
+            stale: mapped.stale
+            updates: mapped.updates.clone()
+        })
+    }
+    out
+}
+
+priv fn provider_problems(fields: Vec<ProviderFieldDiagnostic>) -> Vec<ProviderFieldDiagnostic> {
+    let out: Vec<ProviderFieldDiagnostic> = []
+    for field in fields {
+        match field.status {
+            "mapped" | "fallback" | "omitted" | "retained" => {}
+            _ => out.push(field.clone())
+        }
+    }
+    out
+}
+
+/// Reports what became of a batch. False when it is not outstanding.
+pub fn DataProvider.settle(mut p: DataProvider, batch_id: u64, settlement: ProviderSettlement) -> bool {
+    for i in 0..p.links.len() {
+        if p.links[i].pending != .Some(batch_id) { continue }
+        p.links[i].pending = .None
+        let updates = p.links[i].pending_updates.clone()
+        p.links[i].pending_updates = []
+        match settlement {
+            .Applied { revision } => {
+                p.links[i].title_revision = revision
+                for update in updates { let _ = p.links[i].applied.insert(update.field_id.clone(), update.value.clone()) }
+            }
+            .Conflict => { p.links[i].held = .Some("conflict") }
+            .Refused => { p.links[i].held = .Some("refused") }
+            .NotSubmitted => { p.links[i].seen = .None }
+        }
+        return true
+    }
+    false
+}
+
+/// State for display. It names sources by id only: no path, URL, secret,
+/// token or cell value.
+pub fn DataProvider.summary(p: DataProvider, now_ms: u64) -> ProviderSummary {
+    let sources: Vec<ProviderSourceSummary> = []
+    for s in p.sources {
+        let rows: u64 = 0
+        let columns: u64 = 0
+        let age: Option<u64> = .None
+        if s.state.last_good is .Some(entry) {
+            rows = entry.table.rows.len()
+            columns = entry.table.headers.len()
+            age = .Some(now_ms.saturating_sub(entry.fetched_at_ms))
+        }
+        sources.push(ProviderSourceSummary {
+            id: s.grant.id.clone()
+            kind: provider_origin_name(s.grant.origin)
+            status: match feed_manager_status(s.state, s.config, now_ms) {
+                .Fresh => "fresh"
+                .Stale => "stale"
+                .Unavailable => "unavailable"
+            }
+            fault: match s.fault {
+                .Some(fault) => .Some(fault.code())
+                .None => .None
+            }
+            source_revision: s.revision
+            rows, columns
+            age_ms: age
+            refreshes: s.state.refresh_count
+            failures: s.state.failure_count
+            refused_pushes: s.refused_pushes
+            reading: provider_reading(s, now_ms)
+            next_read_ms: if s.grant.origin is .Push { .. } { .None } else { .Some(s.next_due_ms) }
+        })
+    }
+    let links: Vec<ProviderLinkSummary> = []
+    for link in p.links {
+        let state = match link.held {
+            .Some(reason) => reason.clone()
+            .None => if link.pending is .Some(_) { "pending" }
+                else if link.problems.len() > 0 && !link.spec.allow_partial { "blocked" }
+                else if !link.spec.live || link.spec.selection is .Unselected || link.applied.len() == 0 { "idle" }
+                else { "current" }
+        }
+        links.push(ProviderLinkSummary {
+            id: link.spec.id.clone(), source_id: link.spec.source_id.clone(), title_id: link.spec.title_id.clone()
+            live: link.spec.live, state, title_revision: link.title_revision, problems: link.problems.clone()
+        })
+    }
+    ProviderSummary { sources, links, ignored_completions: p.ignored }
+}

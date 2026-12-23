@@ -1,0 +1,155 @@
+namespace freemix.data
+
+pub const PROVIDER_CONNECT_TIMEOUT_MS: u64 = 5_000
+pub const PROVIDER_IDLE_TIMEOUT_MS: u64 = 5_000
+pub const PROVIDER_TOTAL_TIMEOUT_MS: u64 = 10_000
+
+/// Resolves the secret an operator bound to a grant. The default knows none.
+pub shareable service ProviderSecrets default ProviderSecrets.DenyAll {
+    fn bearer(id: SecretRefId) -> Option<str>
+}
+
+pub layer ProviderSecrets.DenyAll: ProviderSecrets {
+    fn bearer(id: SecretRefId) -> Option<str> { .None }
+}
+
+/// What one read may touch. Other packages cannot build one: it comes from a
+/// grant, by way of [[DataProvider.due]].
+pub struct ProviderTarget {
+    priv origin: ProviderOrigin
+    priv max_bytes: u64
+}
+
+pub shareable service ProviderIo {
+    fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault }
+}
+
+/// Reads real files and HTTPS endpoints. Provide it over [[provider_https_config]].
+pub layer ProviderIo.Live: ProviderIo needs { std.sys.Fs, http.Client, ProviderSecrets } {
+    fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault } {
+        match target.origin {
+            .File { root, path } => provider_read_file(root, path, target.max_bytes)?
+            .Https { url, secret } => provider_read_https(url, secret, target.max_bytes)?
+            .Push { .. } => fail ProviderFault.Denied
+        }
+    }
+}
+
+/// The only client policy production should use: one hop, no redirects, no cleartext
+/// and no private addresses.
+/// Wire it as `http.ClientFetch(provider_https_config())` with `http.DnsLookup`.
+/// `http.Client.Redirects` or a retrying client must not be stacked on top.
+pub fn provider_https_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+}
+
+priv fn provider_io_fault(e: std.sys.IoError) -> ProviderFault {
+    match e.kind {
+        .NotFound | .NotDir => .NotFound
+        .IsDir | .Invalid => .NotRegularFile
+        .TimedOut => .Timeout
+        _ => .Denied
+    }
+}
+
+/// Reads a whole file through one no-follow descriptor. The entry has to be the
+/// same before and after, so a writer that replaces or rewrites the file during
+/// the read gives `Unstable` and the last good table stays in use.
+priv fn provider_read_file(root: str, path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { ProviderFault } {
+    let full = try { resolve_file_path(root, path)? } catch { _ => fail ProviderFault.Denied }
+    try {
+        // A link anywhere below the root would lead outside the grant.
+        let base = std.sys.Fs.resolve(root)?
+        let expected = try { resolve_file_path(base, path)? } catch { _ => fail ProviderFault.Denied }
+        if std.sys.Fs.resolve(full)? != expected { fail ProviderFault.Denied }
+        let before = std.sys.Fs.stat(expected)?
+        if !(before.kind is .File) { fail ProviderFault.NotRegularFile }
+        if before.len > max_bytes { fail ProviderFault.TooLarge }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(expected, max_bytes)?
+        let after = std.sys.Fs.stat(expected)?
+        if before != after || bytes.len() != after.len { fail ProviderFault.Unstable }
+        std.bytes.Bytes.into_vec(move bytes)
+    } catch {
+        std.sys.IoError { kind, path: at } => fail provider_io_fault(std.sys.IoError { kind, path: at })
+        fault => fail fault
+    }
+}
+
+priv fn provider_http_fault(e: http.ClientError) -> ProviderFault {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Timeout
+            .Tls { .. } => .Tls
+            .Cancelled => .Cancelled
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } => .Denied
+            .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => .Redirected
+            _ => .Unreachable
+        }
+        .Response { kind, status, .. } => match kind {
+            .BodyTooLarge { .. } => .TooLarge
+            .Status => .HttpStatus { status }
+            _ => .Unreachable
+        }
+    }
+}
+
+priv fn provider_read_https(url: str, secret: Option<SecretRefId>, max_bytes: u64) -> Vec<u8>
+    needs { http.Client, ProviderSecrets } fails { ProviderFault } {
+    let options = http.RequestOptions {
+        headers: [("Accept-Encoding", "identity"), ("Cache-Control", "no-cache")]
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: PROVIDER_CONNECT_TIMEOUT_MS
+            headers_ms: PROVIDER_IDLE_TIMEOUT_MS
+            idle_ms: PROVIDER_IDLE_TIMEOUT_MS
+            total_ms: PROVIDER_TOTAL_TIMEOUT_MS
+        })
+        max_response_bytes: .Some(max_bytes)
+    }
+    if secret is .Some(id) {
+        let .Some(token) = ProviderSecrets.bearer(id) else { fail ProviderFault.SecretUnavailable }
+        options.bearer = .Some(token)
+    }
+    let response = try { http.Client.get(url, options)? } catch { e => fail provider_http_fault(e) }
+    if http.is_redirect(response.status) { fail ProviderFault.Redirected }
+    if response.status != 200 { fail ProviderFault.HttpStatus { status: response.status } }
+    if response.header("Content-Encoding") is .Some(coding) {
+        if std.text.ascii_lower_str(coding) != "identity" { fail ProviderFault.Encoding }
+    }
+    response.body.clone()
+}
+
+/// One read, handed to a worker. It carries no authority a holder could edit.
+pub struct ProviderJob {
+    priv id: u64
+    priv target: ProviderTarget
+    priv format: ProviderFormat
+    priv schema: Option<TableSchema>
+    priv known: Option<[u8; 32]>
+}
+
+priv enum ProviderOutcome {
+    Unchanged
+    Loaded { table: DataTable, digest: [u8; 32] }
+    Failed(ProviderFault)
+}
+
+pub struct ProviderCompletion {
+    priv job: u64
+    priv outcome: ProviderOutcome
+}
+
+/// Reads and parses one job. This blocks, so call it on a worker and without
+/// holding the lock around the [[DataProvider]].
+pub fn ProviderJob.run(job: ProviderJob) -> ProviderCompletion needs { ProviderIo } {
+    let outcome: ProviderOutcome = try {
+        let bytes = ProviderIo.read(job.target)?
+        if bytes.len() > job.target.max_bytes { fail ProviderFault.TooLarge }
+        let digest = std.crypto.sha256(bytes)
+        if job.known == .Some(digest) {
+            ProviderOutcome.Unchanged
+        } else {
+            ProviderOutcome.Loaded { table: provider_parse(job.format, job.schema, bytes)?, digest }
+        }
+    } catch { fault => ProviderOutcome.Failed(fault) }
+    ProviderCompletion { job: job.id, outcome }
+}
