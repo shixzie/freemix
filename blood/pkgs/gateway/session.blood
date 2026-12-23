@@ -2,7 +2,12 @@ namespace freemix.gateway
 
 priv const COOKIE: str = "__Host-freemix"
 priv const CHALLENGE: str = "__Host-freemix-login"
+/// Keeps a paired device signed in across expired sessions and restarts.
+/// HttpOnly, so page scripts never see the device token.
+priv const DEVICE: str = "__Host-freemix-device"
 priv const TTL: u64 = 28800
+/// Browsers cap cookie lifetimes at 400 days.
+priv const DEVICE_TTL: u64 = 34_560_000
 priv const LIMIT: u64 = 64
 
 // Secrets live only in this layer's in-memory table. No Show or JSON derives.
@@ -29,14 +34,14 @@ priv fn equal_secret(a: str, b: str) -> bool {
     diff == 0
 }
 
-priv fn cookie(req: http.Request, name: str) -> str {
+priv fn cookie(req: http.Request, name: str, size: u64 = 64) -> str {
     let raw = req.header("Cookie") ?? ""
     let prefix = "${name}="
     let value: str = ""
     for part in std.text.split(raw, ";") {
         let pair = std.text.trim(part)
         if std.text.starts_with(pair, prefix) {
-            if value.len() != 0 || pair.len() != prefix.len() + 64 { return "" }
+            if value.len() != 0 || pair.len() != prefix.len() + size { return "" }
             value = pair[prefix.len()..pair.len()].clone()
         }
     }
@@ -68,6 +73,11 @@ priv fn find_session(sessions: Vec<Session>, key: str, host: str) -> Option<Sess
 
 priv fn install(mut sessions: Vec<Session>, session: Session, previous: str) -> bool {
     purge(mut sessions, session.issued, previous)
+    // A device token belongs to one browser. Keeping one session for it stops
+    // a single device from filling the table.
+    if device_token(session.token) {
+        sessions.retain { s => s.token != session.token }
+    }
     if sessions.len() >= LIMIT { return false }
     for s in sessions {
         if equal_secret(s.key, session.key) { return false }
@@ -87,24 +97,69 @@ priv fn same_site(req: http.Request, host: str) -> bool {
     (name == "localhost" || name == "127.0.0.1" || name == "::1") && origin == "http://${host}"
 }
 
-priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>) -> http.Response
-    needs { std.sys.Random, std.sys.Clock, freemix.api.TokenAuthenticator } {
-    if !equal_secret(cookie(req, CHALLENGE), field(form, "csrf")) { return problem(403, es) }
-    let token = field(form, "token")
-    if token.len() == 0 || token.len() > 1024 { return problem(401, es) }
+priv fn device_token(token: str) -> bool {
+    std.text.starts_with(token, freemix.web_access.DEVICE_TOKEN_PREFIX)
+}
+
+priv fn visible_ascii(token: str) -> bool {
+    if token.len() == 0 || token.len() > 1024 { return false }
     for byte in 0..token.len() {
         let c = std.text.byte(token, byte)
-        if c <= 32 || c >= 127 { return problem(401, es) }
+        if c <= 32 || c >= 127 { return false }
     }
-    if freemix.api.TokenAuthenticator.authenticate(token) is .None { return problem(401, es) }
-    let .Some(key) = nonce() else { return problem(503, es) }
-    let .Some(csrf) = nonce() else { return problem(503, es) }
-    let session = Session { key: key.clone(), csrf, token, host: host.clone(), issued: seconds() }
+    true
+}
+
+/// Signs in with an access token or, when pairing is mounted, a pairing code.
+priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>) -> http.Response
+    needs { std.sys.Random, std.sys.Clock, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+    if !equal_secret(cookie(req, CHALLENGE), field(form, "csrf")) { return problem(403, es) }
+    let token = field(form, "token")
+    let code = std.text.replace(field(form, "code"), " ", "")
+    if code.len() > 0 && freemix.web_access.WebAccess.enabled() {
+        let label = field(form, "name")
+        if std.text.trim(label).len() == 0 { label = device_label(req.header("User-Agent") ?? "") }
+        let client = freemix.web_access.ClientAddress.current()
+        match (try freemix.web_access.WebAccess.redeem(code, label, client)) {
+            .Ok(device) => token = device.token.clone(),
+            .Err(.RateLimited { retry_after_s }) => return problem(429, es).with_header("Retry-After", "${retry_after_s}"),
+            .Err(.BadRequest) => return problem(400, es),
+            .Err(.Invalid) => return problem(401, es),
+            .Err(.Expired) => return problem(410, es),
+            .Err(.Unavailable) => return problem(503, es),
+        }
+    }
+    if !visible_ascii(token) || freemix.api.TokenAuthenticator.authenticate(token) is .None { return problem(401, es) }
     let previous = cookie(req, COOKIE)
+    let res = match start_session(token, host, previous, store) {
+        .Some(session) => set_cookie(redirect(destination(form, es)), COOKIE, session.key, TTL),
+        .None => problem(503, es),
+    }
+    res = set_cookie(move res, CHALLENGE, "", 0)
+    // Set even if no session was free: the pairing code is already spent.
+    if device_token(token) && freemix.web_access.WebAccess.enabled() {
+        return set_cookie(move res, DEVICE, token, DEVICE_TTL)
+    }
+    res
+}
+
+/// `None` when entropy or the session table is exhausted.
+priv fn start_session(token: str, host: str, previous: str, store: std.sync.Mutex<Vec<Session>>) -> Option<Session>
+    needs { std.sys.Random, std.sys.Clock } {
+    let .Some(key) = nonce() else { return .None }
+    let .Some(csrf) = nonce() else { return .None }
+    let session = Session { key, csrf, token: token.clone(), host: host.clone(), issued: seconds() }
     let ok = store.with { mut sessions => install(mut sessions, session, previous) }
-    if !ok { return problem(503, es) }
-    let res = set_cookie(redirect(destination(form, es)), COOKIE, key, TTL)
-    set_cookie(move res, CHALLENGE, "", 0)
+    if ok { .Some(session) } else { .None }
+}
+
+/// Names a device that did not name itself, so an operator can tell which
+/// entry to revoke.
+priv fn device_label(agent: str) -> str {
+    for name in ["iPhone", "iPad", "Android", "Windows", "Macintosh", "Linux"] {
+        if std.text.contains(agent, name) { return if name == "Macintosh" { "Mac" } else { name.clone() } }
+    }
+    "Web browser"
 }
 
 priv fn seconds() -> u64 needs { std.sys.Clock } {

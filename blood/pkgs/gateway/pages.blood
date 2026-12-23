@@ -5,6 +5,21 @@ priv struct Context {
     es: bool
     live: bool
     csrf: str
+    paired: bool
+}
+
+/// Takes a pairing code out of the address and submits it with the sign-in
+/// form. A signed-in page first moves to `/pair`, which always has the form.
+/// Browsers never send the fragment to the server.
+priv const PAIR_SCRIPT: str = "(()=>{const c=new URLSearchParams(location.hash.slice(1)).get('pair');if(!c)return;const f=document.getElementById('pair');if(f){history.replaceState(null,'',location.pathname+location.search);f.elements.code.value=c;f.submit()}else{location.replace('/pair?page='+encodeURIComponent(location.pathname)+'&lang='+document.documentElement.lang+'#pair='+encodeURIComponent(c))}})()"
+
+priv fn script(paired: bool) -> str { if paired { "<script>${PAIR_SCRIPT}</script>" } else { "" } }
+
+/// Allows exactly that script by its hash.
+priv fn script_policy(paired: bool) -> str {
+    if !paired { return "" }
+    let digest = std.crypto.sha256(PAIR_SCRIPT)
+    "; script-src 'sha256-${std.enc.base64_str(digest, .Standard)}'"
 }
 
 priv fn tr(es: bool, english: str, spanish: str) -> str {
@@ -44,6 +59,8 @@ priv fn problem(status: u16, es: bool) -> http.Response {
     let msg = match status {
         401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),
         403 => tr(es, "Access denied. Check your role and reload the page.", "Acceso denegado. Verifica tu rol y recarga la página."),
+        410 => tr(es, "This pairing code was used or has expired. Ask for a new one.", "Este código de emparejamiento ya se usó o ha caducado. Pide uno nuevo."),
+        429 => tr(es, "Too many attempts. Wait a minute and try again.", "Demasiados intentos. Espera un minuto y vuelve a intentarlo."),
         409 => tr(es, "State conflict. Refresh and check the preview or output settings.", "Conflicto de estado. Actualiza y comprueba la vista previa o la configuración de salida."),
         503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
         _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
@@ -59,12 +76,17 @@ priv fn lang_link(path: str, es: bool, live: bool) -> str {
     "<a lang='${tr(es, "en", "es")}' href='${esc(url(path, !es, live))}'>${tr(es, "Español", "English")}</a>"
 }
 
-priv fn signin(es: bool, csrf: str, path: str, live: bool) -> http.Response {
+priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool) -> http.Response {
     let heading = tr(es, "Sign in", "Iniciar sesión")
     let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link(path, es, live)}</header><h1>${heading}</h1>"
     body.push("<p>${tr(es, "Use HTTPS or localhost. Your session lasts eight hours.", "Usa HTTPS o localhost. Tu sesión dura ocho horas.")}</p>")
+    if paired {
+        body.push("<form id='pair' method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}")
+        body.push("<label>${tr(es, "Pairing code", "Código de emparejamiento")} <input name='code' inputmode='numeric' maxlength='64' required autocomplete='one-time-code' spellcheck='false'></label>")
+        body.push("<label>${tr(es, "Device name (optional)", "Nombre del dispositivo (opcional)")} <input name='name' maxlength='48' autocomplete='off'></label><button>${tr(es, "Pair this device", "Emparejar este dispositivo")}</button></form>")
+    }
     body.push("<form method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}")
-    body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button>${heading}</button></form></main>")
+    body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button>${heading}</button></form></main>${script(paired)}")
     document(200, es, heading, false, body)
 }
 
@@ -82,7 +104,7 @@ priv fn shell(ctx: Context, content: str) -> http.Response {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
         out.push("<a href='${esc(url(ctx.path, es, !ctx.live))}'>${label}</a><a href='${esc(url(ctx.path, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }
-    out.push("</div>${content}</main>")
+    out.push("</div>${content}</main>${script(ctx.paired)}")
     document(200, es, heading, ctx.live && ctx.path != "/whoami", out)
 }
 

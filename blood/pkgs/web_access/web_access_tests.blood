@@ -1,0 +1,360 @@
+namespace freemix.web_access
+
+// Codes and tokens are only compared inside boolean expressions, so a failed
+// assertion never prints one.
+
+priv const ORIGIN: str = "http://localhost"
+
+priv fn reach() -> WebReach { WebReach { url: ORIGIN } }
+
+priv fn offer(role: freemix.protocol.WebDeviceRole) -> freemix.protocol.WebPairing
+    needs { WebAccess, std.test.Asserts } {
+    let answer = WebAccess.manage(.Pair { role })
+    assert answer.refusal is .None
+    match answer.gateway {
+        .Some(status) => match status.pairing {
+            .Some(pairing) => pairing.clone(),
+            .None => freemix.protocol.WebPairing { code: "", link_code: "", role, expires_in_ms: 0 },
+        },
+        .None => freemix.protocol.WebPairing { code: "", link_code: "", role, expires_in_ms: 0 },
+    }
+}
+
+priv fn devices() -> Vec<freemix.protocol.WebDeviceEntry> needs { WebAccess } {
+    match WebAccess.manage(.Status).gateway {
+        .Some(status) => status.devices.clone(),
+        .None => [],
+    }
+}
+
+/// Fails the test when a value is missing.
+priv fn some<T: std.Clone>(value: Option<T>) -> T fails { std.NotFound } {
+    match value {
+        .Some(v) => v.clone(),
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn wrong_code(code: str) -> str { if code == "000000" { "000001" } else { "000000" } }
+
+priv fn refusal(code: str, client: str) -> Option<PairRefusal> needs { WebAccess } {
+    match (try WebAccess.redeem(code, "x", client)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "pairing stores only a digest and survives a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let token: str = ""
+        let id: str = ""
+        provide { WebAccess.Live(open_web_access(.Some("state"))?) } {
+            assert WebAccess.manage(.Status).refusal == .Some(.Unavailable)
+            assert refusal("123456", "10.0.0.1") == .Some(.Unavailable)
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Operator)
+            assert codes.code.len() == 6
+            assert codes.link_code.len() == 24
+            assert codes.expires_in_ms > 100_000 && codes.expires_in_ms <= 120_000
+            let device = WebAccess.redeem(codes.link_code, " Floor\nphone ", "10.0.0.1")?
+            assert device.name == "Floor phone"
+            token = device.token.clone()
+            id = device.id.clone()
+            assert token.len() == DEVICE_TOKEN_BYTES
+            // One redemption spends both codes.
+            assert refusal(codes.code, "10.0.0.1") == .Some(.Expired)
+            let text = std.sys.Fs.read_text("state/web-devices.txt")?
+            assert !std.text.contains(text, token)
+            assert !std.text.contains(text, codes.code) || std.text.contains(id, codes.code)
+            assert std.text.contains(text, freemix.auth.TokenDigest.from_token(token).to_hex())
+            assert !std.sys.Fs.exists("state/web-devices.txt.tmp")?
+        }
+        provide { WebAccess.Live(open_web_access(.Some("state"))?) } {
+            WebAccess.publish(.Some(reach()))?
+            let known = WebAccess.authenticate(token)
+            assert known == .Some(DeviceIdentity { id: id.clone(), name: "Floor phone", role: .Operator })
+            assert devices()[0].last_seen_ms is .Some(_)
+            let answer = WebAccess.manage(.Revoke { device: id.clone() })
+            assert answer.refusal is .None
+            assert answer.revoked_principal == .Some(device_principal_id(id))
+            assert WebAccess.authenticate(token) is .None
+            assert WebAccess.manage(.Revoke { device: id.clone() }).refusal == .Some(.UnknownDevice)
+        }
+        provide { WebAccess.Live(open_web_access(.Some("state"))?) } {
+            WebAccess.publish(.Some(reach()))?
+            assert WebAccess.authenticate(token) is .None
+            assert devices().len() == 0
+        }
+    }
+}
+
+test "wrong codes share one budget; clients and the total are limited" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { WebAccess.Live(open_web_access(.None)?) } {
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Viewer)
+            let wrong = wrong_code(codes.code)
+            for _ in 0..4 { assert refusal(wrong, "10.0.0.1") == .Some(.Invalid) }
+            assert refusal(wrong, "10.0.0.1") == .Some(.Expired)
+            assert refusal(codes.code, "10.0.0.1") is .Some(.RateLimited { .. })
+            assert refusal(codes.link_code, "10.0.0.2") == .Some(.Expired)
+            // Malformed codes are refused before they cost an attempt.
+            assert refusal("a b", "10.0.0.3") == .Some(.BadRequest)
+            for host in 1..=5 { let _ = refusal(wrong, "2001:db8:0:7::${host}") }
+            assert refusal(wrong, "2001:db8:0:7::6") is .Some(.RateLimited { .. })
+            assert refusal(wrong, "2001:db8:0:8::1") == .Some(.Expired)
+            for host in 0..8 { assert refusal(wrong, "10.0.1.${host}") == .Some(.Expired) }
+            assert refusal(wrong, "10.0.2.1") is .Some(.RateLimited { .. })
+            std.sys.Clock.Test.advance(std.time.seconds(61))
+            let next = offer(.Viewer)
+            assert refusal(next.code, "10.0.0.1") is .None
+            let late = offer(.Viewer)
+            std.sys.Clock.Test.advance(std.time.seconds(121))
+            assert refusal(late.code, "10.0.0.1") == .Some(.Expired)
+            let first = offer(.Viewer)
+            let second = offer(.Viewer)
+            assert refusal(first.link_code, "10.0.0.1") == .Some(.Invalid)
+            assert WebAccess.manage(.CancelPairing).refusal is .None
+            assert refusal(second.link_code, "10.0.0.1") == .Some(.Expired)
+        }
+    }
+}
+
+test "the device list stops at 32" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { WebAccess.Live(open_web_access(.Some("state"))?) } {
+            WebAccess.publish(.Some(reach()))?
+            for i in 0..32 {
+                std.sys.Clock.Test.advance(std.time.seconds(15))
+                let codes = offer(.Audio)
+                let _ = WebAccess.redeem(codes.code, "phone ${i}", "10.0.0.1")?
+            }
+            assert WebAccess.manage(.Pair { role: .Viewer }).refusal == .Some(.TooManyDevices)
+            let list = devices()
+            assert list.len() == 32
+            for i in 1..32 { assert list[i - 1].id < list[i].id }
+            assert WebAccess.manage(.Revoke { device: list[9].id.clone() }).refusal is .None
+            assert WebAccess.manage(.Pair { role: .Viewer }).refusal is .None
+        }
+        assert load_devices("state")?.len() == 31
+    }
+}
+
+test "the store is private, refuses damage and retries a failed write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = "${std.sys.temp_dir()}/freemix-web-access-${freemix.auth.generate_device_id_live()?}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let dir = "${root}/a/state"
+        let file = "${dir}/web-devices.txt"
+        provide { WebAccess.Live(open_web_access(.Some(dir.clone()))?) } {
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Graphics)
+            let device = WebAccess.redeem(codes.code, "Titles", "10.0.0.1")?
+            assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+            assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+            std.sys.Fs.rename(dir, "${root}/away")?
+            let revoked = WebAccess.manage(.Revoke { device: device.id.clone() })
+            assert revoked.refusal == .Some(.StorageFailed)
+            assert revoked.revoked_principal is .Some(_)
+            assert WebAccess.authenticate(device.token) is .None
+            let more = offer(.Viewer)
+            assert refusal(more.code, "10.0.0.1") == .Some(.Unavailable)
+            std.sys.Fs.rename("${root}/away", dir)?
+            assert WebAccess.manage(.Status).refusal is .None
+        }
+        assert load_devices(std.sys.Fs.resolve(dir)?)?.len() == 0
+        for text in ["", "other\n", "freemix-web-devices v1", "freemix-web-devices v1\nx\n"] {
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(text).view_of())?
+            let fd = std.sys.Fs.open(file, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try open_web_access(.Some(dir.clone()))) is .Err(.Unsafe { .. })
+            std.sys.set_file_mode(fd, 0o600)?
+            assert (try open_web_access(.Some(dir.clone()))) is .Err(.Malformed { .. })
+        }
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("${root}/elsewhere", file)?
+        assert (try open_web_access(.Some(dir.clone()))) is .Err(.Unsafe { .. })
+    }
+}
+
+priv fn bindings() -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: "admin", caller: freemix.ingress.CallerContext { role: .Admin, principal_id: 1, session_id: 1 } },
+        freemix.api.TokenBinding { token: "operator", caller: freemix.ingress.CallerContext { role: .Operator, principal_id: 2, session_id: 2 } },
+    ].to_vec()
+}
+
+priv fn pair_request(code: str, origin: str = ORIGIN) -> http.TestReq {
+    http.TestReq.post("/v1/pair").header("Origin", origin)
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text("code=${code}&name=Desk+%22A%22")
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(text).view_of())?
+}
+
+priv struct Received {
+    lines: Vec<str>
+    ended: bool
+}
+
+/// Polls until `count` lines arrive, the server closes, or nothing happens.
+priv fn collect(fd: std.os.Fd, now: u64, count: u64) -> Received
+    needs { std.sys.Net, freemix.session_io.SessionIo } fails { std.sys.IoError, freemix.transport.TcpFramingError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = freemix.transport.TcpLineSplitter.new()
+    let out = Received { lines: [], ended: false }
+    for _ in 0..500 {
+        let _ = freemix.session_io.SessionIo.poll_once(now)
+        match (try std.sys.Net.recv_upto(fd, mut rx.buffer, 4096)) {
+            .Ok(0) => {
+                out.ended = true
+                break
+            }
+            .Ok(_) => {
+                for line in rx.extract_lines()? { out.lines.push(line.clone()) }
+                if out.lines.len() >= count { break }
+            }
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                out.ended = true
+                break
+            },
+        }
+    }
+    out
+}
+
+priv fn hello(role: freemix.protocol.Role) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: role, resume_cursor: .None,
+    }))?
+}
+
+priv fn ask(id: str, action: freemix.protocol.WebAccessAction) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+        request_id: id.clone(), action: action.clone(),
+    }))?
+}
+
+priv fn reply(line: str) -> Option<freemix.protocol.WebAccessMessage> {
+    match (try freemix.protocol.decode_server_line(line)) {
+        .Ok(.WebAccess(message)) => .Some(message.clone()),
+        _ => .None,
+    }
+}
+
+test "admin TCP pairs over HTTP and revocation ends the device's live session" {
+    let config = freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live } {
+        let seed = open_web_access(.Some("state"))?
+        provide {
+            freemix.control.ControlMemoryRig,
+            WebAccess.Live(seed), ClientAddress.Fixed("10.0.0.9"),
+            freemix.api.TokenAuthenticator.Memory(bindings()), DeviceTokens, DeviceManager,
+            freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+            freemix.session_io.BearerRoles,
+            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+            freemix.session_io.SessionIo.Live(config),
+        } {
+            provide { PairingApi } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let _ = freemix.server.SessionServer.mark_ready()?
+                    let ports = freemix.session_io.SessionIo.open()?
+                    defer freemix.session_io.SessionIo.close()
+                    let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+                    let admin = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move admin)
+                    send_text(admin, "Bearer admin\n${hello(.Admin)?}${ask("r1", .Status)?}")?
+                    let early = collect(admin, 1, 3)?.lines
+                    assert some(reply(early[2]))?.refusal == .Some(.Unavailable)
+                    assert server.call(pair_request("123456")).status == 503
+                    WebAccess.publish(.Some(reach()))?
+
+                    let operator = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move operator)
+                    send_text(operator, "Bearer operator\n${hello(.Operator)?}${ask("r2", .Pair { role: .Operator })?}")?
+                    let denied = some(reply(collect(operator, 2, 3)?.lines[2]))?
+                    assert denied.refusal == .Some(.PermissionDenied)
+                    assert denied.gateway is .None
+
+                    send_text(admin, ask("r3", .Pair { role: .Operator })?)?
+                    let offered = some(reply(collect(admin, 3, 1)?.lines[0]))?
+                    assert offered.request_id == "r3"
+                    let codes = some(some(offered.gateway)?.pairing)?
+                    assert server.call(pair_request(codes.code, "https://localhost")).status == 403
+                    assert server.call(pair_request("")).status == 400
+                    let bad = server.call(pair_request(wrong_code(codes.code)))
+                    assert bad.status == 401
+                    assert bad.body_text()? == "{\"error\":\"invalid\"}"
+                    let good = server.call(pair_request(codes.link_code))
+                    assert good.status == 200
+                    assert good.headers_all("Cache-Control")[0] == "no-store"
+                    let body = good.body_text()?
+                    assert std.text.contains(body, "\"role\":\"operator\"")
+                    assert std.text.contains(body, "\"name\":\"Desk \\\"A\\\"\"")
+                    let token = std.text.split(std.text.split(body, "\"token\":\"")[1], "\"")[0].clone()
+                    let id = std.text.split(std.text.split(body, "\"device\":\"")[1], "\"")[0].clone()
+                    assert server.call(pair_request(codes.code)).status == 410
+
+                    let who = server.call(http.TestReq.get("/v1/whoami").bearer(token)).body_text()?
+                    assert std.text.contains(who, "\"kind\":\"device\"")
+                    let fixed = server.call(http.TestReq.get("/v1/whoami").bearer("operator")).body_text()?
+                    assert std.text.contains(fixed, "\"principal_id\":2")
+                    assert server.call(http.TestReq.get("/api/status").bearer(token)).status == 200
+
+                    let phone = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move phone)
+                    send_text(phone, "Bearer ${token}\n${hello(.Admin)?}")?
+                    let greeting = collect(phone, 4, 2)?.lines
+                    match freemix.protocol.decode_server_line(greeting[0])? {
+                        .HandshakeResponse(r) => assert r.granted_role == .Operator,
+                        _ => assert false,
+                    }
+                    send_text(admin, ask("r4", .Revoke { device: id.clone() })?)?
+                    let gone = some(reply(collect(admin, 5, 1)?.lines[0]))?
+                    assert gone.refusal is .None
+                    assert some(gone.gateway)?.devices.len() == 0
+                    assert collect(phone, 5, 1)?.ended
+                    assert freemix.server.SessionServer.active_session_count() == 2
+                    assert server.call(http.TestReq.get("/v1/whoami").bearer(token)).status == 401
+                    assert server.call(http.TestReq.get("/api/status").bearer(token)).status == 401
+                    let again = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move again)
+                    send_text(again, "Bearer ${token}\n${hello(.Viewer)?}")?
+                    let after = collect(again, 6, 1)?
+                    assert after.ended && after.lines.len() == 0
+                }
+            }
+        }
+    }
+}
+
+test "pairing records name the device and role, never the secrets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let seed = open_web_access(.None)?
+        provide { WebAccess.Live(seed), WebAccess.Logged } {
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Audio)
+            let device = WebAccess.redeem(codes.link_code, "Desk", "10.0.0.1")?
+            let _ = WebAccess.manage(.Revoke { device: device.id.clone() })
+            let _ = WebAccess.manage(.Revoke { device: device.id.clone() })
+            let log = std.sys.Stdio.CaptureControl.stderr_text()?
+            let tail = "\tv=1\tdevice=${device.id}\trole=audio\n"
+            assert log == "FREEMIXD_WEB_PAIRED${tail}FREEMIXD_WEB_REVOKED${tail}"
+        }
+    }
+}
+
+test "reach must match its scheme and certificate" {
+    let print = "AA"
+    for _ in 0..31 { print.push(":AA") }
+    assert reach().valid()
+    assert !(WebReach { url: "https://192.168.1.2:8443" }).valid()
+    assert (WebReach { url: "https://192.168.1.2:8443", fingerprint: .Some(print.clone()), trust: .LocalCa }).valid()
+    assert !(WebReach { url: "http://192.168.1.2:8443", fingerprint: .Some(print.clone()) }).valid()
+    assert !(WebReach { url: "http://a/b" }).valid()
+    assert !(WebReach { url: ORIGIN, urls: ["https://a.local"].to_vec() }).valid()
+}

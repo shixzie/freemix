@@ -1,0 +1,71 @@
+namespace freemix.web_access
+
+priv const ATTEMPT_WINDOW_MS: u64 = 60_000
+priv const ATTEMPTS_PER_CLIENT: u64 = 5
+priv const ATTEMPTS_TOTAL: u64 = 20
+
+priv struct Attempt {
+    source: str
+    at_ms: u64
+}
+
+/// Sliding window over the accepted attempts. The total limit also bounds
+/// the log, so rotating addresses cannot grow it. `Some` is the wait in
+/// seconds; a refused attempt is not recorded.
+priv fn admit_attempt(mut log: Vec<Attempt>, source: str, now_ms: u64) -> Option<u64> {
+    while log.len() > 0 && now_ms.saturating_sub(log[0].at_ms) >= ATTEMPT_WINDOW_MS {
+        let _ = log.try_remove(0)
+    }
+    let mine: u64 = 0
+    let oldest: Option<u64> = .None
+    for attempt in log {
+        if attempt.source == source {
+            mine += 1
+            if oldest is .None { oldest = .Some(attempt.at_ms) }
+        }
+    }
+    let since: Option<u64> = if mine >= ATTEMPTS_PER_CLIENT { oldest }
+        else if log.len() >= ATTEMPTS_TOTAL { .Some(log[0].at_ms) }
+        else { .None }
+    if since is .Some(at) {
+        let left = ATTEMPT_WINDOW_MS - now_ms.saturating_sub(at)
+        return .Some((left + 999) / 1_000)
+    }
+    log.push(Attempt { source: source.clone(), at_ms: now_ms })
+    .None
+}
+
+/// One allowance per IPv4 address or IPv6 /64, which a single host can
+/// rotate through freely.
+priv fn client_group(address: str) -> str {
+    let .Ok(ip) = (try std.sys.IpAddr.parse(address)) else {
+        return if address.len() > 64 { "unattributed" } else { address.clone() }
+    }
+    match ip {
+        .V4(_) => ip.text(),
+        .V6(v6) => {
+            let raw = v6.octets()
+            let mapped = raw[10] == 255 && raw[11] == 255
+            for i in 0..10 { if raw[i] != 0 { mapped = false } }
+            if mapped { return "${raw[12]}.${raw[13]}.${raw[14]}.${raw[15]}" }
+            for i in 8..16 { raw[i] = 0 }
+            "${std.sys.Ipv6Addr.from_octets(raw).text()}/64"
+        }
+    }
+}
+
+/// The socket address of the client whose request is being handled. Never
+/// derive it from a forwarded header.
+pub service ClientAddress default ClientAddress.Shared {
+    fn current() -> str
+}
+
+/// For servers that cannot name the peer: every client shares one allowance,
+/// which is stricter than the per-client limit and never looser.
+pub layer ClientAddress.Shared: ClientAddress {
+    fn current() -> str { "unattributed" }
+}
+
+pub layer ClientAddress.Fixed(address: str): ClientAddress {
+    fn current() -> str { address.clone() }
+}

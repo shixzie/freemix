@@ -1,0 +1,115 @@
+namespace freemix.gateway
+
+priv fn pairing(role: freemix.protocol.WebDeviceRole) -> str needs { freemix.web_access.WebAccess } {
+    match freemix.web_access.WebAccess.manage(.Pair { role }).gateway {
+        .Some(status) => match status.pairing {
+            .Some(p) => p.link_code.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Fails the test when a value is missing.
+priv fn some<T: std.Clone>(value: Option<T>) -> T fails { std.NotFound } {
+    match value {
+        .Some(v) => v.clone(),
+        .None => fail std.NotFound {},
+    }
+}
+
+priv fn enter(server: http.TestServer, page: str, code: str) -> http.TestRes needs { http.Exchange } {
+    let form = server.get(page)
+    server.call(post("/login", extract(form, CHALLENGE), "code=${code}&csrf=${csrf_value(form)}&page=%2Ftally")
+        .header("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)"))
+}
+
+test "gateway: pairing link, device cookie, sign-out and revocation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let seed = freemix.web_access.open_web_access(.Some("state"))?
+        provide { freemix.control.ControlMemoryRig,
+            freemix.web_access.WebAccess.Live(seed),
+            freemix.web_access.ClientAddress.Shared,
+            freemix.api.TokenAuthenticator.Memory(bindings()), freemix.web_access.DeviceTokens,
+            freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+            provide { MonitorFixture } {
+                provide { PairedBrowser } {
+                    provide { http.Exchange.FromApp } {
+                        freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
+                        let server = http.TestServer.new()?
+                        let first = server.get("/tally")
+                        let html = first.body_text()?
+                        assert std.text.contains(html, "id='pair'")
+                        // The policy names the hash of exactly the served script.
+                        let script = std.text.split(std.text.split(html, "<script>")[1], "</script>")[0].clone()
+                        let hash = std.enc.base64_str(std.crypto.sha256(script), .Standard)
+                        assert std.text.contains(first.headers_all("Content-Security-Policy")[0], "script-src 'sha256-${hash}'")
+
+                        let code = pairing(.Viewer)
+                        let form = "code=${code}&csrf=${csrf_value(first)}"
+                        let jar0 = extract(first, CHALLENGE)
+                        assert server.call(post("/login", jar0, form, "https://evil.test")).status == 403
+                        assert server.call(post("/login", jar0, "code=${code}&csrf=x")).status == 403
+                        let paired = enter(server, "/tally", code)
+                        assert paired.status == 303
+                        let session = extract(paired, COOKIE)
+                        let device = extract(paired, DEVICE)
+                        assert device.len() == DEVICE.len() + 49
+                        assert !std.text.contains(paired.body_text()?, "fmd1_")
+                        assert enter(server, "/tally", code).status == 410
+                        let page = server.call(get("/tally", session))
+                        assert page.status == 200
+                        assert !std.text.contains(page.body_text()?, "fmd1_")
+                        let known = some(freemix.web_access.WebAccess.manage(.Status).gateway)?.devices.clone()
+                        assert known.len() == 1
+                        assert known[0].name == "iPhone"
+
+                        // The device cookie alone signs in again; images do not.
+                        assert server.call(get("/monitor/program", device)).status == 401
+                        let resumed = server.call(get("/tally", device))
+                        assert resumed.status == 200
+                        let fresh = extract(resumed, COOKIE)
+                        assert server.call(get("/monitor/program", fresh)).status == 200
+                        assert server.call(get("/tally", session)).body_text()? != page.body_text()?
+                        // A new link always reaches the sign-in form, for its page.
+                        let link = server.call(get("/pair?page=%2Ftitles", "${fresh}; ${device}"))
+                        assert std.text.contains(link.body_text()?, "id='pair'")
+                        assert std.text.contains(link.body_text()?, "name='page' value='/inputs'")
+                        assert server.call(get("/titles", fresh)).status == 200
+
+                        let viewer = server.call(get("/operator", fresh))
+                        let csrf = csrf_value(viewer)
+                        assert server.call(post("/action", fresh, "revision=0&op=cut&csrf=${csrf}")).status == 403
+                        let _ = freemix.web_access.WebAccess.manage(.Revoke { device: known[0].id.clone() })
+                        let ended = server.call(get("/tally", "${fresh}; ${device}"))
+                        assert ended.status == 401
+                        assert extract(ended, DEVICE) == "${DEVICE}="
+                        assert std.text.contains(server.call(get("/tally", "${fresh}; ${device}")).body_text()?, "id='pair'")
+                        // Static tokens still sign in, without a device cookie.
+                        let fixed = authenticate(server, "secret%2Bkey")
+                        assert fixed.status == 303
+                        assert extract(fixed, DEVICE) == ""
+                        let home = server.call(get("/operator", extract(fixed, COOKIE)))
+                        let out = server.call(post("/logout", extract(fixed, COOKIE), "csrf=${csrf_value(home)}"))
+                        assert extract(out, DEVICE) == "${DEVICE}="
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gateway: the plain browser has no pairing surface" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let first = server.get("/operator")
+                assert !std.text.contains(first.body_text()?, "<script")
+                assert !std.text.contains(first.headers_all("Content-Security-Policy")[0], "script-src")
+                assert server.get("/pair").status == 404
+            }
+        }
+    }
+}

@@ -1,0 +1,50 @@
+namespace freemix.server
+
+test "web access without a manager: roles are checked, then it is unavailable" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable } {
+        for (role, code) in [
+            (freemix.protocol.Role.Operator, "permission_denied"),
+            (freemix.protocol.Role.Admin, "unavailable"),
+        ] {
+            for managed in [false, true] {
+                let core = ready_core(test_config())?
+                let grant = Option<RoleGrant>.Some(RoleGrant.new(7, role))
+                let id = admit_session(mut core, grant, 0)?.session_id
+                core.sessions[0].state = .Active
+                core.sessions[0].role = .Some(role)
+                let line = freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+                    request_id: "w1", action: .Status,
+                }))?
+                let report = if managed { dispatch_managed_line(mut core, id, line, 1) } else { dispatch_line(mut core, id, line, 1) }
+                assert report.outcome == .Refused { code: code.clone() }
+                let batch = take_outbound(mut core, id)
+                match freemix.protocol.decode_server_line(batch.lines[0])? {
+                    .WebAccess(message) => {
+                        assert message.request_id == "w1"
+                        let refusal = message.refusal ?? freemix.protocol.WebAccessRefusal.StorageFailed
+                        assert refusal.token() == code
+                    }
+                    _ => assert false,
+                }
+                assert revoke_principal(mut core, 8) == 0
+                assert revoke_principal(mut core, 7) == 1
+                let last = take_outbound(mut core, id)
+                assert last.closed && last.close_reason == .Some(.Revoked)
+            }
+        }
+    }
+}
+
+test "web access requests count against the command rate" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable } {
+        let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
+        let id = admit_session(mut core, .Some(RoleGrant.new(7, .Admin)), 0)?.session_id
+        core.sessions[0].state = .Active
+        core.sessions[0].role = .Some(.Admin)
+        let line = freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+            request_id: "w1", action: .Status,
+        }))?
+        for _ in 0..2 { assert dispatch_managed_line(mut core, id, line, 1).outcome is .Refused { .. } }
+        assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. }
+    }
+}

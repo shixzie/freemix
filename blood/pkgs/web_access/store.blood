@@ -1,0 +1,143 @@
+namespace freemix.web_access
+
+/// The paired devices inside the web state directory (mode 0600).
+pub const DEVICES_FILE: str = "web-devices.txt"
+priv const DEVICES_HEADER: str = "freemix-web-devices v1"
+/// 32 devices need under 8 KiB; anything larger is not our file.
+priv const MAX_STORE_BYTES: u64 = 16_384
+
+/// Paths only: file contents never reach an error.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The directory or file is a link, or other users may access it.
+    Unsafe { path: str }
+    Malformed { path: str }
+    Io { path: str }
+}
+
+pub fn StoreError.message(error: StoreError) -> str {
+    match error {
+        .Unsafe { path } => "`${path}` must be private to its owner and must not be a link",
+        .Malformed { path } => "`${path}` is not a valid web device store",
+        .Io { path } => "could not access `${path}`",
+    }
+}
+
+/// One tab-separated line per device: id, role, paired time, last-seen time
+/// or `-`, token digest, name. Names never contain control characters.
+priv fn encode_devices(devices: Vec<freemix.auth.PairedDevice>) -> str {
+    let text = "${DEVICES_HEADER}\n"
+    for device in devices {
+        if device.state is .Revoked { continue }
+        let seen = match device.last_seen_ms {
+            .Some(at) => "${at}",
+            .None => "-",
+        }
+        text.push("${device.id}\t${device.role.token()}\t${device.paired_at_ms}\t${seen}\t${device.digest.to_hex()}\t${device.name}\n")
+    }
+    text
+}
+
+priv fn decode_device(line: str) -> Option<freemix.auth.PairedDevice> {
+    let fields = std.text.split(line, "\t")
+    if fields.len() != 6 { return .None }
+    let .Some(role) = freemix.auth.DeviceRole.from_token(fields[1]) else { return .None }
+    try {
+        let last_seen_ms: Option<u64> = if fields[3] == "-" { .None } else { .Some(std.num.parse_u64(fields[3])?) }
+        let device = freemix.auth.PairedDevice {
+            id: fields[0].clone(),
+            name: fields[5].clone(),
+            role,
+            paired_at_ms: std.num.parse_u64(fields[2])?,
+            last_seen_ms,
+            digest: freemix.auth.TokenDigest.from_hex(fields[4])?,
+            state: .Active,
+        }
+        device.validate()?
+        Option<freemix.auth.PairedDevice>.Some(device)
+    } catch { _ => Option<freemix.auth.PairedDevice>.None }
+}
+
+/// Requires the header, a final newline (so a cut file is refused), valid
+/// and unique devices, and at most 32 of them.
+priv fn decode_devices(text: str) -> Option<freemix.auth.DeviceRegistry> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() < 2 || lines[0] != DEVICES_HEADER || lines[lines.len() - 1].len() != 0 { return .None }
+    let devices: Vec<freemix.auth.PairedDevice> = []
+    for i in 1..lines.len() - 1 {
+        let .Some(device) = decode_device(lines[i]) else { return .None }
+        for known in devices {
+            if known.digest == device.digest { return .None }
+        }
+        devices.push(device)
+    }
+    match (try freemix.auth.DeviceRegistry.with_devices(devices)) {
+        .Ok(registry) => .Some(registry),
+        .Err(_) => .None,
+    }
+}
+
+priv fn store_path(dir: str) -> str { "${dir}/${DEVICES_FILE}" }
+
+/// Creates the state directory 0700 when missing. An existing one must be a
+/// real directory that other users cannot write to, or they could replace
+/// the store.
+priv fn prepare_dir(dir: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if std.text.trim(dir).len() == 0 || std.text.contains(dir, "\0") { fail StoreError.Io { path: dir.clone() } }
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
+            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+        }
+        let base = std.sys.Fs.resolve(dir)?
+        let st = std.sys.Fs.stat(base)?
+        if !(st.kind is .Dir) || (st.mode & 0o022) != 0 { fail StoreError.Unsafe { path: base } }
+        base
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Io { path: dir.clone() },
+        e => fail e,
+    }
+}
+
+priv fn load_devices(dir: str) -> freemix.auth.DeviceRegistry needs { std.sys.Fs } fails { StoreError } {
+    let path = store_path(dir)
+    try {
+        if !std.sys.Fs.exists(path)? { return freemix.auth.DeviceRegistry.new() }
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || (st.mode & 0o077) != 0 { fail StoreError.Unsafe { path } }
+        if st.len > MAX_STORE_BYTES { fail StoreError.Malformed { path } }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_STORE_BYTES)?
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        let .Some(registry) = decode_devices(text) else { fail StoreError.Malformed { path } }
+        registry
+    } catch {
+        std.sys.IoError { .. } => fail StoreError.Io { path: store_path(dir) },
+        std.Malformed { .. } => fail StoreError.Malformed { path: store_path(dir) },
+        e => fail e,
+    }
+}
+
+/// Replaces the store in one rename. The temporary file is created
+/// exclusively with mode 0600 and flushed first, so a crash leaves either
+/// the old or the new list.
+priv fn save_devices(dir: str, registry: freemix.auth.DeviceRegistry) -> bool needs { std.sys.Fs } {
+    let path = store_path(dir)
+    let staged = "${path}.tmp"
+    let saved = try {
+        std.sys.Fs.remove_tree(staged)?
+        write_staged(staged, encode_devices(registry.list()))?
+        std.sys.Fs.rename(staged, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch { _ => false }
+    if !saved { let _ = try std.sys.Fs.remove_tree(staged) }
+    saved
+}
+
+priv fn write_staged(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}

@@ -138,6 +138,11 @@ priv fn seed_cursor(mut peer: Peer, lines: Vec<str>) -> bool {
 
 priv fn drain(mut peer: Peer, id: u64, now: u64) -> bool needs { freemix.server.SessionServer } {
     let batch = freemix.server.SessionServer.take_outbound(id)
+    // A revoked device gets nothing more, not even bytes already buffered here.
+    if batch.close_reason == .Some(freemix.server.CloseReason.Revoked) {
+        peer.reason = .Revoked
+        return false
+    }
     if batch.closed {
         peer.session = .None
         peer.closing = true

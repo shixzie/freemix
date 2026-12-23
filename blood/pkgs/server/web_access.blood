@@ -1,0 +1,252 @@
+namespace freemix.server
+
+/// One answered management action. `revoked_principal` names the caller
+/// identity whose live sessions must end now.
+@derive(Eq)
+pub struct WebAccessAnswer {
+    pub refusal: Option<freemix.protocol.WebAccessRefusal>
+    pub gateway: Option<freemix.protocol.WebGatewayStatus>
+    pub revoked_principal: Option<u64>
+}
+
+/// Pairing and device management behind `web_access_request`. Callers are
+/// already authorized: only `SessionServer.Managed` calls it, and only for a
+/// raw control session holding the Admin role.
+pub service WebAccessManager default WebAccessManager.Unavailable {
+    fn manage(action: freemix.protocol.WebAccessAction) -> WebAccessAnswer
+}
+
+/// A daemon without a web gateway.
+pub layer WebAccessManager.Unavailable: WebAccessManager {
+    fn manage(action: freemix.protocol.WebAccessAction) -> WebAccessAnswer {
+        let _ = action
+        WebAccessAnswer { refusal: .Some(.Unavailable), gateway: .None, revoked_principal: .None }
+    }
+}
+
+priv fn refuse_web_access(
+    mut core: ServerCore,
+    index: u64,
+    request_id: str,
+    refusal: freemix.protocol.WebAccessRefusal,
+    now_ms: u64,
+) -> SubmitOutcome {
+    let message = freemix.protocol.ServerMessage.WebAccess(freemix.protocol.WebAccessMessage {
+        request_id: request_id.clone(),
+        refusal: .Some(refusal),
+        gateway: .None,
+    })
+    let _ = enqueue_server_message_at(mut core, index, message, now_ms)
+    SubmitOutcome.Refused { code: refusal.token() }
+}
+
+/// Charges the inbound command rate, then requires the Admin role. `None`
+/// means the request may proceed; otherwise the answer is already queued.
+priv fn admit_web_access(
+    mut core: ServerCore,
+    index: u64,
+    request: freemix.protocol.WebAccessRequest,
+    now_ms: u64,
+) -> Option<SubmitOutcome> {
+    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+        enqueue_error_message(
+            mut core,
+            index,
+            .Some(request.request_id.clone()),
+            "resource_exhausted",
+            "inbound command rate limit exceeded",
+            true,
+            now_ms,
+        )
+        return .Some(SubmitOutcome.RateLimited { retryable: true })
+    }
+    let is_admin = core.sessions[index].role == .Some(freemix.protocol.Role.Admin)
+    match web_access_refusal(false, is_admin) {
+        .Some(refusal) => .Some(refuse_web_access(mut core, index, request.request_id, refusal, now_ms)),
+        .None => .None,
+    }
+}
+
+/// Ends every live session of `principal_id`. Queued records are discarded
+/// so nothing further reaches a revoked device. Returns how many ended.
+pub fn revoke_principal(mut core: ServerCore, principal_id: u64) -> u64 {
+    let ended: u64 = 0
+    for index in 0..core.sessions.len() {
+        if core.sessions[index].principal_id != principal_id || core.sessions[index].state is .Closed {
+            continue
+        }
+        let _ = core.sessions[index].outbound.drain()
+        core.sessions[index].state = .Draining
+        core.sessions[index].close_reason = .Some(.Revoked)
+        ended += 1
+    }
+    ended
+}
+
+/// The web access request on `line`, if an Active session sent one. Other
+/// lines, including malformed ones, are left to `dispatch_line`.
+priv fn web_access_request(
+    core: ServerCore,
+    index: u64,
+    line: str,
+) -> Option<freemix.protocol.WebAccessRequest> {
+    if !(core.sessions[index].state is .Active) || line.len() > core.config.max_line_bytes {
+        return .None
+    }
+    // Avoids decoding every other command twice.
+    if !std.text.contains(line, "WebAccessRequest") { return .None }
+    match (try freemix.protocol.decode_client_line(line)) {
+        .Ok(.WebAccessRequest(request)) => .Some(request.clone()),
+        _ => .None,
+    }
+}
+
+/// `dispatch_line` with web access management attached.
+pub fn dispatch_managed_line(
+    mut core: ServerCore,
+    session_id: u64,
+    line: str,
+    now_ms: u64,
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager } {
+    let .Some(index) = find_session_index(core, session_id) else {
+        return dispatch_line(mut core, session_id, line, now_ms)
+    }
+    let .Some(request) = web_access_request(core, index, line) else {
+        return dispatch_line(mut core, session_id, line, now_ms)
+    }
+    core.sessions[index].consecutive_protocol_errors = 0
+    core.sessions[index].last_activity_ms = now_ms
+    if admit_web_access(mut core, index, request, now_ms) is .Some(refused) {
+        return dispatch_report(core, session_id, refused, false)
+    }
+    let answer = WebAccessManager.manage(request.action)
+    if answer.revoked_principal is .Some(principal) {
+        let _ = revoke_principal(mut core, principal)
+    }
+    if answer.refusal is .Some(refusal) {
+        // The wire contract does not allow a gateway beside a refusal.
+        let outcome = refuse_web_access(mut core, index, request.request_id, refusal, now_ms)
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let message = freemix.protocol.ServerMessage.WebAccess(freemix.protocol.WebAccessMessage {
+        request_id: request.request_id.clone(),
+        refusal: .None,
+        gateway: answer.gateway.clone(),
+    })
+    if enqueue_server_message_at(mut core, index, message, now_ms) is .InvalidMessage {
+        enqueue_error_message(
+            mut core,
+            index,
+            .Some(request.request_id.clone()),
+            "internal",
+            "web access status could not be encoded",
+            false,
+            now_ms,
+        )
+        return dispatch_report(core, session_id, SubmitOutcome.Refused { code: "internal" }, false)
+    }
+    dispatch_report(core, session_id, SubmitOutcome.Handled, false)
+}
+
+priv fn session_submit_managed(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+    line: str,
+    now_ms: u64,
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager } {
+    state.with { mut core => dispatch_managed_line(mut core, session_id, line, now_ms) }
+}
+
+/// Resolves the token again after admission: a revocation between the first
+/// lookup and the insertion would otherwise miss the new session.
+priv fn session_connect_managed(
+    state: std.sync.Mutex<ServerCore>,
+    token: str,
+    now_ms: u64,
+) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
+    let admission = session_connect(state, token, now_ms)?
+    if RolePolicy.resolve(token) is .None {
+        let _ = session_disconnect(state, admission.session_id, .Revoked)
+        fail AdmissionError.Unauthorized { detail: "token was revoked" }
+    }
+    admission
+}
+
+/// `SessionServer.MemoryWith` plus web access management for administrators.
+/// Mount as `SessionServer.Managed(ServerCore.default())`.
+pub layer SessionServer.Managed(core: ServerCore): SessionServer needs { freemix.ingress.Authority, RolePolicy, WebAccessManager } {
+    let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
+
+    fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect_managed(state, token, now_ms)?
+    }
+
+    fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
+        session_submit_managed(state, session_id, line, now_ms)
+    }
+
+    fn tick(now_ms: u64) -> TickReport {
+        session_tick(state, now_ms)
+    }
+
+    fn session_count() -> u64 {
+        session_count_of(state)
+    }
+
+    fn active_session_count() -> u64 {
+        session_active_count_of(state)
+    }
+
+    fn session_info(session_id: u64) -> Option<SessionInfo> {
+        session_info_of(state, session_id)
+    }
+
+    fn take_outbound(session_id: u64) -> OutboundBatch {
+        session_take_outbound(state, session_id)
+    }
+
+    fn enqueue_message(
+        session_id: u64,
+        message: freemix.protocol.ServerMessage,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_message(state, session_id, message, now_ms)
+    }
+
+    fn enqueue_command_result(
+        session_id: u64,
+        result: freemix.protocol.CommandResult,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_result(state, session_id, result, now_ms)
+    }
+
+    fn disconnect(session_id: u64, reason: CloseReason) -> DisconnectReport {
+        session_disconnect(state, session_id, reason)
+    }
+
+    fn metrics() -> ServerMetrics {
+        session_metrics_of(state)
+    }
+
+    fn status() -> ServiceStatus {
+        session_status_of(state)
+    }
+
+    fn mark_ready() -> ServiceStatus fails { StatusTransitionError } {
+        session_mark_ready(state)?
+    }
+
+    fn begin_draining() -> ServiceStatus fails { StatusTransitionError } {
+        session_begin_draining(state)?
+    }
+
+    fn mark_unhealthy() -> ServiceStatus {
+        session_mark_unhealthy(state)
+    }
+
+    fn config() -> ServerConfig {
+        session_config_of(state)
+    }
+}

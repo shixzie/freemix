@@ -1,0 +1,17 @@
+Package {
+    name: "freemix.web_access"
+    deps: [
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.server" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.transport" }
+    ]
+}

@@ -1,0 +1,393 @@
+namespace freemix.web_access
+
+pub const DEVICE_TOKEN_PREFIX: str = "fmd1_"
+/// Prefix plus 32 bytes in unpadded base64url.
+pub const DEVICE_TOKEN_BYTES: u64 = 48
+priv const LINK_CODE_BYTES: u64 = 24
+/// How stale stored last-seen times may grow before the file is rewritten.
+priv const SEEN_WRITE_MS: u64 = 60_000
+
+/// Where phones reach the gateway and what certificate they meet.
+@derive(Eq, Show)
+pub struct WebReach {
+    /// The origin a phone opens, such as `https://192.168.1.20:8443`.
+    pub url: str
+    /// Exactly with TLS: 32 colon-separated uppercase hex pairs.
+    pub fingerprint: Option<str> = .None
+    pub trust: freemix.protocol.WebTrust = .Plain
+    pub ca_fingerprint: Option<str> = .None
+    pub cert_not_after_ms: Option<u64> = .None
+    pub cert_problem: Option<freemix.protocol.WebCertProblem> = .None
+    /// Other origins, such as the mDNS name or further addresses.
+    pub urls: Vec<str> = []
+    pub mdns: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidReach {}
+
+pub fn WebReach.tls(reach: WebReach) -> bool { std.text.starts_with(reach.url, "https://") }
+
+priv fn valid_origin(url: str, scheme: str) -> bool {
+    if url.len() > freemix.protocol.MAX_WEB_URL_BYTES || !std.text.starts_with(url, scheme) { return false }
+    let authority = url[scheme.len()..url.len()].clone()
+    freemix.server.sanitized_web_host(authority) == .Some(authority)
+}
+
+pub fn WebReach.valid(reach: WebReach) -> bool {
+    let tls = reach.tls()
+    let scheme = if tls { "https://" } else { "http://" }
+    if !valid_origin(reach.url, scheme) || reach.urls.len() > freemix.protocol.MAX_WEB_URLS { return false }
+    for url in reach.urls {
+        if !valid_origin(url, scheme) { return false }
+    }
+    match reach.fingerprint {
+        .Some(value) => tls && freemix.protocol.valid_web_fingerprint(value),
+        .None => !tls,
+    }
+}
+
+/// A device that just paired. The token is shown to it once and has no
+/// `Show`, so it cannot be interpolated into a log by accident.
+pub struct NewDevice {
+    pub token: str
+    pub id: str
+    pub name: str
+    pub role: freemix.auth.DeviceRole
+}
+
+/// Who a device token belongs to.
+@derive(Eq, Show)
+pub struct DeviceIdentity {
+    pub id: str
+    pub name: str
+    pub role: freemix.auth.DeviceRole
+}
+
+@derive(Copy, Eq, Show)
+pub enum PairRefusal {
+    BadRequest
+    Invalid
+    /// Nothing outstanding, or the code was spent, exhausted or too old.
+    Expired
+    RateLimited { retry_after_s: u64 }
+    Unavailable
+}
+
+/// Device ids map into 2^52..2^53: exact in JSON numbers and apart from the
+/// small principals of static tokens.
+pub fn device_principal_id(id: str) -> u64 { tagged_id("device:${id}") }
+
+priv fn tagged_id(text: str) -> u64 {
+    let raw = std.crypto.sha256(text)
+    let value: u64 = 0
+    for i in 0..8 { value = (value << 8) | raw[i].to_u64() }
+    (value & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+}
+
+pub fn DeviceIdentity.caller(device: DeviceIdentity) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: device_principal_id(device.id),
+        session_id: tagged_id("device-session:${device.id}"),
+        role: freemix.server.web_device_role_to_protocol_role(wire_role(device.role)),
+    }
+}
+
+priv fn wire_role(role: freemix.auth.DeviceRole) -> freemix.protocol.WebDeviceRole {
+    match role {
+        .Viewer => .Viewer,
+        .Audio => .Audio,
+        .Replay => .Replay,
+        .Operator => .Operator,
+        .Graphics => .Graphics,
+    }
+}
+
+priv fn device_role(role: freemix.protocol.WebDeviceRole) -> freemix.auth.DeviceRole {
+    match role {
+        .Viewer => .Viewer,
+        .Audio => .Audio,
+        .Replay => .Replay,
+        .Operator => .Operator,
+        .Graphics => .Graphics,
+    }
+}
+
+/// Paired devices, the one outstanding pairing, and the shared limits.
+/// The default has no gateway: nothing pairs or authenticates.
+pub service WebAccess default WebAccess.Off {
+    fn enabled() -> bool
+    /// Management answers `unavailable` and pairing is refused until the
+    /// bound listener's address is published; `None` withdraws it.
+    fn publish(reach: Option<WebReach>) fails { InvalidReach }
+    /// Whether the gateway serves TLS; `None` until published.
+    fn tls() -> Option<bool>
+    fn authenticate(token: str) -> Option<DeviceIdentity>
+    fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer
+}
+
+pub layer WebAccess.Off: WebAccess {
+    fn enabled() -> bool { false }
+    fn publish(reach: Option<WebReach>) fails { InvalidReach } { let _ = reach }
+    fn tls() -> Option<bool> { .None }
+    fn authenticate(token: str) -> Option<DeviceIdentity> {
+        let _ = token
+        .None
+    }
+    fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal } {
+        let _ = code
+        let _ = name
+        let _ = client
+        fail PairRefusal.Unavailable
+    }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        let _ = action
+        refused(.Unavailable)
+    }
+}
+
+/// Loaded state for `WebAccess.Live`, so a damaged store stops the daemon
+/// before it listens instead of silently forgetting every device.
+pub struct WebAccessSeed {
+    priv dir: Option<str>
+    priv registry: freemix.auth.DeviceRegistry
+}
+
+/// Without a state directory, devices last only as long as the process.
+pub fn open_web_access(state_dir: Option<str>) -> WebAccessSeed needs { std.sys.Fs } fails { StoreError } {
+    match state_dir {
+        .None => WebAccessSeed { dir: .None, registry: freemix.auth.DeviceRegistry.new() },
+        .Some(raw) => {
+            let dir = prepare_dir(raw)?
+            let registry = load_devices(dir)?
+            WebAccessSeed { dir: .Some(dir), registry }
+        }
+    }
+}
+
+priv struct AccessState {
+    dir: Option<str>
+    registry: freemix.auth.DeviceRegistry
+    reach: Option<WebReach>
+    attempts: Vec<Attempt>
+    seen_written_ms: Option<u64>
+    /// The last write failed; the next management action tries again.
+    unsaved: bool
+}
+
+priv fn new_state(seed: WebAccessSeed) -> std.sync.Mutex<AccessState> {
+    std.sync.Mutex.new(AccessState {
+        dir: seed.dir.clone(), registry: seed.registry.clone(), reach: .None,
+        attempts: [], seen_written_ms: .None, unsaved: false,
+    })
+}
+
+priv fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn persist(mut s: AccessState) -> bool needs { std.sys.Fs } {
+    let saved = match s.dir {
+        .Some(dir) => save_devices(dir, s.registry),
+        .None => true,
+    }
+    s.unsaved = !saved
+    saved
+}
+
+priv fn refused(refusal: freemix.protocol.WebAccessRefusal) -> freemix.server.WebAccessAnswer {
+    freemix.server.WebAccessAnswer { refusal: .Some(refusal), gateway: .None, revoked_principal: .None }
+}
+
+priv fn authenticate_device(mut s: AccessState, token: str) -> Option<DeviceIdentity>
+    needs { std.sys.Fs, std.sys.Clock } {
+    if token.len() != DEVICE_TOKEN_BYTES || !std.text.starts_with(token, DEVICE_TOKEN_PREFIX) { return .None }
+    let .Some(device) = s.registry.authenticate_token(token, wall_ms()) else { return .None }
+    // Last-seen times are best effort, so one write a minute is enough,
+    // whether or not it succeeds.
+    let now = mono_ms()
+    let due = match s.seen_written_ms {
+        .Some(at) => now.saturating_sub(at) >= SEEN_WRITE_MS,
+        .None => true,
+    }
+    if due {
+        s.seen_written_ms = .Some(now)
+        let _ = persist(mut s)
+    }
+    .Some(DeviceIdentity { id: device.id.clone(), name: device.name.clone(), role: device.role })
+}
+
+priv fn redeem_device(mut s: AccessState, code: str, name: str, client: str) -> NewDevice
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PairRefusal } {
+    if !freemix.api.gateway_pair_code_valid(code) { fail PairRefusal.BadRequest }
+    if s.reach is .None { fail PairRefusal.Unavailable }
+    let now = mono_ms()
+    if admit_attempt(mut s.attempts, client_group(client), now) is .Some(retry_after_s) {
+        fail PairRefusal.RateLimited { retry_after_s }
+    }
+    // Entropy first: a failure here must not spend the pairing.
+    let (id, token) = try {
+        let raw = std.sys.Random.bytes(32)?
+        (freemix.auth.generate_device_id_live()?, "${DEVICE_TOKEN_PREFIX}${freemix.server.web_base64url_encode(raw.view_of())}")
+    } catch { _ => fail PairRefusal.Unavailable }
+    let candidate = try { freemix.auth.PairingCode.new(code)? } catch { _ => fail PairRefusal.BadRequest }
+    let label = freemix.auth.sanitize_device_name(name) ?? "Web browser"
+    let device = try { s.registry.redeem_at(candidate, label, now, wall_ms(), id, token)? } catch {
+        freemix.auth.RedeemError.Pairing(.Invalid) => fail PairRefusal.Invalid,
+        freemix.auth.RedeemError.Pairing(_) => fail PairRefusal.Expired,
+        freemix.auth.RedeemError.Device(_) => fail PairRefusal.Unavailable,
+    }
+    if !persist(mut s) {
+        // A device that would vanish on restart is not paired.
+        let _ = try s.registry.revoke(device.id)
+        let _ = s.registry.purge_revoked()
+        fail PairRefusal.Unavailable
+    }
+    NewDevice { token, id: device.id.clone(), name: device.name.clone(), role: device.role }
+}
+
+priv fn gateway_status(mut s: AccessState, reach: WebReach) -> freemix.protocol.WebGatewayStatus
+    needs { std.sys.Clock } {
+    let now = mono_ms()
+    let pairing: Option<freemix.protocol.WebPairing> = match s.registry.pairing(now) {
+        .Some(p) => .Some(freemix.protocol.WebPairing {
+            code: p.short_code(), link_code: p.link_code(), role: wire_role(p.role),
+            expires_in_ms: p.expires_at_ms.saturating_sub(now).to_u32(),
+        }),
+        .None => .None,
+    }
+    let devices: Vec<freemix.protocol.WebDeviceEntry> = []
+    for device in s.registry.list() {
+        devices.push(freemix.protocol.WebDeviceEntry {
+            id: device.id.clone(), name: device.name.clone(), role: wire_role(device.role),
+            paired_at_ms: device.paired_at_ms, last_seen_ms: device.last_seen_ms,
+        })
+        // The wire list is strictly ascending by id.
+        let at = devices.len() - 1
+        while at > 0 && devices[at].id < devices[at - 1].id {
+            devices.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    freemix.protocol.WebGatewayStatus {
+        url: reach.url.clone(), tls: reach.tls(), fingerprint: reach.fingerprint.clone(),
+        trust: reach.trust, ca_fingerprint: reach.ca_fingerprint.clone(),
+        cert_not_after_ms: reach.cert_not_after_ms, cert_problem: reach.cert_problem,
+        urls: reach.urls.clone(), mdns: reach.mdns.clone(), pairing, devices,
+    }
+}
+
+priv fn manage_access(mut s: AccessState, action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(reach) = s.reach.clone() else { return refused(.Unavailable) }
+    let revoked: Option<u64> = .None
+    match action {
+        .Status => if s.unsaved { let _ = persist(mut s) },
+        .Pair { role } => {
+            let codes = try {
+                (freemix.auth.PairingCode.random_short()?, freemix.auth.PairingCode.random_link(LINK_CODE_BYTES)?)
+            } catch { _ => return refused(.StorageFailed) }
+            match (try s.registry.start_pairing(
+                codes.0, codes.1, device_role(role), mono_ms(), freemix.auth.DEFAULT_PAIRING_LIFETIME_MS,
+            )) {
+                .Ok(_) => (),
+                .Err(.TooManyDevices) => return refused(.TooManyDevices),
+                .Err(_) => return refused(.StorageFailed),
+            }
+        }
+        .CancelPairing => { let _ = s.registry.cancel_pairing() }
+        .Revoke { device } => {
+            if (try s.registry.revoke(device)).is_err() { return refused(.UnknownDevice) }
+            let _ = s.registry.purge_revoked()
+            revoked = .Some(device_principal_id(device))
+            if !persist(mut s) {
+                // Revoked now either way. The refusal tells the operator it
+                // would return after a restart; a later status retries.
+                return freemix.server.WebAccessAnswer {
+                    refusal: .Some(.StorageFailed), gateway: .None, revoked_principal: revoked,
+                }
+            }
+        }
+    }
+    freemix.server.WebAccessAnswer {
+        refusal: .None, gateway: .Some(gateway_status(mut s, reach)), revoked_principal: revoked,
+    }
+}
+
+pub layer WebAccess.Live(seed: WebAccessSeed): WebAccess needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<AccessState> = new_state(seed)
+
+    fn enabled() -> bool { true }
+
+    fn publish(reach: Option<WebReach>) fails { InvalidReach } {
+        if reach is .Some(value) && !value.valid() { fail InvalidReach {} }
+        state.with { mut s => s.reach = reach.clone() }
+    }
+
+    fn tls() -> Option<bool> {
+        state.with { mut s =>
+            match s.reach {
+                .Some(reach) => Option<bool>.Some(reach.tls()),
+                .None => Option<bool>.None,
+            }
+        }
+    }
+
+    fn authenticate(token: str) -> Option<DeviceIdentity> {
+        state.with { mut s => authenticate_device(mut s, token) }
+    }
+
+    fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal } {
+        state.with_try { mut s => redeem_device(mut s, code, name, client)? }
+    }
+
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        state.with { mut s => manage_access(mut s, action) }
+    }
+}
+
+/// Writes one stderr record per paired or revoked device: its id and role,
+/// never a code, token or name. Mount beside `WebAccess.Live`.
+pub layer WebAccess.Logged: WebAccess needs { WebAccess, std.sys.Stdio } {
+    fn redeem(code: str, name: str, client: str) -> NewDevice fails { PairRefusal } {
+        let device = WebAccess.redeem(code, name, client)?
+        std.sys.Stdio.eprintln("FREEMIXD_WEB_PAIRED\tv=1\tdevice=${device.id}\trole=${device.role.token()}")
+        device
+    }
+
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        let line: Option<str> = .None
+        if action is .Revoke { device } && WebAccess.manage(.Status).gateway is .Some(status) {
+            for known in status.devices {
+                if known.id == device { line = .Some("FREEMIXD_WEB_REVOKED\tv=1\tdevice=${known.id}\trole=${known.role.token()}") }
+            }
+        }
+        let answer = WebAccess.manage(action)
+        if answer.revoked_principal is .Some(_) && line is .Some(text) { std.sys.Stdio.eprintln(text) }
+        answer
+    }
+    ..
+}
+
+/// Tries the mounted static authenticator first, then paired devices.
+/// Every call checks the live registry, so a revoked token fails at once.
+pub layer DeviceTokens: freemix.api.TokenAuthenticator needs { freemix.api.TokenAuthenticator, WebAccess } {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        if freemix.api.TokenAuthenticator.authenticate(token) is .Some(caller) { return .Some(caller) }
+        match WebAccess.authenticate(token) {
+            .Some(device) => .Some(device.caller()),
+            .None => .None,
+        }
+    }
+}
+
+/// Connects `SessionServer.Managed` to this registry.
+pub layer DeviceManager: freemix.server.WebAccessManager needs { WebAccess } {
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        WebAccess.manage(action)
+    }
+}

@@ -396,13 +396,13 @@ pub fn dispatch_line(
             )
         }
         .WebAccessRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            // Without an attached manager (`SessionServer.Managed`), an
+            // administrator learns that web access is unavailable.
+            let outcome = match admit_web_access(mut core, index, request, now_ms) {
+                .Some(refused) => refused,
+                .None => refuse_web_access(mut core, index, request.request_id, .Unavailable, now_ms),
+            }
+            dispatch_report(core, session_id, outcome, false)
         }
         .MultiviewRequest(request) => {
             refuse_unsupported(

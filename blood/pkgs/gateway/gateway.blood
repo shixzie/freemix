@@ -19,13 +19,13 @@ priv fn redirect(target: str) -> http.Response {
     http.Response.empty(303).with_header("Location", target)
 }
 
-priv fn protect(move response: http.Response) -> http.Response {
+priv fn protect(move response: http.Response, paired: bool) -> http.Response {
     response.with_header("Cache-Control", "private, no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
-        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${script_policy(paired)}")
 }
 
 // Re-dispatch only fixed image targets through the inner bearer service. Never
@@ -38,8 +38,32 @@ priv fn monitor(path: str, token: str) -> http.Response needs { http.App } {
     res
 }
 
+/// Pairing links name the page of a role; these two share existing pages.
+priv fn page_for(path: str) -> str {
+    match path {
+        "/" | "/replay" => "/operator",
+        "/titles" => "/inputs",
+        _ => path.clone(),
+    }
+}
+
+/// Signs a paired device in again from its device cookie.
+priv fn resume(req: http.Request, host: str, store: std.sync.Mutex<Vec<Session>>) -> Option<Session>
+    needs { freemix.api.TokenAuthenticator, std.sys.Random, std.sys.Clock } {
+    let token = cookie(req, DEVICE, freemix.web_access.DEVICE_TOKEN_BYTES)
+    if !device_token(token) || freemix.api.TokenAuthenticator.authenticate(token) is .None { return .None }
+    start_session(token, host, cookie(req, COOKIE), store)
+}
+
+priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
+    let out = set_cookie(move res, COOKIE, "", 0)
+    if paired { set_cookie(move out, DEVICE, "", 0) } else { out }
+}
+
 priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>) -> http.Response
-    needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random, std.sys.Clock } {
+    needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random, std.sys.Clock,
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+    let paired = freemix.web_access.WebAccess.enabled()
     let query = std.bytes.to_str(req.query()) ?? ""
     let es = field(query, "lang") == "es"
     let host = req.header("Host") ?? ""
@@ -62,30 +86,49 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
         find_session(sessions, key, host)
     }
     let image = path == "/monitor/program" || path == "/monitor/preview"
-    let current = if path == "/" { "/operator" } else { path.clone() }
-    let live = field(query, "live") == "1" || (path == "/tally" && field(query, "live") != "0")
+    let wanted = page_for(field(query, "page"))
+    let current = if path != "/pair" { page_for(path) } else if page(wanted) { wanted } else { "/operator" }
+    let live = field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0")
+    let resumed = false
+    if found is .None && paired && !posting && !image && path != "/pair" {
+        found = resume(req, host, store)
+        resumed = found is .Some(_)
+    }
+    // A new pairing link replaces whatever this browser was signed in as.
+    if path == "/pair" { found = .None }
     let .Some(session) = found else {
         if posting || image { return problem(401, es) }
         let .Some(challenge) = nonce() else { return problem(503, es) }
-        return set_cookie(signin(es, challenge, current, live), CHALLENGE, challenge, 600)
+        return set_cookie(signin(es, challenge, current, live, paired), CHALLENGE, challenge, 600)
     }
     if posting {
         if !equal_secret(session.csrf, field(form, "csrf")) { return problem(403, es) }
         if path == "/logout" {
             store.with { mut sessions => purge(mut sessions, now, key) }
-            return set_cookie(redirect(url("/", es, false)), COOKIE, "", 0)
+            return sign_out(redirect(url("/", es, false)), paired)
         }
     }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else {
-        store.with { mut sessions => purge(mut sessions, now, key) }
-        return set_cookie(problem(401, es), COOKIE, "", 0)
+        store.with { mut sessions => purge(mut sessions, now, session.key) }
+        return sign_out(problem(401, es), paired)
     }
     if image { return monitor(path, session.token) }
+    let ctx = Context { path: current, es, live, csrf: session.csrf.clone(), paired }
+    let res = answer(ctx, session, caller, form, posting)
+    if resumed {
+        let fresh = set_cookie(move res, COOKIE, session.key, TTL)
+        return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
+    }
+    res
+}
+
+priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
+    needs { freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random } {
+    let es = ctx.es
     let auth = Option<str>.Some("Bearer ${session.token}")
     try {
         let who = freemix.api.ControlApi.whoami(auth)?
-        let ctx = Context { path: current, es, live, csrf: session.csrf.clone() }
-        if path == "/whoami" { return identity(ctx, who) }
+        if ctx.path == "/whoami" { return identity(ctx, who) }
         let state = freemix.api.ControlApi.status(auth)?
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }
@@ -100,6 +143,20 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
     }
 }
 
+priv fn browser_path(path: str) -> bool {
+    page(path) || path == "/" || path == "/login" || path == "/logout" || path == "/action"
+        || path == "/monitor/program" || path == "/monitor/preview"
+}
+
+priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview"] {
+        b.add(.Get, path, b.len().to_u32())?
+    }
+    for path in ["/login", "/logout", "/action"] {
+        b.add(.Post, path, b.len().to_u32())?
+    }
+}
+
 /// Install outside ControlApi.App and any bearer monitor routes, inside Exchange.FromApp.
 pub layer Browser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
@@ -109,19 +166,42 @@ pub layer Browser: http.App needs {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview"] {
-            b.add(.Get, path, b.len().to_u32())?
+        browser_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if browser_path(path) {
+            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+                return protect(serve(req, path, store), false)
+            }
         }
-        for path in ["/login", "/logout", "/action"] {
-            b.add(.Post, path, b.len().to_u32())?
+        http.App.handle(mut req)
+    }
+}
+
+/// `Browser` with device pairing: codes on the sign-in page, `#pair=` links,
+/// and devices that stay signed in. Mount it instead of `Browser`, with
+/// `freemix.web_access.DeviceTokens` as the TokenAuthenticator.
+pub layer PairedBrowser: http.App needs {
+    http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
+    freemix.ingress.Authority, std.sys.Clock, std.sys.Random,
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress
+} {
+    let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        browser_routes(mut b)?
+        for path in ["/pair", "/titles", "/replay"] {
+            b.add(.Get, path, b.len().to_u32())?
         }
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        if page(path) || path == "/" || path == "/login" || path == "/logout" || path == "/action"
-            || path == "/monitor/program" || path == "/monitor/preview" {
-            return protect(serve(req, path, store))
+        if browser_path(path) || path == "/pair" || path == "/titles" || path == "/replay" {
+            return protect(serve(req, path, store), freemix.web_access.WebAccess.enabled())
         }
         http.App.handle(mut req)
     }

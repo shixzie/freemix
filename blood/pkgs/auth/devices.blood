@@ -370,6 +370,21 @@ pub fn DeviceRegistry.redeem(
     new_id: str,
     token: str,
 ) -> PairedDevice fails { RedeemError } {
+    registry.redeem_at(candidate, name, now_ms, now_ms, new_id, token)?
+}
+
+/// `redeem` with separate clocks: `now_ms` is the clock `start_pairing` used
+/// (monotonic, so a wall-clock step cannot extend a code) and `paired_at_ms`
+/// is the wall-clock time stored on the device.
+pub fn DeviceRegistry.redeem_at(
+    mut registry: DeviceRegistry,
+    candidate: PairingCode,
+    name: str,
+    now_ms: u64,
+    paired_at_ms: u64,
+    new_id: str,
+    token: str,
+) -> PairedDevice fails { RedeemError } {
     registry.expire_pairing(now_ms)
     let current: Option<DevicePairing> = registry.pairing.clone()
     let pairing: DevicePairing = match current {
@@ -397,7 +412,7 @@ pub fn DeviceRegistry.redeem(
                 id: new_id.clone(),
                 name: name.clone(),
                 role,
-                paired_at_ms: now_ms,
+                paired_at_ms,
                 last_seen_ms: .None,
                 digest: TokenDigest.from_token(token),
                 state: .Active,
