@@ -1,0 +1,647 @@
+namespace freemix.studio_admin
+
+// What the title editor knows of the daemon's titles: the title list and the
+// fields of one selected title (GX-001, GX-006). It does no I/O and reads no
+// clock. The host feeds it every durable revision and every answer, and sends
+// the request `next` returns.
+//
+// The list stays published until a complete newer one replaces it. The
+// selected title is current or absent, never outdated.
+
+priv const TS_ANSWER_MS: u64 = 5_000
+priv const TS_RETRY_MS: u64 = 500
+priv const TS_RETRY_MAX_MS: u64 = 8_000
+priv const TS_REFUSED_MS: u64 = 30_000
+// Between restarts of pages that kept changing while they were read.
+priv const TS_PAUSE_MS: u64 = 100
+// A template that finishes loading makes no durable event.
+priv const TS_NOT_READY_MS: u64 = 2_000
+
+/// Titles past this many are counted in `omitted`, not listed.
+pub const MAX_LISTED_TITLES: u64 = 1_024
+
+/// What one durable event may have done to titles. Events that cannot touch a
+/// title, such as takes and mixer moves, have none.
+@derive(Eq, Show)
+pub enum TitleImpact {
+    Fields { change: freemix.protocol.TitleChange }
+    /// Any roster change. Those that cannot matter to a title cost nothing.
+    Inputs { change: freemix.protocol.InputChange }
+    /// An undo or redo. Fields it carries in the same commit are trusted.
+    History
+    /// The show was replaced, or the event is not understood.
+    Titles
+}
+
+@derive(Copy, Eq, Show)
+pub enum TitleCommit {
+    Applied
+    /// At or below the current revision. Nothing was done.
+    Repeated
+    /// Revisions were missed. Everything is read again, and the host should
+    /// also ask for a new snapshot.
+    Gap
+    /// Offline, or of another server. Nothing was done.
+    Foreign
+}
+
+@derive(Copy, Eq, Show)
+pub enum TitleReceipt {
+    Applied
+    /// Not the answer to the request in flight. Nothing was done.
+    Ignored
+    /// A genuine answer that a newer change or another choice made useless.
+    Overtaken
+    /// An answer that cannot be right. It is asked again after a delay.
+    Rejected
+}
+
+@derive(Eq)
+priv struct TsFlight { id: str, query: freemix.protocol.TitleQuery, at: u64, base: u64 }
+
+@derive(Eq)
+priv struct TsRetry { failures: u64 = 0, at: u64 = 0, problem: str = "" }
+
+// `seen` is the revision the row is right for. Older changes are in it.
+@derive(Eq)
+priv struct TsRow { row: freemix.protocol.TitleSummary, seen: u64 }
+
+// A list being read. `first` and `last` are the revisions of its pages.
+@derive(Eq)
+priv struct TsList {
+    first: u64
+    last: u64
+    total: u32
+    rows: Vec<TsRow> = []
+    // When the last page came.
+    done: Option<u64> = .None
+}
+
+// The selected title being read. `state` holds the fields so far.
+@derive(Eq)
+priv struct TsFields {
+    first: u64
+    last: u64
+    state: freemix.protocol.TitleState
+    done: Option<u64> = .None
+}
+
+pub struct TitleSync {
+    nonce: str
+    serial: u64 = 0
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    version: u64 = 0
+    flight: Option<TsFlight> = .None
+    asked_title: bool = false
+
+    rows: Vec<TsRow> = []
+    listed: bool = false
+    omitted: u32 = 0
+    // The revision the published list was read at, and the oldest one that
+    // would still do.
+    list_from: Option<u64> = .None
+    list_need: u64 = 0
+    list_pages: Option<TsList> = .None
+    list_retry: TsRetry = TsRetry {}
+    // The last revision that changed the fields of any title.
+    touched: u64 = 0
+
+    input: u64 = 0
+    // Without a state, its revision is the oldest one an answer may have.
+    view: Option<freemix.protocol.TitleDeskView> = .None
+    // The title must be asked for.
+    due: bool = false
+    field_pages: Option<TsFields> = .None
+    title_retry: TsRetry = TsRetry {}
+    recheck_at: u64 = 0
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn TitleSync.new(nonce: str) -> TitleSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-title${std.u64.MAX}")?
+    TitleSync { nonce: nonce.clone() }
+}
+
+// ---- What the editor shows -----------------------------------------------
+
+/// Changes whenever any value below may have changed. An unrelated durable
+/// revision does not change it, so a host can keep its copies until it does.
+pub fn TitleSync.version(s: TitleSync) -> u64 { s.version }
+
+/// The last durable revision seen. The selected title includes every change
+/// up to it.
+pub fn TitleSync.revision(s: TitleSync) -> u64 { s.revision }
+
+/// In the daemon's input order.
+pub fn TitleSync.titles(s: TitleSync) -> Vec<freemix.protocol.TitleSummary> { s.rows.map { r => r.row.clone() } }
+
+/// How many titles the show has. None until the first complete list.
+pub fn TitleSync.total(s: TitleSync) -> Option<u64> {
+    if s.listed { .Some(s.rows.len() + s.omitted.to_u64()) } else { .None }
+}
+
+/// Titles the show has beyond MAX_LISTED_TITLES. They can be selected by id.
+pub fn TitleSync.omitted(s: TitleSync) -> u32 { s.omitted }
+
+/// The selected title. Only its `state` may be edited; an edit is based on
+/// `state.field_revision`. While it is read again it has no state; a fault
+/// stays until the answer.
+pub fn TitleSync.selected(s: TitleSync) -> Option<freemix.protocol.TitleDeskView> { s.view.clone() }
+
+/// The fields read so far of a title that needs several pages. For showing
+/// progress only: a newer change can still discard them.
+pub fn TitleSync.partial(s: TitleSync) -> Option<freemix.protocol.TitleState> {
+    match s.field_pages { .Some(p) => .Some(p.state.clone()), .None => .None }
+}
+
+/// The list is missing or a newer one is being read.
+pub fn TitleSync.refreshing(s: TitleSync) -> bool { s.online && ts_list_wanted(s) }
+
+/// Why titles cannot be read right now, or empty. Requests continue.
+pub fn TitleSync.problem(s: TitleSync) -> str {
+    if !s.title_retry.problem.is_empty() { s.title_retry.problem.clone() } else { s.list_retry.problem.clone() }
+}
+
+// ---- Connection ----------------------------------------------------------
+
+/// Call with every installed snapshot. A snapshot of the same server at the
+/// known revision only drops the request in flight. After missed revisions
+/// the list stays on screen until it is read again. Another server starts
+/// everything over.
+pub fn TitleSync.connect(mut s: TitleSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    let same = s.server == .Some(server.clone()) && revision >= s.revision
+    let current = same && s.online && revision == s.revision
+    let project = match s.server { .Some(old) => old.project_id == server.project_id, .None => true }
+    ts_drop_requests(mut s)
+    s.version += 1
+    if current { return }
+    if !same {
+        s.rows = []
+        s.listed = false
+        s.omitted = 0
+        s.touched = 0
+    }
+    // An input id means nothing in another show.
+    if !project { s.input = 0 }
+    s.list_from = .None
+    s.list_need = revision
+    s.server = .Some(server.clone())
+    s.revision = revision
+    s.online = true
+    ts_open_view(mut s)
+}
+
+/// Call when the connection is lost. No later answer can be mistaken for one
+/// of the next connection.
+pub fn TitleSync.disconnect(mut s: TitleSync) {
+    if !s.online { return }
+    ts_drop_requests(mut s)
+    s.online = false
+    s.list_from = .None
+    s.view = .None
+    s.due = false
+    s.version += 1
+}
+
+/// Follows one title, or none with 0. Safe to call on every pass.
+pub fn TitleSync.select(mut s: TitleSync, input: u64) {
+    if s.input == input { return }
+    s.input = input
+    s.title_retry = TsRetry {}
+    if s.online { ts_open_view(mut s) }
+    s.version += 1
+}
+
+/// Reads the list and the selected title again and ends any delay, for a
+/// Refresh or Retry button. What is on screen stays until the answers.
+pub fn TitleSync.refresh(mut s: TitleSync) {
+    s.list_retry.at = 0
+    s.title_retry.at = 0
+    if !s.online { return }
+    s.list_from = .None
+    s.due = s.view.is_some()
+    s.version += 1
+}
+
+priv fn ts_drop_requests(mut s: TitleSync) {
+    s.flight = .None
+    s.list_pages = .None
+    s.field_pages = .None
+    s.list_retry = TsRetry {}
+    s.title_retry = TsRetry {}
+}
+
+priv fn ts_open_view(mut s: TitleSync) {
+    s.view = .None
+    s.field_pages = .None
+    s.due = false
+    let .Some(server) = s.server.clone() else { return }
+    if s.input == 0 { return }
+    s.view = .Some(freemix.protocol.TitleDeskView.new(server, freemix.protocol.WireInputId { value: s.input }, s.revision))
+    s.due = true
+}
+
+// ---- Durable revisions ---------------------------------------------------
+
+/// Call once for every durable batch, with the impacts of all its events in
+/// order, or none. Do it together with advancing the session's own revision.
+pub fn TitleSync.commit(mut s: TitleSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    impacts: Vec<TitleImpact>) -> TitleCommit {
+    if !s.online || s.server != .Some(server.clone()) { return .Foreign }
+    if revision <= s.revision { return .Repeated }
+    let gap = revision - s.revision > 1
+    s.revision = revision
+    let list = gap
+    let title = gap
+    for impact in impacts {
+        match impact {
+            .Fields { .. } => {}
+            .Inputs { change } => {
+                if ts_moves_list(s, change) { list = true }
+                if ts_moves_title(s, change) { title = true }
+            }
+            .History | .Titles => {
+                list = true
+                title = true
+            }
+        }
+    }
+    // Only the last change of a title has its fields after this revision.
+    let landed: Vec<u64> = []
+    for k in 0..impacts.len() {
+        let .Fields { change } = impacts[impacts.len() - 1 - k] else { continue }
+        if landed.contains(change.input.value) { continue }
+        landed.push(change.input.value)
+        s.touched = revision
+        // An unreadable record may be about any title.
+        if (try change.validate()).is_err() {
+            list = true
+            title = true
+            continue
+        }
+        ts_land_title(mut s, server, change)
+        if ts_land_row(mut s, change) { list = true }
+    }
+    if list { ts_lose_list(mut s, revision) }
+    if title { ts_lose_title(mut s, revision) }
+    ts_publish_list(mut s)
+    ts_publish_title(mut s)
+    if gap { .Gap } else { .Applied }
+}
+
+priv fn ts_row_at(rows: [TsRow], input: u64) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].row.input.value == input { return .Some(i) } }
+    .None
+}
+
+// Whether the input is a title as far as is known. Only a current and whole
+// list can rule it out.
+priv fn ts_may_be_title(s: TitleSync, input: u64) -> bool {
+    ts_list_wanted(s) || s.omitted > 0 || ts_row_at(s.rows, input).is_some()
+}
+
+priv fn ts_moves_list(s: TitleSync, change: freemix.protocol.InputChange) -> bool {
+    match change {
+        .Added { .. } | .Reordered { .. } => true,
+        .Categories { .. } => false,
+        .Removed { inputs } => inputs.any { id => ts_may_be_title(s, id.value) },
+        .Renamed { input, .. } => ts_may_be_title(s, input.value),
+        .Updated { row, replaced } => {
+            if replaced { return true }
+            if !ts_may_be_title(s, row.row.input.value) { return false }
+            // Closing unloads a title and reopening loads it. Its color,
+            // category and pause do not matter here.
+            let ready = match ts_row_at(s.rows, row.row.input.value) { .Some(i) => s.rows[i].row.ready, .None => false }
+            row.row.lifecycle.closed == ready || ts_list_wanted(s)
+        },
+    }
+}
+
+priv fn ts_moves_title(s: TitleSync, change: freemix.protocol.InputChange) -> bool {
+    match change {
+        .Added { rows, .. } => rows.any { item => item.row.input.value == s.input },
+        .Removed { inputs } => inputs.any { id => id.value == s.input },
+        .Renamed { input, .. } => input.value == s.input,
+        .Updated { row, replaced } => {
+            let ready = match s.view { .Some(view) => view.state.is_some(), .None => false }
+            row.row.input.value == s.input && (replaced || row.row.lifecycle.closed || !ready)
+        },
+        .Reordered { .. } | .Categories { .. } => false,
+    }
+}
+
+// Applies a checked change to the selected title.
+priv fn ts_land_title(mut s: TitleSync, server: freemix.protocol.ServerIdentity, change: freemix.protocol.TitleChange) {
+    let .Some(next) = s.view.clone() else { return }
+    if next.input != change.input { return }
+    if change.state.is_none() { return ts_lose_title(mut s, s.revision) }
+    if (try next.observe(server, s.revision, change)) != .Ok(true) { return }
+    s.view = .Some(move next)
+    s.field_pages = .None
+    s.due = false
+    s.title_retry = TsRetry {}
+    s.version += 1
+}
+
+// Applies a checked change to its row, also in a list being read. Returns
+// whether the list must be read again.
+priv fn ts_land_row(mut s: TitleSync, change: freemix.protocol.TitleChange) -> bool {
+    let again = false
+    if s.list_pages.clone() is .Some(p) {
+        if ts_row_at(p.rows, change.input.value) is .Some(i) && p.rows[i].seen < s.revision {
+            if !p.rows[i].row.ready && change.state.is_none() { again = true }
+            p.rows[i] = ts_changed_row(p.rows[i], change, s.revision)
+            s.list_pages = .Some(move p)
+        }
+    }
+    let .Some(i) = ts_row_at(s.rows, change.input.value) else { return again || (!ts_list_wanted(s) && s.omitted == 0) }
+    if s.rows[i].seen >= s.revision { return again }
+    if !s.rows[i].row.ready && change.state.is_none() { again = true }
+    ts_set_row(mut s, i, ts_changed_row(s.rows[i], change, s.revision))
+    again
+}
+
+// Without a state only the revision is known. Edits do not add fields.
+priv fn ts_changed_row(old: TsRow, change: freemix.protocol.TitleChange, revision: u64) -> TsRow {
+    if change.state is .Some(state) { return ts_state_row(state, revision) }
+    let next = old.clone()
+    next.seen = revision
+    if next.row.ready { next.row.field_revision = change.field_revision }
+    move next
+}
+
+priv fn ts_state_row(state: freemix.protocol.TitleState, revision: u64) -> TsRow {
+    TsRow { seen: revision, row: freemix.protocol.TitleSummary {
+        input: state.input, name: state.name.clone(), ready: true, field_revision: state.field_revision, fields: state.total,
+    } }
+}
+
+priv fn ts_set_row(mut s: TitleSync, i: u64, next: TsRow) {
+    if s.rows[i].row != next.row { s.version += 1 }
+    s.rows[i] = next.clone()
+}
+
+// ---- Reading again -------------------------------------------------------
+
+priv fn ts_lose_list(mut s: TitleSync, revision: u64) {
+    s.list_need = std.num.max(s.list_need, revision)
+    // Pages read at or after that revision already include it.
+    if s.list_pages is .Some(p) && p.first < revision { s.list_pages = .None }
+}
+
+priv fn ts_lose_title(mut s: TitleSync, revision: u64) {
+    let .Some(next) = s.view.clone() else { return }
+    // An answer can be ahead of the durable stream.
+    if next.revision >= revision { return }
+    if s.field_pages is .Some(p) && p.first < revision {
+        s.field_pages = .None
+        s.version += 1
+    }
+    if next.state.is_some() { s.version += 1 }
+    next.state = .None
+    next.revision = revision
+    s.view = .Some(move next)
+    s.due = true
+}
+
+priv fn ts_list_wanted(s: TitleSync) -> bool {
+    match s.list_from { .Some(from) => from < s.list_need, .None => true }
+}
+
+priv fn ts_fail(mut s: TitleSync, title: bool, reason: str, now_ms: u64, slow: bool = false) {
+    let r = if title { s.title_retry.clone() } else { s.list_retry.clone() }
+    let wait = std.num.min(TS_RETRY_MS << std.num.min(r.failures, 4).to_u32(), TS_RETRY_MAX_MS)
+    r.failures = r.failures.saturating_add(1)
+    r.at = now_ms.saturating_add(if slow { TS_REFUSED_MS } else { wait })
+    if r.problem != reason { s.version += 1 }
+    r.problem = reason.clone()
+    if title { s.title_retry = move r } else { s.list_retry = move r }
+}
+
+// ---- Requests and answers ------------------------------------------------
+
+/// The next request, at most one at a time. It counts as sent from here on.
+/// Call on every pass while connected, whether or not anything changed.
+pub fn TitleSync.next(mut s: TitleSync, now_ms: u64) -> Option<freemix.protocol.TitleDeskRequest> {
+    if !s.online { return .None }
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < TS_ANSWER_MS { return .None }
+        let title = ts_title_of(f.query)
+        let wanted = match title { .Some(input) => input == s.input, .None => true }
+        s.flight = .None
+        // Pages already read stay valid.
+        if wanted { ts_fail(mut s, title.is_some(), "The daemon did not answer the title request in time.", now_ms) }
+    }
+    // The revisions some pages were read at may never come.
+    if s.list_pages is .Some(p) && p.done is .Some(at) && now_ms.saturating_sub(at) >= TS_ANSWER_MS {
+        s.list_pages = .None
+        ts_fail(mut s, false, "The title list is ahead of the show.", now_ms)
+    }
+    if s.field_pages is .Some(p) && p.done is .Some(at) && now_ms.saturating_sub(at) >= TS_ANSWER_MS {
+        s.field_pages = .None
+        ts_fail(mut s, true, "The title is ahead of the show.", now_ms)
+    }
+    if s.view is .Some(view) && view.fault == .Some(.NotReady) && now_ms >= s.recheck_at { s.due = true }
+    let title_open = match s.field_pages { .Some(p) => p.done.is_none(), .None => true }
+    let title = s.view.is_some() && s.due && title_open && now_ms >= s.title_retry.at
+    let list_open = match s.list_pages { .Some(p) => p.done.is_none(), .None => true }
+    let list = ts_list_wanted(s) && list_open && now_ms >= s.list_retry.at
+    if !title && !list { return .None }
+    // Take turns, so that neither can hold up the other.
+    let query: freemix.protocol.TitleQuery = if title && !(list && s.asked_title) {
+        .Title { input: freemix.protocol.WireInputId { value: s.input },
+            offset: match s.field_pages { .Some(p) => p.state.fields.len().to_u32(), .None => 0 } }
+    } else { .Index { offset: match s.list_pages { .Some(p) => p.rows.len().to_u32(), .None => 0 } } }
+    s.asked_title = query is .Title { .. }
+    s.serial += 1
+    let id = "${s.nonce}-title${s.serial}"
+    s.flight = .Some(TsFlight { id: id.clone(), query, at: now_ms, base: s.revision })
+    .Some(freemix.protocol.TitleDeskRequest { request_id: id, query })
+}
+
+priv fn ts_title_of(query: freemix.protocol.TitleQuery) -> Option<u64> {
+    match query { .Title { input, .. } => .Some(input.value), .Index { .. } => .None }
+}
+
+/// The daemon answered a request with an error. `reason` is shown to the
+/// operator. False when it is not about the request in flight.
+pub fn TitleSync.refuse(mut s: TitleSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if !s.online || f.id != request_id { return false }
+    s.flight = .None
+    let title = ts_title_of(f.query)
+    if title is .Some(input) && input != s.input { return true }
+    ts_fail(mut s, title.is_some(), reason, now_ms, !retryable)
+    true
+}
+
+/// Takes an answer. Everything but the one to the request in flight, from the
+/// connected server, is ignored.
+pub fn TitleSync.receive(mut s: TitleSync, message: freemix.protocol.TitleDeskMessage, now_ms: u64) -> TitleReceipt {
+    let .Some(f) = s.flight.clone() else { return .Ignored }
+    if !s.online || f.id != message.request_id || s.server != .Some(message.server.clone()) { return .Ignored }
+    s.flight = .None
+    let title = ts_title_of(f.query)
+    if title is .Some(input) && input != s.input { return .Overtaken }
+    // The daemon cannot answer from before a revision it had already sent.
+    if message.revision < f.base || (try message.validate()).is_err() { return ts_reject(mut s, title.is_some(), now_ms) }
+    match f.query {
+        .Title { input, offset } => match message.reply {
+            .Title { state } if state.input == input => ts_take_fields(mut s, offset, state, message.revision, now_ms),
+            .Unavailable { input: about, .. } if about == input => ts_take_fault(mut s, message, now_ms),
+            _ => ts_reject(mut s, true, now_ms),
+        },
+        .Index { offset } => match message.reply {
+            .Index { offset: at, total, titles } => ts_take_rows(mut s, offset, at, total, titles, message.revision, now_ms),
+            _ => ts_reject(mut s, false, now_ms),
+        },
+    }
+}
+
+priv fn ts_reject(mut s: TitleSync, title: bool, now_ms: u64) -> TitleReceipt {
+    if title { s.field_pages = .None } else { s.list_pages = .None }
+    ts_fail(mut s, title, "The daemon sent titles Studio cannot use.", now_ms)
+    .Rejected
+}
+
+priv fn ts_take_fault(mut s: TitleSync, message: freemix.protocol.TitleDeskMessage, now_ms: u64) -> TitleReceipt {
+    let .Some(old) = s.view.clone() else { return .Overtaken }
+    if message.revision < old.revision { return .Overtaken }
+    let next = old.clone()
+    if (try next.install(message)) != .Ok(true) { return ts_reject(mut s, true, now_ms) }
+    if next.fault != old.fault || old.state.is_some() || s.field_pages.is_some() || !s.title_retry.problem.is_empty() { s.version += 1 }
+    let unknown = next.fault == .Some(.UnknownTitle)
+    s.view = .Some(move next)
+    s.field_pages = .None
+    s.due = false
+    s.title_retry = TsRetry {}
+    s.recheck_at = now_ms.saturating_add(TS_NOT_READY_MS)
+    let .Some(i) = ts_row_at(s.rows, s.input) else { return .Applied }
+    if s.rows[i].seen > message.revision { return .Applied }
+    if unknown {
+        // A list that still has the removed title is older than this answer.
+        if s.rows[i].seen < message.revision { ts_lose_list(mut s, message.revision) }
+        return .Applied
+    }
+    let row = s.rows[i].clone()
+    row.seen = message.revision
+    row.row.ready = false
+    row.row.fields = 0
+    row.row.field_revision = 0
+    ts_set_row(mut s, i, row)
+    .Applied
+}
+
+priv fn ts_field_bytes(fields: [freemix.protocol.TitleFieldState]) -> u64 {
+    let bytes: u64 = 0
+    for f in fields {
+        match f.value {
+            .Text { text } => { bytes += text.len() }
+            .Image { asset: .Some(uri) } => { bytes += uri.len() }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+// Pages of one title may come from several revisions: other parts of the show
+// change all the time. They fit when the title itself did not change.
+priv fn ts_take_fields(mut s: TitleSync, asked: u32, page: freemix.protocol.TitleState, revision: u64, now_ms: u64) -> TitleReceipt {
+    let .Some(view) = s.view.clone() else { return .Overtaken }
+    if revision < view.revision { return .Overtaken }
+    let p = match s.field_pages.clone() {
+        .Some(open) => open,
+        .None => {
+            // The pages before this one are out of date.
+            if asked != 0 { return .Overtaken }
+            TsFields { first: revision, last: revision, state: freemix.protocol.TitleState { fields: [], offset: 0, ..page.clone() } }
+        }
+    }
+    let have = p.state.fields.len()
+    let fits = page.offset == asked && asked.to_u64() == have && revision >= p.last && page.total == p.state.total &&
+        page.field_revision == p.state.field_revision && page.name == p.state.name
+    if fits && have > 0 && !page.fields.is_empty() && page.fields[0].field.value <= p.state.fields[have - 1].field.value { fits = false }
+    if !fits {
+        // Only a change between two pages explains pages that disagree.
+        if page.offset > asked || revision <= p.first { return ts_reject(mut s, true, now_ms) }
+        s.field_pages = .None
+        s.title_retry.at = now_ms.saturating_add(TS_PAUSE_MS)
+        s.version += 1
+        return .Overtaken
+    }
+    if page.fields.is_empty() && have < page.total.to_u64() { return ts_reject(mut s, true, now_ms) }
+    for f in page.fields { p.state.fields.push(f.clone()) }
+    if ts_field_bytes(p.state.fields) > freemix.protocol.MAX_TITLE_FIELD_BYTES { return ts_reject(mut s, true, now_ms) }
+    p.last = revision
+    if p.state.is_complete() { p.done = .Some(now_ms) }
+    s.field_pages = .Some(move p)
+    s.version += 1
+    ts_publish_title(mut s)
+    .Applied
+}
+
+// Shows the title once it is complete. Pages of several revisions wait for
+// the durable stream, which tells whether the title changed between them.
+priv fn ts_publish_title(mut s: TitleSync) {
+    let .Some(p) = s.field_pages.clone() else { return }
+    let .Some(next) = s.view.clone() else { return }
+    if p.done.is_none() || (p.first != p.last && s.revision < p.last) { return }
+    next.revision = p.last
+    next.state = .Some(p.state.clone())
+    next.fault = .None
+    s.view = .Some(move next)
+    s.field_pages = .None
+    s.due = false
+    s.title_retry = TsRetry {}
+    s.version += 1
+    // A title that finished loading, or an answer ahead of the stream.
+    if ts_row_at(s.rows, s.input) is .Some(i) && s.rows[i].seen <= p.last {
+        ts_set_row(mut s, i, ts_state_row(p.state, p.last))
+    }
+}
+
+priv fn ts_take_rows(mut s: TitleSync, asked: u32, at: u32, total: u32, titles: Vec<freemix.protocol.TitleSummary>,
+    revision: u64, now_ms: u64) -> TitleReceipt {
+    // It lacks an edit that already came. The pages before it do not.
+    if revision < s.touched { return .Overtaken }
+    let p = match s.list_pages.clone() {
+        .Some(open) => open,
+        .None => {
+            // The pages before this one, or its own revision, are out of date.
+            if asked != 0 || revision < s.list_need { return .Overtaken }
+            TsList { first: revision, last: revision, total }
+        }
+    }
+    let fits = at == asked && total == p.total && revision >= p.last && at.to_u64() == p.rows.len()
+    for row in titles { if ts_row_at(p.rows, row.input.value).is_some() { fits = false } }
+    if !fits {
+        if at > asked || revision <= p.first { return ts_reject(mut s, false, now_ms) }
+        s.list_pages = .None
+        s.list_retry.at = now_ms.saturating_add(TS_PAUSE_MS)
+        return .Overtaken
+    }
+    let goal = std.num.min(total.to_u64(), MAX_LISTED_TITLES)
+    if titles.is_empty() && p.rows.len() < goal { return ts_reject(mut s, false, now_ms) }
+    for row in titles { if p.rows.len() < goal { p.rows.push(TsRow { row: row.clone(), seen: revision }) } }
+    p.last = revision
+    if p.rows.len() == goal { p.done = .Some(now_ms) }
+    s.list_pages = .Some(move p)
+    ts_publish_list(mut s)
+    .Applied
+}
+
+// Replaces the list once it is complete, under the same rule as a title.
+priv fn ts_publish_list(mut s: TitleSync) {
+    let .Some(p) = s.list_pages.clone() else { return }
+    if p.done.is_none() || (p.first != p.last && s.revision < p.last) { return }
+    s.rows = p.rows.clone()
+    s.omitted = p.total - p.rows.len().to_u32()
+    s.listed = true
+    // Changes up to the last page were applied while the list waited.
+    s.list_from = .Some(p.last)
+    s.list_retry = TsRetry {}
+    s.list_pages = .None
+    s.version += 1
+}

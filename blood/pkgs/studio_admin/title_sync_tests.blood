@@ -1,0 +1,467 @@
+namespace freemix.studio_admin
+
+// Pure: no transport, clock, storage or tasks.
+
+priv fn ty_server(epoch: u64 = 1, project: str = "42") -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: epoch, log_id: "log" }
+}
+
+priv fn ty_id(input: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: input } }
+
+priv fn ty_text(size: u64, piece: str) -> str {
+    let out = ""
+    for _ in 0..size { out.push(piece) }
+    move out
+}
+
+// `count` text fields at field revision `edit`. The first one holds it too.
+priv fn ty_state(input: u64, count: u64, edit: u64, size: u64 = 1) -> freemix.protocol.TitleState {
+    let fields: Vec<freemix.protocol.TitleFieldState> = []
+    for i in 0..count {
+        fields.push(freemix.protocol.TitleFieldState {
+            field: freemix.protocol.WireTitleFieldId { value: i + 1 }, name: "F${i + 1}", exposed: true, revision: if i == 0 { edit } else { 0 },
+            value: .Text { text: if i == 0 { "v${edit}" } else { ty_text(size, "\u{1}") } } })
+    }
+    freemix.protocol.TitleState { input: ty_id(input), name: "Title ${input}", field_revision: edit, offset: 0, total: count.to_u32(), fields }
+}
+
+// Control characters take six bytes each once encoded: this needs two pages.
+priv fn ty_long(input: u64, edit: u64) -> freemix.protocol.TitleState { ty_state(input, 4, edit, 4_000) }
+
+priv fn ty_change(state: freemix.protocol.TitleState, whole: bool = true) -> TitleImpact {
+    .Fields { change: freemix.protocol.TitleChange {
+        input: state.input, field_revision: state.field_revision, state: if whole { .Some(state.clone()) } else { .None } } }
+}
+
+priv fn ty_removed(input: u64) -> TitleImpact { .Inputs { change: .Removed { inputs: [ty_id(input)] } } }
+
+priv fn ty_updated(input: u64, closed: bool, replaced: bool = false) -> TitleImpact {
+    .Inputs { change: .Updated { replaced, row: freemix.protocol.InputUpdate { row: freemix.protocol.InputStatus {
+        input: ty_id(input), name: "Title ${input}", movie: false,
+        lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed, offline: .None },
+    } } } }
+}
+
+priv fn ty_row(input: u64, edit: u64 = 1, fields: u32 = 2) -> freemix.protocol.TitleSummary {
+    freemix.protocol.TitleSummary { input: ty_id(input), name: "Title ${input}", ready: true, field_revision: edit, fields }
+}
+
+priv fn ty_rows(first: u64, count: u64) -> Vec<freemix.protocol.TitleSummary> {
+    let out: Vec<freemix.protocol.TitleSummary> = []
+    for i in 0..count { out.push(ty_row(first + i)) }
+    out
+}
+
+priv fn ty_page(offset: u32, total: u32, titles: Vec<freemix.protocol.TitleSummary>) -> freemix.protocol.TitleReply {
+    .Index { offset, total, titles: titles.clone() }
+}
+
+priv fn ty_answer(request: freemix.protocol.TitleDeskRequest, revision: u64, reply: freemix.protocol.TitleReply) -> freemix.protocol.TitleDeskMessage {
+    freemix.protocol.TitleDeskMessage { request_id: request.request_id.clone(), server: ty_server(), revision, reply: reply.clone() }
+}
+
+priv fn ty_title(input: u64, offset: u32 = 0) -> freemix.protocol.TitleQuery { .Title { input: ty_id(input), offset } }
+
+// Asks, checks what was asked, and answers it.
+priv fn ty_serve(mut s: TitleSync, now: u64, query: freemix.protocol.TitleQuery, revision: u64, reply: freemix.protocol.TitleReply) -> Option<TitleReceipt> {
+    let .Some(request) = s.next(now) else { return .None }
+    if request.query != query || (try request.validate()).is_err() { return .None }
+    .Some(s.receive(ty_answer(request, revision, reply), now))
+}
+
+// Titles 1 to 3 with 2 fields each and title 2 selected, all at revision 5.
+priv fn ty_ready() -> TitleSync fails { freemix.protocol.WireError } {
+    let s = TitleSync.new("run1")?
+    s.connect(ty_server(), 5)
+    s.select(2)
+    if ty_serve(mut s, 0, ty_title(2), 5, .Title { state: ty_state(2, 2, 1) }) != .Some(.Applied) ||
+        ty_serve(mut s, 0, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3))) != .Some(.Applied) || s.next(0).is_some() {
+        fail freemix.protocol.WireError.InvalidField { field: "test", value: "not ready" }
+    }
+    s
+}
+
+priv fn ty_shown(s: TitleSync) -> Option<freemix.protocol.TitleState> {
+    match s.selected() { .Some(view) => view.state.clone(), .None => .None }
+}
+
+priv fn ty_fault(s: TitleSync) -> Option<freemix.protocol.TitleFault> {
+    match s.selected() { .Some(view) => view.fault, .None => .None }
+}
+
+test "title sync: one correlated request at a time loads the title, then the list" {
+    assert (try TitleSync.new("bad nonce")).is_err()
+    let s = TitleSync.new("run1")?
+    assert s.next(0).is_none() && s.commit(ty_server(), 1, []) == .Foreign
+    s.connect(ty_server(), 5)
+    s.select(2)
+    let .Some(first) = s.next(0) else { return assert false }
+    assert first.query == ty_title(2) && s.next(1).is_none()
+    let good = ty_answer(first, 5, .Title { state: ty_state(2, 2, 1) })
+    for other in [freemix.protocol.TitleDeskMessage { request_id: "run1-title9", ..good.clone() },
+        freemix.protocol.TitleDeskMessage { server: ty_server(2), ..good.clone() }] {
+        assert s.receive(other, 1) == .Ignored && s.next(1).is_none()
+    }
+    assert s.receive(good, 1) == .Applied && s.receive(good, 1) == .Ignored && ty_shown(s) == .Some(ty_state(2, 2, 1))
+    assert s.total().is_none() && s.refreshing()
+    assert ty_serve(mut s, 1, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3))) == .Some(.Applied)
+    assert s.total() == .Some(3) && s.titles() == ty_rows(1, 3) && !s.refreshing() && s.next(1_000_000).is_none()
+}
+
+test "title sync: unrelated changes and carried edits neither ask nor flicker" {
+    let s = ty_ready()?
+    let version = s.version()
+    for revision in 6..=40u64 { assert s.commit(ty_server(), revision, []) == .Applied }
+    // Coloring a title and closing a camera do not concern titles.
+    assert s.commit(ty_server(), 41, [ty_updated(2, false), ty_updated(9, true), ty_removed(9)]) == .Applied
+    assert s.version() == version && s.revision() == 41 && s.next(1).is_none()
+    for edit in 2..=30u64 {
+        assert s.commit(ty_server(), 40 + edit, [ty_change(ty_state(2, 2, edit))]) == .Applied
+        assert ty_shown(s) == .Some(ty_state(2, 2, edit)) && s.titles()[1] == ty_row(2, edit) && s.next(edit).is_none() && !s.refreshing()
+    }
+    // Another title's edit changes its row alone.
+    assert s.commit(ty_server(), 71, [ty_change(ty_state(3, 2, 8))]) == .Applied
+    assert s.titles()[2] == ty_row(3, 8) && ty_shown(s) == .Some(ty_state(2, 2, 30)) && s.next(100).is_none()
+}
+
+test "title sync: a long title pages across unrelated revisions and shows whole" {
+    let s = ty_ready()?
+    let whole = ty_long(2, 2)
+    let first = whole.page(0)
+    let at = first.fields.len().to_u32()
+    assert at > 0 && at < 4 && whole.page(at).fields.len() == 4 - at.to_u64()
+    // The change does not fit its record: the old fields go at once.
+    let _ = s.commit(ty_server(), 6, [ty_change(whole, false)])
+    assert ty_shown(s).is_none() && s.titles()[1].field_revision == 2 && !s.refreshing()
+    assert ty_serve(mut s, 0, ty_title(2), 6, .Title { state: first }) == .Some(.Applied)
+    assert ty_shown(s).is_none() && s.partial() is .Some(part) && part.fields.len() == at.to_u64() && part.total == 4
+    let _ = s.commit(ty_server(), 7, [])
+    // Ahead of the stream: held until revision 9 shows nothing changed.
+    assert ty_serve(mut s, 0, ty_title(2, at), 9, .Title { state: whole.page(at) }) == .Some(.Applied)
+    assert ty_shown(s).is_none() && s.next(1).is_none()
+    let _ = s.commit(ty_server(), 8, [])
+    assert ty_shown(s).is_none()
+    let _ = s.commit(ty_server(), 9, [])
+    assert ty_shown(s) == .Some(whole) && s.partial().is_none() && s.next(1).is_none()
+}
+
+test "title sync: an edit between two pages never mixes them" {
+    let s = ty_ready()?
+    let old = ty_long(2, 2)
+    let new = ty_long(2, 3)
+    let at = old.page(0).fields.len().to_u32()
+    let _ = s.commit(ty_server(), 6, [ty_change(old, false)])
+    let _ = ty_serve(mut s, 0, ty_title(2), 6, .Title { state: old.page(0) })
+    // The answer reveals the edit before its event.
+    assert ty_serve(mut s, 0, ty_title(2, at), 7, .Title { state: new.page(at) }) == .Some(.Overtaken)
+    assert s.partial().is_none() && s.next(99).is_none() && s.problem().is_empty()
+    assert ty_serve(mut s, 100, ty_title(2), 7, .Title { state: new.page(0) }) == .Some(.Applied)
+    let _ = s.commit(ty_server(), 7, [ty_change(new, false)])
+    assert s.partial().is_some()
+    // The event reveals the next edit before the answer.
+    let .Some(late) = s.next(100) else { return assert false }
+    let _ = s.commit(ty_server(), 8, [ty_change(ty_long(2, 4), false)])
+    assert s.partial().is_none() && s.receive(ty_answer(late, 7, .Title { state: new.page(at) }), 100) == .Overtaken
+    // A remove and undo can bring back the same field revision, so pages held
+    // for the stream go when it shows the title was touched.
+    let last = ty_long(2, 4)
+    let _ = ty_serve(mut s, 100, ty_title(2), 8, .Title { state: last.page(0) })
+    let _ = ty_serve(mut s, 100, ty_title(2, at), 10, .Title { state: last.page(at) })
+    let _ = s.commit(ty_server(), 9, [ty_removed(2)])
+    assert s.partial().is_none() && ty_shown(s).is_none()
+}
+
+test "title sync: malformed titles are rejected and never shown" {
+    let whole = ty_long(2, 2)
+    let first = whole.page(0)
+    let at = first.fields.len().to_u32()
+    let tail = whole.page(at)
+    let again = tail.clone()
+    again.fields[0].field = first.fields[0].field
+    let empty = freemix.protocol.TitleState { fields: [], ..tail.clone() }
+    let other = freemix.protocol.TitleState { input: ty_id(3), ..tail.clone() }
+    let more = freemix.protocol.TitleState { total: 9, ..tail.clone() }
+    let renamed = freemix.protocol.TitleState { name: "Other", ..tail.clone() }
+    // Each page is within the limit but the title is not.
+    let heavy = tail.clone()
+    heavy.fields[0].value = .Text { text: ty_text(3_000, "字") }
+    let newer = tail.clone()
+    newer.fields[0].revision = 9
+    for page in [again, empty, other, more, renamed, heavy, newer, first.clone()] {
+        let s = ty_ready()?
+        let _ = s.commit(ty_server(), 6, [ty_change(whole, false)])
+        assert ty_serve(mut s, 0, ty_title(2), 6, .Title { state: first.clone() }) == .Some(.Applied)
+        assert ty_serve(mut s, 0, ty_title(2, at), 6, .Title { state: page.clone() }) == .Some(.Rejected)
+        assert ty_shown(s).is_none() && s.partial().is_none() && !s.problem().is_empty() && s.next(499).is_none()
+        assert ty_serve(mut s, 500, ty_title(2), 6, .Title { state: ty_state(2, 2, 2) }) == .Some(.Applied) && s.problem().is_empty()
+    }
+    // A record that contradicts itself is not used, and neither is what it replaced.
+    let s = ty_ready()?
+    let broken: TitleImpact = .Fields { change: freemix.protocol.TitleChange { input: ty_id(3), field_revision: 9, state: .Some(ty_state(2, 2, 9)) } }
+    assert s.commit(ty_server(), 6, [broken]) == .Applied && ty_shown(s).is_none() && s.refreshing()
+}
+
+test "title sync: bad list pages are rejected and never published" {
+    let twice = ty_rows(65, 2)
+    twice[1] = ty_row(3)
+    let bad = [ty_page(64, 66, twice), ty_page(64, 66, []), ty_page(64, 67, ty_rows(65, 2)), ty_page(65, 66, ty_rows(65, 1)),
+        ty_page(64, 66, [ty_row(65), ty_row(65)]), ty_page(64, 65, ty_rows(65, 2)), .Unavailable { input: ty_id(1), fault: .UnknownTitle }]
+    for reply in bad {
+        let s = TitleSync.new("run1")?
+        s.connect(ty_server(), 5)
+        assert ty_serve(mut s, 0, .Index { offset: 0 }, 5, ty_page(0, 66, ty_rows(1, 64))) == .Some(.Applied)
+        assert ty_serve(mut s, 0, .Index { offset: 64 }, 5, reply) == .Some(.Rejected) && s.total().is_none() && !s.problem().is_empty()
+        assert s.next(499).is_none() && ty_serve(mut s, 500, .Index { offset: 0 }, 5, ty_page(0, 1, ty_rows(1, 1))) == .Some(.Applied)
+        assert s.total() == .Some(1) && s.problem().is_empty()
+    }
+}
+
+test "title sync: a long list includes edits that land while it is read" {
+    let s = TitleSync.new("run1")?
+    s.connect(ty_server(), 5)
+    let _ = ty_serve(mut s, 0, .Index { offset: 0 }, 5, ty_page(0, 66, ty_rows(1, 64)))
+    // The first page gets the edit in place; the next one is asked again.
+    let .Some(late) = s.next(0) else { return assert false }
+    let _ = s.commit(ty_server(), 6, [ty_change(ty_state(4, 3, 7)), ty_change(ty_state(65, 3, 8))])
+    assert s.receive(ty_answer(late, 5, ty_page(64, 66, ty_rows(65, 2))), 0) == .Overtaken
+    assert ty_serve(mut s, 0, .Index { offset: 64 }, 8, ty_page(64, 66, [ty_row(65, 9, 3), ty_row(66)])) == .Some(.Applied) && s.total().is_none()
+    // Revision 7 is already in the second page but not in the first.
+    let _ = s.commit(ty_server(), 7, [ty_change(ty_state(5, 3, 2)), ty_change(ty_state(65, 3, 8))])
+    let _ = s.commit(ty_server(), 8, [])
+    assert s.total() == .Some(66) && !s.refreshing()
+    let rows = s.titles()
+    assert rows[3] == ty_row(4, 7, 3) && rows[4] == ty_row(5, 2, 3) && rows[64] == ty_row(65, 9, 3) && rows[65] == ty_row(66)
+    // A roster change starts it over, and the old list stays meanwhile.
+    let _ = s.commit(ty_server(), 9, [ty_removed(1)])
+    let _ = ty_serve(mut s, 0, .Index { offset: 0 }, 9, ty_page(0, 65, ty_rows(2, 64)))
+    let _ = s.commit(ty_server(), 10, [ty_removed(2)])
+    assert s.titles() == rows && ty_serve(mut s, 0, .Index { offset: 0 }, 10, ty_page(0, 1, ty_rows(3, 1))) == .Some(.Applied)
+    assert s.total() == .Some(1) && s.next(1_000_000).is_none()
+}
+
+test "title sync: an oversized list is capped and does not ask forever" {
+    let s = TitleSync.new("run1")?
+    s.connect(ty_server(), 5)
+    let total = std.u32.MAX
+    for page in 0..16u64 {
+        let at = (page * 64).to_u32()
+        assert ty_serve(mut s, 0, .Index { offset: at }, 5, ty_page(at, total, ty_rows(page * 64 + 1, 64))) == .Some(.Applied)
+    }
+    assert s.titles().len() == MAX_LISTED_TITLES && s.total() == .Some(total.to_u64()) && s.omitted() == total - 1_024 && s.next(1_000_000).is_none()
+    // A title past the cap still opens, and its edits do not reload the list.
+    s.select(5_000)
+    assert ty_serve(mut s, 0, ty_title(5_000), 5, .Title { state: ty_state(5_000, 1, 1) }) == .Some(.Applied)
+    let _ = s.commit(ty_server(), 6, [ty_change(ty_state(5_000, 1, 2))])
+    assert ty_shown(s) == .Some(ty_state(5_000, 1, 2)) && s.next(0).is_none()
+}
+
+test "title sync: closing, loading, replacing and removing the selected title" {
+    let s = ty_ready()?
+    let _ = s.commit(ty_server(), 6, [ty_updated(2, true)])
+    assert ty_shown(s).is_none() && s.refreshing()
+    let closed = ty_rows(1, 3)
+    closed[1] = freemix.protocol.TitleSummary { ready: false, field_revision: 0, fields: 0, ..ty_row(2) }
+    assert ty_serve(mut s, 0, ty_title(2), 6, .Unavailable { input: ty_id(2), fault: .NotReady }) == .Some(.Applied)
+    assert ty_serve(mut s, 0, .Index { offset: 0 }, 6, ty_page(0, 3, closed)) == .Some(.Applied) && ty_fault(s) == .Some(.NotReady)
+    // Loading makes no event, so it is checked slowly and without flicker.
+    let version = s.version()
+    assert s.next(1_999).is_none()
+    assert ty_serve(mut s, 2_000, ty_title(2), 6, .Unavailable { input: ty_id(2), fault: .NotReady }) == .Some(.Applied)
+    assert s.version() == version && s.next(3_999).is_none()
+    assert ty_serve(mut s, 4_000, ty_title(2), 6, .Title { state: ty_state(2, 2, 1) }) == .Some(.Applied)
+    assert ty_shown(s) == .Some(ty_state(2, 2, 1)) && s.titles() == ty_rows(1, 3) && s.next(1_000_000).is_none()
+    // Fields that come with a replacement are current.
+    let _ = s.commit(ty_server(), 7, [ty_updated(2, false, true), ty_change(ty_state(2, 3, 0))])
+    assert ty_shown(s) == .Some(ty_state(2, 3, 0)) && s.refreshing()
+    assert ty_serve(mut s, 4_000, .Index { offset: 0 }, 7, ty_page(0, 3, [ty_row(1), ty_row(2, 0, 3), ty_row(3)])) == .Some(.Applied)
+    let _ = s.commit(ty_server(), 8, [ty_removed(2)])
+    assert ty_shown(s).is_none()
+    assert ty_serve(mut s, 4_000, ty_title(2), 8, .Unavailable { input: ty_id(2), fault: .UnknownTitle }) == .Some(.Applied)
+    assert ty_serve(mut s, 4_000, .Index { offset: 0 }, 8, ty_page(0, 2, [ty_row(1), ty_row(3)])) == .Some(.Applied)
+    assert ty_fault(s) == .Some(.UnknownTitle) && s.total() == .Some(2) && s.next(1_000_000).is_none()
+    // An undo restores it.
+    let _ = s.commit(ty_server(), 9, [.History])
+    assert ty_serve(mut s, 4_000, ty_title(2), 9, .Title { state: ty_state(2, 3, 0) }) == .Some(.Applied) && ty_shown(s).is_some()
+}
+
+test "title sync: answers and changes may overtake each other" {
+    let s = ty_ready()?
+    let _ = s.commit(ty_server(), 6, [ty_change(ty_state(2, 2, 2), false)])
+    let .Some(slow) = s.next(0) else { return assert false }
+    let _ = s.commit(ty_server(), 7, [ty_change(ty_state(2, 2, 3))])
+    assert s.receive(ty_answer(slow, 6, .Title { state: ty_state(2, 2, 2) }), 0) == .Overtaken && ty_shown(s) == .Some(ty_state(2, 2, 3))
+    // Only the last change of a title in a batch counts.
+    let _ = s.commit(ty_server(), 8, [.History, ty_change(ty_state(2, 2, 4), false), ty_change(ty_state(2, 2, 5))])
+    assert ty_shown(s) == .Some(ty_state(2, 2, 5)) && s.titles()[1].field_revision == 5
+    let _ = ty_serve(mut s, 0, .Index { offset: 0 }, 8, ty_page(0, 3, [ty_row(1), ty_row(2, 5), ty_row(3)]))
+    // Older than a change it had already sent: impossible.
+    let _ = s.commit(ty_server(), 9, [ty_change(ty_state(2, 2, 6), false)])
+    assert ty_serve(mut s, 0, ty_title(2), 8, .Title { state: ty_state(2, 2, 5) }) == .Some(.Rejected)
+    // An answer ahead of the durable stream already has the changes to come.
+    assert ty_serve(mut s, 500, ty_title(2), 11, .Title { state: ty_state(2, 2, 8) }) == .Some(.Applied) && s.problem().is_empty()
+    let _ = s.commit(ty_server(), 10, [ty_change(ty_state(2, 2, 7))])
+    assert ty_shown(s) == .Some(ty_state(2, 2, 8)) && s.titles()[1].field_revision == 8
+    let _ = s.commit(ty_server(), 11, [ty_change(ty_state(2, 2, 8), false)])
+    assert ty_shown(s) == .Some(ty_state(2, 2, 8)) && s.next(500).is_none()
+}
+
+test "title sync: timeouts and refusals back off without blocking the other query" {
+    let s = TitleSync.new("run1")?
+    s.connect(ty_server(), 5)
+    s.select(2)
+    let .Some(lost) = s.next(0) else { return assert false }
+    assert s.next(4_999).is_none()
+    assert ty_serve(mut s, 5_000, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3))) == .Some(.Applied)
+    assert s.problem().contains("in time") && s.receive(ty_answer(lost, 5, .Title { state: ty_state(2, 2, 1) }), 5_001) == .Ignored
+    let now = 5_500u64
+    for wait in [1_000u64, 2_000, 4_000, 8_000, 8_000, 8_000] {
+        let .Some(request) = s.next(now) else { return assert false }
+        assert !s.refuse("run1-title1", "Old", true, now) && s.refuse(request.request_id, "Busy", true, now) && s.problem() == "Busy"
+        assert s.next(now + wait - 1).is_none()
+        now += wait
+    }
+    let .Some(request) = s.next(now) else { return assert false }
+    assert s.refuse(request.request_id, "Not allowed", false, now) && s.next(now + 29_999).is_none()
+    s.refresh()
+    assert ty_serve(mut s, now, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3))) == .Some(.Applied)
+    assert ty_serve(mut s, now, ty_title(2), 5, .Title { state: ty_state(2, 2, 1) }) == .Some(.Applied) && s.problem().is_empty()
+    s.disconnect()
+    s.connect(ty_server(), 5)
+    // A page that times out is asked again without losing those before it.
+    let whole = ty_long(2, 1)
+    let at = whole.page(0).fields.len().to_u32()
+    let _ = ty_serve(mut s, now, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3)))
+    assert ty_serve(mut s, now, ty_title(2), 5, .Title { state: whole.page(0) }) == .Some(.Applied) && s.next(now).is_some()
+    assert s.next(now + 5_000).is_none() && ty_serve(mut s, now + 5_500, ty_title(2, at), 5, .Title { state: whole.page(at) }) == .Some(.Applied)
+    assert ty_shown(s) == .Some(whole)
+}
+
+test "title sync: pages ahead of a silent stream are dropped, not held forever" {
+    let s = ty_ready()?
+    let whole = ty_long(2, 2)
+    let at = whole.page(0).fields.len().to_u32()
+    let _ = s.commit(ty_server(), 6, [ty_change(whole, false)])
+    let _ = ty_serve(mut s, 0, ty_title(2), 6, .Title { state: whole.page(0) })
+    let _ = ty_serve(mut s, 0, ty_title(2, at), 9, .Title { state: whole.page(at) })
+    assert ty_shown(s).is_none() && s.next(4_999).is_none() && s.next(5_000).is_none() && !s.problem().is_empty() && s.partial().is_none()
+    assert s.next(5_500) is .Some(request) && request.query == ty_title(2)
+}
+
+test "title sync: gaps, repeats, restarts and other shows" {
+    let s = ty_ready()?
+    assert s.commit(ty_server(), 5, [.Titles]) == .Repeated && s.commit(ty_server(2), 6, [.Titles]) == .Foreign && s.next(0).is_none()
+    // A snapshot that adds nothing keeps everything.
+    s.connect(ty_server(), 5)
+    assert ty_shown(s).is_some() && !s.refreshing() && s.next(0).is_none()
+    // The record that reveals a gap is still current for its own title.
+    assert s.commit(ty_server(), 9, [ty_change(ty_state(2, 2, 4))]) == .Gap && s.refreshing() && ty_shown(s) == .Some(ty_state(2, 2, 4))
+    assert s.commit(ty_server(), 11, []) == .Gap && ty_shown(s).is_none()
+    let .Some(old) = s.next(0) else { return assert false }
+    // A snapshot in the middle of a request: it is asked again under a new id.
+    s.connect(ty_server(), 11)
+    let .Some(again) = s.next(0) else { return assert false }
+    assert again.request_id != old.request_id && s.receive(ty_answer(old, 11, .Title { state: ty_state(2, 2, 4) }), 0) == .Ignored
+    s.disconnect()
+    assert s.next(0).is_none() && s.selected().is_none() && s.receive(ty_answer(again, 11, .Title { state: ty_state(2, 2, 4) }), 0) == .Ignored
+    s.connect(ty_server(), 12)
+    assert s.total() == .Some(3) && s.refreshing() && ty_shown(s).is_none()
+    // A restarted server counts from the start: nothing of the old one stays.
+    s.connect(ty_server(2), 1)
+    assert s.total().is_none() && s.selected() is .Some(view) && view.input == ty_id(2) && view.server == ty_server(2) && view.revision == 1
+    s.connect(ty_server(3, "77"), 1)
+    assert s.selected().is_none() && s.next(0) is .Some(request) && request.query == .Index { offset: 0 }
+}
+
+test "title sync: selecting another title drops the answer for the last one" {
+    let s = ty_ready()?
+    s.select(3)
+    let .Some(third) = s.next(0) else { return assert false }
+    s.select(1)
+    assert s.next(0).is_none() && s.receive(ty_answer(third, 5, .Title { state: ty_state(3, 2, 1) }), 0) == .Overtaken && s.problem().is_empty()
+    let version = s.version()
+    s.select(1)
+    assert s.version() == version
+    assert ty_serve(mut s, 0, ty_title(1), 5, .Title { state: ty_state(1, 2, 1) }) == .Some(.Applied) && ty_shown(s) == .Some(ty_state(1, 2, 1))
+    // A refresh reads both again under what is shown.
+    s.refresh()
+    assert ty_shown(s).is_some() && s.total() == .Some(3)
+    let _ = ty_serve(mut s, 0, .Index { offset: 0 }, 5, ty_page(0, 3, ty_rows(1, 3)))
+    assert ty_serve(mut s, 0, ty_title(1), 5, .Title { state: ty_state(1, 2, 1) }) == .Some(.Applied) && s.next(0).is_none()
+    s.select(0)
+    assert s.selected().is_none() && s.next(0).is_none()
+}
+
+// At most two fields from `offset` on: small pages keep the model light.
+priv fn ty_half(state: freemix.protocol.TitleState, offset: u32) -> freemix.protocol.TitleState {
+    let from = offset.to_u64()
+    let fields: Vec<freemix.protocol.TitleFieldState> = []
+    for i in from..std.num.min(from + 2, state.fields.len()) { fields.push(state.fields[i].clone()) }
+    freemix.protocol.TitleState { offset, fields, ..state.clone() }
+}
+
+// A daemon model: the client sees a delayed stream and delayed answers.
+test "title sync: any order of edits, delays and losses ends at the daemon's state" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4 {
+        // Title k + 1 is at field revision edits[k]. Title 2 needs two pages.
+        let edits: Vec<u64> = [1, 1, 1]
+        let revision = 5u64
+        let stream: Vec<(u64, Vec<TitleImpact>)> = []
+        let waiting: Vec<freemix.protocol.TitleDeskMessage> = []
+        let s = TitleSync.new("run1")?
+        s.connect(ty_server(), 5)
+        s.select(2)
+        let now = 0u64
+        for step in 0..140u64 {
+            let calm = step >= 100
+            now += if calm { 9_000 } else { t.uint_span(0, 400) }
+            if !calm && t.pick(3) == 0 {
+                revision += 1
+                let impacts: Vec<TitleImpact> = []
+                match t.pick(5) {
+                    0 | 1 => {}
+                    2 => {
+                        let i = t.pick(edits.len())
+                        edits[i] += 1
+                        impacts.push(if i == 1 { ty_change(ty_state(2, 4, edits[1]), false) } else { ty_change(ty_state(i + 1, 2, edits[i])) })
+                    }
+                    3 => {
+                        if edits.len() < 90 { for _ in 0..40 { edits.push(1) } } else { while edits.len() > 3 { let _ = edits.try_remove(edits.len() - 1) } }
+                        impacts.push(.Titles)
+                    }
+                    _ => impacts.push(.History),
+                }
+                stream.push((revision, impacts))
+            }
+            if !stream.is_empty() && (calm || t.bool()) {
+                let .Some(batch) = stream.try_remove(0) else { return assert false }
+                assert s.commit(ty_server(), batch.0, batch.1) == .Applied
+            }
+            if !waiting.is_empty() && (calm || t.bool()) {
+                let .Some(message) = waiting.try_remove(0) else { return assert false }
+                assert s.receive(message, now) != .Rejected
+            }
+            // Whatever is shown is one whole title.
+            if ty_shown(s) is .Some(state) { assert state == ty_state(2, 4, state.field_revision) }
+            if s.next(now) is .Some(request) && (calm || t.pick(8) != 0) {
+                let reply: freemix.protocol.TitleReply = match request.query {
+                    .Title { input, offset } => {
+                        assert input == ty_id(2)
+                        .Title { state: ty_half(ty_state(2, 4, edits[1]), offset) }
+                    }
+                    .Index { offset } => {
+                        let from = std.num.min(offset.to_u64(), edits.len())
+                        let rows = ty_rows(from + 1, std.num.min(edits.len() - from, 64))
+                        for i in 0..rows.len() {
+                            rows[i].field_revision = edits[from + i]
+                            if from + i == 1 { rows[i].fields = 4 }
+                        }
+                        ty_page(from.to_u32(), edits.len().to_u32(), rows)
+                    }
+                }
+                waiting.push(ty_answer(request, revision, reply))
+            }
+        }
+        assert s.revision() == revision && !s.refreshing() && s.titles().map { row => row.field_revision } == edits
+        assert ty_shown(s) == .Some(ty_state(2, 4, edits[1])) && s.problem().is_empty()
+    }
+}
