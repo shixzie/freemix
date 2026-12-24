@@ -1,0 +1,99 @@
+namespace freemix.control
+
+// The whole way from a scoreboard action to the pixels of a title on air, with
+// the engine's own steps. Nothing is saved, sent or opened.
+
+priv fn sbc_text(id: u64, name: str, at: i32, field: u64) -> freemix.titles.Element {
+    let style = freemix.titles.TextStyle { size_px: 14, color: freemix.titles.COLOR_WHITE, ..freemix.titles.TextStyle.default() }
+    freemix.titles.Element.new_text(freemix.titles.ElementId.new(id), name, freemix.titles.Bounds.new(at, 4, 56, 24), freemix.titles.FieldId.new(field), style)
+}
+
+/// Input 2 is a scoreboard on overlay 1; clock 1 is its game clock.
+priv fn sbc_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Score", 200u32, 32u32, freemix.titles.COLOR_BLACK)
+    let rows: [(str, freemix.titles.FieldValue); 4] = [("Home score", .Number(8)), ("Away score", .Text("6")), ("Home name", .Text("Hawks")), ("Period", .Text("Q1"))]
+    for i in 0..rows.len() { template.fields.push(freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(i + 1), rows[i].0, rows[i].1)) }
+    template.elements.push(sbc_text(1, "Home", 4, 1))
+    template.elements.push(sbc_text(2, "Away", 70, 2))
+    let spec = freemix.titles.ProductionClockSpec.new("Game", .CountDown, 0)
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(3), "Clock", freemix.titles.Bounds.new(136, 4, 60, 24), spec,
+        freemix.titles.TextStyle { size_px: 14, color: freemix.titles.COLOR_WHITE, ..freemix.titles.TextStyle.default() }))
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { assert false; return show }
+    show.inputs[1].source = .Title
+    show.inputs[1].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/score.fmtitle" } })
+    show.titles.push(freemix.engine.ShowTitle { input: tk_input(2), runtime, template_id: 1, on_air_channel: .None })
+    let commands: Vec<freemix.engine.EngineCommand> = [.SelectPreview { input: tk_input(3) }, .TitleTake { input: tk_input(2), channel: 1 },
+        .EditProductionClock { edit: .Put { clock: freemix.model.ProductionClock { id: 1, name: "Game", kind: .ShowElapsed },
+            setup: freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 } } }]
+    for command in commands {
+        let out = freemix.engine.step(show, command)
+        assert out.accepted()
+        show = out.show
+    }
+    show
+}
+
+priv fn sbc_edit(show: freemix.engine.ShowState, actions: [freemix.titles.ScoreboardAction]) -> freemix.protocol.TitleCommand
+    fails { freemix.titles.ScoreboardDeskError } {
+    let live = show.titles[0].runtime.scene.fields
+    let edit = freemix.titles.scoreboard_desk_edit(live, .Basketball, actions)?
+    let fields = edit.updates.map { u => freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: u.field.value }, value: public_title_value(u.value) } }
+    .Fields { input: tk_wire(2), base_revision: live.revision, require: .OnAir, fields }
+}
+
+priv fn sbc_picture(show: freemix.engine.ShowState) -> Vec<u8> fails { freemix.titles.RenderError } {
+    let scene = freemix.engine.production_clock_scene(show, tk_input(2), .None) ?? show.titles[0].runtime.scene.clone()
+    freemix.titles.render_scene_hold(scene)?.data
+}
+
+// Whether two pictures differ between two columns.
+priv fn sbc_differs(a: Vec<u8>, b: Vec<u8>, from: u64, to: u64) -> bool {
+    for y in 0..32u64 { for x in from..to { for c in 0..4u64 {
+        let at = (y * 200 + x) * 4 + c
+        if a[at] != b[at] { return true }
+    } } }
+    false
+}
+
+test "scoreboard desk: points on air reach the drawn title in one saved revision, and only their own place" {
+    let show = sbc_show()
+    let before = sbc_picture(show)?
+    let (next, _) = tk_run(show, sbc_edit(show, [.AdjustScore { side: .Home, delta: 2 }])?)
+    assert next.titles[0].runtime.scene.fields.values[0] == .Number(10) && next.titles[0].runtime.revision() == 1
+    assert next.inputs[1].saved_kind is .Some(.Title { title }) && title.field_revision == 1 && title.fields.len() == 1
+    let after = sbc_picture(next)?
+    assert sbc_differs(before, after, 4, 60) && !sbc_differs(before, after, 70, 200)
+}
+
+test "scoreboard desk: two operators who add points at once cannot lose one" {
+    let show = sbc_show()
+    let mine = sbc_edit(show, [.AdjustScore { side: .Home, delta: 2 }])?
+    let theirs = sbc_edit(show, [.AdjustScore { side: .Home, delta: 3 }])?
+    let away = sbc_edit(show, [.AdjustScore { side: .Away, delta: 1 }])?
+    let (first, _) = tk_run(show, mine)
+    assert tk_refusal(first, theirs, false).ends_with("/title_revision_conflict") && tk_refusal(first, mine, false).ends_with("/title_revision_conflict")
+    // The other team's points were not touched, so they still count.
+    let (both, _) = tk_run(first, away)
+    assert freemix.titles.scoreboard_desk_text(both.titles[0].runtime.scene.fields, .AwayScore) == .Some("7")
+    let (last, _) = tk_run(both, sbc_edit(both, [.AdjustScore { side: .Home, delta: 3 }])?)
+    assert last.titles[0].runtime.scene.fields.values[0] == .Number(13)
+}
+
+test "scoreboard desk: the clock that the title names runs in the picture, under the operator's permission" {
+    let show = sbc_show()
+    let before = sbc_picture(show)?
+    let rows = clock_desk_rows(show, .None)
+    let start = freemix.protocol.ClockDeskCommand.Operate { clock: 1, fingerprint: rows[0].fingerprint, operation: .Start }
+    let .Ok(.Operate { name, operation }) = clock_desk_plan(start, show) else { return assert false }
+    let out = freemix.engine.step(show, .ControlClock { name, operation })
+    assert out.accepted()
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let run = out.show
+    freemix.engine.tick_production_clocks(mut run, 150, mut events)
+    let after = sbc_picture(run)?
+    assert sbc_differs(before, after, 136, 200) && !sbc_differs(before, after, 0, 130)
+    // The title was not edited, and the two halves need different roles.
+    assert run.titles[0].runtime.revision() == 0
+    assert clock_desk_action(start) == .Transition && sbc_edit(show, [.NextPeriod])?.edits_project()
+}

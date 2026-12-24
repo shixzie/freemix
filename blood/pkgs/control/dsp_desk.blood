@@ -1,0 +1,210 @@
+namespace freemix.control
+
+// The strips' processing racks between the wire and the engine (AU-005).
+// Everything here is pure: it checks, plans and describes.
+
+/// Every edit is audio work. `ControlAudio` covers it.
+pub fn dsp_desk_action(command: freemix.protocol.DspDeskCommand) -> freemix.auth.Action { .AudioMixer }
+
+/// The gate for commands, reads and receipts alike.
+pub fn dsp_desk_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if freemix.protocol.dsp_desk_allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(dsp_refusal(.PermissionDenied, "caller", "dsp_forbidden", "strip processing needs the audio permission and a native client"))
+}
+
+priv fn dsp_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+/// Changes with any value that is heard, live switches included. Only those
+/// who may read the rack get it: the durable event leaves it out.
+pub fn dsp_desk_fingerprint(dsp: freemix.model.StripDsp) -> u32 {
+    (std.hash.xxh64(std.bytes.of_str(std.json.encode(dsp)), 0) & 0xffff_ffff).to_u32()
+}
+
+// ------------------------------- records -------------------------------
+
+priv fn dsp_wire_band(b: freemix.model.StripEqBand) -> freemix.protocol.DspDeskBand {
+    freemix.protocol.DspDeskBand {
+        enabled: b.enabled, frequency_hz: b.frequency_hz, gain_millidb: b.gain_millidb, q_milli: b.q_milli,
+        kind: match b.kind { .LowShelf => .LowShelf, .Peak => .Peak, .HighShelf => .HighShelf },
+    }
+}
+
+priv fn dsp_model_band(b: freemix.protocol.DspDeskBand) -> freemix.model.StripEqBand {
+    freemix.model.StripEqBand {
+        enabled: b.enabled, frequency_hz: b.frequency_hz, gain_millidb: b.gain_millidb, q_milli: b.q_milli,
+        kind: match b.kind { .LowShelf => .LowShelf, .Peak => .Peak, .HighShelf => .HighShelf },
+    }
+}
+
+priv fn dsp_model_gate(g: freemix.protocol.DspDeskGate) -> freemix.model.StripGate {
+    freemix.model.StripGate {
+        enabled: g.enabled, threshold_millidb: g.threshold_millidb, range_millidb: g.range_millidb,
+        attack_us: g.attack_us, hold_us: g.hold_us, release_us: g.release_us,
+    }
+}
+
+priv fn dsp_model_expander(e: freemix.protocol.DspDeskExpander) -> freemix.model.StripExpander {
+    freemix.model.StripExpander {
+        enabled: e.enabled, threshold_millidb: e.threshold_millidb, ratio_milli: e.ratio_milli,
+        attack_us: e.attack_us, release_us: e.release_us, range_millidb: e.range_millidb,
+    }
+}
+
+priv fn dsp_model_compressor(c: freemix.protocol.DspDeskCompressor) -> freemix.model.StripCompressor {
+    freemix.model.StripCompressor {
+        enabled: c.enabled, threshold_millidb: c.threshold_millidb, ratio_milli: c.ratio_milli, attack_us: c.attack_us,
+        release_us: c.release_us, knee_millidb: c.knee_millidb, makeup_millidb: c.makeup_millidb,
+    }
+}
+
+priv fn dsp_model_limiter(l: freemix.protocol.DspDeskLimiter) -> freemix.model.StripLimiter {
+    freemix.model.StripLimiter { enabled: l.enabled, ceiling_millidb: l.ceiling_millidb, release_us: l.release_us }
+}
+
+/// A rack for the wire, with every value as it is.
+pub fn dsp_desk_rack(d: freemix.model.StripDsp) -> freemix.protocol.DspDeskRack {
+    let g = d.gate
+    let e = d.expander
+    let c = d.compressor
+    freemix.protocol.DspDeskRack {
+        bypass: d.bypass, delay_enabled: d.delay.enabled, delay_us: d.delay.delay_us, invert_polarity: d.invert_polarity,
+        high_pass_enabled: d.high_pass.enabled, high_pass_hz: d.high_pass.frequency_hz, eq_enabled: d.eq.enabled,
+        bands: d.eq.bands.map { b => dsp_wire_band(b) },
+        gate: freemix.protocol.DspDeskGate {
+            enabled: g.enabled, threshold_millidb: g.threshold_millidb, range_millidb: g.range_millidb,
+            attack_us: g.attack_us, hold_us: g.hold_us, release_us: g.release_us,
+        },
+        expander: freemix.protocol.DspDeskExpander {
+            enabled: e.enabled, threshold_millidb: e.threshold_millidb, ratio_milli: e.ratio_milli,
+            attack_us: e.attack_us, release_us: e.release_us, range_millidb: e.range_millidb,
+        },
+        compressor: freemix.protocol.DspDeskCompressor {
+            enabled: c.enabled, threshold_millidb: c.threshold_millidb, ratio_milli: c.ratio_milli, attack_us: c.attack_us,
+            release_us: c.release_us, knee_millidb: c.knee_millidb, makeup_millidb: c.makeup_millidb,
+        },
+        limiter: freemix.protocol.DspDeskLimiter {
+            enabled: d.limiter.enabled, ceiling_millidb: d.limiter.ceiling_millidb, release_us: d.limiter.release_us,
+        },
+    }
+}
+
+/// Validates nothing: the command and the engine do.
+pub fn dsp_desk_model(r: freemix.protocol.DspDeskRack) -> freemix.model.StripDsp {
+    freemix.model.StripDsp {
+        bypass: r.bypass, invert_polarity: r.invert_polarity,
+        delay: freemix.model.StripDelay { enabled: r.delay_enabled, delay_us: r.delay_us },
+        high_pass: freemix.model.StripHighPass { enabled: r.high_pass_enabled, frequency_hz: r.high_pass_hz },
+        eq: freemix.model.StripEq { enabled: r.eq_enabled, bands: r.bands.map { b => dsp_model_band(b) } },
+        gate: dsp_model_gate(r.gate), expander: dsp_model_expander(r.expander),
+        compressor: dsp_model_compressor(r.compressor), limiter: dsp_model_limiter(r.limiter),
+    }
+}
+
+// ------------------------------- planning -------------------------------
+
+priv fn dsp_change(operation: freemix.protocol.DspDeskOperation) -> freemix.engine.StripDspChange {
+    match operation {
+        .Bypass { bypass } => .Bypass { bypass },
+        .Delay { enabled, delay_us } => .Delay { delay: freemix.model.StripDelay { enabled, delay_us } },
+        .Polarity { inverted } => .Polarity { inverted },
+        .HighPass { enabled, frequency_hz } => .HighPass { high_pass: freemix.model.StripHighPass { enabled, frequency_hz } },
+        .Eq { enabled } => .EqSwitch { enabled },
+        .Band { band, settings } => .EqBand { at: band.to_u64(), band: dsp_model_band(settings) },
+        .Gate { settings } => .Gate { gate: dsp_model_gate(settings) },
+        .Expander { settings } => .Expander { expander: dsp_model_expander(settings) },
+        .Compressor { settings } => .Compressor { compressor: dsp_model_compressor(settings) },
+        .Limiter { settings } => .Limiter { limiter: dsp_model_limiter(settings) },
+        .Rack { rack } => .Rack { dsp: dsp_desk_model(rack) },
+    }
+}
+
+/// The engine's edit for a command. `show` and `revision` must be the
+/// authority's now, and the command must name that revision, the input's
+/// generation and the rack it was made from. Padlocks are the engine's to
+/// refuse.
+pub fn dsp_desk_plan(command: freemix.protocol.DspDeskCommand, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    revision: u64, expected_revision: Option<u64>) -> Result<freemix.engine.StripDspEdit, ControlRefusal> {
+    dsp_desk_access(caller)?
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "dsp" }
+        return .Err(ControlRefusal.invalid(field, "invalid_dsp_command", "the processing command has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a processing command must name its revision"))
+    }
+    if expected != revision {
+        return .Err(dsp_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the command is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let input = wire_input(command.input)?
+    let .Some(index) = show.input_index(input) else {
+        return .Err(dsp_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
+    }
+    let row = show.inputs[index]
+    if row.generation != command.generation {
+        return .Err(dsp_refusal(.Conflict, "generation", "input_changed", "the input was replaced or reopened; read its processing again"))
+    }
+    if dsp_desk_fingerprint(freemix.engine.heard_strip_dsp(row)) != command.fingerprint {
+        return .Err(dsp_refusal(.Conflict, "fingerprint", "dsp_changed", "the strip's processing was changed; read it again"))
+    }
+    .Ok(freemix.engine.StripDspEdit { input, generation: command.generation, change: dsp_change(command.operation) })
+}
+
+/// For the durable event, from the engine event's input.
+pub fn dsp_desk_change(input: freemix.types.InputId) -> freemix.protocol.DspDeskChange {
+    freemix.protocol.DspDeskChange { input: snapshot_wire_input(input) }
+}
+
+/// The journal's audit record. No value: the project delta beside it is what
+/// recovery reads.
+pub fn dsp_desk_audit(command: freemix.protocol.DspDeskCommand) -> str {
+    let head = "{\"operation\":\"${command.token()}\",\"input\":${command.input.value}"
+    if command.operation is .Band { band, .. } { head.push(",\"band\":${band}") }
+    head.push("}")
+    head
+}
+
+// ------------------------------- readback -------------------------------
+
+priv fn dsp_desk_state(show: freemix.engine.ShowState, row: freemix.engine.ShowInput) -> freemix.protocol.DspDeskState {
+    let dsp = freemix.engine.heard_strip_dsp(row)
+    let saved = freemix.model.StripDsp {}
+    if row.saved_strip is .Some(strip) { saved = strip.dsp.clone() }
+    freemix.protocol.DspDeskState {
+        input: snapshot_wire_input(row.id), name: animation_label(row.name, "Input ${row.id.value}", []),
+        generation: row.generation, fingerprint: dsp_desk_fingerprint(dsp), locked: show.project_locked || row.locked,
+        switched_live: dsp != saved, rack: dsp_desk_rack(dsp),
+    }
+}
+
+/// Answers a read. `show` and `revision` must be of one authority state.
+pub fn dsp_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+    -> Result<freemix.protocol.DspDeskMessage, ControlRefusal> {
+    dsp_desk_access(caller)?
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("query", "invalid_dsp_query", "the processing query is invalid"))
+    }
+    let input = wire_input(request.query.input)?
+    let .Some(index) = show.input_index(input) else {
+        return .Err(dsp_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
+    }
+    let message = freemix.protocol.DspDeskMessage {
+        request_id: request.request_id.clone(), server: server.clone(), revision, state: dsp_desk_state(show, show.inputs[index]),
+    }
+    if (try message.validate()).is_err() {
+        return .Err(dsp_refusal(.Internal, "query", "unreadable_dsp", "the strip's processing cannot be sent"))
+    }
+    .Ok(move message)
+}
+
+/// `dsp_desk_reply` while holding the authority lock.
+pub fn editor_dsp(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
+    -> Result<freemix.protocol.DspDeskMessage, ControlRefusal> {
+    dsp_desk_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), caller, request)
+}

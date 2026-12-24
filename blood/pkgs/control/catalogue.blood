@@ -20,14 +20,23 @@ priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.
         .Replay => .Replay,
         .ProgramFeed => .MixFeed { feed: .Program },
         .PreviewFeed => .MixFeed { feed: .Preview },
+        // `catalogue_plan` takes scenes first. No saved source stands for one,
+        // so anyone else gets an empty document, which the engine refuses.
+        .Scene { .. } => .Document {},
     }
 }
 
 priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if operation is .Replace { source: .Scene { .. }, .. } {
+        return .Err(ControlRefusal.invalid("source", "not_replaceable", "a scene cannot replace an input; add it as a new input"))
+    }
     if (try operation.validate()).is_err() {
         return .Err(ControlRefusal.invalid("inputs", "invalid_operation", "invalid catalogue operation"))
     }
     let command: freemix.engine.EngineCommand = match operation {
+        .Create { input, name, source: .Scene { scene } } => .Catalogue { edit: .CreateScene {
+            input: wire_input(input)?, name: name.clone(), scene: saved_scene_id(scene),
+        } },
         .Create { input, name, source } => .Catalogue { edit: .Create {
             input: wire_input(input)?, name: name.clone(), source: input_source(source),
         } },
@@ -39,6 +48,7 @@ priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<Contr
         .Reorder { inputs } => .ReorderInputs { inputs: wire_inputs(inputs)? },
         .Pause { input, paused } => .SetInputLifecycle { edit: .SetPaused { input: wire_input(input)?, paused } },
         .Close { input, closed } => .SetInputLifecycle { edit: .SetClosed { input: wire_input(input)?, closed } },
+        .Freeze { input, frozen } => .FreezeInput { input: wire_input(input)?, frozen },
         .Color { input, color } => .SetInputLifecycle { edit: .SetColor {
             input: wire_input(input)?, color: if color is .Some(c) { freemix.model.InputColorLabel.from_token(c.token()) } else { .None },
         } },

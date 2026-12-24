@@ -1,0 +1,369 @@
+namespace freemix.control
+
+// Saved trigger rules between the wire, the project and the running watch
+// (IN-027). Saving a rule needs the right to edit and lets nothing act. An
+// operator arms the rules of one input after reading them. That grant lives
+// only in this process, and it ends when the rule, the input's opening or
+// anything its shortcut leads to changes, also through undo. What an armed
+// rule may do is still decided at each fire, for `input_trigger_caller`.
+
+/// One rule somebody let act, and what it was at that moment.
+@derive(Eq)
+priv struct TriggerGrant {
+    rule: freemix.model.InputTriggerRule
+    generation: u64
+    reach: freemix.engine.InputTriggerReach
+}
+
+/// Never saved and never restored. A new core has none.
+pub struct TriggerGrants {
+    priv rows: Vec<TriggerGrant> = []
+}
+
+priv fn TriggerGrants.holds(grants: TriggerGrants, rule: freemix.model.InputTriggerRule) -> bool {
+    grants.rows.any { grant => grant.rule == rule }
+}
+
+priv fn trigger_forbidden() -> ControlRefusal {
+    title_refusal(.PermissionDenied, "role", "permission_denied", "editing triggers needs a native Graphics or Admin session")
+}
+
+// ------------------------------- mapping -------------------------------
+
+priv fn trigger_saved_event(event: freemix.protocol.TriggerEditEvent) -> freemix.model.InputTriggerEvent {
+    match event {
+        .TransitionIn => .TransitionIn, .TransitionOut => .TransitionOut, .OverlayIn => .OverlayIn, .OverlayOut => .OverlayOut,
+        .Completed => .Completed, .ReplayCompleted => .ReplayCompleted,
+        .PlaybackTime { frames } => .PlaybackTime { frames }, .PlaybackRemaining { frames } => .PlaybackRemaining { frames },
+        .CountdownCompleted { clock } => .CountdownCompleted { clock: clock.clone() },
+        .CountdownTime { clock, value_ms } => .CountdownTime { clock: clock.clone(), value_ms },
+        .CountdownRemaining { clock, remaining_ms } => .CountdownRemaining { clock: clock.clone(), remaining_ms },
+    }
+}
+
+priv fn trigger_wire_event(event: freemix.model.InputTriggerEvent) -> freemix.protocol.TriggerEditEvent {
+    match event {
+        .TransitionIn => .TransitionIn, .TransitionOut => .TransitionOut, .OverlayIn => .OverlayIn, .OverlayOut => .OverlayOut,
+        .Completed => .Completed, .ReplayCompleted => .ReplayCompleted,
+        .PlaybackTime { frames } => .PlaybackTime { frames }, .PlaybackRemaining { frames } => .PlaybackRemaining { frames },
+        .CountdownCompleted { clock } => .CountdownCompleted { clock: clock.clone() },
+        .CountdownTime { clock, value_ms } => .CountdownTime { clock: clock.clone(), value_ms },
+        .CountdownRemaining { clock, remaining_ms } => .CountdownRemaining { clock: clock.clone(), remaining_ms },
+    }
+}
+
+priv fn trigger_saved_rule(input: freemix.types.InputId, rule: freemix.protocol.TriggerEditRule) -> freemix.model.InputTriggerRule {
+    freemix.model.InputTriggerRule {
+        id: rule.rule, input, event: trigger_saved_event(rule.event), shortcut: rule.shortcut, enabled: rule.enabled,
+        delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames, while_active: rule.while_active,
+    }
+}
+
+priv fn trigger_wire_rule(rule: freemix.model.InputTriggerRule) -> freemix.protocol.TriggerEditRule {
+    freemix.protocol.TriggerEditRule {
+        rule: rule.id, event: trigger_wire_event(rule.event), shortcut: rule.shortcut, enabled: rule.enabled,
+        delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames, while_active: rule.while_active,
+    }
+}
+
+priv fn trigger_rows_fingerprint(rules: Vec<freemix.model.InputTriggerRule>) -> u32 {
+    let wire = rules.map { rule => trigger_wire_rule(rule) }
+    freemix.protocol.trigger_edit_fingerprint(wire.view_of())
+}
+
+// ------------------------------- commands -------------------------------
+
+priv fn trigger_engine_refusal(why: freemix.command.Rejection) -> ControlRefusal {
+    let out = ControlRefusal {
+        code: why.code.as_str(), field: "rule", issue: "refused", message: why.message.clone(),
+        retryable: false, reason: refusal_code_from_rejection(why.code),
+    }
+    if !why.fields.is_empty() {
+        out.field = why.fields[0].field.clone()
+        out.issue = why.fields[0].code.clone()
+    }
+    out
+}
+
+/// The input's rules after one operation.
+priv fn trigger_rules_after(old: Vec<freemix.model.InputTriggerRule>, input: freemix.types.InputId,
+    operation: freemix.protocol.TriggerEditOperation) -> Result<Vec<freemix.model.InputTriggerRule>, ControlRefusal> {
+    let id = match operation {
+        .Add { rule, .. } | .Replace { rule } => rule.rule,
+        .Move { rule, .. } | .Remove { rule } => rule,
+    }
+    let at: Option<u64> = .None
+    for i in 0..old.len() { if old[i].id == id { at = .Some(i) } }
+    let next: Vec<freemix.model.InputTriggerRule> = old.filter { rule => rule.id != id }
+    if operation is .Add { rule, index } {
+        if at.is_some() { return .Err(title_refusal(.Conflict, "rule", "id_in_use", "trigger rule ${id} already exists")) }
+        let place = if index is .Some(i) { i.to_u64() } else { next.len() }
+        return trigger_placed(next, trigger_saved_rule(input, rule), place)
+    }
+    let .Some(place) = at else { return .Err(title_refusal(.NotFound, "rule", "unknown_rule", "the input has no trigger rule ${id}")) }
+    match operation {
+        .Replace { rule } => trigger_placed(next, trigger_saved_rule(input, rule), place),
+        .Move { index, .. } => trigger_placed(next, old[place], index.to_u64()),
+        _ => .Ok(next),
+    }
+}
+
+priv fn trigger_placed(rules: Vec<freemix.model.InputTriggerRule>, rule: freemix.model.InputTriggerRule, index: u64)
+    -> Result<Vec<freemix.model.InputTriggerRule>, ControlRefusal> {
+    if index > rules.len() { return .Err(ControlRefusal.invalid("index", "out_of_range", "the position is outside the list")) }
+    let out: Vec<freemix.model.InputTriggerRule> = []
+    for i in 0..rules.len() {
+        if i == index { out.push(rule.clone()) }
+        out.push(rules[i].clone())
+    }
+    if index == rules.len() { out.push(rule.clone()) }
+    .Ok(out)
+}
+
+/// Checks one edit against the show and the saved rows it is applied to. The
+/// result is one project edit and one undo step. The command must name the
+/// revision, the input's opening and the rules it was made from.
+pub fn trigger_edit_plan(show: freemix.engine.ShowState, rows: Vec<freemix.model.InputTriggerRule>, caller: freemix.ingress.CallerContext,
+    revision: u64, expected_revision: Option<u64>, command: freemix.protocol.TriggerEditCommand)
+    -> Result<freemix.engine.InputTriggerEdit, ControlRefusal> {
+    if !freemix.protocol.trigger_edit_allows(caller.role, caller.web) { return .Err(trigger_forbidden()) }
+    if (try command.validate()) is .Err(why) {
+        let field = match why { .InvalidField { field, .. } => field.clone(), _ => "rule" }
+        return .Err(ControlRefusal.invalid(field, "invalid_trigger_edit", "the trigger edit has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a trigger edit must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the edit is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let input = freemix.types.InputId { value: command.input }
+    let old = freemix.model.input_triggers_of(rows, input)
+    if show.has_input(input) && trigger_rows_fingerprint(old) != command.fingerprint {
+        return .Err(title_refusal(.Conflict, "fingerprint", "triggers_changed", "the input's triggers were changed; read them again"))
+    }
+    let edit = freemix.engine.InputTriggerEdit {
+        input, generation: command.generation, rules: trigger_rules_after(old, input, command.operation)?,
+    }
+    // As the engine does, so that a padlock does not use up the retry key.
+    if freemix.engine.plan_input_triggers(show, rows, edit) is .Err(why) { return .Err(trigger_engine_refusal(why)) }
+    .Ok(move edit)
+}
+
+/// The journal's audit record: which rule, but no value.
+pub fn trigger_edit_audit(command: freemix.protocol.TriggerEditCommand) -> str {
+    "{\"operation\":\"${command.token()}\",\"input\":${command.input},\"rule\":${command.rule()}}"
+}
+
+/// For the durable event. Every session gets it, so it only names the input.
+pub fn trigger_edit_change(input: freemix.types.InputId) -> freemix.protocol.TriggerEditChange {
+    freemix.protocol.TriggerEditChange { input: input.value }
+}
+
+// ------------------------------- the running rules -------------------------------
+
+/// Runs exactly `rules`. One that stays keeps its cooldown and its waiting
+/// actions; those of one that goes are cancelled.
+priv fn InputTriggers.replace_rules(mut triggers: InputTriggers, rules: Vec<freemix.model.InputTriggerRule>, frame: u64) {
+    let next: Vec<InputTriggerRow> = []
+    for rule in rules {
+        let row = InputTriggerRow { rule: rule.clone() }
+        for old in triggers.rows { if old.rule == rule { row = old.clone() } }
+        next.push(move row)
+    }
+    for old in triggers.rows {
+        if !rules.contains(old.rule) { let _ = triggers.cancel(.Some(old.rule.id), frame) }
+    }
+    triggers.rows = move next
+}
+
+priv fn sync_running_triggers(mut triggers: InputTriggers, watch: freemix.engine.InputTriggerWatch, frame: u64) {
+    let rules = watch.rules()
+    if rules != triggers.rows.map({ row => row.rule.clone() }) { triggers.replace_rules(rules, frame) }
+}
+
+/// Puts the armed rules behind those of the launch file, in saved order. All
+/// of them share one watch and one queue, so a chain through both has the
+/// same limits.
+priv fn run_granted_triggers(mut core: ControlCore, before: Vec<freemix.model.InputTriggerRule>, grants: TriggerGrants,
+    rows: Vec<freemix.model.InputTriggerRule>) {
+    let rules = core.input_watch.rules().filter { rule => !before.contains(rule) }
+    for row in rows { if grants.holds(row) { rules.push(row.clone()) } }
+    let queued = core.input_triggers.rows.map { row => row.rule.clone() }
+    if rules == core.input_watch.rules() && rules == queued { return }
+    let frame = core.now_frame
+    core.input_watch.replace_rules(rules, freemix.engine.authority_show_view(core.engine))
+    core.input_triggers.replace_rules(rules, frame)
+}
+
+priv fn trigger_granted(grants: TriggerGrants) -> Vec<freemix.model.InputTriggerRule> { grants.rows.map { grant => grant.rule.clone() } }
+
+priv fn trigger_grant_current(show: freemix.engine.ShowState, rows: Vec<freemix.model.InputTriggerRule>, grant: TriggerGrant) -> bool {
+    let .Some(at) = show.input_index(grant.rule.input) else { return false }
+    rows.contains(grant.rule) && show.inputs[at].generation == grant.generation &&
+        freemix.engine.input_trigger_reach(show, grant.rule.shortcut) == .Some(grant.reach.clone())
+}
+
+/// Ends every grant that no longer fits. Call it after each commit, behind
+/// `InputTriggerWatch.observe`, and before the triggers of a tick run. An
+/// edit that is undone later must not bring a grant back.
+pub fn settle_saved_triggers(mut core: ControlCore, mut grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>) {
+    if grants.rows.is_empty() { return }
+    let before = trigger_granted(grants)
+    let kept: Vec<TriggerGrant> = []
+    for grant in grants.rows {
+        if trigger_grant_current(freemix.engine.authority_show_view(core.engine), rows, grant) { kept.push(grant.clone()) }
+    }
+    grants.rows = move kept
+    run_granted_triggers(mut core, before, grants, rows)
+}
+
+/// Takes back the grants of one input, or all of them. The rules of a launch
+/// file belong to whoever started the engine and stay.
+priv fn disarm_saved_triggers(mut core: ControlCore, mut grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>,
+    input: Option<freemix.types.InputId>) {
+    let before = trigger_granted(grants)
+    grants.rows.retain { grant => input.is_some() && input != .Some(grant.rule.input) }
+    run_granted_triggers(mut core, before, grants, rows)
+}
+
+priv fn trigger_issue_token(why: freemix.engine.InputTriggerLaunchIssue) -> str {
+    match why {
+        .InvalidConfig => "invalid_trigger", .UnknownInput { .. } => "unknown_input", .UnknownShortcut { .. } => "unknown_shortcut",
+        .WrongInput { .. } => "wrong_input", .WrongClock { .. } => "wrong_clock",
+    }
+}
+
+/// Why a rule cannot be armed. The rights are those of `input_trigger_caller`,
+/// for all that the shortcut leads to, whoever saved it.
+priv fn trigger_arm_issue(show: freemix.engine.ShowState, launched: Vec<u64>, rule: freemix.model.InputTriggerRule) -> Option<str>
+    needs { freemix.auth.AuthGate } {
+    if freemix.engine.input_trigger_issue(show, rule) is .Some(why) { return .Some(trigger_issue_token(why)) }
+    // The launch file already runs another rule with this number.
+    if launched.contains(rule.id) { return .Some("id_in_use") }
+    if show.input_index(rule.input) is .Some(at) && show.inputs[at].lifecycle.closed { return .Some("input_closed") }
+    let at = show.shortcut_index(rule.shortcut)?
+    if !show.shortcuts[at].enabled { return .Some("shortcut_disabled") }
+    let needs = shortcut_shown_needs(show, show.shortcuts[at])
+    if needs.refusal.is_some() { return .Some("shortcut_blocked") }
+    if authorize_action(input_trigger_caller(), .FireShortcut).is_err() { return .Some("shortcut_forbidden") }
+    for action in needs.actions {
+        if authorize_action(input_trigger_caller(), action).is_err() { return .Some("shortcut_forbidden") }
+    }
+    .None
+}
+
+priv fn launched_triggers(core: ControlCore, grants: TriggerGrants) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rule in core.input_watch.rules() { if !grants.holds(rule) { out.push(rule.id) } }
+    out
+}
+
+priv fn trigger_stopped(core: ControlCore, rule: u64) -> bool { core.input_triggers.rows.any { row => row.rule.id == rule && row.stopped } }
+
+/// Arms all enabled rules of an input or none. The caller has read exactly
+/// this revision, so nobody changed what a shortcut does in between. Doing it
+/// again changes nothing, except that a stopped rule starts afresh.
+priv fn arm_saved_triggers(mut core: ControlCore, mut grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>,
+    caller: freemix.ingress.CallerContext, input: freemix.types.InputId, generation: u64, fingerprint: u32) -> Option<str>
+    needs { freemix.auth.AuthGate } {
+    if authorize_action(caller, .FireShortcut).is_err() { return .Some("permission_denied") }
+    let show = core.show()
+    let .Some(at) = show.input_index(input) else { return .Some("unknown_input") }
+    let rules = freemix.model.input_triggers_of(rows, input)
+    if show.inputs[at].generation != generation { return .Some("input_changed") }
+    if trigger_rows_fingerprint(rules) != fingerprint { return .Some("triggers_changed") }
+    let launched = launched_triggers(core, grants)
+    let next: Vec<TriggerGrant> = []
+    let running = true
+    for rule in rules {
+        if !rule.enabled { continue }
+        if trigger_arm_issue(show, launched, rule) is .Some(issue) { return .Some(issue) }
+        let .Some(reach) = freemix.engine.input_trigger_reach(show, rule.shortcut) else { return .Some("unknown_shortcut") }
+        running = running && grants.holds(rule) && !trigger_stopped(core, rule.id)
+        next.push(TriggerGrant { rule: rule.clone(), generation, reach })
+    }
+    if next.is_empty() { return .Some("nothing_to_arm") }
+    if running { return .None }
+    disarm_saved_triggers(mut core, mut grants, rows, .Some(input))
+    let before = trigger_granted(grants)
+    for grant in next { grants.rows.push(grant.clone()) }
+    run_granted_triggers(mut core, before, grants, rows)
+    .None
+}
+
+// ------------------------------- private reads -------------------------------
+
+/// The lowest number that neither a saved nor a launched rule has.
+priv fn next_trigger_rule(rows: Vec<freemix.model.InputTriggerRule>, launched: Vec<u64>) -> u64 {
+    if rows.len() >= freemix.model.MAX_INPUT_TRIGGERS { return 0 }
+    let id: u64 = 1
+    while launched.contains(id) || (rows.any { row => row.id == id }) { id += 1 }
+    id
+}
+
+priv fn trigger_sheet(core: ControlCore, grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>, input: freemix.types.InputId)
+    -> freemix.protocol.TriggerEditReply needs { freemix.auth.AuthGate } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(at) = show.input_index(input) else { return .UnknownInput { input: input.value } }
+    let launched = launched_triggers(core, grants)
+    let rules = freemix.model.input_triggers_of(rows, input)
+    let out: Vec<freemix.protocol.TriggerEditRow> = []
+    for rule in rules {
+        let state: freemix.protocol.TriggerEditState = if !rule.enabled { .Disabled }
+            else if !grants.holds(rule) { .Held }
+            else if trigger_stopped(core, rule.id) { .Stopped } else { .Armed }
+        out.push(freemix.protocol.TriggerEditRow { rule: trigger_wire_rule(rule), state, issue: trigger_arm_issue(show, launched, rule) })
+    }
+    .Sheet { sheet: freemix.protocol.TriggerEditSheet {
+        input: input.value, generation: show.inputs[at].generation, fingerprint: trigger_rows_fingerprint(rules),
+        locked: show.project_locked || show.inputs[at].locked, next_rule: next_trigger_rule(rows, launched), rows: out,
+    } }
+}
+
+priv fn trigger_overview(grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>) -> freemix.protocol.TriggerEditReply {
+    let out: Vec<freemix.protocol.TriggerEditInput> = []
+    for row in freemix.model.canonical_input_triggers(rows) {
+        let armed: u32 = if grants.holds(row) { 1 } else { 0 }
+        let last = out.len()
+        if last > 0 && out[last - 1].input == row.input.value {
+            out[last - 1].rules += 1
+            out[last - 1].armed += armed
+        } else { out.push(freemix.protocol.TriggerEditInput { input: row.input.value, rules: 1, armed }) }
+    }
+    .Overview { inputs: out }
+}
+
+/// Answers one private request while the caller holds the authority lock.
+/// `None` when this session may not ask, or the request is invalid. Nothing
+/// here moves the revision, writes the journal or changes the project.
+pub fn trigger_edit_answer(mut core: ControlCore, mut grants: TriggerGrants, rows: Vec<freemix.model.InputTriggerRule>,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest) -> Option<freemix.protocol.TriggerEditMessage>
+    needs { freemix.auth.AuthGate } {
+    if !request.action.allowed(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
+    let reply: freemix.protocol.TriggerEditReply = match request.action {
+        .Overview => trigger_overview(grants, rows),
+        .Input { input } => trigger_sheet(core, grants, rows, freemix.types.InputId { value: input }),
+        .Arm { input, generation, fingerprint, revision, server } => {
+            let id = freemix.types.InputId { value: input }
+            let refused: Option<str> = if server != core.server || revision != core.revision() { .Some("revision_conflict") }
+                else { arm_saved_triggers(mut core, mut grants, rows, caller, id, generation, fingerprint) }
+            if refused is .Some(issue) { .Refused { issue: issue.clone() } } else { trigger_sheet(core, grants, rows, id) }
+        },
+        .Disarm { input } => {
+            let id = freemix.types.InputId { value: input }
+            disarm_saved_triggers(mut core, mut grants, rows, .Some(id))
+            trigger_sheet(core, grants, rows, id)
+        },
+        .DisarmAll => {
+            disarm_saved_triggers(mut core, mut grants, rows, .None)
+            trigger_overview(grants, rows)
+        },
+    }
+    let msg = freemix.protocol.TriggerEditMessage {
+        request_id: request.request_id.clone(), server: core.server.clone(), revision: core.revision(), reply,
+    }
+    if (try msg.validate()).is_err() { return .None }
+    .Some(move msg)
+}

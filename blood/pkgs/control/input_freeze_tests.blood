@@ -1,0 +1,70 @@
+namespace freemix.control
+
+priv fn frz_cmd(tag: str, frozen: bool, at: Option<u64> = .None, input: u64 = 3) -> freemix.protocol.CommandMessage {
+    let cmd = pc_cmd(tag, tag, .Inputs { operation: .Freeze { input: pc_id(input), frozen } })
+    cmd.expected_revision = at
+    move cmd
+}
+
+priv fn frz_pause(tag: str, paused: bool) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .Inputs { operation: .Pause { input: pc_id(3), paused } })
+}
+
+test "input freeze: it is live, keeps undo and redo, and is never written to the project" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        let rename = pc_cmd("name", "name", .Inputs { operation: .Rename { input: pc_id(3), name: "Night" } })
+        assert pc_accepted_revision(control_submit_at(mut core, admin, rename, 1)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, admin, pc_cmd("u", "u", .Undo { expected_edit: 1 }), 2)?) == 2
+        let saved = core.project_template.clone()
+        let history = core.snapshot().edit_history
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_cmd("f", true, .Some(2)), 3)?) == 3
+        assert core.snapshot().frozen_inputs == [pc_id(3)]
+        assert core.snapshot().edit_history == history && core.project_template == saved
+        let .Some(row) = public_input_update(core.show(), freemix.types.InputId { value: 3 }) else { assert false; return }
+        assert row.frozen && !row.row.lifecycle.paused
+        // The redo made before the freeze is still there, and leaves it alone.
+        assert pc_accepted_revision(control_submit_at(mut core, admin, pc_cmd("r", "r", .Redo { expected_edit: 1 }), 4)?) == 4
+        assert core.snapshot().inputs[2].name == "Night" && core.snapshot().frozen_inputs == [pc_id(3)]
+    }
+}
+
+test "input freeze: pause and resume do not release it, and an old receipt cannot freeze again" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        let freeze = frz_cmd("f", true, .Some(0))
+        let receipt = control_submit_at(mut core, admin, freeze, 1)?
+        assert pc_accepted_revision(receipt) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_pause("p", true), 2)?) == 2
+        assert core.snapshot().inputs[2].lifecycle.paused && core.snapshot().frozen_inputs == [pc_id(3)]
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_pause("r", false), 3)?) == 3
+        assert !core.snapshot().inputs[2].lifecycle.paused && core.snapshot().frozen_inputs == [pc_id(3)]
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_pause("p2", true), 4)?) == 4
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_cmd("u", false, .Some(4)), 5)?) == 5
+        assert core.snapshot().inputs[2].lifecycle.paused && core.snapshot().frozen_inputs.is_empty()
+        assert control_submit_at(mut core, admin, freeze, 6)? == receipt
+        assert core.revision() == 5 && core.snapshot().frozen_inputs.is_empty()
+    }
+}
+
+test "input freeze: roles, stale revisions and unknown inputs refuse while padlocks only stop edits" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), frz_cmd("no", true), 1)?) == "forbidden"
+        }
+        assert control_submit_at(mut core, admin, frz_cmd("gone", true, .None, 99), 2)? is .Rejected { .. }
+        assert core.revision() == 0 && core.snapshot().frozen_inputs.is_empty()
+        core.engine.runtime_update { mut s => s.inputs[2].locked = true }
+        assert control_submit_at(mut core, admin, frz_pause("held", true), 3)? is .Rejected { .. }
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_cmd("f", true, .Some(0)), 4)?) == 1
+        assert control_submit_at(mut core, admin, frz_cmd("late", false, .Some(0)), 5)? is .Rejected { .. }
+        assert core.revision() == 1 && core.snapshot().frozen_inputs == [pc_id(3)]
+        core.engine.runtime_update { mut s => s.project_locked = true }
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_cmd("u", false, .Some(1)), 6)?) == 2
+        assert core.snapshot().frozen_inputs.is_empty()
+    }
+}

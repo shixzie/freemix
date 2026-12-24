@@ -1,0 +1,137 @@
+namespace freemix.preset
+
+priv fn sx_spec(name: str, key: str, token: str) -> ShortcutSpec {
+    ShortcutSpec {
+        name: name.clone(), enabled: true, osc: .None, action: .Actions { tokens: [token.clone()] },
+        key: if key.is_empty() { .None } else { .Some(ShortcutKey.stroke(key, false, false, false)) },
+    }
+}
+
+priv fn sx_mine(rows: Vec<ShortcutSpec>) -> Vec<SettingsShortcut> {
+    let out: Vec<SettingsShortcut> = []
+    for i in 0..rows.len() { out.push(SettingsShortcut { id: i + 1, spec: rows[i].clone() }) }
+    out
+}
+
+priv fn sx_file(shortcuts: Vec<ShortcutSpec>) -> SettingsFile {
+    SettingsFile { name: "Studio A", console: [], shortcuts: shortcuts.clone() }
+}
+
+priv fn sx_changes(plan: SettingsPlan) -> str {
+    std.text.join(plan.rows.map { row => "${row.change.word()} ${row.name}" }, "|")
+}
+
+// Makes the edits one by one, as a show does, and refuses any clash on the way.
+priv fn sx_apply(mine: Vec<SettingsShortcut>, plan: SettingsPlan) -> Option<Vec<ShortcutSpec>> {
+    let show = mine.clone()
+    for edit in plan.edits {
+        match edit {
+            .Create { id, spec } => {
+                if show.any({ row => row.id == id }) { return .None }
+                show.push(SettingsShortcut { id, spec: spec.clone() })
+            }
+            .Replace { id, spec } => for i in 0..show.len() { if show[i].id == id { show[i].spec = spec.clone() } },
+            .Release { id, key, osc } => for i in 0..show.len() {
+                if show[i].id != id { continue }
+                if key { show[i].spec.key = .None }
+                if osc { show[i].spec.osc = .None }
+            },
+        }
+        for i in 0..show.len() { for j in 0..i {
+            if spec_key_clash(show[i].spec, show[j].spec) || spec_osc_clash(show[i].spec, show[j].spec) { return .None }
+        } }
+    }
+    .Some(show.map { row => row.spec.clone() })
+}
+
+test "settings exchange: a file round-trips and refuses other versions, sizes and unknown fields" {
+    let file = sx_file([sx_spec("Go", "F9", "take.2.cut.0")])
+    file.console = [SettingsEntry { field: "language", value: .Word("es") }, SettingsEntry { field: "ui_scale_percent", value: .Number(110) },
+        SettingsEntry { field: "high_contrast", value: .Flag(true) }]
+    let text = encode_settings_file(file)?
+    assert decode_settings_file(text)? == file && decode_settings_source(text)? == file
+    assert (try decode_settings_file(text.replace("118", "117"))) is .Err(.UnsupportedSchema { found: 117, .. })
+    assert (try decode_settings_file(text.replace("118", "119"))) is .Err(.UnsupportedSchema { .. })
+    for extra in ["last_server_url", "last_project_path", "midi_device", "osc_listen", "token", "grants"] {
+        assert (try decode_settings_file(text.replace("\"language\"", "\"${extra}\": \"x\", \"language\""))).is_err()
+        assert (try decode_settings_file(text.replace("\"name\": \"Studio A\"", "\"name\": \"Studio A\", \"${extra}\": \"x\""))).is_err()
+    }
+    for bad in [text.replace("110", "151"), text.replace("110", "\"110\""), text.replace("\"es\"", "\"fr\""), "{}", ""] {
+        assert (try decode_settings_source(bad)).is_err()
+    }
+    let large = std.text.Builder.new()
+    for _ in 0..=MAX_SETTINGS_FILE_BYTES { large.push_byte(32) }
+    assert (try decode_settings_source(large.to_str())) is .Err(.TooLarge { .. })
+    assert (try encode_settings_file(sx_file([]))).is_err()
+    let set = encode_shortcut_set_file(ShortcutSetFile { name: "Keys", shortcuts: file.shortcuts.clone() })?
+    let read = decode_settings_source(set)?
+    assert read.name == "Keys" && read.console.is_empty() && read.shortcuts == file.shortcuts
+}
+
+test "settings exchange: export leaves private text, places and streams behind and says so without repeating them" {
+    let secret = sx_spec("Name", "F1", "title_text.2.1.534543524554")
+    let made = settings_export("Show", [], [secret, sx_spec("/Users/ana/show", "F2", "take.1.cut.0"), sx_spec("On air", "F3", "stream.1.1"),
+        sx_spec("Cut", "F4", "take.1.cut.0")])?
+    assert made.file.shortcuts.len() == 1 && made.file.shortcuts[0].name == "Cut" && made.left_out.len() == 3
+    let text = encode_settings_file(made.file)?
+    for row in made.left_out { text.push(row.text()) }
+    for word in ["534543524554", "SECRET", "/Users", "ana"] { assert !text.contains(word) }
+}
+
+test "settings exchange: conflicts stop everything, and each strategy keeps the side it names" {
+    let mine = sx_mine([sx_spec("Go", "A", "take.1.cut.0"), sx_spec("Old", "B", "take.3.cut.0"), sx_spec("Same", "C", "take.4.cut.0")])
+    let file = sx_file([sx_spec("Go", "A", "take.2.cut.0"), sx_spec("New", "B", "take.5.cut.0"), sx_spec("Same", "C", "take.4.cut.0"), sx_spec("Free", "D", "take.6.cut.0")])
+    let console: Vec<SettingsEntry> = [SettingsEntry { field: "language", value: .Word("en") }]
+    file.console = [SettingsEntry { field: "language", value: .Word("es") }, SettingsEntry { field: "transition_frames", value: .Number(20) }]
+
+    let stop = plan_settings(mine, console, file, .Stop)
+    assert !stop.ready && stop.edits.is_empty() && stop.console.is_empty()
+    assert sx_changes(stop) == "CONFLICT console language|add console transition_frames|CONFLICT Go|CONFLICT New|same Same|add Free"
+
+    let keep = plan_settings(mine, console, file, .KeepMine)
+    assert keep.ready && keep.edits.len() == 1 && keep.console.len() == 1
+    assert sx_apply(mine, keep) is .Some(kept) && kept.len() == 4 && kept[0] == mine[0].spec && kept[1] == mine[1].spec
+
+    let take = plan_settings(mine, console, file, .TakeFile)
+    assert take.ready && take.console == file.console && sx_changes(take).contains("unbind Old")
+    let .Some(after) = sx_apply(mine, take) else { assert false; return }
+    assert after.len() == 5 && after[0] == file.shortcuts[0] && after[1].name == "Old" && after[1].key.is_none() && after[1].action == mine[1].spec.action
+    // Importing again finds nothing to do.
+    let again = plan_settings(sx_mine(after), file.console, file, .Stop)
+    assert again.ready && again.edits.is_empty() && again.console.is_empty()
+}
+
+test "settings exchange: swapped keys, hidden actions and a full show" {
+    let mine = sx_mine([sx_spec("One", "A", "take.1.cut.0"), sx_spec("Two", "B", "take.2.cut.0")])
+    let swap = sx_file([sx_spec("One", "B", "take.1.cut.0"), sx_spec("Two", "A", "take.2.cut.0")])
+    let plan = plan_settings(mine, [], swap, .TakeFile)
+    assert plan.ready && sx_apply(mine, plan) == .Some(swap.shortcuts.clone())
+
+    // What a hidden shortcut does is unknown, even if the visible part agrees.
+    for action in [ShortcutAction.Script { script: 1 }, ShortcutAction.Script { script: 2 }] {
+        let spec = sx_spec("One", "A", "take.1.cut.0")
+        spec.action = action.clone()
+        let hidden: Vec<SettingsShortcut> = [SettingsShortcut { id: 9, spec: spec.clone(), known: false }]
+        assert !plan_settings(hidden, [], sx_file([spec.clone()]), .Stop).ready
+        assert plan_settings(hidden, [], sx_file([spec.clone()]), .TakeFile).edits == [SettingsEdit.Replace { id: 9, spec: spec.clone() }]
+    }
+
+    let full: Vec<ShortcutSpec> = []
+    for i in 0..MAX_SHORTCUTS { full.push(sx_spec("S${i}", "", "take.1.cut.0")) }
+    let more = plan_settings(sx_mine(full), [], sx_file([sx_spec("X", "", "take.1.cut.0")]), .KeepMine)
+    assert !more.ready && more.edits.is_empty()
+}
+
+test "settings exchange: starter shortcuts merge like a file and report clashes and missing inputs" {
+    for word in ["take", "fade", "fade:30", "overlays", "media"] {
+        let .Some(kind) = SettingsTemplate.from_word(word) else { assert false; return }
+        let file = expand_settings_template(kind, [4, 7])?
+        assert decode_settings_file(encode_settings_file(file)?)? == file
+        assert plan_settings([], [], file, .Stop).ready
+    }
+    for word in ["", "cut", "fade:0", "fade:3601", "fade:x"] { assert SettingsTemplate.from_word(word).is_none() }
+    let keys = expand_settings_template(.TakeInputs, [4, 7])?
+    assert keys.shortcuts.len() == 2 && settings_warnings(keys, [4]).len() == 1 && (try expand_settings_template(.TakeInputs, [])).is_err()
+    let plan = plan_settings(sx_mine([sx_spec("Mine", "2", "take.1.cut.0")]), [], keys, .Stop)
+    assert !plan.ready && plan.rows[1].text().contains("its key belongs to Mine")
+}

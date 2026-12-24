@@ -1,0 +1,52 @@
+namespace freemix.control
+
+// Assigning one output to an overlay channel, between the wire and the engine
+// (SW-005). Pure, as the rest of the overlay desk.
+
+/// Receipts need the same.
+pub fn overlay_inclusion_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if freemix.protocol.overlay_inclusion_allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "overlay outputs need a native Graphics or Admin session"))
+}
+
+pub fn overlay_inclusion_action() -> freemix.auth.Action { .EditProject }
+
+/// `show` and `revision` must be the authority's now, and the command must
+/// name that revision. The engine takes the plan as an overlay desk edit.
+pub fn overlay_inclusion_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, command: freemix.protocol.OverlayInclusionCommand) -> Result<OverlayDeskPlan, ControlRefusal> {
+    overlay_inclusion_access(caller)?
+    if (try command.validate()) is .Err(why) {
+        let field = match why { .InvalidField { field, .. } => field.clone(), _ => "overlay" }
+        return .Err(ControlRefusal.invalid(field, "invalid_overlay_desk_command", "the overlay command has an invalid ${field}"))
+    }
+    overlay_desk_current(revision, expected_revision)?
+    let edit = freemix.engine.OverlayDeskEdit { channel: command.channel.number, change: .Output {
+        output: freemix.types.OutputId { value: command.output.value }, included: command.included } }
+    if freemix.engine.check_overlay_desk(show, edit) is .Err(why) { return .Err(overlay_desk_refused(why)) }
+    .Ok(.Play { edit })
+}
+
+/// The journal's audit record. Ids only.
+pub fn overlay_inclusion_audit(command: freemix.protocol.OverlayInclusionCommand) -> str {
+    "{\"operation\":\"${command.token()}\",\"channel\":${command.channel.number},\"output\":${command.output.value},\"included\":${command.included}}"
+}
+
+/// In order, as a page must have them.
+priv fn overlay_inclusion_outputs(ch: freemix.switcher.OverlayChannelState) -> Vec<freemix.protocol.WireOutputId> {
+    let out = ch.included_outputs.map { id => snapshot_wire_output(id) }
+    out.sort()
+    out
+}
+
+/// The project's outputs, with whether each goes by the channels' outputs now.
+priv fn overlay_inclusion_choices(show: freemix.engine.ShowState) -> Vec<freemix.protocol.OverlayDeskOutput> {
+    let routes = public_logical_outputs(show)
+    let out: Vec<freemix.protocol.OverlayDeskOutput> = []
+    for row in show.outputs {
+        let output = snapshot_wire_output(row.id)
+        out.push(freemix.protocol.OverlayDeskOutput { output, name: animation_label(row.name, "Output ${row.id.value}", []),
+            routed: freemix.protocol.overlay_inclusion_applies(routes, output) })
+    }
+    out
+}

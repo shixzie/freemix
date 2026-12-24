@@ -111,8 +111,17 @@ pub bundle AuthBridgeRig = { freemix.api.TokenAuthenticator.FromAuth }
 /// that the authority policy evaluates for it.
 pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> freemix.auth.Action {
     match payload {
+        .Inputs { operation } if operation.is_live() => .Transition,
         .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
-        .Scene { .. } => .EditProject,
+        .Scene { .. } | .SceneLifecycle { .. } | .TriggerEdit { .. } | .CueEdit { .. } | .TitleDesign { .. } => .EditProject,
+        .Grade { .. } => .EditGrade,
+        .Dsp { .. } => .AudioMixer,
+        .ListEdit { operation } => if operation.operation.is_live() { .MediaTransport } else { .EditProject },
+        .OverlayDesk { operation } => match operation.operation {
+            .Transition { .. } | .Appearance { .. } | .Output { .. } => .EditProject,
+            .Off { .. } => .OverlayOff,
+            _ => .TakeOverlay,
+        },
         .Animation { change } => match change.owner {
             .Scene { .. } => .EditProject,
             .Title { .. } => .SetTitleAnimation,
@@ -167,7 +176,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
             _ => .ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Delete { .. } => .EditProject,
+            .Set { .. } | .Edit { .. } | .Delete { .. } => .EditProject,
             _ => .ReplayLive,
         },
         .SetScript { .. } => .EditProject,
@@ -189,7 +198,9 @@ pub fn authorize_payload(
     principal: freemix.auth.Principal,
     payload: freemix.protocol.CommandPayload,
 ) -> bool needs { freemix.auth.AuthGate } {
-    let action = command_required_action(payload)
+    let action = if payload is .Grade { .. } && principal.has_role(.Operator) {
+        freemix.auth.Action.AutoTransition
+    } else { command_required_action(payload) }
     try {
         freemix.auth.AuthGate.authorize(principal, action)?
         true

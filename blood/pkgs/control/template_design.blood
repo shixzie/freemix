@@ -1,0 +1,373 @@
+namespace freemix.control
+
+// The title designer between the wire and the engine. Nothing here changes
+// the show: a command becomes one checked plan, which the engine applies and
+// undoes as one edit. `current` is the design saved with the input's row.
+
+/// Room for a page's records. The rest of the 64 KiB line is the envelope's.
+priv const DESIGN_PAGE_BYTES: u64 = 44 * 1024
+
+@derive(Eq, Show)
+pub enum TitleDesignPlan {
+    Create { input: freemix.types.InputId, name: str, design: freemix.titles.TitleDesign }
+    Put { input: freemix.types.InputId, design: freemix.titles.TitleDesign }
+}
+
+/// Designs belong to native Graphics and Admin sessions, also for reading.
+priv fn design_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if !caller.web && caller.role is .Graphics | .Admin { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "title design needs a native Graphics or Admin session"))
+}
+
+// ------------------------------- values -------------------------------
+
+priv fn wire_color(c: freemix.titles.Color) -> freemix.protocol.WireDesignColor {
+    freemix.protocol.WireDesignColor { red: c.r, green: c.g, blue: c.b, alpha: c.a }
+}
+
+priv fn title_color(c: freemix.protocol.WireDesignColor) -> freemix.titles.Color {
+    freemix.titles.Color.new(c.red, c.green, c.blue, c.alpha)
+}
+
+priv fn wire_weight(w: freemix.titles.FontWeight) -> freemix.protocol.WireDesignWeight {
+    match w { .Light => .Light, .Regular => .Regular, .Medium => .Medium, .Bold => .Bold, .Black => .Black }
+}
+
+priv fn title_weight(w: freemix.protocol.WireDesignWeight) -> freemix.titles.FontWeight {
+    match w { .Light => .Light, .Regular => .Regular, .Medium => .Medium, .Bold => .Bold, .Black => .Black }
+}
+
+priv fn wire_clock_format(f: freemix.titles.ClockFormat) -> freemix.protocol.WireDesignClockFormat {
+    match f {
+        .MinutesSeconds => .MinutesSeconds,
+        .MinutesSecondsTenths => .MinutesSecondsTenths,
+        .MinutesSecondsCompact => .MinutesSecondsCompact,
+    }
+}
+
+priv fn title_clock_format(f: freemix.protocol.WireDesignClockFormat) -> freemix.titles.ClockFormat {
+    match f {
+        .MinutesSeconds => .MinutesSeconds,
+        .MinutesSecondsTenths => .MinutesSecondsTenths,
+        .MinutesSecondsCompact => .MinutesSecondsCompact,
+    }
+}
+
+priv fn wire_style(s: freemix.titles.TextStyle) -> freemix.protocol.WireDesignStyle {
+    let out = freemix.protocol.WireDesignStyle {
+        family: s.font_family.clone(), weight: wire_weight(s.weight), size: s.size_px, color: wire_color(s.color),
+        spacing: s.letter_spacing_px, line_height: s.line_height_px,
+        horizontal: match s.alignment.horizontal { .Start => .Start, .Center => .Center, .End => .End },
+        vertical: match s.alignment.vertical { .Start => .Start, .Center => .Center, .End => .End },
+        fit_min: s.auto_fit_min_px, width_permille: s.char_width_factor_permille.to_u32(), max_lines: s.max_lines,
+        ellipsis: s.ellipsis.clone(),
+    }
+    if s.background is .Some(c) { out.background = .Some(wire_color(c)) }
+    if s.outline is .Some(o) { out.outline = .Some(freemix.protocol.WireDesignOutline { color: wire_color(o.color), width: o.width_px }) }
+    if s.shadow is .Some(d) {
+        out.shadow = .Some(freemix.protocol.WireDesignShadow { color: wire_color(d.color), x: d.offset_x_px, y: d.offset_y_px })
+    }
+    out
+}
+
+priv fn title_style(s: freemix.protocol.WireDesignStyle) -> freemix.titles.TextStyle {
+    let out = freemix.titles.TextStyle {
+        weight: title_weight(s.weight), letter_spacing_px: s.spacing, line_height_px: s.line_height,
+        alignment: freemix.titles.Alignment {
+            horizontal: match s.horizontal { .Start => .Start, .Center => .Center, .End => .End },
+            vertical: match s.vertical { .Start => .Start, .Center => .Center, .End => .End },
+        },
+        auto_fit_min_px: s.fit_min, char_width_factor_permille: s.width_permille.to_u64(), max_lines: s.max_lines,
+        ellipsis: s.ellipsis.clone(), ..freemix.titles.TextStyle.new(s.family, s.size, title_color(s.color))
+    }
+    if s.background is .Some(c) { out.background = .Some(title_color(c)) }
+    if s.outline is .Some(o) { out.outline = .Some(freemix.titles.TextOutline { color: title_color(o.color), width_px: o.width }) }
+    if s.shadow is .Some(d) {
+        out.shadow = .Some(freemix.titles.TextShadow { color: title_color(d.color), offset_x_px: d.x, offset_y_px: d.y })
+    }
+    out
+}
+
+priv fn wire_element(e: freemix.titles.Element) -> freemix.protocol.WireDesignElement {
+    let color: Option<u64> = .None
+    if e.color_field is .Some(id) { color = .Some(id.value) }
+    let kind: freemix.protocol.WireDesignKind = match e.kind {
+        .Text { field, runs } => {
+            let source: Option<u64> = .None
+            if field is .Some(id) { source = .Some(id.value) }
+            .Text { field: source, runs: runs.map { r => freemix.protocol.WireDesignRun {
+                text: r.text.clone(), family: r.font_family.clone(), weight: wire_weight(r.weight), size: r.size_px,
+                color: wire_color(r.color), spacing: r.letter_spacing_px, line_height: r.line_height_px } } }
+        },
+        .Image { field, fit, placeholder_color } => .Image { field: field.value, placeholder: wire_color(placeholder_color),
+            fit: match fit { .Stretch => .Stretch, .Contain => .Contain, .Cover => .Cover, .None => .None } },
+        .Shape { shape } => .Shape { shape: match shape.kind { .Rectangle => .Rectangle, .Ellipse => .Ellipse },
+            fill: wire_color(shape.fill), stroke: wire_color(shape.stroke), stroke_width: shape.stroke_width_px,
+            radius: shape.corner_radius_px },
+        .Clock { spec } => .Clock { production: .None, down: spec.direction == .CountDown, start_ms: spec.start_value_ms,
+            at_ms: spec.starts_at_ms, format: wire_clock_format(spec.format) },
+        .ProductionClock { spec } => .Clock { production: .Some(spec.clock.clone()), down: spec.direction == .CountDown,
+            start_ms: spec.start_value_ms, at_ms: spec.starts_at_ms, format: wire_clock_format(spec.format) },
+        .Ticker { spec } => .Ticker { field: spec.field.value, right: spec.direction == .Right, speed: spec.pixels_per_second,
+            gap: spec.gap_px, at_ms: spec.starts_at_ms },
+    }
+    freemix.protocol.WireDesignElement {
+        id: e.id.value, name: e.name.clone(), x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height,
+        z: e.z_index, visible: e.visible, opacity: e.opacity, style: wire_style(e.style), color_field: color, kind,
+    }
+}
+
+priv fn title_element(e: freemix.protocol.WireDesignElement) -> freemix.titles.Element {
+    let color: Option<freemix.titles.FieldId> = .None
+    if e.color_field is .Some(id) { color = .Some(freemix.titles.FieldId.new(id)) }
+    let kind: freemix.titles.ElementKind = match e.kind {
+        .Text { field, runs } => {
+            let source: Option<freemix.titles.FieldId> = .None
+            if field is .Some(id) { source = .Some(freemix.titles.FieldId.new(id)) }
+            .Text { field: source, runs: runs.map { r => freemix.titles.TextRun {
+                text: r.text.clone(), font_family: r.family.clone(), weight: title_weight(r.weight), size_px: r.size,
+                color: title_color(r.color), letter_spacing_px: r.spacing, line_height_px: r.line_height } } }
+        },
+        .Image { field, fit, placeholder } => .Image { field: freemix.titles.FieldId.new(field),
+            placeholder_color: title_color(placeholder),
+            fit: match fit { .Stretch => .Stretch, .Contain => .Contain, .Cover => .Cover, .None => .None } },
+        .Shape { shape, fill, stroke, stroke_width, radius } => .Shape { shape: freemix.titles.ShapeStyle {
+            kind: match shape { .Rectangle => .Rectangle, .Ellipse => .Ellipse }, fill: title_color(fill),
+            stroke: title_color(stroke), stroke_width_px: stroke_width, corner_radius_px: radius } },
+        .Clock { production, down, start_ms, at_ms, format } => {
+            let direction: freemix.titles.ClockDirection = if down { .CountDown } else { .CountUp }
+            match production {
+                .Some(clock) => .ProductionClock { spec: freemix.titles.ProductionClockSpec { clock: clock.clone(), direction,
+                    start_value_ms: start_ms, starts_at_ms: at_ms, format: title_clock_format(format) } },
+                .None => .Clock { spec: freemix.titles.ClockSpec { direction, start_value_ms: start_ms, starts_at_ms: at_ms,
+                    format: title_clock_format(format) } },
+            }
+        },
+        .Ticker { field, right, speed, gap, at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
+            field: freemix.titles.FieldId.new(field), direction: if right { .Right } else { .Left },
+            pixels_per_second: speed, gap_px: gap, starts_at_ms: at_ms } },
+    }
+    freemix.titles.Element {
+        id: freemix.titles.ElementId.new(e.id), name: e.name.clone(),
+        bounds: freemix.titles.Bounds.new(e.x, e.y, e.width, e.height), z_index: e.z, visible: e.visible,
+        opacity: e.opacity, style: title_style(e.style), color_field: color, kind,
+    }
+}
+
+priv fn wire_design_field(f: freemix.titles.FieldDefinition) -> freemix.protocol.WireDesignField {
+    freemix.protocol.WireDesignField { id: f.id.value, name: f.name.clone(), exposed: f.exposed, value: public_title_value(f.default) }
+}
+
+priv fn title_design_field(f: freemix.protocol.WireDesignField) -> freemix.titles.FieldDefinition {
+    freemix.titles.FieldDefinition { id: freemix.titles.FieldId.new(f.id), name: f.name.clone(), exposed: f.exposed,
+        default: match f.value {
+            .Text { text } => .Text(text.clone()),
+            .Number { value } => .Number(value),
+            .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
+            .Image { asset } => .Image(asset.clone() ?? ""),
+        } }
+}
+
+priv fn wire_group(g: freemix.titles.DesignGroup) -> freemix.protocol.WireDesignGroup {
+    let parent: Option<u64> = .None
+    if g.parent is .Some(id) { parent = .Some(id.value) }
+    freemix.protocol.WireDesignGroup { id: g.id.value, name: g.name.clone(), parent, elements: g.elements.map { e => e.value },
+        visible: g.visible, opacity: g.opacity }
+}
+
+priv fn title_group(g: freemix.protocol.WireDesignGroup) -> freemix.titles.DesignGroup {
+    let parent: Option<freemix.titles.DesignGroupId> = .None
+    if g.parent is .Some(id) { parent = .Some(freemix.titles.DesignGroupId.new(id)) }
+    freemix.titles.DesignGroup { id: freemix.titles.DesignGroupId.new(g.id), name: g.name.clone(), parent,
+        elements: g.elements.map { e => freemix.titles.ElementId.new(e) }, visible: g.visible, opacity: g.opacity }
+}
+
+priv fn title_edits(edit: freemix.protocol.WireDesignEdit) -> Vec<freemix.titles.DesignEdit> {
+    match edit {
+        .Rename { name } => [.Rename { name: name.clone() }],
+        .Canvas { width, height, background } => [.Title { edit: .SetCanvas { width, height } },
+            .SetBackground { color: title_color(background) }],
+        .Fonts { fonts } => [.SetFonts { fonts: fonts.map { f => freemix.titles.DesignFont { family: f.family.clone(),
+            weight: title_weight(f.weight), asset_uri: f.asset.clone() } } }],
+        .PutElement { element } => [.PutElement { element: title_element(element) }],
+        .RemoveElement { id } => [.Title { edit: .RemoveElement { id: freemix.titles.ElementId.new(id) } }],
+        .CopyElement { id, new_id } => [.Title { edit: .DuplicateElement { source: freemix.titles.ElementId.new(id),
+            new_id: freemix.titles.ElementId.new(new_id) } }],
+        .PutField { field } => [.PutField { field: title_design_field(field) }],
+        .RemoveField { id } => [.Title { edit: .RemoveField { id: freemix.titles.FieldId.new(id) } }],
+        .PutGroup { group } => [.PutGroup { group: title_group(group) }],
+        .RemoveGroup { id, with_contents } => [.RemoveGroup { id: freemix.titles.DesignGroupId.new(id), with_contents }],
+        .MoveGroup { id, dx, dy } => [.MoveGroup { id: freemix.titles.DesignGroupId.new(id), dx, dy }],
+        .FitGroup { id, x, y, width, height } => [.FitGroup { id: freemix.titles.DesignGroupId.new(id),
+            bounds: freemix.titles.Bounds.new(x, y, width, height) }],
+    }
+}
+
+// ------------------------------- commands -------------------------------
+
+priv fn design_refusal(error: freemix.titles.DesignError) -> ControlRefusal {
+    match error {
+        .UnknownGroup { id } => title_refusal(.NotFound, "edits", "unknown_group", "the design has no group ${id.value}"),
+        .Edit { error: .UnknownElement(id) } => title_refusal(.NotFound, "edits", "unknown_element", "the design has no element ${id.value}"),
+        .Edit { error: .UnknownField(id) } => title_refusal(.NotFound, "edits", "unknown_field", "the design has no field ${id.value}"),
+        .Edit { error: .DuplicateElement(id) } => title_refusal(.Conflict, "edits", "duplicate_element", "element ${id.value} already exists"),
+        .EmptyGroup { id } => title_refusal(.Conflict, "edits", "empty_group", "group ${id.value} holds no elements"),
+        .NoPictureSlot => ControlRefusal.invalid("logo", "no_picture_slot", "this preset has no place for a logo"),
+        .BadSize => ControlRefusal.invalid("edits", "out_of_range", "the size or position is out of range"),
+        .Invalid { issues } => {
+            // The cause that matters most to an editor: a field still in use.
+            for issue in issues {
+                if issue is .Template { error: .UnknownField { element, field } } {
+                    return title_refusal(.Conflict, "edits", "field_in_use", "element ${element.value} needs field ${field.value}")
+                }
+                if issue is .TooLarge { .. } | .TooMany { .. } {
+                    return title_refusal(.ResourceExhausted, "edits", "design_too_large", "the design would be too large")
+                }
+            }
+            ControlRefusal.invalid("edits", "invalid_design", "the edit would make the design invalid")
+        },
+        _ => ControlRefusal.invalid("edits", "invalid_design", "the edit would make the design invalid"),
+    }
+}
+
+priv fn design_locks(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Result<(), ControlRefusal> {
+    if show.project_locked {
+        return .Err(title_refusal(.Conflict, "lock", "project_locked", "the project padlock is engaged"))
+    }
+    if show.input_by_id(input) is .Some(row) && row.locked {
+        return .Err(title_refusal(.Conflict, "input", "input_locked", "input ${input.value}'s padlock is engaged"))
+    }
+    .Ok(())
+}
+
+priv fn preset_of(preset: freemix.protocol.WireTitlePreset) -> freemix.titles.TitlePreset {
+    match preset {
+        .Blank => .Blank,
+        .LowerThird => .LowerThird,
+        .Headline => .Headline,
+        .NewsTicker => .NewsTicker,
+        .ScoreBug => .ScoreBug,
+        .Countdown => .Countdown,
+    }
+}
+
+/// Checks a design command against the show it will be applied to.
+/// `expected_revision` is the command's and must be `revision`: edits made on
+/// an older design would undo what others did since. The engine checks names,
+/// numbers and padlocks again.
+pub fn title_design_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, cmd: freemix.protocol.TitleDesignCommand,
+    current: Option<freemix.model.SavedTitleDesign>) -> Result<TitleDesignPlan, ControlRefusal> {
+    design_access(caller)?
+    if (try cmd.validate()) is .Err(why) {
+        let field = match why {
+            .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+            _ => "design",
+        }
+        return .Err(ControlRefusal.invalid(field, "invalid_design_command", "the design command has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a design edit must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the edit is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let input = wire_input(cmd.input())?
+    design_locks(show, input)?
+    match cmd {
+        .Create { name, preset, width, height, logo, .. } => {
+            if show.has_input(input) {
+                return .Err(title_refusal(.Conflict, "input", "duplicate_input", "input ${input.value} already exists"))
+            }
+            match (try preset_of(preset).design(freemix.titles.TemplateId.new(input.value), name, width, height, logo)) {
+                .Ok(design) => .Ok(.Create { input, name: name.clone(), design }),
+                .Err(why) => .Err(design_refusal(why)),
+            }
+        },
+        .Edit { edits, .. } => {
+            let _ = title_index(show, input)?
+            let .Some(record) = current else {
+                return .Err(title_refusal(.Conflict, "input", "not_designed", "the title plays a template file, not its own design"))
+            }
+            let .Some(design) = freemix.engine.live_title_design(record) else {
+                return .Err(title_refusal(.Conflict, "input", "unsupported_design", "the saved design cannot be edited"))
+            }
+            let steps: Vec<freemix.titles.DesignEdit> = []
+            for edit in edits { for step in title_edits(edit) { steps.push(step.clone()) } }
+            match (try design.edited(steps)) {
+                .Ok(next) => .Ok(.Put { input, design: next }),
+                .Err(why) => .Err(design_refusal(why)),
+            }
+        },
+    }
+}
+
+// ------------------------------- queries -------------------------------
+
+/// How many of `sizes` from `offset` fit one page; at least one if any is left.
+priv fn design_page_end(sizes: [u64], offset: u64) -> u64 {
+    let end = offset
+    let bytes: u64 = 0
+    while end < sizes.len() {
+        bytes += sizes[end] + 1
+        if end > offset && bytes > DESIGN_PAGE_BYTES { break }
+        end += 1
+    }
+    end
+}
+
+/// Answers one page from one consistent show at `revision`. A page asked for
+/// at another revision is answered with this one's overview.
+pub fn title_design_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.TitleDesignRequest,
+    current: Option<freemix.model.SavedTitleDesign>) -> Result<freemix.protocol.TitleDesignMessage, ControlRefusal> {
+    design_access(caller)?
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("design", "invalid_design_query", "the design query is invalid"))
+    }
+    let query = request.query
+    let input = wire_input(query.input)?
+    let out = freemix.protocol.TitleDesignMessage { request_id: request.request_id.clone(), server: server.clone(),
+        input: query.input, revision, reply: .UnknownTitle }
+    let title = if show.input_by_id(input) is .Some(row) { row.source is .Title } else { false }
+    if !title { return .Ok(out) }
+    out.reply = .NotDesigned
+    let .Some(record) = current else { return .Ok(out) }
+    let .Some(design) = freemix.engine.live_title_design(record) else { return .Ok(out) }
+    let t = design.template
+    let part = query.part
+    if query.at is .Some(at) && at != revision { part = .Overview }
+    let offset = query.offset.to_u64()
+    let total = match part {
+        .Overview => offset,
+        .Elements => t.elements.len(),
+        .Fields => t.fields.len(),
+        .Groups => design.groups.len(),
+    }
+    if offset > total { return .Err(ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end")) }
+    out.reply = match part {
+        .Overview => .Overview { overview: freemix.protocol.TitleDesignOverview {
+            name: t.name.clone(), width: t.width, height: t.height, background: wire_color(t.background),
+            fonts: design.fonts.map { f => freemix.protocol.WireDesignFont { family: f.family.clone(),
+                weight: wire_weight(f.weight), asset: f.asset_uri.clone() } },
+            elements: t.elements.len().to_u32(), fields: t.fields.len().to_u32(), groups: design.groups.len().to_u32(),
+        } },
+        .Elements => {
+            let rows = t.elements.map { e => wire_element(e) }
+            let end = design_page_end(rows.map { r => std.json.encode(r).len() }, offset)
+            .Elements { offset: query.offset, rows: rows[offset..end].to_vec() }
+        },
+        .Fields => {
+            let rows = t.fields.map { f => wire_design_field(f) }
+            let end = design_page_end(rows.map { r => std.json.encode(r).len() }, offset)
+            .Fields { offset: query.offset, rows: rows[offset..end].to_vec() }
+        },
+        .Groups => {
+            let rows = design.groups.map { g => wire_group(g) }
+            let end = design_page_end(rows.map { r => std.json.encode(r).len() }, offset)
+            .Groups { offset: query.offset, rows: rows[offset..end].to_vec() }
+        },
+    }
+    .Ok(out)
+}

@@ -1,0 +1,124 @@
+namespace freemix.control
+
+priv fn tdc_caller(role: freemix.protocol.Role, web: bool) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role, web }
+}
+
+priv fn tdc_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn tdc_wire() -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: 77 } }
+
+priv fn tdc_create(preset: freemix.protocol.WireTitlePreset) -> freemix.protocol.TitleDesignCommand {
+    .Create { input: tdc_wire(), name: "Lower", preset, width: 1920, height: 1080, logo: .None }
+}
+
+/// The demo show with input 77 designed from a preset, and its record.
+priv fn tdc_show(preset: freemix.protocol.WireTitlePreset) -> (freemix.engine.ShowState, Option<freemix.model.SavedTitleDesign>) {
+    let show = freemix.engine.ShowState.demo()
+    let .Ok(.Create { input, name, design }) = title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_create(preset), .None) else {
+        assert false
+        return (show, .None)
+    }
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let .Ok(record) = freemix.engine.create_designed_title(mut show, input, name, design, mut events) else {
+        assert false
+        return (show, .None)
+    }
+    (show, .Some(record))
+}
+
+priv fn tdc_edit(edits: Vec<freemix.protocol.WireDesignEdit>) -> freemix.protocol.TitleDesignCommand {
+    .Edit { input: tdc_wire(), edits: edits.clone() }
+}
+
+priv fn tdc_issue(result: Result<TitleDesignPlan, ControlRefusal>) -> str {
+    match result { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+/// Reads the whole design the way a client does.
+priv fn tdc_read(show: freemix.engine.ShowState, record: Option<freemix.model.SavedTitleDesign>) -> (freemix.protocol.TitleDesignSheet, u64) {
+    let sheet = freemix.protocol.TitleDesignSheet.new(tdc_server(), tdc_wire())
+    let pages: u64 = 0
+    while sheet.next() is .Some(query) {
+        let request = freemix.protocol.TitleDesignRequest { request_id: "q1", query }
+        let .Ok(message) = title_design_reply(show, tdc_caller(.Admin, false), tdc_server(), 7, request, record) else { break }
+        assert std.json.encode(message).len() < freemix.protocol.MAX_LINE_BYTES - 1_024
+        if (try sheet.install(message)) != .Ok(true) { break }
+        pages += 1
+    }
+    (sheet, pages)
+}
+
+test "title author: only native graphics and admin sessions design titles" {
+    let (show, record) = tdc_show(.LowerThird)
+    let request = freemix.protocol.TitleDesignRequest { request_id: "q1",
+        query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 } }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let allowed = !web && role is .Graphics | .Admin
+            let edit = tdc_edit([.Rename { name: "New" }])
+            assert title_design_plan(show, tdc_caller(role, web), 7, .Some(7), edit, record).is_ok() == allowed
+            assert title_design_reply(show, tdc_caller(role, web), tdc_server(), 7, request, record).is_ok() == allowed
+        }
+    }
+}
+
+test "title author: a client reads a design in pages and putting it back changes nothing" {
+    for preset in [freemix.protocol.WireTitlePreset.Blank, .LowerThird, .Headline, .NewsTicker, .ScoreBug, .Countdown] {
+        let (show, record) = tdc_show(preset)
+        let (sheet, _) = tdc_read(show, record)
+        assert sheet.is_complete()
+        let edits: Vec<freemix.protocol.WireDesignEdit> = [.Rename { name: "Lower" }]
+        for f in sheet.fields { edits.push(.PutField { field: f.clone() }) }
+        for e in sheet.elements { edits.push(.PutElement { element: e.clone() }) }
+        for g in sheet.groups { edits.push(.PutGroup { group: g.clone() }) }
+        let .Ok(.Put { design, .. }) = title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_edit(edits), record) else { assert false; return }
+        let .Some(known) = record else { assert false; return }
+        assert freemix.engine.live_title_design(known) == .Some(design)
+    }
+}
+
+test "title author: a full design takes several pages within the line" {
+    let (show, first) = tdc_show(.LowerThird)
+    let .Some(record) = first else { assert false; return }
+    for id in 10..=250u64 {
+        let copy = record.elements[2].clone()
+        copy.id.value = id
+        record.elements.push(copy)
+    }
+    let (sheet, pages) = tdc_read(show, .Some(record.clone()))
+    assert sheet.is_complete() && sheet.elements.len() == record.elements.len() && pages > 4
+    // A page of an older revision is answered with the newer overview.
+    let request = freemix.protocol.TitleDesignRequest { request_id: "q1",
+        query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Elements, offset: 5, at: .Some(6) } }
+    let .Ok(message) = title_design_reply(show, tdc_caller(.Admin, false), tdc_server(), 7, request, .Some(record)) else { assert false; return }
+    assert message.reply is .Overview { .. }
+}
+
+test "title author: refusals name their cause" {
+    let (show, record) = tdc_show(.LowerThird)
+    let who = tdc_caller(.Graphics, false)
+    let rename = tdc_edit([.Rename { name: "New" }])
+    assert tdc_issue(title_design_plan(show, who, 7, .None, rename, record)) == "missing_revision"
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(6), rename, record)) == "revision_conflict"
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(7), rename, .None)) == "not_designed"
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(7), tdc_create(.Blank), .None)) == "duplicate_input"
+    let cases: Vec<(freemix.protocol.WireDesignEdit, str)> = [
+        (.RemoveField { id: 1 }, "field_in_use"), (.RemoveField { id: 90 }, "unknown_field"),
+        (.RemoveElement { id: 90 }, "unknown_element"), (.MoveGroup { id: 90, dx: 1, dy: 1 }, "unknown_group"),
+        (.CopyElement { id: 1, new_id: 2 }, "duplicate_element"), (.Rename { name: "" }, "invalid_design_command"),
+    ]
+    for row in cases { assert tdc_issue(title_design_plan(show, who, 7, .Some(7), tdc_edit([row.0.clone()]), record)) == row.1 }
+    let logo = freemix.protocol.TitleDesignCommand.Create { input: freemix.protocol.WireInputId { value: 78 }, name: "Bug",
+        preset: .ScoreBug, width: 1920, height: 1080, logo: .Some("asset://logo.png") }
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(7), logo, .None)) == "no_picture_slot"
+    show.project_locked = true
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(7), rename, record)) == "project_locked"
+    show.project_locked = false
+    let row = show.input_index(freemix.types.InputId { value: 77 }) ?? 0
+    show.inputs[row].locked = true
+    assert tdc_issue(title_design_plan(show, who, 7, .Some(7), rename, record)) == "input_locked"
+}

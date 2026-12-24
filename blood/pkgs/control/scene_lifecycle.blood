@@ -1,0 +1,83 @@
+namespace freemix.control
+
+// Creating, renaming, duplicating and removing scenes (IN-020, SW-006),
+// between the wire and the engine. One request becomes one engine edit, so
+// one revision and one undo step. Nothing here changes the show.
+
+pub fn scene_lifecycle_action(request: freemix.protocol.SceneLifecycleRequest) -> freemix.auth.Action {
+    match request {
+        .Create { .. } | .Rename { .. } | .Duplicate { .. } | .Remove { .. } => .EditProject,
+    }
+}
+
+/// Scenes belong to native Graphics and Admin sessions, like keyframes.
+/// Receipts need the same.
+pub fn scene_lifecycle_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if !caller.web && caller.role is .Graphics | .Admin { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "scenes need a native Graphics or Admin session"))
+}
+
+/// Never repeats the text: a scene name may be private.
+priv fn check_wire_scene_name(name: str) -> Result<(), ControlRefusal> {
+    let plain = !name.trim().is_empty() && name.len() <= freemix.engine.MAX_SCENE_NAME_BYTES
+    for ch in name.chars() { if ch < 32 || ch == 127 { plain = false } }
+    if plain { return .Ok(()) }
+    .Err(ControlRefusal.invalid("name", "invalid_name",
+        "a scene name needs 1 to ${freemix.engine.MAX_SCENE_NAME_BYTES} bytes without control characters"))
+}
+
+priv fn check_wire_scene(scene: freemix.protocol.WireSceneId) -> Result<freemix.types.SceneId, ControlRefusal> {
+    if scene.value == 0 { return .Err(ControlRefusal.invalid("scene", "invalid_scene_id", "a scene id must be nonzero")) }
+    .Ok(saved_scene_id(scene))
+}
+
+/// The one engine edit for a request, with the new scene's id settled, so
+/// that a journal replays it alike. `expected_revision` must be the current
+/// one: the request is about the scenes its sender saw. The engine still
+/// checks padlocks, names, references and limits.
+pub fn scene_lifecycle_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, request: freemix.protocol.SceneLifecycleRequest) -> Result<freemix.engine.SceneLifecycleEdit, ControlRefusal> {
+    scene_lifecycle_access(caller)?
+    let edit: freemix.engine.SceneLifecycleEdit = match request {
+        .Create { name } => {
+            if name is .Some(text) { check_wire_scene_name(text)? }
+            .Create { scene: freemix.engine.next_scene_id(show), name: name.clone() }
+        },
+        .Rename { scene, name } => {
+            let id = check_wire_scene(scene)?
+            check_wire_scene_name(name)?
+            .Rename { scene: id, name: name.clone() }
+        },
+        .Duplicate { scene, name } => {
+            let id = check_wire_scene(scene)?
+            if name is .Some(text) { check_wire_scene_name(text)? }
+            .Duplicate { source: id, scene: freemix.engine.next_scene_id(show), name: name.clone() }
+        },
+        .Remove { scene } => .Remove { scene: check_wire_scene(scene)? },
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a scene edit must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the request is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    .Ok(move edit)
+}
+
+/// The public record of an engine change. Saved names are made fit for the
+/// wire exactly as in the scene index.
+pub fn scene_lifecycle_record(change: freemix.engine.SceneLifecycleChange) -> freemix.protocol.SceneLifecycleRecord {
+    match change {
+        .Created { scene, name } => freemix.protocol.SceneLifecycleRecord {
+            kind: .Created, scene: public_scene_id(scene), name: .Some(public_scene_name(name, "Scene")) },
+        .Renamed { scene, name } => freemix.protocol.SceneLifecycleRecord {
+            kind: .Renamed, scene: public_scene_id(scene), name: .Some(public_scene_name(name, "Scene")) },
+        .Duplicated { source, scene, name } => freemix.protocol.SceneLifecycleRecord {
+            kind: .Duplicated, scene: public_scene_id(scene), name: .Some(public_scene_name(name, "Scene")),
+            source: .Some(public_scene_id(source)) },
+        .Removed { scene } => freemix.protocol.SceneLifecycleRecord { kind: .Removed, scene: public_scene_id(scene) },
+        .Restored { scene, name } => freemix.protocol.SceneLifecycleRecord {
+            kind: .Restored, scene: public_scene_id(scene), name: .Some(public_scene_name(name, "Scene")) },
+    }
+}

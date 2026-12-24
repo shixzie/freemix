@@ -138,6 +138,21 @@ fn authorize_submit(
     if payload is .Animation { .. } { animation_access(caller)? }
     if payload is .VirtualSet { operation } { virtual_desk_access(caller, operation)? }
     if payload is .Plugins { .. } && !plugin_desk_allowed(caller) { return .Err(plugin_forbidden()) }
+    if payload is .SceneLifecycle { .. } { scene_lifecycle_access(caller)? }
+    // A scene's id means the scene its sender saw, as for the scene desk.
+    if payload is .Inputs { operation } && operation.adds_scene() { scene_lifecycle_access(caller)? }
+    if payload is .Grade { .. } {
+        grade_desk_access(caller)?
+        return authorize_action(caller, grade_desk_action(caller.role))
+    }
+    if payload is .Dsp { .. } { dsp_desk_access(caller)? }
+    if payload is .CueEdit { .. } { cue_edit_access(caller)? }
+    if payload is .TitleDesign { .. } { design_access(caller)? }
+    if payload is .ListEdit { operation } { list_edit_access(caller, operation)? }
+    if payload is .OverlayDesk { operation } { overlay_desk_access(caller, operation)? }
+    if payload is .TriggerEdit { .. } && !freemix.protocol.trigger_edit_allows(caller.role, caller.web) {
+        return .Err(trigger_forbidden())
+    }
     authorize_action(caller, payload_required_action(payload))
 }
 
@@ -260,6 +275,7 @@ pub fn tick_control_in_place(
         core.cue_retries = move retries
     }
     commit_script_clock(mut core, mut tick)
+    check_trigger_grants(mut core)
     commit_input_triggers(mut core, mut tick)
     move tick
 }
@@ -450,6 +466,44 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             .Ok(ControlCommandPlan { commands: [move command] })
         },
         .VirtualSet { operation } => virtual_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
+        .SceneLifecycle { request } => {
+            let edit = scene_lifecycle_plan(show, caller, core.revision(), cmd.expected_revision, request)?
+            .Ok(ControlCommandPlan { commands: [.SceneLifecycle { edit: move edit }] })
+        },
+        .Grade { operation } => grade_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
+        .Dsp { operation } => {
+            let edit = dsp_desk_plan(operation, show, caller, core.revision(), cmd.expected_revision)?
+            .Ok(ControlCommandPlan { commands: [.StripDsp { edit: move edit }] })
+        },
+        .TriggerEdit { operation } => {
+            let edit = trigger_edit_plan(show, show.input_triggers, caller, core.revision(), cmd.expected_revision, operation)?
+            .Ok(ControlCommandPlan { commands: [.SetInputTriggers { edit: move edit }] })
+        },
+        .CueEdit { operation } => {
+            let edit = cue_edit_plan(show, caller, core.revision(), cmd.expected_revision, operation)?
+            .Ok(ControlCommandPlan { commands: [.EditCues { edit: move edit }] })
+        },
+        .ListEdit { operation } => {
+            let edit = list_edit_plan(show, caller, core.revision(), cmd.expected_revision, operation)?
+            .Ok(ControlCommandPlan { commands: [.EditMediaList { edit: move edit }] })
+        },
+        .TitleDesign { operation } => {
+            let current = freemix.engine.saved_title_design(show, wire_input(operation.input())?)
+            let command: freemix.engine.EngineCommand = match title_design_plan(show, caller, core.revision(),
+                cmd.expected_revision, operation, current)? {
+                .Create { input, name, design } => .CreateDesignedTitle { input, name: move name, design: move design },
+                .Put { input, design } => .PutTitleDesign { input, put: freemix.engine.TitleDesignPut { design: move design } },
+            }
+            .Ok(ControlCommandPlan { commands: [move command] })
+        },
+        .OverlayDesk { operation } => {
+            let action: freemix.engine.EngineCommand = match overlay_desk_plan(show, caller, core.revision(),
+                cmd.expected_revision, operation)? {
+                .Settings { command } => move command,
+                .Play { edit } => .OverlayDesk { edit: move edit },
+            }
+            .Ok(ControlCommandPlan { commands: [move action] })
+        },
         .Plugins { operation } => {
             if cmd.expected_revision != .Some(core.revision()) {
                 return .Err(plugin_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
@@ -458,6 +512,8 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             let edit = plugin_desk_plan(operation, show, caller)?
             .Ok(ControlCommandPlan { commands: [.SetInputPlugins { edit: move edit }] })
         },
+        .Inputs { operation } if operation.adds_scene() =>
+            scene_input_plan(show, caller, core.revision(), cmd.expected_revision, operation),
         _ => command_payload_to_engine_plan(cmd.payload, show, frame, caller.web),
     }
 }
@@ -535,7 +591,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
-                        .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .CatalogueChanged { .. } }
+                        .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .CatalogueChanged { .. } }
                     let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.
@@ -578,6 +634,15 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
                                 .Peer(.Plugins { operation }) => plugin_desk_audit(operation),
                                 .Peer(.VirtualSet { operation }) => virtual_desk_audit(operation),
+                                .Peer(.SceneLifecycle { request }) => "{\"operation\":\"${request.token()}\"}",
+                                .Peer(.Grade { operation }) => grade_desk_audit(operation),
+                                .Peer(.Dsp { operation }) => dsp_desk_audit(operation),
+                                .Peer(.TriggerEdit { operation }) => trigger_edit_audit(operation),
+                                .Peer(.CueEdit { operation }) => cue_edit_audit(operation),
+                                .Peer(.ListEdit { operation }) => list_edit_audit(operation),
+                                .Peer(.OverlayDesk { operation }) => overlay_desk_audit(operation),
+                                .Peer(.TitleDesign { operation }) =>
+                                    "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
                                 .Peer(.Animation { change }) =>
                                     "{\"operation\":\"animation_edit\",\"owner\":${std.json.encode(change.owner)}}",
                                 .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
@@ -640,6 +705,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         let payloads = committed.events.map { e => e.payload.clone() }
                         core.input_watch.observe(freemix.engine.authority_show_view(core.engine), payloads, core.now_frame)
                     }
+                    check_trigger_grants(mut core)
                     core.script_held.prune(freemix.engine.authority_show_view(core.engine))
                     let committed_receipt = committed.receipt.clone()
                     let accepted_id = match committed_receipt.clone() {

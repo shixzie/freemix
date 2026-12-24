@@ -1,0 +1,46 @@
+namespace freemix.control
+
+// `gdc_show`: scene 5 is shown by input 3, and input 2 is a title whose only
+// field is hidden.
+
+priv fn gpc_fault(show: freemix.engine.ShowState, role: freemix.protocol.Role, target: freemix.protocol.GradeDeskTarget, web: bool = false)
+    -> Option<freemix.protocol.GradePreviewFault> {
+    let request = freemix.protocol.GradePreviewRequest { request_id: "g1", target, values: gdc_values(), size: freemix.protocol.GradePreviewBox { width: 480, height: 270 } }
+    match grade_preview_draft(show, kfd_caller(role, web), request) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "grade preview: only the grade roles ask, and only for what the show has" {
+    let show = gdc_show()
+    let saved = show.clone()
+    for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+        for target in [freemix.protocol.GradeDeskTarget.Program, .Input { input: 1 }, .Layer { scene: 5, layer: 1 }] {
+            assert gpc_fault(show, role, target) == .None && gpc_fault(show, role, target, true) == .Some(.Denied)
+        }
+        for target in [freemix.protocol.GradeDeskTarget.Input { input: 99 }, .Layer { scene: 6, layer: 1 }, .Layer { scene: 5, layer: 99 }] {
+            assert gpc_fault(show, role, target) == .Some(.UnknownTarget)
+        }
+    }
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert gpc_fault(show, role, .Program) == .Some(.Denied) }
+    assert show == saved
+}
+
+test "grade preview: a picture that can show hidden title fields needs edit rights" {
+    let show = gdc_show()
+    let title = freemix.types.InputId { value: 2 }
+    let logo: freemix.protocol.GradeDeskTarget = .Layer { scene: 5, layer: 2 }
+    assert gpc_fault(show, .Operator, .Input { input: 2 }) == .Some(.Hidden) && gpc_fault(show, .Graphics, .Input { input: 2 }) == .None
+    // Through a layer, and through the scene that an input shows.
+    show.scenes[0].layers[1].source = .Input { id: title }
+    assert gpc_fault(show, .Operator, logo) == .Some(.Hidden) && gpc_fault(show, .Operator, .Input { input: 3 }) == .Some(.Hidden)
+    assert gpc_fault(show, .Admin, logo) == .None && gpc_fault(show, .Operator, .Program) == .None
+    // Through an alias.
+    show.inputs[0].saved_kind = .Some(.Alias { target: title, crop: .None, effects: [], opacity: 255, mask: .None })
+    assert gpc_fault(show, .Operator, .Input { input: 1 }) == .Some(.Hidden)
+    // A scene inside itself ends the search as well.
+    show.scenes[0].layers[1].source = .Scene { id: freemix.types.SceneId { value: 5 } }
+    show.scenes[0].layers[0].source = .Scene { id: freemix.types.SceneId { value: 5 } }
+    show.scenes[0].layers[2].source = .Scene { id: freemix.types.SceneId { value: 5 } }
+    assert gpc_fault(show, .Operator, logo) == .None
+    show.titles[0].runtime.scene.fields.definitions[0].exposed = true
+    assert gpc_fault(show, .Operator, .Input { input: 2 }) == .None
+}

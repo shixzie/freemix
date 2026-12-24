@@ -1,0 +1,13 @@
+namespace freemix.host
+
+priv fn oih_action(operation: freemix.protocol.OverlayDeskOperation) -> freemix.auth.Action {
+    command_required_action(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand {
+        channel: freemix.protocol.WireOverlayChannelId { number: 2 }, operation } })
+}
+
+test "overlay inclusion: the authority takes an assignment for a project edit and playing for an overlay action" {
+    for included in [true, false] {
+        assert oih_action(.Output { output: freemix.protocol.WireOutputId { value: 1 }, included }) == .EditProject
+    }
+    assert oih_action(.ClearQueue) == .TakeOverlay && oih_action(.Off { cut: true }) == .OverlayOff
+}

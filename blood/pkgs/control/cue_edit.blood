@@ -1,0 +1,200 @@
+namespace freemix.control
+
+// Cue list edits between the wire and the engine (RC-017, RC-010). Saving a
+// step needs only the right to edit and grants nothing: `cue_desk_access`
+// checks every step again for whoever fires it. References, loops and timers
+// are the engine's to refuse, on the show the edit is applied to.
+
+priv fn cue_edit_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if freemix.protocol.cue_edit_allows(caller.role, caller.web) { return .Ok(()) }
+    .Err(cue_refusal(.PermissionDenied, "role", "permission_denied", "editing cues needs a native Graphics or Admin session"))
+}
+
+/// Refusals name the field, never the value: it may be title text.
+priv fn bad_cue_change(why: freemix.protocol.WireError) -> ControlRefusal {
+    let field = match why {
+        .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+        _ => "cue",
+    }
+    ControlRefusal.invalid(field, "invalid_cue_edit", "the cue edit has an invalid ${field}")
+}
+
+// ------------------------------- mapping -------------------------------
+
+priv fn cue_edit_saved_step(step: freemix.protocol.CueEditStep) -> Result<freemix.model.CueAction, ControlRefusal> {
+    .Ok(match step {
+        .Take { input } => .Take { input: shortcut_saved_target(input) },
+        .Cut => .Cut,
+        .Fade { input, duration_frames } => .Fade { input: shortcut_saved_target(input), duration_frames },
+        .TitleOn { input } => .TitleOn { input: shortcut_saved_target(input) },
+        .TitleOff { input } => .TitleOff { input: shortcut_saved_target(input) },
+        .TitleText { input, field, text } => .TitleText { input: shortcut_saved_target(input), field, text: text.clone() },
+        .TitleNumber { input, field, update } => .TitleNumber { input: shortcut_saved_target(input), field, update: match update {
+            .Set { value } => .Set { value }, .Add { delta } => .Delta { delta },
+        } },
+        .Media { input, operation } => .Media { input: shortcut_saved_target(input), operation: match operation {
+            .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
+            .Seek { frame } => .Seek { frame },
+        } },
+        .Page { input, page } => .Page { input: shortcut_saved_target(input), page },
+        .Stream { target, on } => .Stream { target, on },
+        .Overlay { channel, input } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Overlay { channel: number, input: shortcut_saved_target(input) },
+            .None => return .Err(ControlRefusal.invalid("steps", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
+        },
+        .AudioMute { input, muted } => .AudioMute { input: shortcut_saved_target(input), muted },
+        .AudioGain { input, gain_millidb } => .AudioGain { input: shortcut_saved_target(input), gain_millidb },
+        .Wait { frames } => .Wait { frames },
+        .Delay { millis } => .Delay { millis },
+        .Script { script } => .Script { script },
+        .Cue { list, cue } => .Cue { list, cue },
+    })
+}
+
+priv fn cue_edit_saved_cue(cue: freemix.protocol.CueEditCue) -> Result<freemix.model.Cue, ControlRefusal> {
+    let actions: Vec<freemix.model.CueAction> = []
+    for step in cue.steps { actions.push(cue_edit_saved_step(step)?) }
+    .Ok(freemix.model.Cue { id: cue.id, name: cue.name.clone(), actions, auto_follow: cue.auto_follow })
+}
+
+priv fn cue_edit_saved_list(list: freemix.protocol.CueEditList) -> Result<freemix.model.CueList, ControlRefusal> {
+    let cues: Vec<freemix.model.Cue> = []
+    for cue in list.cues { cues.push(cue_edit_saved_cue(cue)?) }
+    .Ok(freemix.model.CueList { id: list.list, name: list.name.clone(), cues })
+}
+
+priv fn cue_edit_wire_target(target: freemix.model.InputTarget) -> freemix.protocol.WireInputTarget {
+    match target {
+        .Fixed { input } => .Input(snapshot_wire_input(input)),
+        .Preview => .Preview, .Program => .Program, .Selected => .Selected,
+    }
+}
+
+priv fn cue_edit_wire_step(action: freemix.model.CueAction) -> freemix.protocol.CueEditStep {
+    match action {
+        .Take { input } => .Take { input: cue_edit_wire_target(input) },
+        .Cut => .Cut,
+        .Fade { input, duration_frames } => .Fade { input: cue_edit_wire_target(input), duration_frames },
+        .TitleOn { input } => .TitleOn { input: cue_edit_wire_target(input) },
+        .TitleOff { input } => .TitleOff { input: cue_edit_wire_target(input) },
+        .TitleText { input, field, text } => .TitleText { input: cue_edit_wire_target(input), field, text: text.clone() },
+        .TitleNumber { input, field, update } => .TitleNumber { input: cue_edit_wire_target(input), field, update: match update {
+            .Set { value } => .Set { value }, .Delta { delta } => .Add { delta },
+        } },
+        .Media { input, operation } => .Media { input: cue_edit_wire_target(input), operation: match operation {
+            .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
+            .Seek { frame } => .Seek { frame },
+        } },
+        .Page { input, page } => .Page { input: cue_edit_wire_target(input), page },
+        .Stream { target, on } => .Stream { target, on },
+        .Overlay { channel, input } =>
+            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: cue_edit_wire_target(input) },
+        .AudioMute { input, muted } => .AudioMute { input: cue_edit_wire_target(input), muted },
+        .AudioGain { input, gain_millidb } => .AudioGain { input: cue_edit_wire_target(input), gain_millidb },
+        .Wait { frames } => .Wait { frames },
+        .Delay { millis } => .Delay { millis },
+        .Script { script } => .Script { script },
+        .Cue { list, cue } => .Cue { list, cue },
+    }
+}
+
+priv fn cue_edit_wire_cue(cue: freemix.model.Cue) -> freemix.protocol.CueEditCue {
+    freemix.protocol.CueEditCue {
+        id: cue.id, name: cue.name.clone(), auto_follow: cue.auto_follow,
+        steps: cue.actions.map { action => cue_edit_wire_step(action) },
+    }
+}
+
+// ------------------------------- commands -------------------------------
+
+priv fn cue_edit_index(index: Option<u32>) -> Option<u64> { if index is .Some(at) { .Some(at.to_u64()) } else { .None } }
+
+/// Checks one edit against the show it will be applied to. The result is one
+/// project edit and one undo step. `expected_revision` is the command's and
+/// must be `revision`: a definition from an older read would undo what others
+/// did since.
+pub fn cue_edit_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, operation: freemix.protocol.CueEditCommand) -> Result<freemix.engine.CueListEdit, ControlRefusal> {
+    cue_edit_access(caller)?
+    if (try operation.validate()) is .Err(why) { return .Err(bad_cue_change(why)) }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a cue edit must name its revision"))
+    }
+    if expected != revision {
+        return .Err(cue_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the edit is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let known = false
+    if operation is .AddCue { .. } | .ReplaceCue { .. } {
+        let at = cue_desk_row(show, operation.list() ?? 0)?
+        if show.cues[at].saved is .Some(saved) { known = saved.position(operation.cue() ?? 0).is_some() }
+    }
+    let change: freemix.engine.CueListChange = match operation {
+        .Create { definition, index } => .Create { list: cue_edit_saved_list(definition)?, index: cue_edit_index(index) },
+        .Rename { list, name } => .Rename { list, name: name.clone() },
+        .Replace { definition } => .Replace { list: cue_edit_saved_list(definition)? },
+        .AddCue { list, cue, index } => {
+            if known { return .Err(cue_refusal(.Conflict, "cue", "id_in_use", "cue ${cue.id} already exists")) }
+            .PutCue { list, cue: cue_edit_saved_cue(cue)?, index: cue_edit_index(index) }
+        },
+        .ReplaceCue { list, cue } => {
+            if !known { return .Err(cue_refusal(.NotFound, "cue", "unknown_cue", "cue ${cue.id} does not exist")) }
+            .PutCue { list, cue: cue_edit_saved_cue(cue)? }
+        },
+        .MoveCue { list, cue, index } => .MoveCue { list, cue, index: index.to_u64() },
+        .RemoveCue { list, cue } => .RemoveCue { list, cue },
+        .Remove { list } => .Remove { list },
+        .Reorder { lists } => .Reorder { lists: lists.clone() },
+    }
+    .Ok(freemix.engine.CueListEdit { change })
+}
+
+/// The journal's audit text. It has no names, steps or title text.
+pub fn cue_edit_audit(operation: freemix.protocol.CueEditCommand) -> str {
+    let list = if operation.list() is .Some(id) { ",\"list\":${id}" } else { "" }
+    let cue = if operation.cue() is .Some(id) { ",\"cue\":${id}" } else { "" }
+    "{\"operation\":\"${operation.token()}\"${list}${cue}}"
+}
+
+// ------------------------------- projections -------------------------------
+
+/// One page of a definition, read under the authority lock. `None` when this
+/// caller may not ask, or the request is invalid.
+pub fn cue_edit_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, server: freemix.protocol.ServerIdentity,
+    revision: u64, request: freemix.protocol.CueEditRequest) -> Option<freemix.protocol.CueEditMessage> {
+    if cue_edit_access(caller).is_err() || (try request.validate()).is_err() { return .None }
+    let reply: freemix.protocol.CueEditReply = .Unknown { list: request.list }
+    if show.cue_list_index(request.list) is .Some(at) && show.cues[at].saved is .Some(saved) {
+        let sheet = freemix.protocol.CueEditSheet {
+            list: saved.id, name: saved.name.clone(), total: saved.cues.len().to_u32(), first: request.first, cues: [],
+            unavailable: if show.cues[at].unavailable is .Some(why) { .Some(why.token()) } else { .None },
+            busy: freemix.engine.cue_edit_busy(show, request.list),
+        }
+        let used: u64 = 0
+        for i in std.num.min(request.first.to_u64(), saved.cues.len())..saved.cues.len() {
+            let cue = cue_edit_wire_cue(saved.cues[i])
+            used += std.json.encode(cue).len() + 1
+            if used > freemix.protocol.CUE_EDIT_PAGE_BYTES && !sheet.cues.is_empty() { break }
+            sheet.cues.push(cue)
+        }
+        reply = .Sheet { sheet }
+    }
+    let msg = freemix.protocol.CueEditMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try msg.validate()).is_err() { return .None }
+    .Some(msg)
+}
+
+/// An edit can change which rights a shortcut needs. Send the rows that lead
+/// to a cue again, once for each revision with a `CueListSet` event.
+pub fn cue_edit_shortcut_events(show: freemix.engine.ShowState, revision: u64) -> Vec<freemix.protocol.EventPayload> {
+    let out: Vec<freemix.protocol.EventPayload> = []
+    for saved in show.shortcuts {
+        let fires = match saved.action {
+            .Cue { .. } => true,
+            .Actions { actions } => actions.any { action => action is .Cue { .. } },
+            .Script { .. } => false,
+        }
+        if fires { out.push(shortcut_event(show, .Set { row: public_shortcut(show, saved) }, revision)) }
+    }
+    out
+}

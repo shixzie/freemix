@@ -1,0 +1,123 @@
+namespace freemix.control
+
+// The shortcuts of a show as a settings file needs them (RC-013): what each
+// one does, in the words an editor may send. A public row never tells that, so
+// only an editor's native session or the owner of a closed project may ask.
+
+/// One shortcut. `spec` is None when no edit command could say what it does;
+/// `why` then tells the reason.
+@derive(Eq)
+pub struct SettingsExchangeShortcut {
+    pub id: u64
+    pub row: freemix.protocol.ShortcutEntry
+    pub spec: Option<freemix.protocol.ShortcutSpec> = .None
+    pub why: str = ""
+}
+
+priv fn exchange_target(target: freemix.model.InputTarget) -> freemix.protocol.WireInputTarget {
+    match target {
+        .Fixed { input } => .Input(freemix.protocol.WireInputId { value: input.value }),
+        .Preview => .Preview, .Program => .Program, .Selected => .Selected,
+    }
+}
+
+priv fn exchange_step(action: freemix.model.CueAction) -> Option<freemix.protocol.WireCueAction> {
+    match action {
+        .Cut => .Some(.Take { input: .None, effect: .Cut, duration_frames: 0 }),
+        .Take { input } => .Some(.Take { input: .Some(exchange_target(input)), effect: .Cut, duration_frames: 0 }),
+        .Fade { input, duration_frames } => .Some(.Take { input: .Some(exchange_target(input)), effect: .Mix(.Fade), duration_frames }),
+        .Overlay { channel, input } => .Some(.OverlayOn {
+            channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_target(input),
+        }),
+        .TitleText { input, field, text } => .Some(.TitleText {
+            input: exchange_target(input), field: freemix.protocol.WireTitleFieldId { value: field }, text: text.clone(),
+        }),
+        .Media { input, operation } => {
+            let run: freemix.protocol.WireCueMediaOperation = match operation {
+                .Play => .Play, .Pause => .Pause, .Restart => .Restart, .Seek { frame } => .Seek { frame }, _ => return .None,
+            }
+            .Some(.Media { input: exchange_target(input), operation: run })
+        }
+        .Script { script } => .Some(.RunScript { script }),
+        _ => .None,
+    }
+}
+
+priv fn exchange_action(action: freemix.model.ShortcutAction) -> Option<freemix.protocol.WireShortcutAction> {
+    match action {
+        .Actions { actions } => {
+            let steps: Vec<freemix.protocol.WireCueAction> = []
+            for step in actions { steps.push(exchange_step(step)?) }
+            .Some(.Actions(steps))
+        }
+        .Cue { list, operation } => .Some(.Cue { list, operation: match operation {
+            .Go { cue } => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset,
+        } }),
+        .Script { script } => .Some(.Script { script }),
+    }
+}
+
+/// Every shortcut of a show, for the owner of a closed project.
+pub fn settings_exchange_shortcuts(show: freemix.engine.ShowState) -> Vec<SettingsExchangeShortcut> {
+    let out: Vec<SettingsExchangeShortcut> = []
+    for saved in show.shortcuts {
+        let row = public_shortcut(show, saved)
+        let made = SettingsExchangeShortcut { id: saved.id, row: row.clone() }
+        if exchange_action(saved.action) is .Some(action) {
+            let spec = freemix.protocol.ShortcutSpec { name: row.name.clone(), enabled: row.enabled, key: row.key.clone(), osc: row.osc.clone(), action }
+            // Only what the edit command would save again exactly.
+            if (try (freemix.protocol.ShortcutCommand.Create { shortcut: saved.id, spec: spec.clone() }).validate()).is_ok() { made.spec = .Some(spec) }
+            else { made.why = "its key, OSC name or steps are from another program" }
+        } else { made.why = "it has a step that only this show can hold" }
+        out.push(made)
+    }
+    out
+}
+
+/// For a running show: a native Graphics or Admin session, which may already
+/// replace every shortcut. A browser never gets what a shortcut does.
+pub fn settings_exchange_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if !caller.web && caller.role is .Graphics | .Admin { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "exporting shortcuts needs a native Graphics or Admin session"))
+}
+
+/// Title text stays in the show even for an editor: such a shortcut comes back
+/// without its spec. Call while holding the authority lock.
+pub fn settings_exchange_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext)
+    -> Result<Vec<SettingsExchangeShortcut>, ControlRefusal> {
+    settings_exchange_access(caller)?
+    let rows = settings_exchange_shortcuts(show)
+    for i in 0..rows.len() {
+        let private = false
+        if rows[i].spec.clone() is .Some(spec) && spec.action is .Actions(steps) {
+            for step in steps { if step is .TitleText { .. } { private = true } }
+        }
+        if private {
+            rows[i].spec = .None
+            rows[i].why = "it writes title text, which is private"
+        }
+    }
+    .Ok(rows)
+}
+
+/// Tries every change on a copy of the show, in order, so that an import that
+/// would be refused half way is refused before its first edit. Gives the show
+/// after them and the engine commands, for whoever commits them one by one.
+pub fn settings_exchange_rehearse(show: freemix.engine.ShowState, commands: Vec<freemix.protocol.ShortcutCommand>)
+    -> Result<(freemix.engine.ShowState, Vec<freemix.engine.EngineCommand>), ControlRefusal> {
+    let next = show.clone()
+    let steps: Vec<freemix.engine.EngineCommand> = []
+    for operation in commands {
+        if operation is .Invoke { .. } {
+            return .Err(ControlRefusal.invalid("shortcut", "not_an_edit", "an import only edits shortcuts"))
+        }
+        let plan = shortcut_plan(operation, next, next.current_frame)?
+        for command in plan.commands {
+            let result = freemix.engine.step(next, command)
+            if result.rejection is .Some(why) { return .Err(shortcut_conflict("shortcut", "refused", why.message)) }
+            next = result.show.clone()
+            steps.push(command.clone())
+        }
+    }
+    .Ok((next, steps))
+}

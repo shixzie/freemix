@@ -1,0 +1,56 @@
+namespace freemix.control
+
+priv fn sxc_spec(name: str, key: str, action: freemix.protocol.WireShortcutAction) -> freemix.protocol.ShortcutSpec {
+    freemix.protocol.ShortcutSpec { name: name.clone(), enabled: true, key: freemix.protocol.parse_shortcut_key(key), osc: .None, action: action.clone() }
+}
+
+priv fn sxc_caller(role: freemix.protocol.Role, web: bool) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role, web }
+}
+
+test "settings exchange: shortcuts read back as the commands that made them" {
+    let id = freemix.protocol.WireInputId { value: 2 }
+    let steps: Vec<freemix.protocol.WireCueAction> = [
+        .Take { input: .Some(.Input(id)), effect: .Mix(.Fade), duration_frames: 12 },
+        .OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, input: .Selected },
+        .Media { input: .Preview, operation: .Seek { frame: 40 } }, .RunScript { script: 5 },
+    ]
+    let secret: freemix.protocol.WireCueAction = .TitleText { input: .Program, field: freemix.protocol.WireTitleFieldId { value: 1 }, text: "SECRET" }
+    let made: Vec<freemix.protocol.ShortcutCommand> = [
+        .Create { shortcut: 1, spec: sxc_spec("Steps", "Ctrl+K@mixer", .Actions(steps)) },
+        .Create { shortcut: 2, spec: sxc_spec("Go", "F2@color-window", .Cue { list: 1, operation: .Go { cue: .None } }) },
+        .Create { shortcut: 3, spec: sxc_spec("Text", "F3", .Actions([secret])) },
+    ]
+    let empty = freemix.engine.ShowState.demo()
+    empty.shortcuts = []
+    let .Ok((show, _)) = settings_exchange_rehearse(empty, made) else { assert false; return }
+    let rows = settings_exchange_shortcuts(show)
+    assert rows.len() == 3 && empty.shortcuts.is_empty()
+    for i in 0..3 {
+        let .Some(spec) = rows[i].spec.clone() else { assert false; return }
+        assert made[i] == .Create { shortcut: rows[i].id, spec }
+    }
+    // An old step that no command can send is named, not guessed.
+    show.shortcuts[0].action = .Actions { actions: [.Stream { target: 1, on: true }] }
+    assert settings_exchange_shortcuts(show)[0].spec.is_none()
+
+    for role in [freemix.protocol.Role.Graphics, .Admin] {
+        let .Ok(live) = settings_exchange_reply(show, sxc_caller(role, false)) else { assert false; return }
+        assert live[2].spec.is_none() && live[1].spec.is_some()
+        assert settings_exchange_reply(show, sxc_caller(role, true)).is_err()
+    }
+    for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] { assert settings_exchange_reply(show, sxc_caller(role, false)).is_err() }
+}
+
+test "settings exchange: a rehearsal refuses the whole import for one bad change" {
+    let show = freemix.engine.ShowState.demo()
+    show.shortcuts = []
+    let cut: freemix.protocol.WireShortcutAction = .Actions([.Take { input: .None, effect: .Cut, duration_frames: 0 }])
+    let good: freemix.protocol.ShortcutCommand = .Create { shortcut: 1, spec: sxc_spec("A", "F1", cut) }
+    let clash: freemix.protocol.ShortcutCommand = .Create { shortcut: 2, spec: sxc_spec("B", "F1", cut) }
+    let release: freemix.protocol.ShortcutCommand = .Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { key: .Some(.Clear) } }
+    assert settings_exchange_rehearse(show, [good.clone(), clash.clone()]) is .Err(why) && why.issue == "key_in_use"
+    let .Ok((next, steps)) = settings_exchange_rehearse(show, [good.clone(), release, clash]) else { assert false; return }
+    assert steps.len() == 3 && next.shortcuts.len() == 2 && next.shortcuts[0].key.is_none() && show.shortcuts.is_empty()
+    assert settings_exchange_rehearse(show, [good, .Invoke { shortcut: 1, selected: .None }]).is_err()
+}

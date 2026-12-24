@@ -1,0 +1,114 @@
+namespace freemix.control
+
+// Reads of the grades. Every name goes out as a label, because an imported
+// name can be a file path. Sources and LUT files stay here.
+
+/// How many rows from `offset` fit one page, and at least one if any is left.
+priv fn grade_desk_fit<T: std.Json>(rows: [T], offset: u64) -> u64 {
+    let bytes: u64 = 0
+    for i in offset..rows.len() {
+        bytes += std.json.encode(rows[i]).len() + 1
+        if bytes > freemix.protocol.MAX_GRADE_DESK_PAGE_BYTES && i > offset { return i }
+    }
+    rows.len()
+}
+
+priv fn grade_desk_state(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget)
+    -> Option<freemix.protocol.GradeDeskState> {
+    match grade_desk_source(show, target)? {
+        .Inline { values } => .Some(freemix.protocol.GradeDeskState { values: grade_desk_values(values) }),
+        .Library { id } => {
+            let out = freemix.protocol.GradeDeskState { library: .Some(id) }
+            if show.grading.grade(id) is .Some(saved) { out.values = grade_desk_values(saved.grade) }
+            .Some(out)
+        },
+    }
+}
+
+priv fn grade_desk_row(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget, name: str)
+    -> freemix.protocol.GradeDeskRow {
+    freemix.protocol.GradeDeskRow {
+        target, name: name.clone(), locked: grade_desk_locks(show, target).is_err(), state: grade_desk_state(show, target),
+    }
+}
+
+priv fn grade_desk_library_row(show: freemix.engine.ShowState, saved: freemix.model.ProjectGrade)
+    -> Option<freemix.protocol.GradeDeskGrade> {
+    let users = grade_desk_users(show, saved.id)
+    let locked = show.project_locked
+    for target in users { if grade_desk_locks(show, target).is_err() { locked = true } }
+    .Some(freemix.protocol.GradeDeskGrade {
+        grade: saved.id, name: animation_label(saved.name, "Grade ${saved.id}", []), values: grade_desk_values(saved.grade)?,
+        uses: users.len().to_u32(), locked,
+    })
+}
+
+/// `None` when the page starts past the end.
+priv fn grade_desk_page(show: freemix.engine.ShowState, part: freemix.protocol.GradeDeskPart, offset: u64)
+    -> Option<freemix.protocol.GradeDeskReply> {
+    let from = offset.to_u32()
+    match part {
+        .Targets => {
+            let rows: Vec<freemix.protocol.GradeDeskRow> = [grade_desk_row(show, .Program, "Program")]
+            for input in show.inputs {
+                let id = input.id.value
+                rows.push(grade_desk_row(show, .Input { input: id }, animation_label(input.name, "Input ${id}", [])))
+            }
+            if offset > rows.len() { return .None }
+            let end = grade_desk_fit(rows.view_of(), offset)
+            .Some(.Targets { offset: from, total: rows.len().to_u32(), rows: rows.view_of()[offset..end].to_vec() })
+        },
+        .Layers { scene } => {
+            let .Some(at) = show.scene_index(freemix.types.SceneId { value: scene }) else { return .Some(.UnknownScene { scene }) }
+            let rows: Vec<freemix.protocol.GradeDeskRow> = []
+            for layer in show.scenes[at].layers {
+                let id = layer.id.value
+                rows.push(grade_desk_row(show, .Layer { scene, layer: id }, animation_label(layer.name, "Layer ${id}", [])))
+            }
+            if offset > rows.len() { return .None }
+            let end = grade_desk_fit(rows.view_of(), offset)
+            .Some(.Layers { scene, offset: from, total: rows.len().to_u32(), rows: rows.view_of()[offset..end].to_vec() })
+        },
+        .Library => {
+            let rows: Vec<freemix.protocol.GradeDeskGrade> = []
+            for saved in show.grading.grades { rows.push(grade_desk_library_row(show, saved)?) }
+            if offset > rows.len() { return .None }
+            let end = grade_desk_fit(rows.view_of(), offset)
+            .Some(.Library { offset: from, total: rows.len().to_u32(), grades: rows.view_of()[offset..end].to_vec() })
+        },
+        .Luts => {
+            let rows = show.grading.luts.map { lut => freemix.protocol.GradeDeskLut {
+                lut: lut.id, name: animation_label(lut.name, "LUT ${lut.id}", []), cube: lut.kind == .ThreeD, size: lut.size,
+            } }
+            if offset > rows.len() { return .None }
+            let end = grade_desk_fit(rows.view_of(), offset)
+            .Some(.Luts { offset: from, total: rows.len().to_u32(), luts: rows.view_of()[offset..end].to_vec() })
+        },
+    }
+}
+
+/// Answers one page. `show` and `revision` must be of one authority state. A
+/// page asked for at another revision is answered with the first of this one.
+pub fn grade_desk_query_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.GradeDeskRequest)
+    -> Result<freemix.protocol.GradeDeskMessage, ControlRefusal> {
+    grade_desk_access(caller)?
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("query", "invalid_grade_desk_query", "the grade query is invalid"))
+    }
+    let offset = if request.query.at == .Some(revision) { request.query.offset.to_u64() } else { 0 }
+    let .Some(reply) = grade_desk_page(show, request.query.part, offset) else {
+        return .Err(ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end"))
+    }
+    let message = freemix.protocol.GradeDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try message.validate()).is_err() {
+        return .Err(title_refusal(.Internal, "query", "unreadable_grade", "the grades cannot be sent"))
+    }
+    .Ok(move message)
+}
+
+/// `grade_desk_query_reply` while holding the authority lock.
+pub fn editor_grade_desk(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+    -> Result<freemix.protocol.GradeDeskMessage, ControlRefusal> {
+    grade_desk_query_reply(freemix.engine.authority_show_view(core.engine), caller, core.server, core.revision(), request)
+}

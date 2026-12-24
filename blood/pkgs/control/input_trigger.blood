@@ -104,10 +104,11 @@ pub fn InputTriggers.new(watch: freemix.engine.InputTriggerWatch) -> InputTrigge
 
 pub fn InputTriggers.off() -> InputTriggers { InputTriggers.new(freemix.engine.InputTriggerWatch.off()) }
 
-/// Binding is all or nothing. A project never supplies or restores rules.
+/// Binding is all or nothing. A project never restores an arming decision.
 pub fn ControlCore.arm_input_triggers(mut core: ControlCore, config: freemix.model.InputTriggerConfig)
     -> Result<(), freemix.engine.InputTriggerLaunchIssue> {
     let watch = freemix.engine.InputTriggerWatch.launch(config, freemix.engine.authority_show_view(core.engine))?
+    core.trigger_grants = TriggerGrants {}
     core.input_triggers = InputTriggers.new(watch)
     core.input_watch = move watch
     .Ok(())
@@ -266,6 +267,7 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
         tried += 1
         let item = triggers.pending[at]
         let revision = core.revision()
+        let armed = !core.trigger_grants.rows.is_empty()
         let reply = submit(mut core, input_trigger_command(item, frame, revision))
         let signals = reply.signals.clone()
         match reply.result {
@@ -295,6 +297,9 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
                 return
             },
         }
+        // A shortcut may have invalidated another pending rule while this
+        // queue was outside the core. Retire it before the next fire.
+        if armed { sync_running_triggers(mut triggers, core.input_watch, frame) }
         triggers.take_signals(signals, frame, item.depth + 1)
     }
 }

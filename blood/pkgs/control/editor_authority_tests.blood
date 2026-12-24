@@ -21,7 +21,7 @@ test "editor authority: read permissions are independent and hidden fields never
                 assert std.json.encode(reply).contains("secret") == (!web && role.allows_edit())
                 assert reply.reply is .Title { state } && state.is_complete()
             }
-            assert editor_scene(scene, caller, layout).is_some() == role.allows_edit()
+            assert editor_scene(scene, caller, layout).is_some() == (!web && role.allows_edit())
             assert editor_mixer(scene, caller, strips).is_some() == role.allows_audio()
         }
     }

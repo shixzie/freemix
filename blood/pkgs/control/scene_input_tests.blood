@@ -1,0 +1,35 @@
+namespace freemix.control
+
+priv fn sci_issue(caller: freemix.ingress.CallerContext, expected: Option<u64>) -> str {
+    let .Err(why) = scene_input_admission(caller, 7, expected) else { return "" }
+    "${why.field} ${why.issue}"
+}
+
+test "scene input: only a native Graphics or Admin session may add one" {
+    assert sci_issue(slc_caller(.Graphics), .Some(7)) == "" && sci_issue(slc_caller(.Admin), .Some(7)) == ""
+    for role in [freemix.protocol.Role.Operator, freemix.protocol.Role.Audio, freemix.protocol.Role.Replay, freemix.protocol.Role.Viewer] {
+        assert sci_issue(slc_caller(role), .Some(7)) == "role permission_denied"
+    }
+    for role in [freemix.protocol.Role.Graphics, freemix.protocol.Role.Admin] {
+        assert sci_issue(slc_caller(role, true), .Some(7)) == "role permission_denied"
+    }
+}
+
+test "scene input: the plan adds an input and never replaces one" {
+    let source: freemix.protocol.WireInputSource = .Scene { scene: slc_id(2) }
+    let id = freemix.protocol.WireInputId { value: 5 }
+    let .Ok(plan) = catalogue_plan(.Create { input: id, name: "Inner view", source: source.clone() }) else { assert false; return }
+    assert plan.commands == [freemix.engine.EngineCommand.Catalogue { edit: .CreateScene {
+        input: freemix.types.InputId { value: 5 }, name: "Inner view", scene: slc_scene(2),
+    } }].to_vec()
+    let .Err(why) = catalogue_plan(.Replace { input: id, source: source.clone() }) else { assert false; return }
+    assert why.field == "source" && why.issue == "not_replaceable"
+    assert catalogue_plan(.Create { input: id, name: "None", source: .Scene { scene: slc_id(0) } }).is_err()
+    // Taken as an ordinary source, a scene is one that no engine accepts.
+    assert (try input_source(source).validate()).is_err()
+}
+
+test "scene input: the current revision must be named" {
+    assert sci_issue(slc_caller(), .None) == "expected_revision missing_revision"
+    for stale in [0u64, 6, 8] { assert sci_issue(slc_caller(), .Some(stale)) == "expected_revision revision_conflict" }
+}

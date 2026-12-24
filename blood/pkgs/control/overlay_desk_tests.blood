@@ -1,0 +1,204 @@
+namespace freemix.control
+
+priv fn odc_command(operation: freemix.protocol.OverlayDeskOperation, channel: u8 = 1) -> freemix.protocol.OverlayDeskCommand {
+    freemix.protocol.OverlayDeskCommand { channel: freemix.protocol.WireOverlayChannelId { number: channel }, operation }
+}
+
+priv fn odc_source(input: u64, generation: u64 = 0) -> freemix.protocol.OverlayDeskSource {
+    freemix.protocol.OverlayDeskSource { input: freemix.protocol.WireInputId { value: input }, generation }
+}
+
+priv fn odc_place(at: u32, input: u64) -> freemix.protocol.OverlayDeskPlace {
+    freemix.protocol.OverlayDeskPlace { at, input: freemix.protocol.WireInputId { value: input } }
+}
+
+/// Plans at revision 7 as an administrator.
+priv fn odc_plan(show: freemix.engine.ShowState, command: freemix.protocol.OverlayDeskCommand) -> Result<OverlayDeskPlan, ControlRefusal> {
+    overlay_desk_plan(show, kfd_caller(.Admin, false), 7, .Some(7), command)
+}
+
+priv fn odc_issue(show: freemix.engine.ShowState, command: freemix.protocol.OverlayDeskCommand) -> str {
+    match odc_plan(show, command) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+/// The show after the engine applied the plan.
+priv fn odc_apply(show: freemix.engine.ShowState, command: freemix.protocol.OverlayDeskCommand) -> freemix.engine.ShowState {
+    match odc_plan(show, command) {
+        .Ok(.Settings { command: planned }) => {
+            let out = freemix.engine.step(show, planned)
+            assert out.rejection.is_none()
+            out.show
+        },
+        .Ok(.Play { edit }) => {
+            let next = show.clone()
+            let events: Vec<freemix.engine.EngineEvent> = []
+            assert freemix.engine.apply_overlay_desk(mut next, edit, mut events).is_ok()
+            next
+        },
+        .Err(why) => { assert why.issue == ""; show.clone() },
+    }
+}
+
+priv fn odc_ask(show: freemix.engine.ShowState, role: freemix.protocol.Role, part: freemix.protocol.OverlayDeskPart,
+    offset: u32 = 0, at: Option<u64> = .None) -> Result<freemix.protocol.OverlayDeskMessage, ControlRefusal> {
+    overlay_desk_query_reply(show, kfd_caller(role, false), kfd_server(), 7, freemix.protocol.OverlayDeskRequest {
+        request_id: "q1", query: freemix.protocol.OverlayDeskQuery { part, offset, at } })
+}
+
+priv fn odc_channels(show: freemix.engine.ShowState) -> Vec<freemix.protocol.OverlayDeskChannel> {
+    let .Ok(msg) = odc_ask(show, .Operator, .Channels) else { return [] }
+    let .Channels { channels, .. } = msg.reply else { return [] }
+    channels.clone()
+}
+
+test "overlay desk: wire limits are the switcher's" {
+    assert freemix.protocol.OVERLAY_DESK_CHANNELS == freemix.switcher.OVERLAY_CHANNEL_COUNT
+    assert freemix.protocol.MAX_OVERLAY_DESK_QUEUE == freemix.switcher.MAX_OVERLAY_QUEUE_DEPTH
+    assert freemix.protocol.MAX_OVERLAY_DESK_FRAMES == freemix.switcher.MAX_OVERLAY_TRANSITION_DURATION_FRAMES
+}
+
+test "overlay desk: operators play, editors set up, browsers do neither and every command names the revision" {
+    let show = oic_show()
+    let live: Vec<freemix.protocol.OverlayDeskOperation> = [.Take { source: odc_source(2), cut: false }, .Enqueue { source: odc_source(2), at: .None }, .ClearQueue]
+    let edits: Vec<freemix.protocol.OverlayDeskOperation> = [.Transition { kind: .Fade, duration_frames: 9 }, .Appearance { position: .TopLeft, border: .None },
+        .Output { output: freemix.protocol.WireOutputId { value: 1 }, included: true }]
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let caller = kfd_caller(role, web)
+            for operation in live {
+                assert overlay_desk_plan(show, caller, 7, .Some(7), odc_command(operation)).is_ok() == (!web && role is .Operator | .Admin)
+                assert overlay_desk_action(odc_command(operation)) == .TakeOverlay
+            }
+            for operation in edits {
+                assert overlay_desk_plan(show, caller, 7, .Some(7), odc_command(operation)).is_ok() == (!web && role is .Graphics | .Admin)
+                assert overlay_desk_action(odc_command(operation)) == .EditProject
+            }
+        }
+    }
+    assert overlay_desk_action(odc_command(.Off { cut: true })) == .OverlayOff
+    for operation in [live[0], live[2], edits[0], edits[2]] {
+        let admin = kfd_caller(.Admin, false)
+        assert overlay_desk_plan(show, admin, 7, .None, odc_command(operation)) is .Err(why) && why.issue == "missing_revision"
+        for old in [6u64, 8] {
+            assert overlay_desk_plan(show, admin, 7, .Some(old), odc_command(operation)) is .Err(why) && why.reason == .Some(.RevisionConflict)
+        }
+    }
+}
+
+test "overlay desk: settings reuse the undoable commands on each channel" {
+    let show = freemix.engine.ShowState.demo()
+    let kinds: Vec<freemix.protocol.OverlayTransitionKind> = [.Cut, .Fade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate,
+        .Cube, .CubeZoom, .CrossZoom, .Merge]
+    for i in 0..kinds.len() {
+        let channel = (i % 8 + 1).to_u8()
+        let after = odc_apply(show, odc_command(.Transition { kind: kinds[i], duration_frames: 40 + i.to_u32() }, channel))
+        assert odc_channels(after)[i % 8].transition == kinds[i] && odc_channels(after)[i % 8].duration_frames == 40 + i.to_u32()
+        assert after.history.undo.len() == 1 && freemix.engine.step(after, .Undo { expected_edit: .None }).show.switcher == show.switcher
+    }
+    for position in [freemix.protocol.OverlayPositionPreset.FullFrame, .TopLeft, .TopRight, .BottomLeft, .BottomRight] {
+        for border in [freemix.protocol.OverlayBorderPreset.None, .ThinWhite, .ThickWhite] {
+            let row = odc_channels(odc_apply(show, odc_command(.Appearance { position, border }, 8)))[7].clone()
+            assert row.position == position && row.border == border
+        }
+    }
+}
+
+test "overlay desk: padlocks hold settings, tell so and never stop playing" {
+    let show = odc_apply(freemix.engine.ShowState.demo(), odc_command(.Take { source: odc_source(2), cut: true }, 4))
+    let look = odc_command(.Appearance { position: .TopLeft, border: .None }, 4)
+    let shown = show.clone()
+    shown.inputs[1].locked = true
+    let whole = show.clone()
+    whole.project_locked = true
+    assert odc_issue(show, look) == "" && odc_issue(shown, look) == "input_locked" && odc_issue(whole, look) == "project_locked"
+    assert odc_channels(shown)[3].locked && !odc_channels(shown)[2].locked && odc_channels(whole)[2].locked
+    for held in [shown, whole] {
+        assert odc_issue(held, odc_command(.Off { cut: false }, 4)) == ""
+        assert odc_issue(held, odc_command(.Enqueue { source: odc_source(3), at: .None }, 4)) == ""
+    }
+}
+
+test "overlay desk: refusals keep the engine's reason and name no input" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].generation = 5
+    show.inputs[1].name = "Secret guest"
+    show.inputs[2].lifecycle.closed = true
+    show.switcher.overlays[0].queue = [freemix.types.InputId { value: 1 }]
+    let rows: Vec<(freemix.protocol.OverlayDeskOperation, str, freemix.protocol.RefusalCode)> = [
+        (.Take { source: odc_source(2, 4), cut: false }, "input_changed", .Conflict),
+        (.Enqueue { source: odc_source(3), at: .None }, "input_closed", .Conflict),
+        (.Take { source: odc_source(99), cut: false }, "unknown_input", .NotFound),
+        (.Off { cut: true }, "overlay_off", .Conflict),
+        (.Next { input: freemix.protocol.WireInputId { value: 4 } }, "queue_changed", .Conflict),
+        (.Dequeue { place: odc_place(1, 1) }, "queue_changed", .Conflict),
+        (.Move { place: odc_place(0, 1), to: 1 }, "out_of_range", .InvalidCommand),
+        (.Transition { kind: .Fade, duration_frames: 0 }, "invalid_overlay_desk_command", .InvalidCommand),
+    ]
+    for row in rows {
+        assert odc_plan(show, odc_command(row.0)) is .Err(why) && why.issue == row.1 && why.reason == .Some(row.2) && !why.message.contains("Secret")
+    }
+    assert odc_issue(show, odc_command(.ClearQueue, 9)) == "invalid_overlay_desk_command"
+}
+
+test "overlay desk: readback follows the air state and keeps paths back" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].name = "/Users/me/lower.mov"
+    show.inputs[2].lifecycle.closed = true
+    show.inputs[3].generation = 12
+    show = odc_apply(show, odc_command(.Transition { kind: .Fade, duration_frames: 2 }, 2))
+    show = odc_apply(show, odc_command(.Take { source: odc_source(2), cut: false }, 2))
+    assert odc_channels(show)[1].air == .Entering && odc_channels(show)[0].air == .Off && odc_channels(show)[0].source.is_none()
+    for _ in 0..2 { show.switcher = freemix.switcher.step(show.switcher, .Tick).state }
+    assert odc_channels(show)[1].air == .On
+    show = odc_apply(show, odc_command(.Off { cut: false }, 2))
+    let row = odc_channels(show)[1].clone()
+    assert row.air == .Leaving && row.source is .Some(source) && source.name == "Input 2"
+
+    let .Ok(msg) = odc_ask(show, .Graphics, .Sources) else { assert false; return }
+    let .Sources { inputs, .. } = msg.reply else { assert false; return }
+    assert inputs.len() == 4 && inputs[2].closed && !inputs[1].closed && inputs[3].generation == 12
+    assert !std.json.encode(msg).contains("Users") && msg.safe_for(.Graphics, false)
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert odc_ask(show, role, .Channels).is_err() }
+    assert overlay_desk_query_reply(show, kfd_caller(.Admin, true), kfd_server(), 7, freemix.protocol.OverlayDeskRequest {
+        request_id: "q1", query: freemix.protocol.OverlayDeskQuery { part: .Channels, offset: 0 } }).is_err()
+}
+
+test "overlay desk: full queues and long names join from bounded pages" {
+    let show = freemix.engine.ShowState.demo()
+    // Each quote takes two bytes on the wire.
+    let quotes = "\"".repeat(80)
+    for i in 0..4u64 { show.inputs[i].name = "${i}${quotes}" }
+    let expected: Vec<u64> = []
+    for ch in mut show.switcher.overlays {
+        ch.source = .Some(freemix.types.InputId { value: 1 })
+        for k in 0..64u64 { ch.queue.push(freemix.types.InputId { value: k % 4 + 1 }) }
+    }
+    for k in 0..64u64 { expected.push(k % 4 + 1) }
+    let parts: Vec<freemix.protocol.OverlayDeskPart> = [.Channels, .Sources, .Queue { channel: freemix.protocol.WireOverlayChannelId { number: 8 } }]
+    for part in parts {
+        let view = freemix.protocol.OverlayDeskView.new(kfd_server(), part)
+        let pages: u64 = 0
+        while view.next_query() is .Some(query) {
+            let .Ok(msg) = odc_ask(show, .Operator, query.part, query.offset, query.at) else { assert false; return }
+            assert view.install(msg)? && std.json.encode(msg).len() < 5 * 1024 && pages < 12
+            pages += 1
+        }
+        if part is .Channels { assert view.channels.len() == 8 && view.channels.all({ row => row.queued == 64 }) }
+        if part is .Queue { .. } { assert pages > 1 && view.inputs.map({ row => row.input.value }) == expected }
+    }
+    let queue = parts[2]
+    assert odc_ask(show, .Operator, queue, 9, .Some(6)) is .Ok(msg) && msg.reply is .Queue { offset, .. } && offset == 0
+    assert odc_ask(freemix.engine.ShowState.demo(), .Operator, queue, 9, .Some(7)) is .Err(why) && why.issue == "out_of_range"
+    assert odc_ask(show, .Operator, queue, 9) is .Err(why) && why.issue == "invalid_overlay_desk_query"
+}
+
+test "overlay desk: audit records are plain JSON with ids only" {
+    assert overlay_desk_audit(odc_command(.Take { source: odc_source(2, 9), cut: true }, 3)) ==
+        "{\"operation\":\"overlay_desk_take\",\"channel\":3,\"input\":2,\"cut\":true}"
+    assert overlay_desk_audit(odc_command(.Move { place: odc_place(4, 2), to: 1 })) ==
+        "{\"operation\":\"overlay_desk_move\",\"channel\":1,\"input\":2,\"at\":4,\"to\":1}"
+    assert overlay_desk_audit(odc_command(.ClearQueue)) == "{\"operation\":\"overlay_desk_clear_queue\",\"channel\":1}"
+    assert overlay_desk_audit(odc_command(.Transition { kind: .Fly, duration_frames: 8 })) ==
+        "{\"operation\":\"overlay_desk_transition\",\"channel\":1,\"kind\":\"fly\",\"duration_frames\":8}"
+}

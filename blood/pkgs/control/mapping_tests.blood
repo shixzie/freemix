@@ -489,6 +489,7 @@ test "mapping: page navigate playlist replay reel and scripts" {
     // Reel commands all honest unsupported.
     let reel_ops = [
         freemix.protocol.ReelOperation.Set { spec: freemix.protocol.ReelSpec { id: 1, name: "Reel".clone(), clips: [], music: Option.None } },
+        freemix.protocol.ReelOperation.Edit { edit: freemix.protocol.ReelEdit { reel: 1, base: .New, name: "Reel", clips: [] } },
         freemix.protocol.ReelOperation.Delete { reel: 1 },
         freemix.protocol.ReelOperation.Export { job: 1, reel: 1, destination: "/tmp/out.mp4".clone() },
         freemix.protocol.ReelOperation.CancelExport { job: 1 },

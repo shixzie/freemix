@@ -151,6 +151,7 @@ pub struct ControlCore {
     /// Armed by this launch, outside of the editable project and history.
     priv input_watch: freemix.engine.InputTriggerWatch = freemix.engine.InputTriggerWatch.off()
     priv input_triggers: InputTriggers = InputTriggers.off()
+    priv trigger_grants: TriggerGrants = TriggerGrants {}
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project

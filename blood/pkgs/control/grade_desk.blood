@@ -1,0 +1,269 @@
+namespace freemix.control
+
+// Colour grades between the wire and the engine (SW-019, SW-007). Everything
+// here is pure: it checks, plans and describes. The engine saves and undoes
+// the edit. It would also take values that no picture can be drawn with, and
+// remove a library grade that is in use, so those are refused here.
+
+/// Native Graphics, Operator and Admin sessions. Receipts need the same.
+pub fn grade_desk_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if freemix.protocol.grade_desk_allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "grades need a native Graphics, Operator or Admin session"))
+}
+
+/// Policy gives Graphics and Operator no action in common, so the action
+/// depends on who asks: an operator corrects the picture as part of running
+/// the show. Call `grade_desk_access` first.
+pub fn grade_desk_action(role: freemix.protocol.Role) -> freemix.auth.Action {
+    if role is .Operator { .AutoTransition } else { .EditGrade }
+}
+
+// ------------------------------- records -------------------------------
+
+/// `None` for values outside what a show may hold.
+pub fn grade_desk_values(v: freemix.model.GradeValues) -> Option<freemix.protocol.GradeDeskValues> {
+    if (try v.validate()).is_err() { return .None }
+    .Some(freemix.protocol.GradeDeskValues {
+        exposure: v.exposure_millistops.to_i32(), contrast: v.contrast_milli.to_u32(), saturation: v.saturation_milli.to_u32(),
+        temperature: v.temperature_kelvin.to_u32(), tint: v.tint_milli.to_i32(),
+    })
+}
+
+pub fn grade_desk_model_values(v: freemix.protocol.GradeDeskValues) -> freemix.model.GradeValues {
+    freemix.model.GradeValues {
+        exposure_millistops: v.exposure.to_i64(), contrast_milli: v.contrast.to_i64(), saturation_milli: v.saturation.to_i64(),
+        temperature_kelvin: v.temperature.to_i64(), tint_milli: v.tint.to_i64(),
+    }
+}
+
+priv fn grade_desk_engine_target(target: freemix.protocol.GradeDeskTarget) -> freemix.engine.GradeTarget {
+    match target {
+        .Program => .Program,
+        .Input { input } => .Input(freemix.types.InputId { value: input }),
+        .Layer { scene, layer } => .Layer { scene: freemix.types.SceneId { value: scene }, layer: freemix.types.LayerId { value: layer } },
+    }
+}
+
+/// The grade of a target that is part of the show.
+priv fn grade_desk_source(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget) -> Option<freemix.model.GradeSource> {
+    match target {
+        .Program => show.grading.program,
+        .Input { input } => {
+            for row in show.grading.inputs { if row.input.value == input { return .Some(row.source) } }
+            .None
+        },
+        .Layer { scene, layer } => {
+            for row in show.grading.layers {
+                if row.target.scene.value == scene && row.target.layer.value == layer { return .Some(row.source) }
+            }
+            .None
+        },
+    }
+}
+
+/// Every target that follows the library grade.
+priv fn grade_desk_users(show: freemix.engine.ShowState, grade: u64) -> Vec<freemix.protocol.GradeDeskTarget> {
+    let wanted: freemix.model.GradeSource = .Library { id: grade }
+    let out: Vec<freemix.protocol.GradeDeskTarget> = []
+    if show.grading.program == .Some(wanted) { out.push(.Program) }
+    for row in show.grading.inputs { if row.source == wanted { out.push(.Input { input: row.input.value }) } }
+    for row in show.grading.layers {
+        if row.source == wanted { out.push(.Layer { scene: row.target.scene.value, layer: row.target.layer.value }) }
+    }
+    move out
+}
+
+// ------------------------------- planning -------------------------------
+
+priv fn grade_desk_locks(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget) -> Result<(), ControlRefusal> {
+    match target {
+        .Program => {
+            if show.project_locked {
+                return .Err(title_refusal(.Conflict, "lock", "project_locked", "the project padlock is engaged"))
+            }
+            .Ok(())
+        },
+        .Input { input } => animation_locks(show, .Title { input }),
+        .Layer { scene, .. } => animation_locks(show, .Scene { scene }),
+    }
+}
+
+priv fn grade_desk_known(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget) -> Result<(), ControlRefusal> {
+    match target {
+        .Program => {},
+        .Input { input } => if show.input_index(freemix.types.InputId { value: input }).is_none() {
+            return .Err(title_refusal(.NotFound, "target", "unknown_input", "input ${input} is not part of this show"))
+        },
+        .Layer { scene, layer } => {
+            let .Some(at) = show.scene_index(freemix.types.SceneId { value: scene }) else {
+                return .Err(title_refusal(.NotFound, "target", "unknown_scene", "scene ${scene} is not part of this show"))
+            }
+            if show.scenes[at].layer_index(freemix.types.LayerId { value: layer }).is_none() {
+                return .Err(title_refusal(.NotFound, "target", "unknown_layer", "the scene has no layer ${layer}"))
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// What the target may be changed to. The engine does not count layer grades,
+/// and a show with too many cannot be saved.
+priv fn grade_desk_assign(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget, edit: freemix.engine.GradeEdit)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if target is .Layer { .. } && grade_desk_source(show, target).is_none() &&
+        show.grading.layers.len() >= freemix.model.MAX_PROJECT_LAYER_GRADES {
+        return .Err(title_refusal(.ResourceExhausted, "target", "grade_limit", "the show already grades the most layers it can"))
+    }
+    .Ok(.Grade { target: grade_desk_engine_target(target), edit: edit.clone() })
+}
+
+priv fn unknown_library_grade(grade: u64) -> ControlRefusal {
+    title_refusal(.NotFound, "grade", "unknown_grade", "the library has no grade ${grade}")
+}
+
+/// `grade` in the library, checked as the show is when it is saved.
+priv fn grade_desk_store(show: freemix.engine.ShowState, grade: freemix.model.ProjectGrade)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    // Such a name would be shown as "Grade 3", as an imported one is.
+    if animation_path_like(grade.name) {
+        return .Err(ControlRefusal.invalid("name", "path_like_name", "a grade name cannot look like a file path"))
+    }
+    let next = show.grading.clone()
+    let at: Option<u64> = .None
+    for i in 0..next.grades.len() { if next.grades[i].id == grade.id { at = .Some(i) } }
+    if at is .Some(i) { next.grades[i] = grade.clone() } else { next.grades.push(grade.clone()) }
+    if (try next.validate()) is .Err(why) {
+        return .Err(match why {
+            .TooMany { .. } => title_refusal(.ResourceExhausted, "grade", "grade_limit", "the library is full"),
+            .DuplicateName { .. } => title_refusal(.Conflict, "name", "duplicate_grade_name", "another library grade has that name"),
+            _ => ControlRefusal.invalid("grade", "invalid_grade", "the grade cannot be saved"),
+        })
+    }
+    .Ok(.Grade { target: .Program, edit: .SetLibrary { grade: grade.clone() } })
+}
+
+priv fn grade_desk_unchanged() -> ControlRefusal {
+    title_refusal(.Conflict, "operation", "grade_unchanged", "the grade is already so")
+}
+
+/// The next free library id.
+priv fn grade_desk_next(show: freemix.engine.ShowState) -> Option<u64> {
+    let last: u64 = 0
+    for row in show.grading.grades { last = std.num.max(last, row.id) }
+    if last < 18_446_744_073_709_551_615 { return .Some(last + 1) }
+    // There are at most 256 grades, so one of these is free.
+    for id in 1..=(show.grading.grades.len() + 1) { if show.grading.grade(id).is_none() { return .Some(id) } }
+    .None
+}
+
+priv fn grade_desk_command(show: freemix.engine.ShowState, command: freemix.protocol.GradeDeskCommand)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    match command.operation {
+        .Set { target, .. } | .Preset { target, .. } | .Use { target, .. } | .Clear { target } => {
+            grade_desk_known(show, target)?
+            grade_desk_locks(show, target)?
+        },
+        .LibraryAdd { .. } => grade_desk_locks(show, .Program)?,
+        .LibraryEdit { grade, .. } | .LibraryRemove { grade } => {
+            if show.grading.grade(grade).is_none() { return .Err(unknown_library_grade(grade)) }
+            // The engine guards locked scenes that follow the grade, and not
+            // locked inputs.
+            grade_desk_locks(show, .Program)?
+            for target in grade_desk_users(show, grade) { grade_desk_locks(show, target)? }
+        },
+    }
+    match command.operation {
+        .Set { target, values } => {
+            let source: freemix.model.GradeSource = .Inline { values: grade_desk_model_values(values) }
+            if grade_desk_source(show, target) == .Some(source) { return .Err(grade_desk_unchanged()) }
+            grade_desk_assign(show, target, .Assign { source: .Some(source) })
+        },
+        .Preset { target, preset } => grade_desk_assign(show, target, .ApplyPreset { preset: preset.token() }),
+        .Use { target, grade } => {
+            let .Some(saved) = show.grading.grade(grade) else { return .Err(unknown_library_grade(grade)) }
+            let ready = if grade_desk_values(saved.grade) is .Some(v) { v.drawable() } else { false }
+            if !ready {
+                return .Err(title_refusal(.Conflict, "grade", "grade_not_drawable", "grade ${grade} has values that no picture can be drawn with"))
+            }
+            let source: freemix.model.GradeSource = .Library { id: grade }
+            if grade_desk_source(show, target) == .Some(source) { return .Err(grade_desk_unchanged()) }
+            grade_desk_assign(show, target, .Assign { source: .Some(source) })
+        },
+        .Clear { target } => {
+            if grade_desk_source(show, target).is_none() {
+                return .Err(title_refusal(.NotFound, "target", "no_grade", "the target has no grade"))
+            }
+            .Ok(.Grade { target: grade_desk_engine_target(target), edit: .Assign { source: .None } })
+        },
+        .LibraryAdd { name, values } => {
+            let .Some(id) = grade_desk_next(show) else {
+                return .Err(title_refusal(.ResourceExhausted, "grade", "grade_limit", "the library is full"))
+            }
+            grade_desk_store(show, freemix.model.ProjectGrade { id, name: name.clone(), grade: grade_desk_model_values(values) })
+        },
+        .LibraryEdit { grade, name, values } => {
+            let .Some(saved) = show.grading.grade(grade) else { return .Err(unknown_library_grade(grade)) }
+            let next = saved.clone()
+            if name is .Some(text) { next.name = text.clone() }
+            if values is .Some(v) { next.grade = grade_desk_model_values(v) }
+            if next == saved { return .Err(grade_desk_unchanged()) }
+            // A kept name may be an imported path. It stays as it is.
+            if name.is_none() { return .Ok(.Grade { target: .Program, edit: .SetLibrary { grade: move next } }) }
+            grade_desk_store(show, next)
+        },
+        .LibraryRemove { grade } => {
+            let uses = grade_desk_users(show, grade).len()
+            if uses != 0 {
+                return .Err(title_refusal(.Conflict, "grade", "grade_in_use", "grade ${grade} is in use; take it off its targets first"))
+            }
+            .Ok(.Grade { target: .Program, edit: .RemoveLibrary { id: grade } })
+        },
+    }
+}
+
+/// The one engine command to apply. `show` and `revision` must be the
+/// authority's now, and the command must name that revision: an id read
+/// earlier may since have become another grade.
+pub fn grade_desk_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, command: freemix.protocol.GradeDeskCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    grade_desk_access(caller)?
+    if (try command.validate()) is .Err(why) {
+        let field = match why { .InvalidField { field, .. } => field.clone(), _ => "grade" }
+        return .Err(ControlRefusal.invalid(field, "invalid_grade_desk_command", "the grade command has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a grade command must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the command is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let planned = grade_desk_command(show, command)?
+    .Ok(ControlCommandPlan { commands: [move planned] })
+}
+
+// ------------------------------- records of a change -------------------------------
+
+/// For the durable event.
+pub fn grade_desk_change(target: freemix.engine.GradeTarget) -> freemix.protocol.GradeDeskChange {
+    freemix.protocol.GradeDeskChange { target: match target {
+        .Program => .Program,
+        .Input(input) => .Input { input: input.value },
+        .Layer { scene, layer } => .Layer { scene: scene.value, layer: layer.value },
+    } }
+}
+
+/// The journal's audit record: what was changed, but no name and no value.
+/// Recovery reads the project delta beside it.
+pub fn grade_desk_audit(command: freemix.protocol.GradeDeskCommand) -> str {
+    let out = "{\"operation\":\"${command.token()}\""
+    match command.operation {
+        .Set { target, .. } | .Clear { target } => out.push(",\"target\":${std.json.encode(target)}"),
+        .Preset { target, preset } => out.push(",\"target\":${std.json.encode(target)},\"preset\":\"${preset.token()}\""),
+        .Use { target, grade } => out.push(",\"target\":${std.json.encode(target)},\"grade\":${grade}"),
+        .LibraryEdit { grade, .. } | .LibraryRemove { grade } => out.push(",\"grade\":${grade}"),
+        .LibraryAdd { .. } => {},
+    }
+    out.push("}")
+    out
+}

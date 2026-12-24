@@ -1,0 +1,129 @@
+namespace freemix.control
+
+priv fn lc_item(id: u32, name: str, title: Option<str>) -> freemix.model.MediaListItem {
+    freemix.model.MediaListItem { id, asset_uri: "asset://media/${name}.mp4", title: title.clone() }
+}
+
+/// Input 1 is a list of three. Input 2 is not.
+priv fn lc_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Media { asset_uri: "asset://media/one.mp4" }
+    show.media_lists.push(freemix.engine.ShowMediaList { input: show.inputs[0].id, list: freemix.model.MediaList {
+        items: [lc_item(4, "one", .Some("Opening")), lc_item(7, "two", .None), lc_item(9, "three", .Some("Closing Night"))], active: 4,
+    } })
+    show
+}
+
+priv fn lc_cmd(operation: freemix.protocol.ListEditOperation) -> freemix.protocol.ListEditCommand {
+    freemix.protocol.ListEditCommand { input: 1, operation: operation.clone() }
+}
+
+priv fn lc_plan(role: freemix.protocol.Role, expected: Option<u64>, operation: freemix.protocol.ListEditOperation)
+    -> Result<freemix.engine.MediaListEdit, ControlRefusal> {
+    list_edit_plan(lc_show(), pc_caller(role), 8, expected, lc_cmd(operation))
+}
+
+priv fn lc_issue(role: freemix.protocol.Role, expected: Option<u64>, operation: freemix.protocol.ListEditOperation) -> str {
+    match lc_plan(role, expected, operation) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn lc_ask(show: freemix.engine.ShowState, lengths: [ListEditLength], role: freemix.protocol.Role, search: str, offset: u32,
+    at: Option<u64>) -> Result<freemix.protocol.ListEditMessage, ControlRefusal> {
+    list_edit_query_reply(show, lengths, pc_caller(role), pc_server(), 8,
+        freemix.protocol.ListEditRequest { request_id: "q", part: .Items { input: 1, search: search.clone() }, offset, at })
+}
+
+priv fn lc_sheet(show: freemix.engine.ShowState, lengths: [ListEditLength], role: freemix.protocol.Role, search: str)
+    -> freemix.protocol.ListEditSheet fails { ControlRefusal } {
+    let msg = match lc_ask(show, lengths, role, search, 0, .None) { .Ok(m) => m, .Err(why) => fail why }
+    let .Items { sheet } = msg.reply else { fail ControlRefusal.invalid("reply", "no_sheet", "not a sheet") }
+    sheet.clone()
+}
+
+test "list edit: planning needs the role, the current revision and a list" {
+    let drop: freemix.protocol.ListEditOperation = .Remove { items: [7] }
+    assert lc_issue(.Graphics, .Some(8), drop) == "" && lc_issue(.Operator, .Some(8), drop) == "permission_denied"
+    assert lc_issue(.Operator, .Some(8), .Select { item: 7 }) == "" && lc_issue(.Graphics, .Some(8), .Select { item: 7 }) == "permission_denied"
+    assert lc_issue(.Graphics, .None, drop) == "missing_revision"
+    assert lc_issue(.Graphics, .Some(7), drop) == "revision_conflict" && lc_issue(.Graphics, .Some(9), drop) == "revision_conflict"
+    assert lc_issue(.Graphics, .Some(8), .Remove { items: [] }) == "invalid_list_edit"
+    let other = lc_cmd(drop)
+    other.input = 2
+    assert list_edit_plan(lc_show(), pc_caller(.Admin), 8, .Some(8), other) is .Err(why) && why.issue == "not_a_list"
+    other.input = 99
+    assert list_edit_plan(lc_show(), pc_caller(.Admin), 8, .Some(8), other) is .Err(gone) && gone.issue == "unknown_input"
+    let web = pc_caller(.Admin)
+    web.web = true
+    assert list_edit_plan(lc_show(), web, 8, .Some(8), lc_cmd(drop)).is_err()
+}
+
+test "list edit: the server picks item IDs and the audit text holds no address or title" {
+    let add: freemix.protocol.ListEditOperation = .Insert { items: [freemix.protocol.ListEditItem { uri: "asset://secret.mp4", title: .Some("secret") }], index: .Some(1) }
+    let .Ok(edit) = lc_plan(.Graphics, .Some(8), add) else { assert false; return }
+    let .Insert { items, index } = edit.change else { assert false; return }
+    assert items[0].id == 10 && index == .Some(1)
+    let .Ok(read) = lc_plan(.Graphics, .Some(8), .ImportM3u { text: "x.mp4\ny.mp4\n", folder: "media", index: .None }) else { assert false; return }
+    let .Insert { items, .. } = read.change else { assert false; return }
+    assert items.len() == 2 && items[1].id == 11 && items[1].asset_uri == "asset://media/y.mp4"
+    assert lc_issue(.Graphics, .Some(8), .ImportM3u { text: "/secret/x.mp4\n", folder: "", index: .None }) == "unapproved_source"
+    for operation in [add, .Replace { item: 4, uri: "asset://secret.mp4", title: .Some("secret") }, .Rename { item: 4, title: .Some("secret") },
+        .ImportM3u { text: "secret.mp4", folder: "secret", index: .None }, .Remove { items: [4, 7] }] {
+        let text = list_edit_audit(lc_cmd(operation))
+        assert !text.contains("secret") && (try std.json.Value.parse(text)).is_ok()
+    }
+}
+
+test "list edit: only editors see addresses, not even through a search" {
+    let show = lc_show()
+    let full = lc_sheet(show, [], .Graphics, "")?
+    assert full.rows.len() == 3 && full.rows[1].uri == .Some("asset://media/two.mp4") && full.rows[1].label.contains("two")
+    let seen = lc_sheet(show, [], .Operator, "")?
+    assert seen.rows.all { row => row.uri.is_none() }
+    assert seen.rows[0].label == "Opening" && seen.rows[1].label == "Item 7"
+    assert lc_sheet(show, [], .Graphics, "TWO")?.matches == 1 && lc_sheet(show, [], .Operator, "two")?.matches == 0
+    let found = lc_sheet(show, [], .Operator, "night  clos")?
+    assert found.matches == 1 && found.total == 3 && found.rows[0].item == 9 && found.rows[0].index == 2
+    show.media_lists[0].list.items[0].title = .Some("/Users/secret/one.mp4")
+    assert !std.json.encode(lc_sheet(show, [], .Operator, "")?).contains("secret")
+    assert lc_ask(show, [], .Viewer, "", 0, .None).is_err()
+}
+
+test "list edit: times run from mark to mark, by file, and totals say what is unknown" {
+    let show = lc_show()
+    let id = show.inputs[0].id
+    show.media_lists[0].list.items[0].mark_in = 30
+    show.media_lists[0].list.items[0].mark_out = .Some(90)
+    let second = freemix.protocol.MediaListItemLength { frames: 300, rate: freemix.types.FPS_30 }
+    let lengths = [ListEditLength { input: id, uri: "asset://media/one.mp4", length: second.clone() },
+        ListEditLength { input: id, uri: "asset://media/two.mp4", length: second }]
+    let sheet = lc_sheet(show, lengths, .Graphics, "")?
+    assert sheet.rows[0].played_ms == .Some(2_000) && sheet.rows[1].played_ms == .Some(10_000) && sheet.rows[2].played_ms.is_none()
+    assert sheet.known_ms == 12_000 && sheet.unknown == 1
+    // A search does not change the time of the list.
+    assert lc_sheet(show, lengths, .Graphics, "closing")?.known_ms == 12_000
+    show.media_lists[0].list.items[1].asset_uri = "asset://media/new.mp4"
+    assert lc_sheet(show, lengths, .Graphics, "")?.rows[1].played_ms.is_none()
+}
+
+test "list edit: pages of one revision join up, and a newer show starts over" {
+    let show = lc_show()
+    let long = "x".repeat(900)
+    show.media_lists[0].list.items.clear()
+    for i in 1..41 { show.media_lists[0].list.items.push(lc_item(i.to_u32(), "${long}${i}", .None)) }
+    let ids: Vec<u32> = []
+    let next: Option<u32> = .Some(0)
+    let pages: u64 = 0
+    while next is .Some(offset) {
+        let .Ok(msg) = lc_ask(show, [], .Admin, "", offset, .Some(8)) else { assert false; return }
+        assert std.json.encode(msg).len() <= freemix.protocol.MAX_LIST_EDIT_BYTES
+        let .Items { sheet } = msg.reply else { assert false; return }
+        for row in sheet.rows { ids.push(row.item) }
+        next = msg.next_offset()
+        pages += 1
+    }
+    assert pages > 1 && ids.len() == 40 && ids[39] == 40
+    let .Ok(msg) = lc_ask(show, [], .Admin, "", 5, .Some(7)) else { assert false; return }
+    let .Items { sheet } = msg.reply else { assert false; return }
+    assert sheet.offset == 0 && msg.revision == 8
+    assert lc_ask(show, [], .Admin, "", 41, .Some(8)).is_err()
+}

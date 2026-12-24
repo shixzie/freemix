@@ -1,0 +1,133 @@
+namespace freemix.control
+
+// Media list edits between the wire and the engine (IN-006). Everything here is
+// pure. The engine saves and undoes an edit and has the last word on padlocks,
+// files and what is on air.
+
+/// Edits belong to native Graphics and Admin sessions, `Select` to native
+/// Operator and Admin sessions. Receipts need the same.
+pub fn list_edit_access(caller: freemix.ingress.CallerContext, command: freemix.protocol.ListEditCommand) -> Result<(), ControlRefusal> {
+    if command.allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", if command.operation.is_live() {
+        "selecting an item needs a native Operator or Admin session"
+    } else {
+        "media lists need a native Graphics or Admin session"
+    }))
+}
+
+pub fn list_edit_action(command: freemix.protocol.ListEditCommand) -> freemix.auth.Action {
+    if command.operation.is_live() { .MediaTransport } else { .EditProject }
+}
+
+// ------------------------------- records -------------------------------
+
+priv fn list_edit_wire_options(options: freemix.model.MediaListOptions) -> freemix.protocol.MediaListOptionsSpec {
+    freemix.protocol.MediaListOptionsSpec {
+        auto_next: options.auto_next, auto_first: options.auto_first, loop_list: options.loop_list, shuffle_seed: options.shuffle_seed,
+        transition: freemix.protocol.MediaListTransitionSpec {
+            kind: match options.transition.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe },
+            duration_frames: options.transition.duration_frames,
+        },
+    }
+}
+
+priv fn list_edit_model_options(options: freemix.protocol.MediaListOptionsSpec) -> freemix.model.MediaListOptions {
+    freemix.model.MediaListOptions {
+        auto_next: options.auto_next, auto_first: options.auto_first, loop_list: options.loop_list, shuffle_seed: options.shuffle_seed,
+        transition: freemix.model.MediaListTransition {
+            kind: match options.transition.kind { .Cut => .Cut, .Fade => .Fade, .Dip => .Dip, .Wipe => .Wipe },
+            duration_frames: options.transition.duration_frames,
+        },
+    }
+}
+
+/// `items` with IDs that `list` does not use.
+priv fn list_edit_new_items(list: freemix.model.MediaList, items: Vec<freemix.protocol.ListEditItem>)
+    -> Result<Vec<freemix.model.MediaListItem>, ControlRefusal> {
+    let ids = freemix.engine.free_list_items(list, items.len())
+    if ids.len() != items.len() { return .Err(title_refusal(.ResourceExhausted, "items", "too_many", "the list has no free item numbers")) }
+    let out: Vec<freemix.model.MediaListItem> = []
+    for i in 0..items.len() {
+        out.push(freemix.model.MediaListItem {
+            id: ids[i], asset_uri: items[i].uri.clone(), title: items[i].title.clone(),
+            mark_in: items[i].mark_in, mark_out: items[i].mark_out,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn list_edit_engine_refusal(why: freemix.command.Rejection) -> ControlRefusal {
+    let (field, issue) = if why.fields.is_empty() { ("text", "invalid_playlist") } else { (why.fields[0].field.clone(), why.fields[0].code.clone()) }
+    let code: freemix.protocol.RefusalCode = match why.code {
+        .Unavailable => .Unavailable, .ResourceExhausted => .ResourceExhausted, .NotFound => .NotFound, .Conflict => .Conflict,
+        _ => .InvalidCommand,
+    }
+    title_refusal(code, field, issue, why.message)
+}
+
+priv fn list_edit_index(index: Option<u32>) -> Option<u64> { if index is .Some(at) { .Some(at.to_u64()) } else { .None } }
+
+// ------------------------------- planning -------------------------------
+
+/// Checks one command against the show it will be applied to. `show` and
+/// `revision` must be the authority's now, and the command must name that
+/// revision: an item or an order read earlier may since have become another.
+pub fn list_edit_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, command: freemix.protocol.ListEditCommand) -> Result<freemix.engine.MediaListEdit, ControlRefusal> {
+    list_edit_access(caller, command)?
+    if (try command.validate()) is .Err(why) {
+        let field = match why {
+            .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+            _ => "media_list",
+        }
+        return .Err(ControlRefusal.invalid(field, "invalid_list_edit", "the media list edit has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a media list edit must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the edit is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let input = freemix.types.InputId { value: command.input }
+    if !show.has_input(input) {
+        return .Err(title_refusal(.NotFound, "input", "unknown_input", "input ${command.input} is not part of this show"))
+    }
+    let list = freemix.model.MediaList {}
+    if show.media_list_index(input) is .Some(i) { list = show.media_lists[i].list.clone() }
+    else if !(command.operation is .Create { .. }) {
+        return .Err(ControlRefusal.invalid("input", "not_a_list", "input ${command.input} is not a media list"))
+    }
+    let change: freemix.engine.MediaListChange = match command.operation {
+        .Create { items, options } => {
+            if !list.items.is_empty() { return .Err(title_refusal(.Conflict, "input", "already_a_list", "the input is a media list already")) }
+            .Create { list: freemix.model.MediaList { items: list_edit_new_items(list, items)?, options: list_edit_model_options(options), active: 1 } }
+        },
+        .Insert { items, index } => .Insert { items: list_edit_new_items(list, items)?, index: list_edit_index(index) },
+        .ImportM3u { text, folder, index } => match freemix.engine.list_items_from_m3u(list, text, folder) {
+            .Ok(items) => .Insert { items, index: list_edit_index(index) },
+            .Err(why) => return .Err(list_edit_engine_refusal(why)),
+        },
+        .Remove { items } => .Remove { items: items.clone() },
+        .Reorder { items } => .Reorder { items: items.clone() },
+        .Replace { item, uri, title } => .Replace { item, asset_uri: uri.clone(), title: title.clone() },
+        .Trim { item, mark_in, mark_out } => .Trim { item, mark_in, mark_out },
+        .Rename { item, title } => .Rename { item, title: title.clone() },
+        .Options { options } => .Options { options: list_edit_model_options(options) },
+        .Select { item } => .Select { item },
+    }
+    .Ok(freemix.engine.MediaListEdit { input, change })
+}
+
+/// The journal's audit text: which items, but no title and no address.
+pub fn list_edit_audit(command: freemix.protocol.ListEditCommand) -> str {
+    let head = "{\"operation\":\"${command.token()}\",\"input\":${command.input}"
+    match command.operation {
+        .Create { items, .. } | .Insert { items, .. } => head.push(",\"count\":${items.len()}"),
+        .Remove { items } => head.push(",\"items\":${std.json.encode(items)}"),
+        .Replace { item, .. } | .Trim { item, .. } | .Rename { item, .. } | .Select { item } => head.push(",\"item\":${item}"),
+        .ImportM3u { .. } | .Reorder { .. } | .Options { .. } => {},
+    }
+    head.push("}")
+    head
+}

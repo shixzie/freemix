@@ -1,0 +1,32 @@
+namespace freemix.control
+
+test "overlay settings: the project round trip restores settings without taking or queuing a picture" {
+    let template = pc_new_project()?
+    let show = freemix.engine.ShowState.demo()
+    let one = show.inputs[0].id
+    let two = show.inputs[1].id
+    let commands: Vec<freemix.switcher.SwitcherCommand> = [
+        .ConfigureOverlayTransition { channel: 8, transition: .Wipe, duration_frames: 21 },
+        .ConfigureOverlayAppearance { channel: 8, position: .BottomRight, border: .ThickWhite },
+        .RequestOverlayTake { channel: 8, source: one }, .Tick,
+        .QueueOverlay { channel: 8, source: two },
+    ]
+    for cmd in commands {
+        let outcome = freemix.switcher.step(show.switcher, cmd)
+        assert outcome.result is .Applied { .. }
+        show.switcher = move outcome.state
+    }
+    assert show.switcher.overlays[7].active && show.switcher.overlays[7].queue == [two]
+    let document = project_from_show(template, show)
+    assert document.overlay_channels.len() == 1
+    let back = std.json.decode<freemix.model.Project>(std.json.encode(document))?
+    let loaded = freemix.engine.from_project(back)?
+    let row = loaded.switcher.overlays[7]
+    assert row.transition == .Wipe && row.duration_frames == 21
+    assert row.position == .BottomRight && row.border == .ThickWhite
+    assert !row.active && row.source.is_none() && row.automatic.is_none() && row.queue.is_empty()
+    assert project_from_show(back, loaded).overlay_channels == document.overlay_channels
+    back.overlay_channels[0].duration_frames = 0
+    assert !freemix.model.validate_project(back).errors.is_empty()
+    assert (try freemix.engine.from_project(back)).is_err()
+}

@@ -1,0 +1,93 @@
+namespace freemix.control
+
+priv fn slc_id(value: u64) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value } }
+priv fn slc_scene(value: u64) -> freemix.types.SceneId { freemix.types.SceneId { value } }
+
+priv fn slc_caller(role: freemix.protocol.Role = .Graphics, web: bool = false) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role, web }
+}
+
+/// Scenes 1 "Main" and 2 "Inner"; Input 2 shows scene 1.
+priv fn slc_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Scene { scene: slc_scene(1) }
+    show.scenes = [
+        freemix.model.Scene { id: slc_scene(1), name: "Main" },
+        freemix.model.Scene { id: slc_scene(2), name: "Inner" },
+    ]
+    move show
+}
+
+priv fn slc_issue(request: freemix.protocol.SceneLifecycleRequest, caller: freemix.ingress.CallerContext, expected: Option<u64>) -> str {
+    let .Err(why) = scene_lifecycle_plan(slc_show(), caller, 7, expected, request) else { return "" }
+    "${why.field} ${why.issue}"
+}
+
+test "scene lifecycle: control turns each request into one engine edit with settled ids" {
+    let show = slc_show()
+    let requests: Vec<freemix.protocol.SceneLifecycleRequest> = [
+        .Create { name: .None }, .Create { name: .Some("Lower third") }, .Rename { scene: slc_id(2), name: "Side" },
+        .Duplicate { scene: slc_id(1), name: .None }, .Remove { scene: slc_id(2) },
+    ]
+    let edits: Vec<freemix.engine.SceneLifecycleEdit> = [
+        .Create { scene: slc_scene(3), name: .None }, .Create { scene: slc_scene(3), name: .Some("Lower third") },
+        .Rename { scene: slc_scene(2), name: "Side" }, .Duplicate { source: slc_scene(1), scene: slc_scene(3), name: .None },
+        .Remove { scene: slc_scene(2) },
+    ]
+    let records: Vec<freemix.protocol.SceneLifecycleRecord> = [
+        freemix.protocol.SceneLifecycleRecord { kind: .Created, scene: slc_id(3), name: .Some("Scene") },
+        freemix.protocol.SceneLifecycleRecord { kind: .Created, scene: slc_id(3), name: .Some("Lower third") },
+        freemix.protocol.SceneLifecycleRecord { kind: .Renamed, scene: slc_id(2), name: .Some("Side") },
+        freemix.protocol.SceneLifecycleRecord { kind: .Duplicated, scene: slc_id(3), name: .Some("Main 2"), source: .Some(slc_id(1)) },
+        freemix.protocol.SceneLifecycleRecord { kind: .Removed, scene: slc_id(2) },
+    ]
+    let tokens = ["scene_create", "scene_create", "scene_rename", "scene_duplicate", "scene_remove"]
+    for i in 0..requests.len() {
+        let .Ok(edit) = scene_lifecycle_plan(show, slc_caller(), 7, .Some(7), requests[i]) else { assert false; return }
+        assert edit == edits[i] && requests[i].token() == tokens[i]
+        assert scene_lifecycle_action(requests[i]) == .EditProject
+        assert std.json.decode<freemix.protocol.SceneLifecycleRequest>(std.json.encode(requests[i]))? == requests[i]
+        let draft = show.clone()
+        let .Ok(.Some(done)) = freemix.engine.commit_scene_lifecycle(mut draft, edit, .Some([])) else { assert false; return }
+        let record = scene_lifecycle_record(done.change)
+        assert record == records[i]
+        assert std.json.decode<freemix.protocol.SceneLifecycleRecord>(std.json.encode(record))? == record
+    }
+}
+
+test "scene lifecycle: control refuses roles, browsers, bad text and stale revisions" {
+    let remove = freemix.protocol.SceneLifecycleRequest.Remove { scene: slc_id(2) }
+    for role in [freemix.protocol.Role.Operator, freemix.protocol.Role.Audio, freemix.protocol.Role.Replay, freemix.protocol.Role.Viewer] {
+        assert slc_issue(remove, slc_caller(role), .Some(7)) == "role permission_denied"
+    }
+    assert slc_issue(remove, slc_caller(.Admin, true), .Some(7)) == "role permission_denied"
+    assert slc_issue(remove, slc_caller(.Admin), .Some(7)) == ""
+    assert slc_issue(remove, slc_caller(), .None) == "expected_revision missing_revision"
+    assert slc_issue(remove, slc_caller(), .Some(6)) == "expected_revision revision_conflict"
+    assert slc_issue(remove, slc_caller(), .Some(8)) == "expected_revision revision_conflict"
+    assert slc_issue(.Remove { scene: slc_id(0) }, slc_caller(), .Some(7)) == "scene invalid_scene_id"
+    assert slc_issue(.Rename { scene: slc_id(0), name: "A" }, slc_caller(), .Some(7)) == "scene invalid_scene_id"
+    assert slc_issue(.Duplicate { scene: slc_id(0) }, slc_caller(), .Some(7)) == "scene invalid_scene_id"
+    let long = ""
+    for _ in 0..80 { long.push("a") }
+    assert slc_issue(.Create { name: .Some(long.clone()) }, slc_caller(), .Some(7)) == ""
+    long.push("a")
+    for text in ["", "  ", "/Users/private\n", long.clone()] {
+        assert slc_issue(.Create { name: .Some(text.clone()) }, slc_caller(), .Some(7)) == "name invalid_name"
+        assert slc_issue(.Rename { scene: slc_id(2), name: text.clone() }, slc_caller(), .Some(7)) == "name invalid_name"
+        assert slc_issue(.Duplicate { scene: slc_id(2), name: .Some(text.clone()) }, slc_caller(), .Some(7)) == "name invalid_name"
+    }
+    let .Err(why) = scene_lifecycle_plan(slc_show(), slc_caller(), 7, .Some(7),
+        .Rename { scene: slc_id(2), name: "/Users/private\n" }) else { assert false; return }
+    assert !std.text.show(why).contains("private")
+}
+
+test "scene lifecycle: control records make saved names fit the wire" {
+    let long = ""
+    for _ in 0..79 { long.push("a") }
+    long.push("入場")
+    let cut = scene_lifecycle_record(.Restored { scene: slc_scene(4), name: long })
+    assert cut.kind == .Restored && cut.name is .Some(name) && name.len() == 79
+    assert scene_lifecycle_record(.Renamed { scene: slc_scene(4), name: "a\tb" }).name == .Some("a b")
+    assert scene_lifecycle_record(.Created { scene: slc_scene(4), name: "\n" }).name == .Some("Scene")
+}

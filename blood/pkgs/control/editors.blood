@@ -14,7 +14,7 @@ pub fn editor_title(core: ControlCore, caller: freemix.ingress.CallerContext, re
 
 pub fn editor_scene(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest)
     -> Option<freemix.protocol.SceneLayoutMessage> {
-    if !caller.role.allows_edit() { return .None }
+    if caller.web || !caller.role.allows_edit() { return .None }
     match scene_query_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), request) {
         .Ok(reply) => .Some(move reply),
         .Err(_) => .None,

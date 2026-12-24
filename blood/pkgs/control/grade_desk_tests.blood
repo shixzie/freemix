@@ -1,0 +1,252 @@
+namespace freemix.control
+
+// `kfd_show`: scene 5 is shown by input 3 and has the layers "Camera 1", ...
+
+priv fn gdc_values(exposure: i32 = 500) -> freemix.protocol.GradeDeskValues {
+    freemix.protocol.GradeDeskValues { exposure, contrast: 1_200, saturation: 800, temperature: 5_000, tint: 30 }
+}
+
+/// The library holds 7 "Stage", which the program and layer 1 follow, and 9
+/// "Spare". Input 1 has values of its own.
+priv fn gdc_show() -> freemix.engine.ShowState {
+    let show = kfd_show(3)
+    show.grading.grades = [freemix.model.ProjectGrade { id: 7, name: "Stage", grade: grade_desk_model_values(gdc_values()) },
+        freemix.model.ProjectGrade { id: 9, name: "Spare" }]
+    show.grading.luts = [freemix.model.ProjectLut { id: 3, name: "/Users/me/film.cube", kind: .ThreeD, size: 33 },
+        freemix.model.ProjectLut { id: 4, name: "Log", kind: .OneD, size: 1_024 }]
+    show.grading.program = .Some(.Library { id: 7 })
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: freemix.types.InputId { value: 1 },
+        source: .Inline { values: grade_desk_model_values(gdc_values(-100)) } }]
+    show.grading.layers = [freemix.model.LayerGradeAssignment { source: .Library { id: 7 }, target: freemix.model.SceneLayerRef {
+        scene: freemix.types.SceneId { value: 5 }, layer: freemix.types.LayerId { value: 1 } } }]
+    show
+}
+
+priv fn gdc_plan(show: freemix.engine.ShowState, operation: freemix.protocol.GradeDeskOperation) -> Result<ControlCommandPlan, ControlRefusal> {
+    grade_desk_plan(show, kfd_caller(.Admin, false), 7, .Some(7), freemix.protocol.GradeDeskCommand { operation: operation.clone() })
+}
+
+priv fn gdc_issue(show: freemix.engine.ShowState, operation: freemix.protocol.GradeDeskOperation) -> str {
+    match gdc_plan(show, operation) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+/// The show after the engine applied the plan, which it must be able to save.
+priv fn gdc_apply(show: freemix.engine.ShowState, operation: freemix.protocol.GradeDeskOperation) -> freemix.engine.ShowState {
+    let .Ok(plan) = gdc_plan(show, operation) else { assert false; return show.clone() }
+    assert plan.commands.len() == 1
+    let out = freemix.engine.step(show, plan.commands[0].clone())
+    assert out.rejection.is_none() && (try out.show.grading.validate()).is_ok()
+    out.show
+}
+
+priv fn gdc_ask(show: freemix.engine.ShowState, part: freemix.protocol.GradeDeskPart, role: freemix.protocol.Role = .Operator,
+    offset: u32 = 0, at: Option<u64> = .None, web: bool = false) -> Result<freemix.protocol.GradeDeskMessage, ControlRefusal> {
+    grade_desk_query_reply(show, kfd_caller(role, web), kfd_server(), 7, freemix.protocol.GradeDeskRequest {
+        request_id: "q1", query: freemix.protocol.GradeDeskQuery { part, offset, at } })
+}
+
+test "grade desk: wire limits are the model's" {
+    assert freemix.protocol.MAX_GRADE_DESK_GRADES == freemix.model.MAX_PROJECT_GRADES
+    assert freemix.protocol.MAX_GRADE_DESK_NAME_BYTES == freemix.model.MAX_GRADE_NAME_BYTES
+    assert freemix.protocol.MAX_GRADE_DESK_LUTS == freemix.model.MAX_PROJECT_LUTS
+    assert freemix.protocol.MAX_GRADE_DESK_SCENE_LAYERS == freemix.model.MAX_SCENE_LAYERS
+    assert freemix.protocol.MAX_GRADE_DESK_INPUTS == freemix.engine.MAX_SHOW_INPUTS
+    let edge = freemix.model.GradeValues { exposure_millistops: -10_000, contrast_milli: 4_000, saturation_milli: 4_000, temperature_kelvin: 12_000, tint_milli: 1_000 }
+    let .Some(wire) = grade_desk_values(edge) else { assert false; return }
+    assert grade_desk_model_values(wire) == edge && !wire.drawable()
+    edge.contrast_milli = 4_001
+    assert grade_desk_values(edge).is_none()
+}
+
+test "grade desk: only native Graphics, Operator and Admin plan and read" {
+    let show = gdc_show()
+    let command = freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Program } }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    let parts: Vec<freemix.protocol.GradeDeskPart> = [.Targets, .Layers { scene: 5 }, .Library, .Luts]
+    for role in roles {
+        for web in [false, true] {
+            let allowed = !web && role is .Graphics | .Operator | .Admin
+            assert grade_desk_access(kfd_caller(role, web)).is_ok() == allowed
+            assert grade_desk_plan(show, kfd_caller(role, web), 7, .Some(7), command).is_ok() == allowed
+            for part in parts { assert gdc_ask(show, part, role, 0, .None, web).is_ok() == allowed }
+        }
+    }
+    assert grade_desk_action(.Operator) == .AutoTransition && grade_desk_action(.Graphics) == .EditGrade && grade_desk_action(.Admin) == .EditGrade
+}
+
+test "grade desk: policy lets each of its roles through by its own action" {
+    provide { freemix.auth.AuthGate.Memory } {
+        for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+            assert authorize_action(kfd_caller(role, false), grade_desk_action(role)).is_ok()
+        }
+        // One action for all of them would refuse one.
+        assert authorize_action(kfd_caller(.Operator, false), .EditGrade).is_err()
+        assert authorize_action(kfd_caller(.Graphics, false), .AutoTransition).is_err()
+    }
+}
+
+test "grade desk: every command needs the present revision" {
+    let show = gdc_show()
+    let command = freemix.protocol.GradeDeskCommand { operation: .Set { target: .Program, values: gdc_values() } }
+    let admin = kfd_caller(.Admin, false)
+    assert grade_desk_plan(show, admin, 7, .None, command) is .Err(why) && why.issue == "missing_revision"
+    for old in [6u64, 8] {
+        assert grade_desk_plan(show, admin, 7, .Some(old), command) is .Err(why) && why.reason == .Some(.RevisionConflict)
+    }
+    assert grade_desk_plan(show, admin, 7, .Some(7), command).is_ok()
+}
+
+test "grade desk: program, inputs and layers take values, looks and library grades, each one undo step" {
+    let start = gdc_show()
+    let targets: Vec<freemix.protocol.GradeDeskTarget> = [.Program, .Input { input: 2 }, .Layer { scene: 5, layer: 2 }]
+    for target in targets {
+        let before = grade_desk_state(start, target)
+        let set = gdc_apply(start, .Set { target, values: gdc_values(250) })
+        assert grade_desk_state(set, target) == .Some(freemix.protocol.GradeDeskState { values: .Some(gdc_values(250)) })
+        assert set.history.undo.len() == start.history.undo.len() + 1
+        let back = freemix.engine.step(set, .Undo { expected_edit: .None })
+        assert back.rejection.is_none() && back.show.grading == start.grading && grade_desk_state(back.show, target) == before
+        let used = gdc_apply(set, .Use { target, grade: 9 })
+        assert grade_desk_state(used, target) is .Some(state) && state.library == .Some(9) && state.values == .Some(freemix.protocol.GradeDeskValues.neutral())
+        assert gdc_issue(used, .Use { target, grade: 9 }) == "grade_unchanged"
+        for preset in freemix.protocol.GRADE_DESK_PRESETS {
+            let look = gdc_apply(used, .Preset { target, preset })
+            assert grade_desk_state(look, target) is .Some(state) && state.library.is_none() && state.values is .Some(v) && v.drawable()
+        }
+        let clear = gdc_apply(used, .Clear { target })
+        assert grade_desk_state(clear, target).is_none() && gdc_issue(clear, .Clear { target }) == "no_grade"
+    }
+    assert gdc_issue(start, .Set { target: .Input { input: 1 }, values: gdc_values(-100) }) == "grade_unchanged"
+}
+
+test "grade desk: the library adds, edits for every follower and removes only what is unused" {
+    let show = gdc_show()
+    let added = gdc_apply(show, .LibraryAdd { name: "Night", values: gdc_values(-900) })
+    assert added.grading.grade(10) is .Some(row) && row.name == "Night" && row.grade.exposure_millistops == -900
+    let edited = gdc_apply(show, .LibraryEdit { grade: 7, name: .None, values: .Some(gdc_values(1_000)) })
+    assert edited.grading.grade(7) is .Some(row) && row.name == "Stage"
+    for target in [freemix.protocol.GradeDeskTarget.Program, .Layer { scene: 5, layer: 1 }] {
+        assert grade_desk_state(edited, target) is .Some(state) && state.values == .Some(gdc_values(1_000))
+    }
+    let named = gdc_apply(show, .LibraryEdit { grade: 7, name: .Some("Hall"), values: .None })
+    assert named.grading.grade(7) is .Some(row) && row.name == "Hall" && row.grade == grade_desk_model_values(gdc_values())
+    assert gdc_issue(show, .LibraryEdit { grade: 7, name: .Some("Stage"), values: .None }) == "grade_unchanged"
+    // The engine itself would leave the program following nothing.
+    assert gdc_issue(show, .LibraryRemove { grade: 7 }) == "grade_in_use"
+    assert freemix.engine.step(show, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }).rejection.is_none()
+    assert gdc_apply(show, .LibraryRemove { grade: 9 }).grading.grade(9).is_none()
+    show.grading.grades[1].id = 18_446_744_073_709_551_615
+    assert gdc_apply(show, .LibraryAdd { name: "Night", values: gdc_values() }).grading.grade(1).is_some()
+}
+
+test "grade desk: refusals name the fault and repeat no saved name" {
+    let show = gdc_show()
+    let ok = gdc_values()
+    let hot = gdc_values(4_001)
+    let rows: Vec<(freemix.protocol.GradeDeskOperation, str)> = [
+        (.Set { target: .Program, values: hot }, "invalid_grade_desk_command"), (.Set { target: .Input { input: 99 }, values: ok }, "unknown_input"),
+        (.Set { target: .Layer { scene: 6, layer: 1 }, values: ok }, "unknown_scene"), (.Clear { target: .Layer { scene: 5, layer: 9 } }, "unknown_layer"),
+        (.Use { target: .Program, grade: 8 }, "unknown_grade"), (.LibraryEdit { grade: 8, name: .None, values: .Some(ok) }, "unknown_grade"),
+        (.LibraryRemove { grade: 8 }, "unknown_grade"), (.LibraryAdd { name: "Stage", values: ok }, "duplicate_grade_name"),
+        (.LibraryEdit { grade: 9, name: .Some("Stage"), values: .None }, "duplicate_grade_name"),
+        (.LibraryAdd { name: "/Users/me/look", values: ok }, "path_like_name")]
+    for row in rows {
+        let answer = gdc_plan(show, row.0)
+        assert answer is .Err(why) && why.issue == row.1 && !why.message.contains("Stage") && !why.message.contains("Users")
+    }
+    // A show file may hold values that the engine takes and no picture can use.
+    show.grading.grades[1].grade.contrast_milli = 3_000
+    assert gdc_issue(show, .Use { target: .Program, grade: 9 }) == "grade_not_drawable"
+    let full = gdc_show()
+    for i in 0..254u64 { full.grading.grades.push(freemix.model.ProjectGrade { id: 100 + i, name: "G${i}" }) }
+    assert gdc_issue(full, .LibraryAdd { name: "More", values: ok }) == "grade_limit"
+    let layers = kfd_show(2)
+    for i in 0..256u64 {
+        layers.grading.layers.push(freemix.model.LayerGradeAssignment { target: freemix.model.SceneLayerRef {
+            scene: freemix.types.SceneId { value: 8 }, layer: freemix.types.LayerId { value: i + 1 } } })
+    }
+    assert gdc_issue(layers, .Set { target: .Layer { scene: 5, layer: 1 }, values: ok }) == "grade_limit"
+    assert gdc_issue(layers, .Set { target: .Input { input: 1 }, values: ok }) == ""
+}
+
+test "grade desk: padlocks hold targets and the library grades that they follow" {
+    let whole = gdc_show()
+    whole.project_locked = true
+    let operations: Vec<freemix.protocol.GradeDeskOperation> = [.Clear { target: .Program }, .Clear { target: .Input { input: 1 } },
+        .Clear { target: .Layer { scene: 5, layer: 1 } }, .LibraryAdd { name: "A", values: gdc_values() }, .LibraryRemove { grade: 9 }]
+    for operation in operations { assert gdc_issue(whole, operation) == "project_locked" }
+    let edit: freemix.protocol.GradeDeskOperation = .LibraryEdit { grade: 7, name: .None, values: .Some(gdc_values(1)) }
+    let shown = gdc_show()
+    shown.inputs[2].locked = true
+    assert gdc_issue(shown, .Clear { target: .Layer { scene: 5, layer: 1 } }) == "input_locked" && gdc_issue(shown, edit) == "input_locked"
+    assert gdc_issue(shown, .Clear { target: .Program }) == ""
+    // The engine does not look at inputs that follow the grade.
+    let camera = gdc_show()
+    camera.inputs[0].locked = true
+    camera.grading.inputs[0].source = .Library { id: 7 }
+    assert gdc_issue(camera, .Clear { target: .Input { input: 1 } }) == "input_locked" && gdc_issue(camera, edit) == "input_locked"
+    let .Ok(page) = gdc_ask(camera, .Library) else { assert false; return }
+    let .Library { grades, .. } = page.reply else { assert false; return }
+    assert grades[0].locked && grades[0].uses == 3 && !grades[1].locked && grades[1].uses == 0
+}
+
+test "grade desk: reads show the grade in effect and keep paths back" {
+    let show = gdc_show()
+    show.inputs[1].name = "/Users/me/camera.mov"
+    show.scenes[0].layers[0].name = "media\\wall.mov"
+    show.grading.grades[1].name = "looks/spare"
+    let parts: Vec<freemix.protocol.GradeDeskPart> = [.Targets, .Layers { scene: 5 }, .Library, .Luts]
+    for part in parts {
+        let .Ok(msg) = gdc_ask(show, part) else { assert false; return }
+        msg.validate()?
+        let text = std.json.encode(msg)
+        for word in ["Users", "wall.mov", "looks", ".cube", "asset"] { assert !text.contains(word) }
+        assert msg.answers(freemix.protocol.GradeDeskRequest { request_id: "q1", query: freemix.protocol.GradeDeskQuery { part, offset: 0 } })
+    }
+    let .Ok(targets) = gdc_ask(show, .Targets) else { assert false; return }
+    let .Targets { total, rows, .. } = targets.reply else { assert false; return }
+    assert total.to_u64() == show.inputs.len() + 1 && rows[0].target == .Program && rows[2].name == "Input 2" && rows[2].state.is_none()
+    assert rows[0].state == .Some(freemix.protocol.GradeDeskState { library: .Some(7), values: .Some(gdc_values()) })
+    let .Ok(luts) = gdc_ask(show, .Luts) else { assert false; return }
+    let .Luts { luts: files, .. } = luts.reply else { assert false; return }
+    assert files[0].name == "LUT 3" && files[0].cube && files[0].size == 33 && files[1].name == "Log" && !files[1].cube
+    // A grade that is gone is said to be so, and can be cleared.
+    show.grading.program = .Some(.Library { id: 77 })
+    assert grade_desk_state(show, .Program) == .Some(freemix.protocol.GradeDeskState { library: .Some(77) })
+    assert gdc_ask(show, .Targets).is_ok() && gdc_issue(show, .Clear { target: .Program }) == ""
+    assert gdc_ask(show, .Layers { scene: 6 }) is .Ok(msg) && msg.reply == .UnknownScene { scene: 6 }
+}
+
+test "grade desk: pages stay small and join to the whole part" {
+    let show = kfd_show(150)
+    // Escapes make each name longer on the wire.
+    let quotes = "\"".repeat(60)
+    for i in 0..256u64 { show.grading.grades.push(freemix.model.ProjectGrade { id: 1_000_000 + i, name: "${quotes}${100 + i}" }) }
+    for part in [freemix.protocol.GradeDeskPart.Layers { scene: 5 }, .Library] {
+        let view = freemix.protocol.GradeDeskView.new(kfd_server(), part)
+        let pages: u64 = 0
+        while view.next_query() is .Some(query) {
+            let .Ok(msg) = gdc_ask(show, query.part, .Operator, query.offset, query.at) else { assert false; return }
+            assert view.install(msg)? && std.json.encode(msg).len() < 20 * 1024 && pages < 20
+            pages += 1
+        }
+        if part is .Library { assert pages > 1 && view.grades.len() == 256 } else { assert view.rows.len() == 150 }
+    }
+    assert gdc_ask(show, .Library, .Admin, 9, .Some(6)) is .Ok(msg) && msg.reply is .Library { offset, .. } && offset == 0
+    assert gdc_ask(show, .Luts, .Admin, 9, .Some(7)) is .Err(why) && why.issue == "out_of_range"
+    assert gdc_ask(show, .Library, .Admin, 9) is .Err(why) && why.issue == "invalid_grade_desk_query"
+}
+
+test "grade desk: audit records and events hold no name and no value" {
+    let rows: Vec<(freemix.protocol.GradeDeskOperation, str)> = [
+        (.Set { target: .Input { input: 3 }, values: gdc_values(987) }, "{\"operation\":\"grade_set\",\"target\":{\"Input\":{\"input\":3}}}"),
+        (.Use { target: .Layer { scene: 5, layer: 2 }, grade: 7 }, "{\"operation\":\"grade_use\",\"target\":{\"Layer\":{\"scene\":5,\"layer\":2}},\"grade\":7}"),
+        (.LibraryAdd { name: "Secret", values: gdc_values(987) }, "{\"operation\":\"grade_library_add\"}"),
+        (.LibraryEdit { grade: 7, name: .Some("Secret"), values: .None }, "{\"operation\":\"grade_library_edit\",\"grade\":7}")]
+    for row in rows { assert grade_desk_audit(freemix.protocol.GradeDeskCommand { operation: row.0.clone() }) == row.1 }
+    let show = gdc_show()
+    let .Ok(plan) = gdc_plan(show, .Clear { target: .Layer { scene: 5, layer: 1 } }) else { assert false; return }
+    let out = freemix.engine.step(show, plan.commands[0].clone())
+    let changed = out.events.filter { e => e is .GradeChanged { .. } }
+    assert changed.len() == 1 && changed[0] is .GradeChanged { target } && grade_desk_change(target).target == .Layer { scene: 5, layer: 1 }
+}

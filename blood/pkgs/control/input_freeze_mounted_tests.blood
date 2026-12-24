@@ -1,0 +1,52 @@
+namespace freemix.control
+
+// These need the shared mounts: authorization in `mapping`, the projection in
+// `events` and, for the last case, the closed-input rules in the engine.
+
+test "input freeze: an operator may hold a live picture and a graphics editor may not" {
+    let freeze = freemix.protocol.CommandPayload.Inputs { operation: .Freeze { input: pc_id(1), frozen: true } }
+    let pause = freemix.protocol.CommandPayload.Inputs { operation: .Pause { input: pc_id(1), paused: true } }
+    assert payload_required_action(freeze) == .Transition && payload_required_action(pause) == .EditProject
+    assert payload_permitted_for_role(.Operator, freeze) && !payload_permitted_for_role(.Operator, pause)
+    assert !payload_permitted_for_role(.Graphics, freeze) && payload_permitted_for_role(.Graphics, pause)
+}
+
+test "input freeze: connected replicas follow a freeze, a pause and the release without a new snapshot" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // The replica follows project 42, so the server must be that project's.
+        let core = ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), pc_new_project()?)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let steps = [
+            (pc_caller(.Operator), frz_cmd("f3", true)), (pc_caller(.Operator), frz_cmd("f1", true, .None, 1)),
+            (pc_caller(.Graphics), frz_pause("p", true)), (pc_caller(.Graphics), frz_pause("r", false)),
+            (pc_caller(.Operator), frz_cmd("u3", false)),
+        ]
+        for i in 0..steps.len() {
+            let (caller, cmd) = steps[i].clone()
+            assert pc_accepted_revision(control_submit_at(mut core, caller, cmd, i + 1)?) == i + 1
+            let batch = core.events_page(i, 1).batches[0].clone()
+            assert batch.events[0].event_type == "input_lifecycle_changed"
+            replica.apply_durable_batch(batch)?
+            let .Some(view) = replica.snapshot else { assert false; return }
+            assert view.frozen_inputs == core.snapshot().frozen_inputs && view.inputs == core.snapshot().inputs
+            if i == 3 { assert view.frozen_inputs == [pc_id(1), pc_id(3)] }
+        }
+        assert replica.snapshot is .Some(last) && last.frozen_inputs == [pc_id(1)]
+    }
+}
+
+test "input freeze: closing releases it, and a closed input has no picture to freeze" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        let close = pc_cmd("c", "c", .Inputs { operation: .Close { input: pc_id(3), closed: true } })
+        let reopen = pc_cmd("o", "o", .Inputs { operation: .Close { input: pc_id(3), closed: false } })
+        assert pc_accepted_revision(control_submit_at(mut core, admin, frz_cmd("f", true), 1)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, admin, close, 2)?) == 2
+        assert core.snapshot().frozen_inputs.is_empty()
+        assert refusal_of(control_submit_at(mut core, admin, frz_cmd("f2", true), 3)?) == "conflict"
+        assert pc_accepted_revision(control_submit_at(mut core, admin, reopen, 4)?) == 3
+        assert core.snapshot().frozen_inputs.is_empty()
+    }
+}

@@ -1,0 +1,30 @@
+namespace freemix.persistence
+
+/// Lexical admission for an operator's private files. The disk adapter must
+/// also check the resolved parent before opening a destination.
+pub fn is_operator_file(path: str) -> bool {
+    if !is_import_path(path) { return false }
+    for part in path.split("/") {
+        if freemix.model.ascii_lowercase(part).ends_with(".freemix") { return false }
+    }
+    true
+}
+
+/// Resolve the directory once. Never follow a link at the destination itself.
+/// A renamed project can still be recognized by its document.
+pub fn operator_file_path(path: str) -> str needs { std.sys.Fs } fails { WorkflowFault } {
+    if !is_operator_file(path) { fail WorkflowFault.InvalidPath }
+    let parent = std.sys.Fs.resolve(path_parent(path)) catch { fault => fail io_fault(fault) }
+    let file = join_path(parent, path_leaf(path))
+    if !is_operator_file(file) { fail WorkflowFault.DestinationInBundle }
+    let above = parent.clone()
+    loop {
+        let inside = std.sys.Fs.exists(join_path(above, "project.json")) catch { fault => fail io_fault(fault) }
+        if inside { fail WorkflowFault.DestinationInBundle }
+        if above == "/" { break }
+        let next = path_parent(above)
+        if next.len() >= above.len() { fail WorkflowFault.InvalidPath }
+        above = move next
+    }
+    file
+}

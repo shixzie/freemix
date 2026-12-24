@@ -1,0 +1,155 @@
+namespace freemix.control
+
+priv fn oic_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    for n in 1..=4u64 {
+        show.outputs.push(freemix.engine.ShowOutput { id: freemix.types.OutputId { value: n }, name: "Secret venue ${n}" })
+    }
+    show
+}
+
+priv fn oic_command(channel: u8, output: u64, included: bool) -> freemix.protocol.OverlayInclusionCommand {
+    freemix.protocol.OverlayInclusionCommand { channel: freemix.protocol.WireOverlayChannelId { number: channel },
+        output: freemix.protocol.WireOutputId { value: output }, included }
+}
+
+priv fn oic_plan(show: freemix.engine.ShowState, command: freemix.protocol.OverlayInclusionCommand) -> Result<OverlayDeskPlan, ControlRefusal> {
+    overlay_inclusion_plan(show, kfd_caller(.Graphics, false), 7, .Some(7), command)
+}
+
+priv fn oic_outputs(show: freemix.engine.ShowState, channel: u64) -> Vec<u64> {
+    odc_channels(show)[channel - 1].outputs.map { id => id.value }
+}
+
+test "overlay inclusion: a planned edit reads back and its inverse takes it back" {
+    let show = oic_show()
+    for output in [4u64, 2] {
+        let .Ok(.Play { edit }) = oic_plan(show, oic_command(3, output, true)) else { assert false; return }
+        assert !edit.is_live()
+        let events: Vec<freemix.engine.EngineEvent> = []
+        assert freemix.engine.apply_overlay_desk(mut show, edit, mut events).is_ok() && events.len() == 1
+    }
+    assert oic_outputs(show, 3) == [2, 4] && oic_outputs(show, 2).is_empty()
+    assert overlay_statuses_from_show(show)[2].included_outputs.len() == 2
+    let .Ok(.Play { edit }) = oic_plan(show, oic_command(3, 2, false)) else { assert false; return }
+    let .Some(back) = freemix.engine.overlay_inclusion_inverse(show, edit) else { assert false; return }
+    let events: Vec<freemix.engine.EngineEvent> = []
+    assert freemix.engine.apply_overlay_desk(mut show, edit, mut events).is_ok() && oic_outputs(show, 3) == [4]
+    assert freemix.engine.apply_overlay_desk(mut show, back, mut events).is_ok() && oic_outputs(show, 3) == [2, 4]
+}
+
+test "overlay inclusion: it needs a native editor and the exact revision" {
+    let show = oic_show()
+    let command = oic_command(1, 1, true)
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let allowed = !web && role is .Graphics | .Admin
+            assert overlay_inclusion_access(kfd_caller(role, web)).is_ok() == allowed
+            assert overlay_inclusion_plan(show, kfd_caller(role, web), 7, .Some(7), command).is_ok() == allowed
+        }
+    }
+    assert overlay_inclusion_action() == .EditProject
+    let caller = kfd_caller(.Admin, false)
+    assert overlay_inclusion_plan(show, caller, 7, .None, command) is .Err(why) && why.issue == "missing_revision"
+    for old in [6u64, 8] {
+        assert overlay_inclusion_plan(show, caller, 7, .Some(old), command) is .Err(why) && why.reason == .Some(.RevisionConflict)
+    }
+}
+
+test "overlay inclusion: refusals and the audit record name ids only" {
+    let show = oic_show()
+    show.inputs[1].locked = true
+    show.switcher.overlays[3].take(freemix.types.InputId { value: 2 })
+    let whole = oic_show()
+    whole.project_locked = true
+    let rows: Vec<(freemix.protocol.OverlayInclusionCommand, str)> = [
+        (oic_command(1, 5, true), "unknown_output"),
+        (oic_command(1, 0, true), "invalid_overlay_desk_command"),
+        (oic_command(9, 1, true), "invalid_overlay_desk_command"),
+        (oic_command(4, 1, true), "input_locked"),
+    ]
+    for row in rows {
+        assert oic_plan(show, row.0) is .Err(why) && why.issue == row.1 && !why.message.contains("Secret")
+    }
+    assert oic_plan(whole, oic_command(1, 1, true)) is .Err(why) && why.issue == "project_locked"
+    let .Ok(page) = odc_ask(show, .Graphics, .Channels) else { assert false; return }
+    assert !std.json.encode(page).contains("Secret")
+    assert overlay_inclusion_audit(oic_command(3, 4, true)) ==
+        "{\"operation\":\"overlay_desk_output\",\"channel\":3,\"output\":4,\"included\":true}"
+}
+
+priv fn oic_operation(output: u64, included: bool) -> freemix.protocol.OverlayDeskOperation {
+    .Output { output: freemix.protocol.WireOutputId { value: output }, included }
+}
+
+test "overlay inclusion: as a desk operation it has the same plan, refusals and audit record" {
+    let show = oic_show()
+    show = odc_apply(show, odc_command(oic_operation(4, true), 3))
+    show = odc_apply(show, odc_command(oic_operation(2, true), 3))
+    assert oic_outputs(show, 3) == [2, 4] && oic_outputs(show, 1).is_empty()
+    assert oic_outputs(odc_apply(show, odc_command(oic_operation(4, false), 3)), 3) == [2]
+    assert odc_plan(show, odc_command(oic_operation(2, false), 3)) == oic_plan(show, oic_command(3, 2, false))
+    assert odc_issue(show, odc_command(oic_operation(5, true))) == "unknown_output"
+    assert odc_issue(show, odc_command(oic_operation(0, true))) == "invalid_overlay_desk_command"
+    show.project_locked = true
+    assert odc_issue(show, odc_command(oic_operation(1, true))) == "project_locked"
+    assert overlay_desk_audit(odc_command(oic_operation(4, true), 3)) == overlay_inclusion_audit(oic_command(3, 4, true))
+}
+
+test "overlay inclusion: the outputs to choose from say which follow the channels and keep paths back" {
+    let show = oic_show()
+    show.outputs[1].name = "/Users/me/feed.mov"
+    let policies: Vec<freemix.switcher.OverlayPolicy> = [.Routed, .All]
+    for i in 0..2u64 {
+        let config = freemix.switcher.LogicalOutputConfig.program(show.outputs[i].id)
+        config.overlays = policies[i].clone()
+        show.switcher.logical_outputs[i] = .Some(config)
+    }
+    let .Ok(msg) = odc_ask(show, .Graphics, .Outputs) else { assert false; return }
+    let .Outputs { outputs, .. } = msg.reply else { assert false; return }
+    assert outputs.map({ row => row.output.value }) == [1, 2, 3, 4] && outputs.map({ row => row.routed }) == [true, false, false, false]
+    assert outputs[1].name == "Output 2" && !std.json.encode(msg).contains("Users")
+    assert odc_ask(show, .Audio, .Outputs).is_err()
+}
+
+test "overlay inclusion: a saved project brings the assignments back and not what was on air" {
+    let template = pc_new_project()?
+    template.add_starter_outputs()
+    let show = freemix.engine.from_project(template)?
+    assert !show.outputs.is_empty()
+    let output = show.outputs[0].id.value
+    for channel in [2u8, 7] { show = odc_apply(show, odc_command(oic_operation(output, true), channel)) }
+    let saved = project_from_show(template, show)
+    let back = std.json.decode<freemix.model.Project>(std.json.encode(saved))?
+    assert freemix.model.validate_project(back).errors.is_empty()
+    let loaded = freemix.engine.from_project(back)?
+    for n in 1..=8u64 { assert oic_outputs(loaded, n) == (if n == 2 || n == 7 { [output].to_vec() } else { [] }) }
+    // Taking one back is saved too.
+    let less = odc_apply(loaded, odc_command(oic_operation(output, false), 2))
+    let again = freemix.engine.from_project(project_from_show(back, less))?
+    assert oic_outputs(again, 2).is_empty() && oic_outputs(again, 7) == [output]
+}
+
+test "overlay inclusion: the authority commits an assignment once, tells clients, and undoes and redoes it" {
+    provide { AatHost } {
+        let project = pc_new_project()?
+        project.add_starter_outputs()
+        let core = ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), project)?
+        let payload: freemix.protocol.CommandPayload = .OverlayDesk { operation: odc_command(oic_operation(2, true), 3) }
+        let refused = control_submit_at(mut core, pc_caller(.Operator), aat_cmd("no", .Some(0), payload)?, 1)?
+        assert refused is .Rejected { .. } && core.revision() == 0 && oic_outputs(core.show(), 3).is_empty()
+        let author = pc_caller(.Graphics)
+        let ack = aat_commit(mut core, author, "assign", payload)?
+        assert oic_outputs(core.show(), 3) == [2]
+        // The desks read again after this record.
+        assert core.batches[0].events.any({ event => event.event_type == "desired_switcher" })
+        // The same key again gets the first receipt.
+        assert control_submit_at(mut core, author, aat_cmd("assign", .Some(0), payload)?, 5)? == ack && core.revision() == 1
+        let edit = core.show().history.undo[0].edit
+        let _ = aat_commit(mut core, author, "undo", .Undo { expected_edit: edit })?
+        assert oic_outputs(core.show(), 3).is_empty()
+        let _ = aat_commit(mut core, author, "redo", .Redo { expected_edit: edit })?
+        assert oic_outputs(core.show(), 3) == [2]
+    }
+}

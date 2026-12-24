@@ -1,0 +1,162 @@
+namespace freemix.control
+
+// Reads of the media lists (IN-006). Whoever may not edit gets no address: not
+// in a row, not in a label, and not through what a search does or does not find.
+
+/// The measured length of one file. It belongs to the address, not the item,
+/// so that it can never describe the file an item had before.
+@derive(Eq, Show)
+pub struct ListEditLength {
+    pub input: freemix.types.InputId
+    pub uri: str
+    pub length: freemix.protocol.MediaListItemLength
+}
+
+priv fn list_edit_file_length(lengths: [ListEditLength], input: freemix.types.InputId, uri: str) -> Option<freemix.protocol.MediaListItemLength> {
+    for row in lengths { if row.input == input && row.uri == uri { return .Some(row.length.clone()) } }
+    .None
+}
+
+/// From mark to mark. A mark past the end of the file plays to the end.
+priv fn list_edit_played(item: freemix.model.MediaListItem, length: freemix.protocol.MediaListItemLength) -> Option<u64> {
+    if !length.is_valid() || length.rate.num == 0 || length.rate.den == 0 || length.rate.den > 100_000 { return .None }
+    let frames = length.played_end(item.mark_out).saturating_sub(item.mark_in)
+    .Some(frames * 1_000 * length.rate.den / length.rate.num)
+}
+
+/// The reader's place, if it is still about the active item's current cue.
+priv fn list_edit_clock(slot: freemix.engine.ShowMediaList) -> Option<freemix.protocol.ListEditClock> {
+    let .Some(at) = slot.timing else { return .None }
+    if !slot.provider || at.cue != slot.cue_generation || at.item != slot.list.active || at.cycle != slot.list.cycle { return .None }
+    .Some(freemix.protocol.ListEditClock { position_ms: at.position_ms, duration_ms: at.duration_ms })
+}
+
+priv fn list_edit_rows(slot: freemix.engine.ShowMediaList, lengths: [ListEditLength], editor: bool) -> Vec<freemix.protocol.ListEditRow> {
+    let order = slot.list.play_order()
+    let clock = list_edit_clock(slot)
+    let out: Vec<freemix.protocol.ListEditRow> = []
+    for i in 0..slot.list.items.len() {
+        let item = slot.list.items[i]
+        let place: u64 = 0
+        for k in 0..order.len() { if order[k] == item.id { place = k } }
+        let fallback = "Item ${item.id}"
+        let row = freemix.protocol.ListEditRow {
+            item: item.id, index: i.to_u32(), order: place.to_u32(), label: fallback.clone(), title: item.title.clone(), uri: .None,
+            mark_in: item.mark_in, mark_out: item.mark_out,
+            length: list_edit_file_length(lengths, slot.input, item.asset_uri), played_ms: .None,
+        }
+        if editor {
+            let name = freemix.model.media_input_name(item.asset_uri)
+            row.label = item.title.clone() ?? (if name.trim().is_empty() { fallback } else { name })
+            row.uri = .Some(item.asset_uri.clone())
+        } else if item.title is .Some(title) {
+            // An imported title can be a path.
+            row.label = animation_label(title, fallback, [])
+            if row.label != title { row.title = .None }
+        }
+        if row.length is .Some(length) { row.played_ms = list_edit_played(item, length) }
+        if row.played_ms.is_none() && item.id == slot.list.active && clock is .Some(at) { row.played_ms = at.duration_ms }
+        out.push(move row)
+    }
+    out
+}
+
+/// Whether every word is somewhere in what this session sees of the row.
+/// Letters match in either case, but only the ASCII ones.
+priv fn list_edit_matches(row: freemix.protocol.ListEditRow, words: [str]) -> bool {
+    let text = freemix.model.ascii_lowercase("${row.item} ${row.label} ${row.title ?? ""} ${row.uri ?? ""}")
+    for word in words { if !text.contains(word) { return false } }
+    true
+}
+
+priv fn list_edit_words(search: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in freemix.model.ascii_lowercase(search).split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+priv fn list_edit_sheet(show: freemix.engine.ShowState, slot: freemix.engine.ShowMediaList, row: freemix.engine.ShowInput,
+    lengths: [ListEditLength], editor: bool, search: str, offset: u64) -> Option<freemix.protocol.ListEditSheet> {
+    let all = list_edit_rows(slot, lengths, editor)
+    let words = list_edit_words(search)
+    let sheet = freemix.protocol.ListEditSheet {
+        input: slot.input.value, name: animation_label(row.name, "Input ${slot.input.value}", []),
+        total: all.len().to_u32(), matches: 0, offset: offset.to_u32(), rows: [],
+        options: list_edit_wire_options(slot.list.options), active: slot.list.active, cycle: slot.list.cycle,
+        playing: slot.playing, ended: slot.ended, ready: slot.provider,
+        on_air: freemix.engine.media_list_on_air(show, slot.input), locked: show.project_locked || row.locked,
+        clock: list_edit_clock(slot), known_ms: 0, unknown: 0,
+    }
+    let bytes: u64 = 0
+    let full = false
+    for item in all {
+        if item.played_ms is .Some(ms) { sheet.known_ms = sheet.known_ms.saturating_add(ms) } else { sheet.unknown += 1 }
+        if !list_edit_matches(item, words) { continue }
+        let at = sheet.matches.to_u64()
+        sheet.matches += 1
+        if at < offset || full { continue }
+        bytes += std.json.encode(item).len() + 1
+        if bytes > freemix.protocol.LIST_EDIT_PAGE_BYTES && !sheet.rows.is_empty() { full = true } else { sheet.rows.push(item.clone()) }
+    }
+    if offset > sheet.matches.to_u64() { return .None }
+    .Some(move sheet)
+}
+
+priv fn list_edit_page(show: freemix.engine.ShowState, lengths: [ListEditLength], editor: bool, part: freemix.protocol.ListEditPart, offset: u64)
+    -> Option<freemix.protocol.ListEditReply> {
+    let id = match part {
+        .Lists => {
+            let rows: Vec<freemix.protocol.ListEditSummary> = []
+            for slot in show.media_lists {
+                let .Some(i) = show.input_index(slot.input) else { continue }
+                rows.push(freemix.protocol.ListEditSummary {
+                    input: slot.input.value, name: animation_label(show.inputs[i].name, "Input ${slot.input.value}", []),
+                    items: slot.list.items.len().to_u32(), locked: show.project_locked || show.inputs[i].locked,
+                })
+            }
+            if offset > rows.len() { return .None }
+            let end = virtual_desk_fit(rows.view_of(), offset)
+            return .Some(.Lists { offset: offset.to_u32(), total: rows.len().to_u32(), lists: rows.view_of()[offset..end].to_vec() })
+        },
+        .Items { input, .. } | .M3u { input } => input,
+    }
+    let input = freemix.types.InputId { value: id }
+    let (.Some(at), .Some(row)) = (show.media_list_index(input), show.input_index(input)) else { return .Some(.NoList { input: id }) }
+    let slot = show.media_lists[at]
+    if part is .Items { search, .. } {
+        let .Some(sheet) = list_edit_sheet(show, slot, show.inputs[row], lengths, editor, search, offset) else { return .None }
+        return .Some(.Items { sheet })
+    }
+    let seconds = list_edit_rows(slot, lengths, true).map { r => if r.played_ms is .Some(ms) { Option.Some((ms + 500) / 1_000) } else { Option.None } }
+    .Some(.M3u { input: id, text: freemix.engine.media_list_m3u(slot.list, seconds.view_of()) })
+}
+
+/// Answers one page. `show` and `revision` must be of one authority state. A
+/// page asked for at another revision is answered with the first of this one.
+pub fn list_edit_query_reply(show: freemix.engine.ShowState, lengths: [ListEditLength], caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.ListEditRequest)
+    -> Result<freemix.protocol.ListEditMessage, ControlRefusal> {
+    if !request.part.allowed(caller.role, caller.web) {
+        return .Err(title_refusal(.PermissionDenied, "role", "permission_denied",
+            "media lists need a native Graphics or Admin session, or Operator for their items"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("query", "invalid_list_query", "the media list query is invalid"))
+    }
+    let offset = if request.at == .Some(revision) { request.offset.to_u64() } else { 0 }
+    let editor = freemix.protocol.list_edit_allows(caller.role, caller.web)
+    let .Some(reply) = list_edit_page(show, lengths, editor, request.part, offset) else {
+        return .Err(ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end"))
+    }
+    let message = freemix.protocol.ListEditMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try message.validate()).is_err() {
+        return .Err(title_refusal(.Internal, "query", "unreadable_list", "the media list cannot be sent"))
+    }
+    .Ok(move message)
+}
+
+/// `list_edit_query_reply` while holding the authority lock.
+pub fn editor_media_list(core: ControlCore, lengths: [ListEditLength], caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.ListEditRequest) -> Result<freemix.protocol.ListEditMessage, ControlRefusal> {
+    list_edit_query_reply(freemix.engine.authority_show_view(core.engine), lengths, caller, core.server, core.revision(), request)
+}

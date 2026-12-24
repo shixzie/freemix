@@ -1,0 +1,530 @@
+namespace freemix.preset
+
+// Settings files (RC-013) and starter shortcuts (RC-004). A `.fmsettings`
+// document holds a show's shortcuts and the console preferences named in
+// `SETTINGS_FIELDS`, and has no place for anything else: an unknown field
+// refuses the whole file. Everything here is pure. `plan_settings` only says
+// what would change; the caller makes the edits.
+
+pub const SETTINGS_EXTENSION: str = "fmsettings"
+pub const SETTINGS_KIND: str = "settings"
+pub const MAX_SETTINGS_FILE_BYTES: u64 = 1_048_576
+
+/// The only console preferences a file may hold. Addresses, paths, devices,
+/// ports, window places and names an operator typed stay on the console.
+pub const SETTINGS_FIELDS: [str; 9] = [
+    "language", "hour_cycle", "ui_scale_percent", "high_contrast", "timeline_snapping", "transition_frames",
+    "title_frames", "crawl_speed_permille", "title_safe_guides",
+]
+
+@derive(Eq, Show)
+pub enum SettingsValue {
+    Flag(bool)
+    Number(u64)
+    Word(str)
+}
+
+@derive(Eq, Show)
+pub struct SettingsEntry {
+    pub field: str
+    pub value: SettingsValue
+}
+
+@derive(Eq, Show)
+pub struct SettingsFile {
+    pub name: str
+    pub console: Vec<SettingsEntry>
+    pub shortcuts: Vec<ShortcutSpec>
+}
+
+pub fn SettingsValue.text(value: SettingsValue) -> str {
+    match value {
+        .Flag(on) => if on { "on" } else { "off" },
+        .Number(n) => "${n}",
+        .Word(word) => word.clone(),
+    }
+}
+
+/// Whether a field may hold this value.
+pub fn settings_entry_is_valid(entry: SettingsEntry) -> bool {
+    match entry.field {
+        "language" => entry.value is .Word(w) && (w == "en" || w == "es"),
+        "hour_cycle" => entry.value is .Word(w) && (w == "12h" || w == "24h"),
+        "high_contrast" | "timeline_snapping" | "title_safe_guides" => entry.value is .Flag(_),
+        "ui_scale_percent" => entry.value is .Number(n) && n >= 90 && n <= 150,
+        "transition_frames" => entry.value is .Number(n) && n >= 1 && n <= 600,
+        "title_frames" => entry.value is .Number(n) && n >= 1 && n <= 9_000,
+        "crawl_speed_permille" => entry.value is .Number(n) && n >= 100 && n <= 5_000,
+        _ => false,
+    }
+}
+
+priv fn settings_value(entries: Vec<SettingsEntry>, field: str) -> Option<SettingsValue> {
+    for entry in entries { if entry.field == field { return .Some(entry.value.clone()) } }
+    .None
+}
+
+pub fn check_settings_file(file: SettingsFile) fails { PresetError } {
+    check_preset_name(file.name, MAX_SHORTCUT_SET_NAME_BYTES)?
+    if file.console.is_empty() && file.shortcuts.is_empty() {
+        fail PresetError.Invalid { message: "the file holds no settings" }
+    }
+    for i in 0..file.console.len() {
+        let entry = file.console[i].clone()
+        if !settings_entry_is_valid(entry) {
+            fail PresetError.Invalid { message: "console setting ${json_quote(entry.field)} is unknown or out of range" }
+        }
+        for j in 0..i {
+            if file.console[j].field == entry.field {
+                fail PresetError.Invalid { message: "console setting ${json_quote(entry.field)} is given twice" }
+            }
+        }
+    }
+    // An empty shortcut set is not a set, but settings may have none.
+    if !file.shortcuts.is_empty() {
+        check_shortcut_set(ShortcutSetFile { name: file.name.clone(), shortcuts: file.shortcuts.clone() })?
+    }
+}
+
+pub fn encode_settings_file(file: SettingsFile) -> str fails { PresetError } {
+    check_settings_file(file)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"schema_version\": ${PRESET_FORMAT_VERSION}, \"kind\": \"settings\", \"name\": ")
+    out.push_str(json_quote(file.name))
+    out.push_str(", \"console\": {")
+    let count: u64 = 0
+    for field in SETTINGS_FIELDS {
+        let .Some(value) = settings_value(file.console, field) else { continue }
+        if count > 0 { out.push_str(", ") }
+        count += 1
+        out.push_str("\"${field}\": ")
+        match value {
+            .Flag(on) => out.push_bool(on),
+            .Number(n) => out.push_u64(n),
+            .Word(word) => out.push_str(json_quote(word)),
+        }
+    }
+    out.push_str("}, \"shortcuts\": [")
+    for i in 0..file.shortcuts.len() {
+        if i > 0 { out.push_str(", ") }
+        write_shortcut_spec(mut out, file.shortcuts[i])
+    }
+    out.push_str("]}")
+    let text = canonical_pretty(out.to_str())?
+    if text.len() > MAX_SETTINGS_FILE_BYTES {
+        fail PresetError.TooLarge { bytes: text.len(), maximum: MAX_SETTINGS_FILE_BYTES }
+    }
+    text
+}
+
+/// Reads a settings file of exactly the current version.
+pub fn decode_settings_file(source: str) -> SettingsFile fails { PresetError } {
+    let root = parse_preset_root(source, SETTINGS_KIND, MAX_SETTINGS_FILE_BYTES)?
+    let name = root.string("name")?
+    let console_value = root.take("console")?
+    let object = JsonObject.new(move console_value, "console")?
+    let console: Vec<SettingsEntry> = []
+    for field in SETTINGS_FIELDS {
+        let .Some(found) = object.opt(field) else { continue }
+        let value: SettingsValue = match found {
+            .Bool(on) => .Flag(on),
+            .Number(n) => .Number(n),
+            .String(word) => .Word(word),
+            _ => fail json_shape("console setting `${field}` has the wrong type"),
+        }
+        console.push(SettingsEntry { field: field.clone(), value })
+    }
+    object.finish()?
+    let shortcuts_value = root.take("shortcuts")?
+    let items = expect_json_array(move shortcuts_value, "shortcuts")?
+    let shortcuts: Vec<ShortcutSpec> = []
+    for item in move items { shortcuts.push(parse_shortcut_value(move item)?) }
+    root.finish()?
+    let file = SettingsFile { name, console, shortcuts }
+    check_settings_file(file)?
+    file
+}
+
+/// Also takes a `.fmshortcuts` document, which has no console settings.
+pub fn decode_settings_source(source: str) -> SettingsFile fails { PresetError } {
+    if source.len() > MAX_SETTINGS_FILE_BYTES {
+        fail PresetError.TooLarge { bytes: source.len(), maximum: MAX_SETTINGS_FILE_BYTES }
+    }
+    let set: Option<ShortcutSetFile> = try { .Some(decode_shortcut_set_file(source)?) } catch {
+        PresetError.WrongKind { .. } => .None,
+        e => fail e,
+    }
+    if set is .Some(found) {
+        return SettingsFile { name: found.name.clone(), console: [], shortcuts: found.shortcuts.clone() }
+    }
+    decode_settings_file(source)?
+}
+
+// ---- Export --------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SettingsChange { Add, Replace, Release, Same, Skip, Conflict }
+
+/// One line of a report. It never repeats the text of a title action.
+@derive(Eq, Show)
+pub struct SettingsRow {
+    pub change: SettingsChange
+    pub name: str
+    pub detail: str
+}
+
+pub fn SettingsChange.word(change: SettingsChange) -> str {
+    match change {
+        .Add => "add", .Replace => "replace", .Release => "unbind", .Same => "same", .Skip => "skip", .Conflict => "CONFLICT",
+    }
+}
+
+pub fn SettingsRow.text(row: SettingsRow) -> str {
+    let detail = if row.detail.is_empty() { "" } else { ": ${row.detail}" }
+    "${row.change.word()} ${row.name}${detail}"
+}
+
+priv fn settings_row(change: SettingsChange, name: str, detail: str) -> SettingsRow {
+    SettingsRow { change, name: name.clone(), detail: detail.clone() }
+}
+
+@derive(Eq, Show)
+pub struct SettingsExport {
+    pub file: SettingsFile
+    pub left_out: Vec<SettingsRow>
+}
+
+priv fn settings_name_is_place(name: str) -> bool {
+    let text = name.trim()
+    text.starts_with("/") || text.starts_with("~") || text.starts_with("\\") || text.contains("://") || text.contains(":\\")
+}
+
+/// Why a shortcut must stay in its show, or None.
+pub fn settings_private(spec: ShortcutSpec) -> Option<str> {
+    if settings_name_is_place(spec.name) { return .Some("its name looks like a path or address") }
+    if spec.action is .Actions { tokens } {
+        for token in tokens {
+            if token.starts_with("title_text.") { return .Some("it writes title text, which is private") }
+            if token.starts_with("stream.") { return .Some("it starts or stops a stream of this show") }
+        }
+    }
+    .None
+}
+
+/// Builds a file and lists what was left out of it.
+pub fn settings_export(name: str, console: Vec<SettingsEntry>, shortcuts: Vec<ShortcutSpec>) -> SettingsExport fails { PresetError } {
+    let kept: Vec<ShortcutSpec> = []
+    let left_out: Vec<SettingsRow> = []
+    for i in 0..shortcuts.len() {
+        let spec = shortcuts[i].clone()
+        if settings_private(spec) is .Some(why) {
+            // Such a name is not repeated either.
+            let label = if settings_name_is_place(spec.name) { "shortcut ${i + 1}" } else { spec.name.clone() }
+            left_out.push(settings_row(.Skip, label, why))
+            continue
+        }
+        if (try validate_shortcut_spec(spec)).is_err() {
+            left_out.push(settings_row(.Skip, spec.name, "a settings file cannot hold it"))
+            continue
+        }
+        let twin = kept.any { other => other.name == spec.name || spec_key_clash(other, spec) || spec_osc_clash(other, spec) }
+        if twin {
+            left_out.push(settings_row(.Skip, spec.name, "another shortcut has its name, key or OSC name"))
+            continue
+        }
+        kept.push(spec)
+    }
+    let file = SettingsFile { name: name.clone(), console: console.clone(), shortcuts: kept }
+    check_settings_file(file)?
+    SettingsExport { file, left_out }
+}
+
+// ---- Starter shortcuts ---------------------------------------------------
+
+/// A set of shortcuts made for the inputs of a show. It is merged like a file.
+@derive(Copy, Eq, Show)
+pub enum SettingsTemplate {
+    /// 1 to 9 cut to the first nine inputs.
+    TakeInputs
+    /// Shift+1 to Shift+9 fade to them.
+    FadeInputs { frames: u64 }
+    /// Alt+1 to Alt+8 put the selected input on that overlay channel.
+    Overlays
+    /// P, O and R play, pause and restart the selected input.
+    Media
+}
+
+/// `take`, `fade`, `fade:FRAMES`, `overlays` or `media`.
+pub fn SettingsTemplate.from_word(word: str) -> Option<SettingsTemplate> {
+    match word {
+        "take" => .Some(.TakeInputs),
+        "fade" => .Some(.FadeInputs { frames: 15 }),
+        "overlays" => .Some(.Overlays),
+        "media" => .Some(.Media),
+        _ => {
+            if !word.starts_with("fade:") { return .None }
+            let frames = parse_canonical_u64(word[5..word.len()].clone())?
+            if frames < 1 || frames > MAX_CUE_TRANSITION_FRAMES { return .None }
+            .Some(.FadeInputs { frames })
+        }
+    }
+}
+
+priv fn template_spec(name: str, key: ShortcutKey, token: str) -> ShortcutSpec {
+    ShortcutSpec { name: name.clone(), enabled: true, key: .Some(key.clone()), osc: .None, action: .Actions { tokens: [token.clone()] } }
+}
+
+pub fn expand_settings_template(template: SettingsTemplate, inputs: Vec<u64>) -> SettingsFile fails { PresetError } {
+    let shortcuts: Vec<ShortcutSpec> = []
+    let count = std.num.min(inputs.len(), 9)
+    let name: str = match template {
+        .TakeInputs => "Input keys", .FadeInputs { .. } => "Fade keys", .Overlays => "Overlay keys", .Media => "Media keys",
+    }
+    match template {
+        .TakeInputs => for i in 0..count {
+            shortcuts.push(template_spec("Take input ${inputs[i]}", ShortcutKey.stroke("${i + 1}", false, false, false), "take.${inputs[i]}.cut.0"))
+        },
+        .FadeInputs { frames } => for i in 0..count {
+            shortcuts.push(template_spec("Fade to input ${inputs[i]}", ShortcutKey.stroke("${i + 1}", false, true, false), "take.${inputs[i]}.fade.${frames}"))
+        },
+        .Overlays => for i in 1..=8 {
+            shortcuts.push(template_spec("Overlay ${i} selected", ShortcutKey.stroke("${i}", false, false, true), "overlay_on.${i}.selected"))
+        },
+        .Media => {
+            shortcuts.push(template_spec("Play selected", ShortcutKey.stroke("P", false, false, false), "media_play.selected"))
+            shortcuts.push(template_spec("Pause selected", ShortcutKey.stroke("O", false, false, false), "media_pause.selected"))
+            shortcuts.push(template_spec("Restart selected", ShortcutKey.stroke("R", false, false, false), "media_restart.selected"))
+        },
+    }
+    let file = SettingsFile { name, console: [], shortcuts }
+    check_settings_file(file)?
+    file
+}
+
+// ---- Import --------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SettingsMerge {
+    /// Any difference is a conflict, and then nothing is changed.
+    Stop
+    /// What the show or console has stays. The rest is added.
+    KeepMine
+    /// The file wins. A shortcut that loses its key to it keeps everything else.
+    TakeFile
+}
+
+pub fn SettingsMerge.from_word(word: str) -> Option<SettingsMerge> {
+    match word { "stop" => .Some(.Stop), "mine" => .Some(.KeepMine), "file" => .Some(.TakeFile), _ => .None }
+}
+
+/// A shortcut of the show. A Studio session never learns what a saved one
+/// does; then `known` is false and `spec.action` means nothing.
+@derive(Eq, Show)
+pub struct SettingsShortcut {
+    pub id: u64
+    pub spec: ShortcutSpec
+    pub known: bool = true
+}
+
+@derive(Eq, Show)
+pub enum SettingsEdit {
+    Create { id: u64, spec: ShortcutSpec }
+    Replace { id: u64, spec: ShortcutSpec }
+    /// Takes the key or OSC name away and leaves the rest.
+    Release { id: u64, key: bool, osc: bool }
+}
+
+/// Not `ready` means there are conflicts, and then no edit is given.
+@derive(Eq, Show)
+pub struct SettingsPlan {
+    pub rows: Vec<SettingsRow>
+    pub edits: Vec<SettingsEdit>
+    pub console: Vec<SettingsEntry>
+    pub ready: bool
+}
+
+priv fn stroke_label(stroke: ShortcutStroke) -> str {
+    "${if stroke.command { "Ctrl+" } else { "" }}${if stroke.shift { "Shift+" } else { "" }}${if stroke.alt { "Alt+" } else { "" }}${stroke.key}"
+}
+
+pub fn shortcut_key_label(key: ShortcutKey) -> str {
+    let text = stroke_label(key.first_stroke())
+    if key.then is .Some(next) { text.push(" then ${stroke_label(next)}") }
+    if key.scope is .Some(scope) { text.push("@${scope}") }
+    text
+}
+
+priv fn binding_label(spec: ShortcutSpec) -> str {
+    match (spec.key, spec.osc) {
+        (.Some(key), .Some(osc)) => "key ${shortcut_key_label(key)}, OSC ${osc}",
+        (.Some(key), .None) => "key ${shortcut_key_label(key)}",
+        (.None, .Some(osc)) => "OSC ${osc}",
+        (.None, .None) => "no key",
+    }
+}
+
+// A stand-in for an action the caller cannot see. It always differs from
+// `incoming`, so a hidden shortcut is never taken for an identical one.
+priv fn hidden_action(incoming: ShortcutAction) -> ShortcutAction {
+    let one: ShortcutAction = .Script { script: 1 }
+    if incoming == one { .Script { script: 2 } } else { one }
+}
+
+/// `mine_console` holds only what the operator chose; a value still at its
+/// default never conflicts.
+pub fn plan_settings(mine: Vec<SettingsShortcut>, mine_console: Vec<SettingsEntry>, file: SettingsFile, merge: SettingsMerge) -> SettingsPlan {
+    let rows: Vec<SettingsRow> = []
+    let conflict = false
+    let console: Vec<SettingsEntry> = []
+    for entry in file.console {
+        let label = "console ${entry.field}"
+        let have = settings_value(mine_console, entry.field)
+        if have == .Some(entry.value.clone()) {
+            rows.push(settings_row(.Same, label, ""))
+            continue
+        }
+        let .Some(old) = have else {
+            rows.push(settings_row(.Add, label, entry.value.text()))
+            console.push(entry.clone())
+            continue
+        }
+        let detail = "yours ${old.text()}, file ${entry.value.text()}"
+        match merge {
+            .Stop => {
+                conflict = true
+                rows.push(settings_row(.Conflict, label, detail))
+            }
+            .KeepMine => rows.push(settings_row(.Skip, label, detail)),
+            .TakeFile => {
+                rows.push(settings_row(.Replace, label, detail))
+                console.push(entry.clone())
+            }
+        }
+    }
+
+    let existing: Vec<ShortcutStatus> = []
+    for row in mine {
+        let spec = row.spec.clone()
+        if !row.known {
+            spec.action = hidden_action(spec.action)
+            for other in file.shortcuts { if other.name == spec.name { spec.action = hidden_action(other.action) } }
+        }
+        existing.push(ShortcutStatus { id: row.id, spec })
+    }
+    let chosen: Vec<ShortcutSpec> = []
+    // Per row of `mine`: whether an imported shortcut takes its key or OSC name.
+    let key_taken: Vec<bool> = existing.map { row => false }
+    let osc_taken: Vec<bool> = existing.map { row => false }
+    let taker: Vec<str> = existing.map { row => "" }
+    for spec in file.shortcuts {
+        let reasons: Vec<str> = []
+        let named: Option<u64> = .None
+        for i in 0..existing.len() { if named.is_none() && existing[i].spec.name == spec.name { named = .Some(i) } }
+        if named is .Some(at) {
+            if existing[at].spec == spec {
+                rows.push(settings_row(.Same, spec.name, ""))
+                continue
+            }
+            reasons.push(if mine[at].known { "your shortcut of that name differs" } else { "you have one of that name, and what it does is not shown here" })
+        }
+        for i in 0..existing.len() {
+            if named == .Some(i) { continue }
+            let other = existing[i].spec.clone()
+            if spec_key_clash(spec, other) { reasons.push("its key belongs to ${other.name}") }
+            if spec_osc_clash(spec, other) { reasons.push("its OSC name belongs to ${other.name}") }
+        }
+        if !reasons.is_empty() && merge != .TakeFile {
+            let why = std.text.join(reasons, "; ")
+            if merge == .Stop { conflict = true }
+            rows.push(settings_row(if merge == .Stop { .Conflict } else { .Skip }, spec.name, why))
+            continue
+        }
+        for i in 0..existing.len() {
+            if named == .Some(i) { continue }
+            let other = existing[i].spec.clone()
+            let key = spec_key_clash(spec, other)
+            let osc = spec_osc_clash(spec, other)
+            if key { key_taken[i] = true }
+            if osc { osc_taken[i] = true }
+            if key || osc { taker[i] = spec.name.clone() }
+        }
+        rows.push(settings_row(if named.is_some() { .Replace } else { .Add }, spec.name, binding_label(spec)))
+        chosen.push(spec.clone())
+    }
+
+    // Keys are freed first, so no order of the edits can clash.
+    let edits: Vec<SettingsEdit> = []
+    for i in 0..existing.len() {
+        if !key_taken[i] && !osc_taken[i] { continue }
+        let before = existing[i].spec.clone()
+        edits.push(.Release { id: existing[i].id, key: key_taken[i], osc: osc_taken[i] })
+        if key_taken[i] { existing[i].spec.key = .None }
+        if osc_taken[i] { existing[i].spec.osc = .None }
+        if !(chosen.any { spec => spec.name == before.name }) {
+            let what = if key_taken[i] && osc_taken[i] { "its key and OSC name go" } else if key_taken[i] { "its key goes" } else { "its OSC name goes" }
+            rows.push(settings_row(.Release, before.name, "${what} to ${taker[i]}"))
+        }
+    }
+    let ids = mine.map { row => row.id }
+    let planned: Option<ShortcutImportPlan> = try { .Some(plan_shortcut_import(existing, chosen)?) } catch {
+        why => {
+            conflict = true
+            rows.push(settings_row(.Conflict, "shortcuts", import_problem(why)))
+            .None
+        }
+    }
+    if planned is .Some(plan) {
+        for row in plan.sets {
+            edits.push(if ids.contains(row.id) { .Replace { id: row.id, spec: row.spec.clone() } } else { .Create { id: row.id, spec: row.spec.clone() } })
+        }
+    }
+    if conflict { return SettingsPlan { rows, edits: [], console: [], ready: false } }
+    SettingsPlan { rows, edits, console, ready: true }
+}
+
+priv fn import_problem(why: ShortcutImportError) -> str {
+    match why {
+        .TooMany { total } => "the show would hold ${total}; the most is ${MAX_SHORTCUTS}",
+        .KeyTaken { imported, existing } => "${imported} and ${existing} share a key",
+        .OscTaken { imported, existing } => "${imported} and ${existing} share an OSC name",
+        .Swap { first, second } => "${first} and ${second} would swap keys; clear one first",
+        .NoFreeId => "no shortcut number is free",
+    }
+}
+
+/// The inputs a shortcut names, each once.
+pub fn shortcut_spec_inputs(spec: ShortcutSpec) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Actions { tokens } = spec.action else { return out }
+    for token in tokens {
+        let parts = token.split(".")
+        let at: u64 = match parts[0] {
+            "overlay_on" => 2,
+            "preview" | "take" | "title_on" | "title_off" | "title_text" | "title_number" | "audio_gain" | "audio_gain_step"
+                | "audio_gain_fired" | "audio_mute" | "audio_mute_toggle" | "media_play" | "media_pause" | "media_restart"
+                | "media_seek" | "page" => 1,
+            _ => continue,
+        }
+        if at >= parts.len() { continue }
+        if parse_canonical_u64(parts[at].clone()) is .Some(id) && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// Things worth a look before importing. They do not stop it.
+pub fn settings_warnings(file: SettingsFile, inputs: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for spec in file.shortcuts {
+        for id in shortcut_spec_inputs(spec) {
+            if !inputs.contains(id) { out.push("${spec.name} uses input ${id}, which this show does not have") }
+        }
+        match spec.action {
+            .Cue { list, .. } => out.push("${spec.name} runs cue list ${list} of this show"),
+            .Script { script } => out.push("${spec.name} runs script ${script} of this show"),
+            .Actions { tokens } => for token in tokens {
+                if token.starts_with("run_script.") { out.push("${spec.name} runs a script of this show") }
+            },
+        }
+    }
+    out
+}

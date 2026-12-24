@@ -1,0 +1,235 @@
+namespace freemix.control
+
+// Overlay channels between the wire and the engine (SW-005). Pure: it checks,
+// plans and describes.
+
+/// Receipts need the same.
+pub fn overlay_desk_access(caller: freemix.ingress.CallerContext, command: freemix.protocol.OverlayDeskCommand)
+    -> Result<(), ControlRefusal> {
+    if command.operation.allowed(caller.role, caller.web) { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", if command.operation.is_live() {
+        "playing overlays needs a native Operator or Admin session"
+    } else {
+        "overlay settings need a native Graphics or Admin session"
+    }))
+}
+
+pub fn overlay_desk_action(command: freemix.protocol.OverlayDeskCommand) -> freemix.auth.Action {
+    match command.operation {
+        .Transition { .. } | .Appearance { .. } => .EditProject,
+        .Output { .. } => overlay_inclusion_action(),
+        .Off { .. } => .OverlayOff,
+        _ => .TakeOverlay,
+    }
+}
+
+/// The one step to apply. `Settings` is an existing command with its own undo.
+@derive(Eq, Show)
+pub enum OverlayDeskPlan {
+    Settings { command: freemix.engine.EngineCommand }
+    Play { edit: freemix.engine.OverlayDeskEdit }
+}
+
+priv fn overlay_model_transition(kind: freemix.protocol.OverlayTransitionKind) -> freemix.switcher.OverlayTransitionKind {
+    match kind {
+        .Cut => .Cut, .Fade => .Fade, .Wipe => .Wipe, .VerticalWipe => .VerticalWipe, .Slide => .Slide,
+        .VerticalSlide => .VerticalSlide, .Zoom => .Zoom, .Fly => .Fly, .FlyRotate => .FlyRotate, .Cube => .Cube,
+        .CubeZoom => .CubeZoom, .CrossZoom => .CrossZoom, .Merge => .Merge,
+    }
+}
+
+priv fn overlay_model_position(position: freemix.protocol.OverlayPositionPreset) -> freemix.switcher.OverlayPositionPreset {
+    match position {
+        .FullFrame => .FullFrame, .TopLeft => .TopLeft, .TopRight => .TopRight,
+        .BottomLeft => .BottomLeft, .BottomRight => .BottomRight,
+    }
+}
+
+priv fn overlay_model_border(border: freemix.protocol.OverlayBorderPreset) -> freemix.switcher.OverlayBorderPreset {
+    match border { .None => .None, .ThinWhite => .ThinWhite, .ThickWhite => .ThickWhite }
+}
+
+priv fn overlay_desk_model_source(source: freemix.protocol.OverlayDeskSource) -> freemix.engine.OverlayDeskSource {
+    freemix.engine.OverlayDeskSource { input: freemix.types.InputId { value: source.input.value }, generation: source.generation }
+}
+
+priv fn overlay_desk_model_place(place: freemix.protocol.OverlayDeskPlace) -> freemix.engine.OverlayDeskPlace {
+    freemix.engine.OverlayDeskPlace { at: place.at.to_u64(), input: freemix.types.InputId { value: place.input.value } }
+}
+
+/// The engine's reason, for a refusal that must not use up the retry key.
+priv fn overlay_desk_refused(why: freemix.command.Rejection) -> ControlRefusal {
+    let reason = refusal_code_from_rejection(why.code) ?? .Conflict
+    let field = "overlay"
+    let issue = "overlay_refused"
+    if why.fields.len() > 0 {
+        field = why.fields[0].field.clone()
+        issue = why.fields[0].code.clone()
+    }
+    title_refusal(reason, field, issue, why.message)
+}
+
+priv fn overlay_desk_settings(show: freemix.engine.ShowState, channel: u8, command: freemix.engine.EngineCommand)
+    -> Result<OverlayDeskPlan, ControlRefusal> {
+    if show.project_locked { return .Err(title_refusal(.Conflict, "lock", "project_locked", "the project padlock is engaged")) }
+    if freemix.engine.overlay_desk_lock(show, channel) is .Some(input) {
+        return .Err(title_refusal(.Conflict, "input", "input_locked", "input ${input.value}'s padlock is engaged"))
+    }
+    .Ok(.Settings { command: command.clone() })
+}
+
+/// The command must name the revision that the show is at.
+priv fn overlay_desk_current(revision: u64, expected_revision: Option<u64>) -> Result<(), ControlRefusal> {
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "an overlay desk command must name its revision"))
+    }
+    if expected == revision { return .Ok(()) }
+    .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+        "the command is based on revision ${expected}, but the show is at ${revision}"))
+}
+
+/// `show` and `revision` must be the authority's now, and the command must
+/// name that revision.
+pub fn overlay_desk_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, command: freemix.protocol.OverlayDeskCommand) -> Result<OverlayDeskPlan, ControlRefusal> {
+    overlay_desk_access(caller, command)?
+    if (try command.validate()) is .Err(why) {
+        let field = match why { .InvalidField { field, .. } => field.clone(), _ => "overlay" }
+        return .Err(ControlRefusal.invalid(field, "invalid_overlay_desk_command", "the overlay command has an invalid ${field}"))
+    }
+    overlay_desk_current(revision, expected_revision)?
+    let channel = command.channel.number
+    let change: freemix.engine.OverlayDeskChange = match command.operation {
+        .Transition { kind, duration_frames } => return overlay_desk_settings(show, channel, .ConfigureOverlayTransition {
+            channel, transition: overlay_model_transition(kind), duration_frames }),
+        .Appearance { position, border } => return overlay_desk_settings(show, channel, .ConfigureOverlayAppearance {
+            channel, position: overlay_model_position(position), border: overlay_model_border(border) }),
+        .Output { output, included } => return overlay_inclusion_plan(show, caller, revision, expected_revision,
+            freemix.protocol.OverlayInclusionCommand { channel: command.channel, output, included }),
+        .Take { source, cut } => .Take { source: overlay_desk_model_source(source), cut },
+        .Update { source } => .Update { source: overlay_desk_model_source(source) },
+        .Off { cut } => .Off { cut },
+        .Next { input } => .Next { input: freemix.types.InputId { value: input.value } },
+        .Enqueue { source, at } => .Enqueue { source: overlay_desk_model_source(source),
+            at: if at is .Some(to) { .Some(to.to_u64()) } else { .None } },
+        .Dequeue { place } => .Dequeue { place: overlay_desk_model_place(place) },
+        .Move { place, to } => .Move { place: overlay_desk_model_place(place), to: to.to_u64() },
+        .ClearQueue => .ClearQueue,
+    }
+    let edit = freemix.engine.OverlayDeskEdit { channel, change }
+    if freemix.engine.check_overlay_desk(show, edit) is .Err(why) { return .Err(overlay_desk_refused(why)) }
+    .Ok(.Play { edit })
+}
+
+/// The journal's audit record. Ids and places only.
+pub fn overlay_desk_audit(command: freemix.protocol.OverlayDeskCommand) -> str {
+    if command.operation is .Output { output, included } {
+        return overlay_inclusion_audit(freemix.protocol.OverlayInclusionCommand { channel: command.channel, output, included })
+    }
+    let head = "{\"operation\":\"${command.token()}\",\"channel\":${command.channel.number}"
+    match command.operation {
+        .Take { source, cut } => head.push(",\"input\":${source.input.value},\"cut\":${cut}"),
+        .Update { source } | .Enqueue { source, .. } => head.push(",\"input\":${source.input.value}"),
+        .Off { cut } => head.push(",\"cut\":${cut}"),
+        .Next { input } => head.push(",\"input\":${input.value}"),
+        .Dequeue { place } => head.push(",\"input\":${place.input.value},\"at\":${place.at}"),
+        .Move { place, to } => head.push(",\"input\":${place.input.value},\"at\":${place.at},\"to\":${to}"),
+        .Transition { kind, duration_frames } => head.push(",\"kind\":\"${kind.token()}\",\"duration_frames\":${duration_frames}"),
+        .ClearQueue | .Appearance { .. } | .Output { .. } => {},
+    }
+    head.push("}")
+    head
+}
+
+// ------------------------------- reading -------------------------------
+
+priv fn overlay_desk_input(show: freemix.engine.ShowState, input: freemix.types.InputId) -> freemix.protocol.OverlayDeskInput {
+    let out = freemix.protocol.OverlayDeskInput { input: snapshot_wire_input(input), generation: 0, name: "Input ${input.value}", closed: true }
+    if show.input_index(input) is .Some(i) {
+        out.generation = show.inputs[i].generation
+        out.name = animation_label(show.inputs[i].name, "Input ${input.value}", [])
+        out.closed = freemix.engine.overlay_desk_open(show, input).is_err()
+    }
+    out
+}
+
+priv fn overlay_desk_channel(show: freemix.engine.ShowState, number: u8, ch: freemix.switcher.OverlayChannelState)
+    -> freemix.protocol.OverlayDeskChannel {
+    let air: freemix.protocol.OverlayDeskAir = .Off
+    if ch.automatic is .Some(run) { air = if run.target_active { .Entering } else { .Leaving } } else if ch.active { air = .On }
+    freemix.protocol.OverlayDeskChannel {
+        channel: freemix.protocol.WireOverlayChannelId { number }, air,
+        source: if ch.source is .Some(input) { .Some(overlay_desk_input(show, input)) } else { .None },
+        transition: overlay_transition_wire(ch.transition), duration_frames: ch.duration_frames,
+        position: overlay_position_wire(ch.position), border: overlay_border_wire(ch.border),
+        queued: ch.queue.len().to_u32(),
+        locked: show.project_locked || freemix.engine.overlay_desk_lock(show, number).is_some(),
+        outputs: overlay_inclusion_outputs(ch),
+    }
+}
+
+/// Where a page from `offset` ends. It has at least one row if any is left.
+priv fn overlay_desk_fit<T: std.Json>(rows: [T], offset: u64) -> u64 {
+    let bytes: u64 = 0
+    for i in offset..rows.len() {
+        bytes += std.json.encode(rows[i]).len() + 1
+        if bytes > freemix.protocol.MAX_OVERLAY_DESK_PAGE_BYTES && i > offset { return i }
+    }
+    rows.len()
+}
+
+/// Answers one page. `show` and `revision` must be of one authority state. A
+/// page asked for at another revision is answered with the first of this one.
+pub fn overlay_desk_query_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.OverlayDeskRequest)
+    -> Result<freemix.protocol.OverlayDeskMessage, ControlRefusal> {
+    if !freemix.protocol.overlay_desk_readable(caller.role, caller.web) {
+        return .Err(title_refusal(.PermissionDenied, "role", "permission_denied",
+            "the overlay desk needs a native Graphics, Operator or Admin session"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("query", "invalid_overlay_desk_query", "the overlay query is invalid"))
+    }
+    let offset = if request.query.at == .Some(revision) { request.query.offset.to_u64() } else { 0 }
+    let from = offset.to_u32()
+    let past_end = ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end")
+    let reply: freemix.protocol.OverlayDeskReply = match request.query.part {
+        .Channels => {
+            let rows: Vec<freemix.protocol.OverlayDeskChannel> = []
+            for i in 0..show.switcher.overlays.len() { rows.push(overlay_desk_channel(show, (i + 1).to_u8(), show.switcher.overlays[i])) }
+            if offset > rows.len() { return .Err(past_end) }
+            let end = overlay_desk_fit(rows.view_of(), offset)
+            .Channels { offset: from, total: rows.len().to_u32(), channels: rows.view_of()[offset..end].to_vec() }
+        },
+        .Queue { channel } => {
+            let queue = show.switcher.overlays[(channel.number - 1).to_u64()].queue.clone()
+            let rows = queue.map { id => overlay_desk_input(show, id) }
+            if offset > rows.len() { return .Err(past_end) }
+            let end = overlay_desk_fit(rows.view_of(), offset)
+            .Queue { channel, offset: from, total: rows.len().to_u32(), inputs: rows.view_of()[offset..end].to_vec() }
+        },
+        .Sources => {
+            let rows = show.inputs.map { row => overlay_desk_input(show, row.id) }
+            if offset > rows.len() { return .Err(past_end) }
+            let end = overlay_desk_fit(rows.view_of(), offset)
+            .Sources { offset: from, total: rows.len().to_u32(), inputs: rows.view_of()[offset..end].to_vec() }
+        },
+        .Outputs => {
+            let rows = overlay_inclusion_choices(show)
+            if offset > rows.len() { return .Err(past_end) }
+            let end = overlay_desk_fit(rows.view_of(), offset)
+            .Outputs { offset: from, total: rows.len().to_u32(), outputs: rows.view_of()[offset..end].to_vec() }
+        },
+    }
+    let message = freemix.protocol.OverlayDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try message.validate()).is_err() {
+        return .Err(title_refusal(.Internal, "query", "unreadable_overlays", "the overlay channels cannot be sent"))
+    }
+    .Ok(move message)
+}
+
+/// `overlay_desk_query_reply` while holding the authority lock.
+pub fn editor_overlay_desk(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.OverlayDeskRequest)
+    -> Result<freemix.protocol.OverlayDeskMessage, ControlRefusal> {
+    overlay_desk_query_reply(freemix.engine.authority_show_view(core.engine), caller, core.server, core.revision(), request)
+}

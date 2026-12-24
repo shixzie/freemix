@@ -1,0 +1,105 @@
+namespace freemix.control
+
+// Scene inputs through the command authority: from the wire command to the
+// show and the saved project. Everything is in memory.
+
+priv bundle SisHost = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory }
+
+/// Scene 5 is shown by nothing, and no input has the number 9.
+priv fn sis_core() -> ControlCore fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 5 }, name: "Main" }]
+    ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), project)?
+}
+
+priv fn sis_source(scene: u64) -> freemix.protocol.WireInputSource { .Scene { scene: freemix.protocol.WireSceneId { value: scene } } }
+
+/// The command as the server decodes it.
+priv fn sis_add(key: str, revision: Option<u64>, scene: u64) -> freemix.protocol.CommandMessage fails { freemix.protocol.WireError } {
+    let cmd = input_cmd(key, .Create { input: pc_id(9), name: "Main view", source: sis_source(scene) })
+    cmd.expected_revision = revision
+    let .Command(found) = freemix.protocol.decode_client_line(freemix.protocol.encode_client_line(.Command(cmd.clone()))?)? else {
+        assert false
+        return cmd
+    }
+    assert found == cmd
+    found
+}
+
+priv fn sis_untouched(core: ControlCore, show: freemix.engine.ShowState) -> bool {
+    core.show() == show && core.revision() == 0 && core.batches.is_empty() && !core.receipt_exists("add")
+}
+
+test "scene input: the authority admits only a native Graphics or Admin session" {
+    provide { SisHost } {
+        let roles: [freemix.protocol.Role; 6] = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+        for role in roles {
+            for web in [false, true] {
+                let core = sis_core()?
+                let show = core.show()
+                let caller = pc_caller(role)
+                caller.web = web
+                let result = control_submit_at(mut core, caller, sis_add("add", .Some(0), 5)?, 1)?
+                if !web && role is .Graphics | .Admin {
+                    assert pc_accepted_revision(result) == 1 && core.receipt_exists("add")
+                    let made = core.show()
+                    let .Some(i) = made.input_index(freemix.types.InputId { value: 9 }) else { assert false; return }
+                    assert made.inputs[i].source == .Scene { scene: freemix.types.SceneId { value: 5 } } && made.inputs[i].name == "Main view"
+                    let .Some(row) = core.project_template.input(freemix.types.InputId { value: 9 }) else { assert false; return }
+                    assert row.kind == .Scene { scene_id: freemix.types.SceneId { value: 5 }, audio_source: .None }
+                    assert core.project_template.validate().is_valid()
+                } else {
+                    assert result is .Rejected { reason: .Some(.PermissionDenied), retryable: false, .. }
+                    assert sis_untouched(core, show)
+                }
+            }
+        }
+    }
+}
+
+test "scene input: a missing, old or future revision adds nothing and leaves the key free" {
+    provide { SisHost } {
+        let core = sis_core()?
+        let other = pc_cmd("other", "other", .SelectPreview { input: pc_id(3) })
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), other, 1)?) == 1
+        let show = core.show()
+        // No client can send it without a revision, and the authority refuses it too.
+        let bare = input_cmd("add", .Create { input: pc_id(9), name: "Main view", source: sis_source(5) })
+        assert (try freemix.protocol.encode_client_line(.Command(bare.clone()))) is .Err(.InvalidField { field: "expected_revision", .. })
+        assert aat_unnamed(control_submit_at(mut core, pc_caller(.Graphics), bare, 2)?)
+        assert core.show() == show && core.revision() == 1 && core.batches.len() == 1 && !core.receipt_exists("add")
+        for revision in [0u64, 2] {
+            let result = control_submit_at(mut core, pc_caller(.Graphics), sis_add("add", .Some(revision), 5)?, 2)?
+            assert result is .Rejected { .. } && sc_issue(result).contains("revision_conflict")
+            assert core.show() == show && core.revision() == 1 && core.batches.len() == 1 && !core.receipt_exists("add")
+        }
+        // Other new inputs still need no revision.
+        let plain = input_cmd("plain", .Create { input: pc_id(8), name: "Return", source: .ProgramFeed })
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), plain, 3)?) == 2
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Graphics), sis_add("add", .Some(2), 5)?, 4)?) == 3
+    }
+}
+
+test "scene input: an unknown scene, a taken number and a replacement change nothing" {
+    provide { SisHost } {
+        let core = sis_core()?
+        let show = core.show()
+        let author = pc_caller(.Admin)
+        let gone = control_submit_at(mut core, author, sis_add("add", .Some(0), 6)?, 1)?
+        assert gone is .Rejected { .. } && sc_issue(gone).contains("unknown_scene") && sis_untouched(core, show)
+        let taken = input_cmd("add", .Create { input: pc_id(3), name: "Main view", source: sis_source(5) })
+        taken.expected_revision = .Some(0)
+        let used = control_submit_at(mut core, author, taken, 1)?
+        assert used is .Rejected { reason: .Some(.Conflict), .. } && sc_issue(used).contains("duplicate_input") && sis_untouched(core, show)
+        let swap = input_cmd("swap", .Replace { input: pc_id(3), source: sis_source(5) })
+        swap.expected_revision = .Some(0)
+        assert control_submit_at(mut core, author, swap, 2)? is .Rejected { .. }
+        assert core.show() == show && core.revision() == 0 && core.batches.is_empty()
+        assert pc_accepted_revision(control_submit_at(mut core, author, sis_add("add", .Some(0), 5)?, 3)?) == 1
+        // The scene now has an input, so the scene desk may not take it away.
+        let remove = pc_cmd("remove", "remove", .SceneLifecycle { request: .Remove { scene: freemix.protocol.WireSceneId { value: 5 } } })
+        remove.expected_revision = .Some(1)
+        assert control_submit_at(mut core, author, remove, 4)? is .Rejected { .. }
+        assert core.revision() == 1 && core.show().scenes.len() == 1
+    }
+}

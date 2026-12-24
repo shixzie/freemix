@@ -1,0 +1,292 @@
+namespace freemix.persistence
+
+// Rules and the copy sequence against a scripted copier. No test here opens a
+// file, not even an in-memory one.
+
+priv fn pw_input(id: u64, kind: freemix.model.InputKind) -> freemix.model.Input {
+    freemix.model.Input { id: freemix.types.InputId { value: id }, name: "Source ${id}", kind: kind.clone() }
+}
+
+priv fn pw_show() -> freemix.model.Project {
+    let p = freemix.model.Project { name: "Friday" }
+    let rows = [
+        pw_input(1, .Media { asset_uri: "asset://clips/a.mov", playback: freemix.model.MediaPlaybackSettings {} }),
+        pw_input(2, .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://logo.png" } }),
+        pw_input(3, .Document { document: freemix.model.DocumentInput { asset_uri: "asset://deck.pdf", page: 4 } }),
+        pw_input(4, .Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: [
+            freemix.model.SlideshowItem { asset_uri: "asset://logo.png", caption: "Logo" },
+            freemix.model.SlideshowItem { asset_uri: "asset://b.png", caption: "B" },
+        ].to_vec() } } }),
+        pw_input(5, .Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", fields: [
+            freemix.model.TitleFieldEntry { value: .Image { asset_uri: "asset://logo.png" } },
+        ].to_vec() } }),
+    ].to_vec()
+    // Also adds the audio strip without which a show is invalid.
+    for row in rows { p.add_input(row) ?? () }
+    move p
+}
+
+test "project workflow: a starter show is valid and names are checked" {
+    let p = starter_project("Friday")?
+    assert p.name == "Friday" && p.inputs.len() == 4 && p.outputs.len() == 4
+    assert p.main_mix is .Some(mix) && mix.desired_program.value == 1 && mix.desired_preview.value == 3
+    assert decode_project_document(encode_project_document(p)?)? == p
+    let long = ""
+    for _ in 0..freemix.model.MAX_INPUT_NAME_BYTES + 1 { long.push("x") }
+    for bad in ["", "  ", "a\nb", "a\u{1b}[2J", long] {
+        assert (try starter_project(bad)) is .Err(.InvalidName)
+    }
+}
+
+test "project workflow: a template keeps the show but no credential, address or run state" {
+    let p = pw_show()
+    p.inputs.push(pw_input(6, .NetworkStream { config: freemix.model.NetworkStreamConfig {
+        url: "srt://user:hunter2@cam.example:9000", mode: .Listener, stream_id: .Some("secret-id"), passphrase: .Some("secret-passphrase"),
+    } }))
+    p.inputs.push(pw_input(7, .Browser { browser: freemix.model.BrowserInput { url: "https://alerts.example/secret-widget" } }))
+    p.outputs.push(freemix.model.Output { id: freemix.types.OutputId { value: 1 }, name: "Main" })
+    p.audio_buses.push(freemix.model.AudioBus { name: "Master" })
+    p.stream_targets.push(freemix.model.StreamTarget { endpoint: "rtmp://live.example/secret-app", key: .Some("secret-key"),
+        backup_endpoint: .Some("rtmp://b.example/secret-b"), startup: .Stopped, running: true })
+    p.live_lan = freemix.model.LiveLanConfig { enabled: true, pin: .Some(freemix.model.LiveLanPin { digits: "918273" }) }
+    p.screen_capture_restore_tokens.push(freemix.model.RestoreTokenEntry { token: "secret-token" })
+    p.replay.storage_root = .Some("/Volumes/secret-disk")
+    p.recording_desired = [true, true].to_vec()
+    p.playlist.observed_frame = 900
+    let (t, report) = template_project(p)
+    let text = std.json.encode(t)
+    for word in ["secret", "hunter2", "918273", "cam.example", "live.example"] { assert !text.contains(word) }
+    assert report == TemplateReport { streams: 1, network_inputs: 1, browser_inputs: 1, live_lan_pin: true, capture_tokens: 1 }
+    assert t.name == p.name && t.inputs.len() == p.inputs.len() && t.media_lists == p.media_lists
+    for i in 0..5 { assert t.inputs[i] == p.inputs[i] }
+    assert !t.stream_targets[0].running && !t.live_lan.enabled && t.playlist.observed_frame == 0 && !t.recording_desired[0]
+    // Placeholders keep references valid, and a second pass changes nothing.
+    t.stream_targets[0].validate()?
+    if t.inputs[5].kind is .NetworkStream { config } {
+        config.validate()?
+        assert config.url == "srt://input-6.invalid/live" && config.mode == .Caller
+    } else { assert false }
+    assert template_project(t).0 == t
+    let (_, none) = template_project(pw_show())
+    assert none.is_empty()
+}
+
+test "project workflow: media references name every file and folder of the show" {
+    let p = pw_show()
+    p.inputs.push(pw_input(6, .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://slides/" } } }))
+    p.inputs.push(pw_input(7, .Title { title: freemix.model.TitleInput { template_uri: RUNTIME_TITLE_URI } }))
+    p.grading.luts.push(freemix.model.ProjectLut { id: 9 })
+    let got = media_references(p)
+    let uris: Vec<str> = []
+    for r in got { uris.push(r.uri.clone()) }
+    assert uris == ["asset://clips/a.mov", "asset://logo.png", "asset://deck.pdf", "asset://logo.png", "asset://b.png",
+        "asset://titles/lower.fmtitle", "asset://logo.png", "asset://slides", "asset://luts/9.cube"].to_vec()
+    assert got[7].used == .Folder && got[8].used == .Lut && got[8].input == 0
+}
+
+test "project workflow: relink replaces every use and keeps the rest" {
+    let p = pw_show()
+    let (next, count) = relink_project(p, "asset://logo.png", "asset://imports/new.PNG")?
+    assert count == 3
+    let left = 0u64
+    for r in media_references(next) {
+        assert r.uri != "asset://logo.png"
+        if r.uri == "asset://imports/new.PNG" { left += 1 }
+    }
+    assert left == 3
+    if next.inputs[3].kind is .Slideshow { config } && config.source is .List { items } {
+        assert items[0].caption == "Logo" && items[1].asset_uri == "asset://b.png"
+    } else { assert false }
+    assert next.inputs[0] == p.inputs[0] && next.inputs[2] == p.inputs[2]
+    let (back, again) = relink_project(next, "asset://imports/new.PNG", "asset://logo.png")?
+    assert again == 3 && back == p
+    let (paged, _) = relink_project(p, "asset://deck.pdf", "asset://v2/deck.pdf")?
+    assert paged.inputs[2].kind is .Document { document } && document.page == 4
+}
+
+test "project workflow: relink refuses wrong kinds, unknown assets and locked shows" {
+    let p = pw_show()
+    assert (try relink_project(p, "asset://none.png", "asset://b.png")) is .Err(.NotReferenced)
+    assert (try relink_project(p, "asset://logo.png", "asset://b.mov")) is .Err(.WrongKind { input: 2 })
+    assert (try relink_project(p, "asset://clips/a.mov", "asset://b.png")) is .Err(.WrongKind { input: 1 })
+    assert (try relink_project(p, "asset://deck.pdf", "asset://b.mov")) is .Err(.WrongKind { input: 3 })
+    for bad in ["asset://../x.png", "/etc/x.png", "asset://a%2f.png", "asset://", "file:///x.png"] {
+        assert (try relink_project(p, "asset://logo.png", bad)) is .Err(.WrongKind { input: 0 })
+    }
+    let numbered = p.clone()
+    numbered.inputs[1] = pw_input(2, .Image { config: freemix.model.ImageInputConfig {
+        asset_uri: "asset://logo.png", sequence: .Some(freemix.model.ImageSequenceConfig {}),
+    } })
+    assert (try relink_project(numbered, "asset://logo.png", "asset://b.png")) is .Err(.ImageSequence { input: 2 })
+    let held = p.clone()
+    held.locked_inputs.push(freemix.types.InputId { value: 4 })
+    assert (try relink_project(held, "asset://logo.png", "asset://b.png")) is .Err(.InputLocked { input: 4 })
+    held.locked = true
+    assert (try relink_project(held, "asset://clips/a.mov", "asset://b.mov")) is .Err(.ProjectLocked)
+    // Relinking to and fro at a later journal position is a new command.
+    assert relink_key(1, "a", "b") != relink_key(2, "a", "b") && relink_key(1, "a", "b").len() <= MAX_COMMAND_ID_BYTES
+}
+
+// ---- Copy ------------------------------------------------------------------
+
+priv struct PwNode { path: str, kind: std.sys.FileKind = std.sys.FileKind.File, bytes: u64 = 0 }
+
+priv struct PwScript {
+    nodes: Vec<PwNode> = []
+    /// The write, counted from one, that fails.
+    fail_at: u64 = 0
+    /// This path cannot be removed again.
+    stuck: str = ""
+}
+
+priv struct PwSeen {
+    steps: Vec<str> = []
+    writes: u64 = 0
+    present: Vec<str> = []
+    copied: u64 = 0
+}
+
+priv service PwLook { fn seen() -> PwSeen }
+
+priv layer PwCopier(script: PwScript): BundleCopier, PwLook {
+    let state: std.sync.Mutex<PwSeen> = std.sync.Mutex.new(PwSeen {})
+
+    fn seen() -> PwSeen { state.with { s => s.clone() } }
+
+    fn list(folder: str) -> Vec<WorkflowEntry> fails { WorkflowFault } {
+        let out: Vec<WorkflowEntry> = []
+        for node in script.nodes {
+            let above = path_parent(node.path)
+            if above != (if folder.is_empty() { "." } else { folder.clone() }) { continue }
+            out.push(WorkflowEntry { name: path_leaf(node.path), kind: node.kind, bytes: node.bytes })
+        }
+        out
+    }
+    fn make_folder(folder: str) fails { WorkflowFault } { pw_write(state, script.fail_at, "folder ${folder}", folder)? }
+    fn begin(file: WorkflowFile) fails { WorkflowFault } { pw_write(state, script.fail_at, "begin ${file.path}", file.path)? }
+    fn copy(file: WorkflowFile, at: u64, bytes: u64) fails { WorkflowFault } {
+        pw_write(state, script.fail_at, "copy ${file.path} ${at}+${bytes}", "")?
+        state.with { mut s => { s.copied += bytes } }
+    }
+    fn finish(file: WorkflowFile) fails { WorkflowFault } { pw_write(state, script.fail_at, "finish ${file.path}", "")? }
+    fn publish(project: freemix.model.Project) fails { WorkflowFault } {
+        // The rename lands even when the flush after it fails.
+        state.with { mut s => s.present.push(MANIFEST_FILE_NAME.clone()) }
+        pw_write(state, script.fail_at, "publish ${project.name}", "")?
+    }
+    fn undo(path: str) -> bool {
+        if path == script.stuck { return false }
+        state.with { mut s =>
+            let left: Vec<str> = []
+            // A folder with something in it cannot be removed.
+            let full = s.present.any { p => p.starts_with("${path}/") }
+            for p in s.present { if full || p != path { left.push(p.clone()) } }
+            s.present = move left
+            !full
+        }
+    }
+}
+
+priv fn pw_write(state: std.sync.Mutex<PwSeen>, fail_at: u64, step: str, creates: str) fails { WorkflowFault } {
+    let failed = state.with { mut s =>
+        s.writes += 1
+        let failed = s.writes == fail_at
+        if !failed {
+            s.steps.push(step.clone())
+            if !creates.is_empty() { s.present.push(creates.clone()) }
+        }
+        failed
+    }
+    if failed { fail WorkflowFault.Storage }
+}
+
+priv fn pw_nodes() -> Vec<PwNode> {
+    [
+        PwNode { path: "project.json", bytes: 900 },
+        PwNode { path: "journal", kind: .Dir },
+        PwNode { path: "journal/journal.log", bytes: 50 },
+        PwNode { path: ".writer.lock" },
+        PwNode { path: "notes.txt", bytes: 7 },
+        PwNode { path: "assets", kind: .Dir },
+        PwNode { path: "assets/imports", kind: .Dir },
+        PwNode { path: "assets/imports/a.mov", bytes: IMPORT_CHUNK_BYTES + 5 },
+        PwNode { path: "assets/empty.png" },
+        PwNode { path: "titles", kind: .Dir },
+        PwNode { path: "titles/x.fmdesign", bytes: 3 },
+    ].to_vec()
+}
+
+priv struct PwRun { result: Result<CopyPlan, WorkflowFailure>, seen: PwSeen }
+
+priv fn pw_run(script: PwScript, maximum: u64, stop_at: u64) -> PwRun {
+    provide { PwCopier(script) } {
+        let result: Result<CopyPlan, WorkflowFailure> = try {
+            let plan = plan_copy(maximum) catch { fault => fail WorkflowFailure { fault } }
+            run_copy(plan, freemix.model.Project { name: "Copy" }, |bytes| bytes < stop_at)?
+            plan
+        }
+        PwRun { result, seen: PwLook.seen() }
+    }
+}
+
+test "project workflow: a copy takes only show folders and publishes the manifest last" {
+    let r = pw_run(PwScript { nodes: pw_nodes() }, 1_073_741_824, std.u64.MAX)
+    let .Ok(plan) = r.result else { assert false; return }
+    assert plan.left_out == 1 && plan.files.len() == 3 && plan.bytes == IMPORT_CHUNK_BYTES + 8 && r.seen.copied == plan.bytes
+    assert r.seen.steps == ["folder assets", "folder titles", "folder assets/imports",
+        "begin assets/empty.png", "finish assets/empty.png",
+        "begin titles/x.fmdesign", "copy titles/x.fmdesign 0+3", "finish titles/x.fmdesign",
+        "begin assets/imports/a.mov", "copy assets/imports/a.mov 0+${IMPORT_CHUNK_BYTES}",
+        "copy assets/imports/a.mov ${IMPORT_CHUNK_BYTES}+5", "finish assets/imports/a.mov", "publish Copy"].to_vec()
+}
+
+test "project workflow: every failed write leaves nothing behind" {
+    let steps = pw_run(PwScript { nodes: pw_nodes() }, 1_073_741_824, std.u64.MAX).seen.writes
+    assert steps == 13
+    for k in 1..=steps {
+        let r = pw_run(PwScript { nodes: pw_nodes(), fail_at: k }, 1_073_741_824, std.u64.MAX)
+        assert r.result == .Err(WorkflowFailure { fault: .Storage })
+        assert r.seen.present.is_empty()
+    }
+    // Something that stays is reported, and the rest is still removed.
+    let r = pw_run(PwScript { nodes: pw_nodes(), fail_at: steps, stuck: "titles/x.fmdesign" }, 1_073_741_824, std.u64.MAX)
+    assert r.result == .Err(WorkflowFailure { fault: .Storage, clean: false })
+    assert r.seen.present == ["titles", "titles/x.fmdesign"].to_vec()
+}
+
+test "project workflow: cancelling at any point removes the copy" {
+    for at in [0u64, 1, 3, IMPORT_CHUNK_BYTES, IMPORT_CHUNK_BYTES + 8] {
+        let r = pw_run(PwScript { nodes: pw_nodes() }, 1_073_741_824, at)
+        assert r.result == .Err(WorkflowFailure { fault: .Cancelled }) && r.seen.present.is_empty()
+        assert !(r.seen.steps.any { step => step.starts_with("publish") })
+    }
+}
+
+/// Why a copy was refused. None if it was not, or only after a write.
+priv fn pw_refusal(extra: Vec<PwNode>, maximum: u64) -> Option<WorkflowFault> {
+    let nodes = pw_nodes()
+    for node in extra { nodes.push(node.clone()) }
+    let r = pw_run(PwScript { nodes }, maximum, std.u64.MAX)
+    if r.seen.writes > 0 { return .None }
+    match r.result { .Ok(_) => .None, .Err(e) => .Some(e.fault.clone()) }
+}
+
+test "project workflow: links, special files and limits are refused before any write" {
+    assert pw_refusal([PwNode { path: "assets/imports/out", kind: .Symlink }].to_vec(), 1_073_741_824) == .Some(.Linked)
+    assert pw_refusal([PwNode { path: "presets", kind: .Symlink }].to_vec(), 1_073_741_824) == .Some(.Linked)
+    assert pw_refusal([PwNode { path: "assets/pipe", kind: .Other }].to_vec(), 1_073_741_824) == .Some(.UnsupportedEntry)
+    assert pw_refusal([PwNode { path: "presets", bytes: 1 }].to_vec(), 1_073_741_824) == .Some(.UnsupportedEntry)
+    assert pw_refusal([], 100) is .Some(.TooLarge { maximum: 100, .. })
+    // Sizes that overflow a sum are too large, not small.
+    assert pw_refusal([PwNode { path: "assets/huge", bytes: std.u64.MAX }].to_vec(), 1_099_511_627_776) is .Some(.TooLarge { .. })
+    let deep: Vec<PwNode> = []
+    let path = "assets"
+    for _ in 0..MAX_WORKFLOW_DEPTH {
+        path.push("/d")
+        deep.push(PwNode { path: path.clone(), kind: .Dir })
+    }
+    assert pw_refusal(deep, 1_073_741_824) == .Some(.TooDeep { maximum: MAX_WORKFLOW_DEPTH })
+    let many: Vec<PwNode> = []
+    for i in 0..MAX_WORKFLOW_FILES { many.push(PwNode { path: "assets/${i}" }) }
+    assert pw_refusal(many, 1_073_741_824) == .Some(.TooManyFiles { maximum: MAX_WORKFLOW_FILES })
+}

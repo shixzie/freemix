@@ -295,7 +295,9 @@ pub fn command_payload_to_engine_plan(
     match payload.clone() {
         .Inputs { operation } => catalogue_plan(operation),
         .Scene { edit } => scene_plan(edit),
-        .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } => .Err(ControlRefusal.unsupported(
+        .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } | .SceneLifecycle { .. } | .Grade { .. }
+        | .Dsp { .. } | .CueEdit { .. } | .ListEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. }
+        | .OverlayDesk { .. } => .Err(ControlRefusal.unsupported(
             "operation", "authority_required", "this edit needs an authorized session and a current revision")),
         .Title { operation } => title_plan(show, operation, web),
         .Mixer { operation } => mixer_plan(operation, show),
@@ -661,10 +663,17 @@ pub fn payload_required_action(
     payload: freemix.protocol.CommandPayload,
 ) -> freemix.auth.Action {
     match payload.clone() {
+        .Inputs { operation } if operation.is_live() => .Transition,
         .Inputs { .. } | .ReorderInputs { .. } | .RenameInput { .. } | .AddInput { .. } | .RemoveInput { .. } => {
             freemix.auth.Action.EditProject
         }
         .Scene { .. } => .EditProject,
+        .SceneLifecycle { request } => scene_lifecycle_action(request),
+        .CueEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. } => .EditProject,
+        .Grade { .. } => .EditGrade,
+        .Dsp { operation } => dsp_desk_action(operation),
+        .ListEdit { operation } => list_edit_action(operation),
+        .OverlayDesk { operation } => overlay_desk_action(operation),
         .Animation { change } => match change.owner {
             .Scene { .. } => .EditProject,
             .Title { .. } => .SetTitleAnimation,
@@ -711,7 +720,7 @@ pub fn payload_required_action(
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Set { .. } | .Edit { .. } | .Delete { .. } => freemix.auth.Action.EditProject,
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,

@@ -93,6 +93,10 @@ pub fn engine_event_to_payload(
         | .MasterChanged
         | .MicAutomixChanged
         | .InputPluginsChanged { .. }
+        | .InputDspChanged { .. }
+        | .InputTriggersChanged { .. }
+        | .OverlayQueueChanged { .. }
+        | .SceneLifecycleChanged { .. }
         | .SceneLayerChanged { .. }
         | .SceneFlattenChanged { .. }
         | .VirtualSetChanged { .. }
@@ -144,7 +148,7 @@ pub fn engine_event_to_payload_in(
     revision: u64 = 18_446_744_073_709_551_615,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
-        .InputLifecycleChanged { input, .. } => .Some(.InputLifecycleChanged {
+        .InputLifecycleChanged { input, .. } | .InputFrozenChanged { input, .. } => .Some(.InputLifecycleChanged {
             change: .Updated { row: public_input_update(show, input)?, replaced: false },
             history: edit_history_from_show(show, revision),
         }),
@@ -155,7 +159,20 @@ pub fn engine_event_to_payload_in(
         .PlaylistChanged | .PlaylistEntryChanged { .. } => .Some(.PlaylistChanged {
             playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
         }),
+        .CueListSet { .. } => .Some(.CueChanged { status: .None, frame: show.current_frame }),
         .CueStateChanged { list } => .Some(.CueChanged { status: cue_desk_status(show, list), frame: show.current_frame }),
+        .SceneLifecycleChanged { change } => .Some(.SceneLifecycleChanged {
+            change: scene_lifecycle_record(change), history: edit_history_from_show(show, revision),
+        }),
+        .GradeChanged { target } => .Some(.GradeChanged {
+            change: grade_desk_change(target), history: edit_history_from_show(show, revision),
+        }),
+        .InputDspChanged { input } => .Some(.DspChanged {
+            change: dsp_desk_change(input), history: edit_history_from_show(show, revision),
+        }),
+        .InputTriggersChanged { input } => .Some(.TriggerEditChanged {
+            change: trigger_edit_change(input), history: edit_history_from_show(show, revision),
+        }),
         .MicAutomixChanged => .Some(.MicAutomixChanged {
             change: mic_desk_change(show.mic_automix), history: edit_history_from_show(show, revision),
         }),
@@ -283,6 +300,10 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MasterChanged => "master_changed".clone(),
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
+        .InputDspChanged { .. } => "dsp_changed",
+        .InputTriggersChanged { .. } => "trigger_edit_changed",
+        .OverlayQueueChanged { .. } => "overlay_queue_changed",
+        .SceneLifecycleChanged { .. } => "scene_lifecycle_changed",
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
         .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
         .VirtualSetChanged { .. } => "virtual_set_changed".clone(),
@@ -340,6 +361,7 @@ pub fn durable_events_from_engine(
     let titles = title_changes_from_events(show, changes)
     let mixers = mixer_changes_from_events(show, changes)
     let cue_lists: Vec<u64> = []
+    let definitions_changed = false
     for i in 0..events.len() {
         let event = events[i]
         if out.len() >= limit {
@@ -356,8 +378,7 @@ pub fn durable_events_from_engine(
             if out.len() >= limit { break }
             sequence = out.len().to_u16()
         }
-        // Unlike a standalone EventMessage, a batch has no edit history
-        // envelope. Carry it with the roster change for Undo and Redo.
+        // Individual projections carry the same final history as the batch.
         let projection: Option<freemix.protocol.EventPayload> = if scenes[i] is .Some(change) {
             .Some(.SceneLayoutChanged { change: change.clone(), history: edit_history_from_show(show, event.revision.value) })
         } else if titles[i] is .Some(change) {
@@ -374,6 +395,7 @@ pub fn durable_events_from_engine(
                 history: edit_history_from_show(show, event.revision.value),
             }),
             _ if bank && projected => .None,
+            .CueListSet { .. } if definitions_changed => .None,
             .CueStateChanged { list } => {
                 // A nested GO may touch the same list several times. One
                 // final status suffices; keep every other audit record.
@@ -405,6 +427,15 @@ pub fn durable_events_from_engine(
                 })
             }
         }
+        if !definitions_changed && engine_event is .CueListSet { .. } {
+            definitions_changed = true
+            for payload in cue_edit_shortcut_events(show, event.revision.value) {
+                if out.len() >= limit { break }
+                out.push(freemix.protocol.DurableEvent {
+                    sequence: out.len().to_u16(), event_type: payload.kind(), payload: std.json.encode(payload),
+                })
+            }
+        }
     }
     out
 }
@@ -430,11 +461,13 @@ pub fn durable_batch_from_engine(
         return freemix.protocol.DurableEventBatch {
             cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
             events: synthesized
+            edit_history: .Some(edit_history_from_show(show, revision))
         }
     }
     let batch = freemix.protocol.DurableEventBatch {
         cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
         events: durable
+        edit_history: .Some(edit_history_from_show(show, revision))
     }
     fit_editor_batch(mut batch)
     move batch

@@ -1,0 +1,158 @@
+namespace freemix.control
+
+priv fn dspc_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let strip = freemix.model.InputAudioStrip { input: show.inputs[1].id }
+    strip.dsp.compressor.enabled = true
+    strip.plugins.slots.push(freemix.model.PluginSlot { plugin: "/Users/me/private.vst3", state_code: "c2VjcmV0" })
+    show.inputs[1].saved_strip = .Some(strip)
+    show.inputs[1].name = "/Users/me/voice.wav"
+    show.inputs[1].locked = false
+    show.project_locked = false
+    show
+}
+
+priv fn dspc_caller(role: freemix.protocol.Role, web: bool = false) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 7, session_id: 9, role, web }
+}
+
+priv fn dspc_read(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, input: u64)
+    -> Result<freemix.protocol.DspDeskMessage, ControlRefusal> {
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    let query = freemix.protocol.DspDeskQuery { input: freemix.protocol.WireInputId { value: input } }
+    dsp_desk_reply(show, server, 5, caller, freemix.protocol.DspDeskRequest { request_id: "q1", query })
+}
+
+/// A command by a client that has just read the strip.
+priv fn dspc_command(show: freemix.engine.ShowState, operation: freemix.protocol.DspDeskOperation) -> freemix.protocol.DspDeskCommand {
+    let row = show.inputs[1]
+    freemix.protocol.DspDeskCommand {
+        input: snapshot_wire_input(row.id), generation: row.generation,
+        fingerprint: dsp_desk_fingerprint(freemix.engine.heard_strip_dsp(row)), operation: operation.clone(),
+    }
+}
+
+priv fn dspc_issue(show: freemix.engine.ShowState, command: freemix.protocol.DspDeskCommand, caller: freemix.ingress.CallerContext,
+    expected: Option<u64> = .Some(5)) -> str {
+    match dsp_desk_plan(command, show, caller, 5, expected) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+test "dsp desk: a rack crosses the wire without a loss and starts as the model's" {
+    let neutral = freemix.protocol.DspDeskRack.neutral()
+    assert dsp_desk_model(neutral) == freemix.model.StripDsp {} && dsp_desk_rack(freemix.model.StripDsp {}) == neutral
+    let d = freemix.model.StripDsp {}
+    d.bypass = true
+    d.delay = freemix.model.StripDelay { enabled: true, delay_us: 11 }
+    d.invert_polarity = true
+    d.high_pass = freemix.model.StripHighPass { enabled: true, frequency_hz: 12 }
+    d.eq.enabled = true
+    d.eq.bands[3] = freemix.model.StripEqBand { enabled: false, kind: .LowShelf, frequency_hz: 13, gain_millidb: 14, q_milli: 15 }
+    d.gate = freemix.model.StripGate { enabled: true, threshold_millidb: 16, range_millidb: 17, attack_us: 18, hold_us: 19, release_us: 20 }
+    d.expander = freemix.model.StripExpander { enabled: true, threshold_millidb: 21, ratio_milli: 22, attack_us: 23, release_us: 24, range_millidb: 25 }
+    d.compressor = freemix.model.StripCompressor {
+        enabled: true, threshold_millidb: 26, ratio_milli: 27, attack_us: 28, release_us: 29, knee_millidb: 30, makeup_millidb: 31,
+    }
+    d.limiter = freemix.model.StripLimiter { enabled: true, ceiling_millidb: 32, release_us: 33 }
+    assert dsp_desk_model(dsp_desk_rack(d)) == d
+}
+
+test "dsp desk: the engine takes every limit of the wire" {
+    let show = dspc_show()
+    let low = freemix.protocol.DspDeskRack.neutral()
+    low.high_pass_hz = freemix.protocol.MIN_MIXER_HIGH_PASS_HZ
+    let high = low.clone()
+    high.high_pass_hz = freemix.protocol.MAX_MIXER_HIGH_PASS_HZ
+    high.delay_us = freemix.protocol.MAX_MIXER_DSP_DELAY_US
+    for i in 0..5 {
+        low.bands[i].frequency_hz = freemix.protocol.MIN_DSP_DESK_BAND_HZ
+        low.bands[i].gain_millidb = -freemix.protocol.MAX_DSP_DESK_BAND_MILLIDB
+        low.bands[i].q_milli = freemix.protocol.MIN_DSP_DESK_Q_MILLI
+        high.bands[i].frequency_hz = freemix.protocol.MAX_DSP_DESK_BAND_HZ
+        high.bands[i].gain_millidb = freemix.protocol.MAX_DSP_DESK_BAND_MILLIDB
+        high.bands[i].q_milli = freemix.protocol.MAX_DSP_DESK_Q_MILLI
+    }
+    let quick = freemix.protocol.MIN_DSP_DESK_TIME_US
+    let slow = freemix.protocol.MAX_DSP_DESK_TIME_US
+    let gate = freemix.protocol.MAX_DSP_DESK_GATE_RELEASE_US
+    let range = freemix.protocol.MAX_DSP_DESK_RANGE_MILLIDB
+    let knee = freemix.protocol.MAX_DSP_DESK_KNEE_MILLIDB
+    let one = freemix.protocol.MIN_DSP_DESK_RATIO_MILLI
+    let steep = freemix.protocol.MAX_DSP_DESK_RATIO_MILLI
+    let floor = freemix.protocol.MIN_MIXER_GATE_MILLIDB
+    low.gate = freemix.protocol.DspDeskGate { enabled: false, threshold_millidb: floor, range_millidb: 0, attack_us: quick, hold_us: 0, release_us: quick }
+    high.gate = freemix.protocol.DspDeskGate { enabled: true, threshold_millidb: 0, range_millidb: range, attack_us: slow, hold_us: slow, release_us: gate }
+    low.expander = freemix.protocol.DspDeskExpander {
+        enabled: false, threshold_millidb: floor, ratio_milli: one, attack_us: quick, release_us: quick, range_millidb: 0,
+    }
+    high.expander = freemix.protocol.DspDeskExpander {
+        enabled: true, threshold_millidb: 0, ratio_milli: steep, attack_us: slow, release_us: gate, range_millidb: range,
+    }
+    low.compressor = freemix.protocol.DspDeskCompressor {
+        enabled: false, threshold_millidb: freemix.protocol.MIN_DSP_DESK_COMPRESSOR_MILLIDB, ratio_milli: one, attack_us: quick,
+        release_us: quick, knee_millidb: 0, makeup_millidb: 0,
+    }
+    high.compressor = freemix.protocol.DspDeskCompressor {
+        enabled: true, threshold_millidb: 0, ratio_milli: steep, attack_us: slow, release_us: slow, knee_millidb: knee, makeup_millidb: knee,
+    }
+    low.limiter = freemix.protocol.DspDeskLimiter { enabled: false, ceiling_millidb: freemix.protocol.MIN_MIXER_CEILING_MILLIDB, release_us: quick }
+    high.limiter = freemix.protocol.DspDeskLimiter { enabled: true, ceiling_millidb: 0, release_us: slow }
+    let operations: Vec<freemix.protocol.DspDeskOperation> = [.Rack { rack: low.clone() }, .Rack { rack: high.clone() }]
+    for at in 0..freemix.protocol.DSP_DESK_PARTS {
+        if low.part(at) is .Some(a) { operations.push(a) }
+        if high.part(at) is .Some(b) { operations.push(b) }
+    }
+    for operation in operations {
+        let .Ok(edit) = dsp_desk_plan(dspc_command(show, operation), show, dspc_caller(.Audio), 5, .Some(5)) else { assert false; return }
+        assert freemix.engine.apply_strip_dsp(mut show, edit).is_ok()
+        // The live switches can still carry every saved value.
+        assert mixer_dsp(show.inputs[1], .Bypass { bypass: true }).is_ok()
+        assert dsp_desk_rack(freemix.engine.heard_strip_dsp(show.inputs[1])).with(operation) == dsp_desk_rack(freemix.engine.heard_strip_dsp(show.inputs[1]))
+    }
+}
+
+test "dsp desk: commands act only on the strip and the rack that were read" {
+    let show = dspc_show()
+    let audio = dspc_caller(.Audio)
+    let cmd = dspc_command(show, .Polarity { inverted: true })
+    assert dspc_issue(show, cmd, audio) == ""
+    assert dspc_issue(show, cmd, audio, .None) == "missing_revision" && dspc_issue(show, cmd, audio, .Some(4)) == "revision_conflict"
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Operator, .Admin]
+    for role in roles {
+        assert (dspc_issue(show, cmd, dspc_caller(role)) == "") == role.allows_audio()
+        assert dspc_issue(show, cmd, dspc_caller(role, true)) == "dsp_forbidden"
+        assert dspc_read(show, dspc_caller(role), 2).is_ok() == role.allows_audio() && dspc_read(show, dspc_caller(role, true), 2).is_err()
+    }
+    let reopened = cmd.clone()
+    reopened.generation += 1
+    assert dspc_issue(show, reopened, audio) == "input_changed"
+    let gone = cmd.clone()
+    gone.input.value = 999
+    assert dspc_issue(show, gone, audio) == "unknown_input"
+    assert dspc_issue(show, dspc_command(show, .Delay { enabled: true, delay_us: 500_001 }), audio) == "invalid_dsp_command"
+    // A live switch by somebody else counts as a change.
+    let switched = show.clone()
+    switched.inputs[1].strip.dsp.eq_enabled = true
+    assert dspc_issue(switched, cmd, audio) == "dsp_changed"
+    let .Ok(edit) = dsp_desk_plan(cmd, show, audio, 5, .Some(5)) else { assert false; return }
+    assert freemix.engine.apply_strip_dsp(mut show, edit) is .Ok(changed) && changed
+    assert dspc_issue(show, cmd, audio) == "dsp_changed"
+}
+
+test "dsp desk: answers hold the heard rack, and no path, plugin or state" {
+    let show = dspc_show()
+    let id = show.inputs[1].id.value
+    let .Ok(first) = dspc_read(show, dspc_caller(.Audio), id) else { assert false; return }
+    let text = std.json.encode(first)
+    assert !text.contains("Users") && !text.contains("c2VjcmV0") && !text.contains("vst3") && first.revision == 5
+    assert first.state.name == "Input ${id}" && first.state.rack.compressor.enabled && !first.state.switched_live && !first.state.locked
+    show.inputs[1].strip.dsp.limiter_enabled = true
+    show.inputs[1].locked = true
+    let .Ok(second) = dspc_read(show, dspc_caller(.Audio), id) else { assert false; return }
+    assert second.state.switched_live && second.state.locked && second.state.fingerprint != first.state.fingerprint
+    assert second.state.rack.limiter.enabled && !second.state.rack.compressor.enabled
+    assert dspc_read(show, dspc_caller(.Audio), 999) is .Err(why) && why.issue == "unknown_input"
+    let band = dspc_command(show, .Band { band: 3, settings: first.state.rack.bands[3] })
+    assert dsp_desk_audit(band) == "{\"operation\":\"dsp_eq_band\",\"input\":${id},\"band\":3}"
+    assert dsp_desk_audit(dspc_command(show, .Rack { rack: first.state.rack })) == "{\"operation\":\"dsp_rack\",\"input\":${id}}"
+    assert dsp_desk_change(show.inputs[1].id).input.value == id
+}

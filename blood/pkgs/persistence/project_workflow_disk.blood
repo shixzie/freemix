@@ -1,0 +1,515 @@
+namespace freemix.persistence
+
+// The disk side of project_workflow.blood. Every operation holds the writer
+// lock of each bundle it reads or writes, so none can touch a live project.
+
+pub enum CreateOrigin {
+    /// A new show with simulated inputs.
+    Starter
+    /// Save-as: the committed show and its media, credentials included.
+    Copy { source: str }
+    /// The same without credentials, addresses and run state. This both makes
+    /// a template and starts a show from one.
+    Template { source: str }
+}
+
+pub struct CreateRequest {
+    pub destination: str
+    /// Required for a starter show. Otherwise the source's name is the default.
+    pub name: Option<str> = .None
+    pub origin: CreateOrigin
+    pub max_bytes: u64 = DEFAULT_WORKFLOW_BYTES
+}
+
+@derive(Eq, Show)
+pub struct CreatedProject {
+    pub root: str
+    pub name: str
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub left_out: u64 = 0
+    /// What was removed from a template, or what a save-as still contains.
+    pub private_settings: TemplateReport = TemplateReport {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaState { Present, Missing, Linked, WrongKind }
+
+@derive(Eq, Show)
+pub struct MissingMedia {
+    pub reference: MediaReference
+    pub state: MediaState
+}
+
+@derive(Eq, Show)
+pub struct ProjectCheck {
+    pub root: str
+    pub name: str
+    pub project_id: u64
+    pub revision: u64
+    pub inputs: u64
+    /// The next writer will drop an interrupted journal write.
+    pub interrupted: bool
+    pub missing: Vec<MissingMedia> = []
+}
+
+pub enum RelinkSource {
+    /// A file the operator chose. It is copied into the bundle.
+    File { path: str }
+    /// A file that is already in the bundle.
+    Asset { uri: str }
+}
+
+@derive(Eq, Show)
+pub struct RelinkedProject {
+    pub root: str
+    pub uri: str
+    pub replaced: u64
+    pub revision: u64
+}
+
+// ---- Holding a bundle ------------------------------------------------------
+
+/// A locked bundle. The open lock file keeps it closed to other writers.
+priv linear struct HeldBundle {
+    root: str
+    id: std.sys.FileId
+    lock: std.os.Fd
+}
+
+priv fn HeldBundle.release(move held: HeldBundle) needs { std.sys.Fs } {
+    let HeldBundle { lock, .. } = move held
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn io_fault(e: std.sys.IoError) -> WorkflowFault {
+    match e.kind { .NotFound | .NotDir => .NotFound, _ => .Storage }
+}
+
+/// Links above the bundle are resolved once, here. The bundle itself is never
+/// one: the caller checks it with `lstat`.
+priv fn workflow_path(path: str) -> str needs { std.sys.Fs } fails { WorkflowFault } {
+    let leaf = path_leaf(path)
+    if !is_import_path(path) || !is_bundle_root(path) || leaf == ".freemix" { fail WorkflowFault.InvalidPath }
+    let folder = std.sys.Fs.resolve(path_parent(path)) catch { e => fail io_fault(e) }
+    let st = std.sys.Fs.lstat(folder) catch { e => fail io_fault(e) }
+    if st.kind != .Dir { fail WorkflowFault.NotFound }
+    join_path(folder, leaf)
+}
+
+priv fn folder_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { WorkflowFault } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail io_fault(e) }
+    if st.kind == .Symlink { fail WorkflowFault.Linked }
+    if st.kind != .Dir { fail WorkflowFault.NotABundle }
+    st.file_id() ?? fail WorkflowFault.Storage
+}
+
+priv fn lock_bundle(root: str, id: std.sys.FileId) -> HeldBundle needs { std.sys.Fs } fails { WorkflowFault } {
+    let lock = lock_project_writer(root) catch {
+        PersistenceError.Io { detail, .. } if detail == "another writer holds this project" => fail WorkflowFault.Busy,
+        error => fail WorkflowFault.Project { error },
+    }
+    if (try folder_id(root)) == .Ok(id) { return HeldBundle { root: root.clone(), id, lock: move lock } }
+    std.sys.Fs.close_quiet(move lock)
+    fail WorkflowFault.Changed
+}
+
+priv fn hold_bundle(path: str) -> HeldBundle needs { std.sys.Fs } fails { WorkflowFault } {
+    let root = workflow_path(path)?
+    let id = folder_id(root)?
+    // Checked before the lock file is made: other folders are left alone.
+    let manifest = std.sys.Fs.lstat(manifest_path(root)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail WorkflowFault.NotABundle,
+        e => fail io_fault(e),
+    }
+    if manifest.kind == .Symlink { fail WorkflowFault.Linked }
+    if manifest.kind != .File { fail WorkflowFault.NotABundle }
+    for name in [JOURNAL_DIRECTORY, AUTOSAVE_DIRECTORY, ASSETS_DIRECTORY] {
+        match (try std.sys.Fs.lstat(join_path(root, name))) {
+            .Ok(st) => if st.kind == .Symlink { fail WorkflowFault.Linked },
+            .Err(e) => if e.kind != .NotFound { fail WorkflowFault.Storage },
+        }
+    }
+    lock_bundle(root, id)?
+}
+
+/// Creates the folder, or fails when anything has the name, even a dead link.
+priv fn reserve_bundle(path: str) -> HeldBundle needs { std.sys.Fs } fails { WorkflowFailure } {
+    let root = workflow_path(path) catch { fault => fail WorkflowFailure { fault } }
+    let above = path_parent(root)
+    while above != "/" {
+        if is_bundle_root(above) { fail WorkflowFailure { fault: .DestinationInBundle } }
+        above = path_parent(above)
+    }
+    std.sys.Fs.create_dir_mode(root, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail WorkflowFailure { fault: .DestinationExists },
+        _ => fail WorkflowFailure { fault: .Storage },
+    }
+    // Until it is locked nothing proves that the folder is still ours.
+    let id = folder_id(root) catch { fault => fail WorkflowFailure { fault, clean: false } }
+    lock_bundle(root, id) catch { fault => fail WorkflowFailure { fault, clean: false } }
+}
+
+/// Removes the lock and the folder, which only works while nothing else is in it.
+priv fn drop_reserved(move held: HeldBundle) -> bool needs { std.sys.Fs } {
+    let clean = (try folder_id(held.root)) == .Ok(held.id) &&
+        (try std.sys.Fs.remove_os(std.path.OsPath.from_str(join_path(held.root, ".writer.lock")))).is_ok() &&
+        (try std.sys.Fs.remove_os(std.path.OsPath.from_str(held.root))).is_ok()
+    HeldBundle.release(move held)
+    clean
+}
+
+// ---- Copying ---------------------------------------------------------------
+
+priv struct CopySeen {
+    /// Source entries as they were listed.
+    listed: Map<str, std.sys.Stat> = Map.new()
+    /// What the copy created at the destination.
+    made: Map<str, std.sys.FileId> = Map.new()
+}
+
+priv struct CopyFolder { path: str, id: Option<std.sys.FileId> }
+
+/// The folders above `path` with the identities they were listed or made with.
+priv fn CopySeen.above(seen: CopySeen, path: str, made: bool) -> Vec<CopyFolder> {
+    let out: Vec<CopyFolder> = []
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let folder: str = path[0..i].clone()
+        let id: Option<std.sys.FileId> = if made { seen.made.lookup(folder) } else if seen.listed.lookup(folder) is .Some(st) { st.file_id() } else { .None }
+        out.push(CopyFolder { path: folder, id })
+    }
+    out
+}
+
+/// None of them was replaced, not even by a link to the same place.
+priv fn same_folders(root: str, id: std.sys.FileId, folders: Vec<CopyFolder>) -> bool needs { std.sys.Fs } {
+    if (try folder_id(root)) != .Ok(id) { return false }
+    for folder in folders {
+        let .Ok(now) = (try folder_id(join_path(root, folder.path))) else { return false }
+        if folder.id != .Some(now) { return false }
+    }
+    true
+}
+
+priv layer BundleCopier.Disk(source: str, source_id: std.sys.FileId, target: str, target_id: std.sys.FileId): BundleCopier
+    needs { std.sys.Fs } {
+    let seen: std.sync.Mutex<CopySeen> = std.sync.Mutex.new(CopySeen {})
+
+    fn list(folder: str) -> Vec<WorkflowEntry> fails { WorkflowFault } {
+        let at = if folder.is_empty() { source.clone() } else { join_path(source, folder) }
+        // The slash makes `folder` itself the last of the checked folders.
+        let above: Vec<CopyFolder> = if folder.is_empty() { [] } else { seen.with { s => s.above("${folder}/", false) } }
+        if !same_folders(source, source_id, above) { fail WorkflowFault.Changed }
+        let found = std.sys.Fs.list_lossless(at) catch { _ => fail WorkflowFault.Storage }
+        // An unreadable name must not silently be missing from the copy.
+        if !found.invalid.is_empty() { fail WorkflowFault.UnsupportedEntry }
+        if found.entries.len() > MAX_WORKFLOW_FILES { fail WorkflowFault.TooManyFiles { maximum: MAX_WORKFLOW_FILES } }
+        let out: Vec<WorkflowEntry> = []
+        for entry in found.entries {
+            let st = std.sys.Fs.lstat(join_path(at, entry.name)) catch { _ => fail WorkflowFault.Changed }
+            let path = if folder.is_empty() { entry.name.clone() } else { "${folder}/${entry.name}" }
+            seen.with { mut s => s.listed.insert(path, st) }
+            out.push(WorkflowEntry { name: entry.name.clone(), kind: st.kind, bytes: st.len })
+        }
+        out
+    }
+
+    fn make_folder(folder: str) fails { WorkflowFault } {
+        let path = join_path(target, folder)
+        if !same_folders(target, target_id, seen.with { s => s.above(folder, true) }) { fail WorkflowFault.Changed }
+        std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail WorkflowFault.Storage }
+        let id = folder_id(path)?
+        seen.with { mut s => s.made.insert(folder.clone(), id) }
+    }
+
+    fn begin(file: WorkflowFile) fails { WorkflowFault } {
+        if !same_folders(target, target_id, seen.with { s => s.above(file.path, true) }) { fail WorkflowFault.Changed }
+        let path = std.path.OsPath.from_str(join_path(target, file.path))
+        let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600) catch { _ => fail WorkflowFault.Storage }
+        let id: Option<std.sys.FileId> = match (try std.sys.Fs.stat_fd(fd)) { .Ok(st) => st.file_id(), .Err(_) => .None }
+        std.sys.Fs.close_quiet(move fd)
+        let .Some(id) = id else { fail WorkflowFault.Storage }
+        seen.with { mut s => s.made.insert(file.path.clone(), id) }
+    }
+
+    fn copy(file: WorkflowFile, at: u64, bytes: u64) fails { WorkflowFault } {
+        let from = open_listed(source, source_id, file.path, seen)?
+        defer std.sys.Fs.close_quiet(move from)
+        let to = open_made(target, target_id, file.path, seen)?
+        defer std.sys.Fs.close_quiet(move to)
+        let buffer = std.bytes.Bytes.new()
+        let count = std.sys.Fs.read_at(from, at, bytes, mut buffer) catch { _ => fail WorkflowFault.Storage }
+        if count != bytes || buffer.len() != bytes { fail WorkflowFault.Changed }
+        let written = std.sys.Fs.write_at(to, at, buffer.view_of()) catch { _ => fail WorkflowFault.Storage }
+        if written != bytes { fail WorkflowFault.Storage }
+    }
+
+    fn finish(file: WorkflowFile) fails { WorkflowFault } {
+        let from = open_listed(source, source_id, file.path, seen)?
+        std.sys.Fs.close_quiet(move from)
+        let to = open_made(target, target_id, file.path, seen)?
+        defer std.sys.Fs.close_quiet(move to)
+        std.sys.Fs.sync(to, .Stable) catch { _ => fail WorkflowFault.Storage }
+        if (std.sys.Fs.size(to) catch { _ => fail WorkflowFault.Storage }) != file.bytes { fail WorkflowFault.Storage }
+    }
+
+    fn publish(project: freemix.model.Project) fails { WorkflowFault } {
+        let folders = seen.with { s => made_folders(s) }
+        for folder in folders {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(join_path(target, folder))) catch { _ => fail WorkflowFault.Storage }
+        }
+        if (try folder_id(target)) != .Ok(target_id) { fail WorkflowFault.Changed }
+        if (try std.sys.Fs.exists(manifest_path(target))) != .Ok(false) { fail WorkflowFault.Changed }
+        save_project_bundle(target, project) catch { error => fail WorkflowFault.Project { error } }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path_parent(target))) catch { _ => fail WorkflowFault.Storage }
+    }
+
+    fn undo(path: str) -> bool {
+        if !same_folders(target, target_id, seen.with { s => s.above(path, true) }) { return false }
+        let full = join_path(target, path)
+        match (try std.sys.Fs.lstat(full)) {
+            .Err(e) => e.kind == .NotFound,
+            .Ok(st) => {
+                // The manifest is written by rename, so its identity is not
+                // known. Only the holder of this lock writes that name.
+                let ours = if path == MANIFEST_FILE_NAME { st.kind == .File } else { st.file_id().is_some() && st.file_id() == seen.with { s => s.made.lookup(path) } }
+                ours && (try std.sys.Fs.remove_os(std.path.OsPath.from_str(full))).is_ok()
+            },
+        }
+    }
+}
+
+priv fn made_folders(seen: CopySeen) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in seen.made.keys_view() {
+        if seen.listed.lookup(path) is .Some(st) && st.kind == .Dir { out.push(path.clone()) }
+    }
+    out
+}
+
+/// The source file, only while its name still has the listed size and times.
+priv fn open_listed(root: str, id: std.sys.FileId, path: str, seen: std.sync.Mutex<CopySeen>) -> std.os.Fd
+    needs { std.sys.Fs } fails { WorkflowFault } {
+    let entry = seen.with { s => s.listed.lookup(path) }
+    let .Some(expected) = entry else { fail WorkflowFault.Changed }
+    if !same_folders(root, id, seen.with { s => s.above(path, false) }) { fail WorkflowFault.Changed }
+    let fd = std.sys.Fs.open(join_path(root, path), .ReadNonBlockNoFollow) catch { _ => fail WorkflowFault.Changed }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st == expected { return move fd }
+    std.sys.Fs.close_quiet(move fd)
+    fail WorkflowFault.Changed
+}
+
+priv fn open_made(root: str, id: std.sys.FileId, path: str, seen: std.sync.Mutex<CopySeen>) -> std.os.Fd
+    needs { std.sys.Fs } fails { WorkflowFault } {
+    let entry = seen.with { s => s.made.lookup(path) }
+    let .Some(expected) = entry else { fail WorkflowFault.Changed }
+    if !same_folders(root, id, seen.with { s => s.above(path, true) }) { fail WorkflowFault.Changed }
+    let fd = std.sys.Fs.open(join_path(root, path), .ReadWriteNoFollow) catch { _ => fail WorkflowFault.Changed }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.file_id() == .Some(expected) { return move fd }
+    std.sys.Fs.close_quiet(move fd)
+    fail WorkflowFault.Changed
+}
+
+// ---- Operations ------------------------------------------------------------
+
+/// Makes a new bundle. The destination must not exist, and its folder must.
+/// On failure everything created is removed, as far as it is provably ours.
+pub fn create_project(request: CreateRequest, proceed: |u64| -> bool from { proceed }) -> CreatedProject
+    needs { std.sys.Fs } fails { WorkflowFailure } {
+    if request.name is .Some(name) { check_workflow_name(name) catch { fault => fail WorkflowFailure { fault } } }
+    let (path, template) = match request.origin {
+        .Starter => {
+            let .Some(name) = request.name else { fail WorkflowFailure { fault: .InvalidName } }
+            let project = starter_project(name) catch { fault => fail WorkflowFailure { fault } }
+            let target = reserve_bundle(request.destination)?
+            return copy_into(move target, .None, project, TemplateReport {}, 0, proceed)?
+        },
+        .Copy { source } => (source.clone(), false),
+        .Template { source } => (source.clone(), true),
+    }
+    let source = hold_bundle(path) catch { fault => fail WorkflowFailure { fault } }
+    defer HeldBundle.release(move source)
+    let recovered = recover_bundle(source.root, false) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    let original = recovered.realized_project()
+    let (stripped, private_settings) = template_project(original)
+    let project = if template { stripped } else { original }
+    if request.name is .Some(name) { project.name = name.clone() }
+    validate_persistable_project(project) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    let target = reserve_bundle(request.destination)?
+    copy_into(move target, .Some((source.root.clone(), source.id)), project, private_settings, request.max_bytes, proceed)?
+}
+
+/// Without a source there is only the project itself to write.
+priv fn copy_into(move target: HeldBundle, source: Option<(str, std.sys.FileId)>, project: freemix.model.Project,
+    private_settings: TemplateReport, max_bytes: u64, proceed: |u64| -> bool from { proceed }) -> CreatedProject
+    needs { std.sys.Fs } fails { WorkflowFailure } {
+    let (from, from_id) = source.clone() ?? (target.root.clone(), target.id)
+    let result: Result<CopyPlan, WorkflowFailure> = provide { BundleCopier.Disk(from, from_id, target.root.clone(), target.id) } {
+        try {
+            let plan = if source.is_none() { CopyPlan {} } else { plan_copy(max_bytes) catch { fault => fail WorkflowFailure { fault } } }
+            run_copy(plan, project, proceed)?
+            plan
+        }
+    }
+    let root = target.root.clone()
+    match result {
+        .Ok(plan) => {
+            HeldBundle.release(move target)
+            CreatedProject { root, name: project.name.clone(), files: plan.files.len(), bytes: plan.bytes, left_out: plan.left_out, private_settings }
+        },
+        .Err(failure) => {
+            let clean = drop_reserved(move target)
+            fail WorkflowFailure { fault: failure.fault.clone(), clean: clean && failure.clean }
+        },
+    }
+}
+
+/// The asset's state below assets/. No component may be a link.
+priv fn media_state(root: str, reference: MediaReference) -> MediaState needs { std.sys.Fs } {
+    if !freemix.model.validate_asset_uri(reference.uri, MAX_ASSET_URI_BYTES) { return .Missing }
+    let path = assets_root(root)
+    let kind = std.sys.FileKind.Dir
+    let key: str = reference.uri[ASSET_URI_PREFIX.len()..].clone()
+    for part in key.split("/") {
+        if kind != .Dir { return .Missing }
+        path = join_path(path, part)
+        match (try std.sys.Fs.lstat(path)) {
+            .Ok(st) => kind = st.kind,
+            .Err(_) => return .Missing,
+        }
+        if kind == .Symlink { return .Linked }
+    }
+    let wanted = if reference.used == .Folder { std.sys.FileKind.Dir } else { std.sys.FileKind.File }
+    if kind == wanted { .Present } else { .WrongKind }
+}
+
+/// Reads and validates a project before a daemon opens it. The show and its
+/// journal stay as they are; only the empty lock file may be created.
+pub fn check_project(path: str) -> ProjectCheck needs { std.sys.Fs } fails { WorkflowFault } {
+    let held = hold_bundle(path)?
+    defer HeldBundle.release(move held)
+    let recovered = recover_bundle(held.root, false) catch { error => fail WorkflowFault.Project { error } }
+    let project = recovered.project
+    let missing: Vec<MissingMedia> = []
+    let references = media_references(project)
+    if references.len() > MAX_WORKFLOW_FILES { fail WorkflowFault.TooManyFiles { maximum: MAX_WORKFLOW_FILES } }
+    for reference in references {
+        let state = media_state(held.root, reference)
+        if state != .Present { missing.push(MissingMedia { reference: reference.clone(), state }) }
+    }
+    ProjectCheck {
+        root: held.root.clone(), name: project.name.clone(), project_id: project.id.value, revision: recovered.last_revision,
+        inputs: project.inputs.len(), interrupted: recovered.truncated_tail_bytes > 0 || recovered.skipped_uncommitted_records > 0,
+        missing,
+    }
+}
+
+/// Replaces every use of `from`. The edit is one journal entry, as if a client
+/// had made it, so a crash leaves the old project or the new one.
+pub fn relink_media(path: str, from: str, source: RelinkSource, max_bytes: u64, proceed: |u64| -> bool from { proceed })
+    -> RelinkedProject needs { std.sys.Fs } fails { WorkflowFailure } {
+    let held = hold_bundle(path) catch { fault => fail WorkflowFailure { fault } }
+    defer HeldBundle.release(move held)
+    let recovered = recover_bundle(held.root, false) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    match source {
+        .Asset { uri } => {
+            let next = relink_project(recovered.realized_project(), from, uri) catch { fault => fail WorkflowFailure { fault } }
+            let state = media_state(held.root, MediaReference { uri: uri.clone(), used: .Media })
+            if state != .Present { fail WorkflowFailure { fault: if state == .Linked { .Linked } else { .NotFound } } }
+            commit_relink(held.root, recovered, from, uri, next) catch { fault => fail WorkflowFailure { fault } }
+        },
+        .File { path: file } => {
+            let grant = grant_import(file, max_bytes) catch { fault => fail WorkflowFailure { fault: .Import { fault } } }
+            // Refuse before the copy, which may be long.
+            let next = relink_project(recovered.realized_project(), from, grant.uri()) catch { fault => fail WorkflowFailure { fault } }
+            // Nothing measures the free space here. A full disk fails the copy, which then removes its file.
+            let budget = ImportBudget { available: max_bytes, reserve: 0 }
+            let staged = copy_import(held.root, grant, budget, proceed) catch {
+                e => fail WorkflowFailure { fault: .Import { fault: e.fault }, clean: e.clean }
+            }
+            let uri = staged.uri()
+            let batch = StagedImports.empty()
+            batch.add(move staged)
+            if !batch.intact() {
+                let clean = StagedImports.discard(move batch)
+                fail WorkflowFailure { fault: .Changed, clean }
+            }
+            let result = try { commit_relink(held.root, recovered, from, uri, next)? }
+            // A failed append may still have reached the journal. An unused file is harmless, a missing one is not.
+            StagedImports.committed(move batch)
+            match result {
+                .Ok(done) => done,
+                .Err(fault) => fail WorkflowFailure { fault, clean: false },
+            }
+        },
+    }
+}
+
+priv fn commit_relink(root: str, recovered: RecoveredState, from: str, to: str, next: (freemix.model.Project, u64)) -> RelinkedProject
+    needs { std.sys.Fs } fails { WorkflowFault } {
+    let (project, replaced) = next
+    let key = relink_key(recovered.head_sequence, from, to)
+    let done = append_project(root, recovered.last_revision, key, key, "project-relink", 0, recovered.project, project) catch {
+        error => fail WorkflowFault.Project { error }
+    }
+    RelinkedProject { root: root.clone(), uri: to.clone(), replaced, revision: done.revision }
+}
+
+/// Unique for each journal position, so relinking back later is accepted.
+priv fn relink_key(sequence: u64, from: str, to: str) -> str { "relink-${sha256_text("${sequence}\n${from}\n${to}")}" }
+
+// ---- Recent projects -------------------------------------------------------
+
+pub enum RecentChange {
+    /// Puts an available bundle first.
+    Opened { path: str, name: str, at_unix_ms: u64 }
+    Forget { path: str }
+    /// Drops bundles that are gone, also those on a disk that is not mounted.
+    Prune
+}
+
+/// The list and whether each bundle is there. `file` is the operator's choice.
+pub fn read_recent(file: str) -> Vec<RecentStatus> needs { std.sys.Fs } fails { WorkflowFault } {
+    recent_statuses(read_recent_file(operator_file_path(file)?)?)
+}
+
+priv fn read_recent_file(file: str) -> RecentProjects needs { std.sys.Fs } fails { WorkflowFault } {
+    if !is_import_path(file) { fail WorkflowFault.InvalidPath }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, MAX_RECENT_PROJECTS_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return RecentProjects { capacity: DEFAULT_RECENT_PROJECTS, entries: [] },
+        _ => fail WorkflowFault.Storage,
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => fail WorkflowFault.Project { error: .InvalidRecentDocument { detail: "not UTF-8" } }
+    }
+    // A damaged list is reported. It is never replaced by an empty one.
+    decode_recent_projects(text, DEFAULT_RECENT_PROJECTS) catch { error => fail WorkflowFault.Project { error } }
+}
+
+pub fn change_recent(path: str, change: RecentChange) -> Vec<RecentStatus> needs { std.sys.Fs } fails { WorkflowFault } {
+    let file = operator_file_path(path)?
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(recent_lock_path(file)), .ReadWriteCreateNoFollow, 0o600) catch {
+        e => fail io_fault(e)
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail WorkflowFault.Busy,
+        _ => fail WorkflowFault.Storage,
+    }
+    let list = read_recent_file(file)?
+    let next = match change {
+        .Opened { path, name, at_unix_ms } => {
+            let root = workflow_path(path)?
+            if bundle_availability(root) != .Available { fail WorkflowFault.NotABundle }
+            record_recent(list, root, name, at_unix_ms) catch { error => fail WorkflowFault.Project { error } }
+        },
+        .Forget { path } => remove_recent(list, path),
+        .Prune => prune_unavailable(list).kept,
+    }
+    if next != list {
+        let text = encode_recent_projects(next) catch { error => fail WorkflowFault.Project { error } }
+        publish_private(file, std.bytes.of_str(text)) catch { error => fail WorkflowFault.Project { error } }
+    }
+    recent_statuses(next)
+}

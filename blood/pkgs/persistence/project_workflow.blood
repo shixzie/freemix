@@ -1,0 +1,445 @@
+namespace freemix.persistence
+
+// Offline project operations for a launcher: new, open, save-as, template and
+// relink. This file holds the rules and the copy sequence. The disk is in
+// project_workflow_disk.blood. Nothing here runs unless it is called, and no
+// function chooses a path: every one comes from the operator.
+
+pub const MAX_WORKFLOW_FILES: u64 = 4_096
+pub const MAX_WORKFLOW_DEPTH: u64 = 8
+/// Without a larger allowance from the operator, a copy stops at 64 GiB.
+pub const DEFAULT_WORKFLOW_BYTES: u64 = 64 * 1024 * 1024 * 1024
+/// Folders that belong to the show. The journal, autosaves, lock and unknown
+/// entries stay behind; a copy starts its own history.
+pub const WORKFLOW_FOLDERS: [str; 3] = ["assets", "presets", "titles"]
+
+/// Written by the daemon for a title without a saved template. Not a file.
+priv const RUNTIME_TITLE_URI: str = "asset://titles/runtime.fmtitle"
+
+@derive(Eq, Show)
+pub enum WorkflowFault {
+    /// Not a normalized absolute path, or not a `<name>.freemix` one.
+    InvalidPath
+    InvalidName
+    NotFound
+    NotABundle
+    /// A link where the bundle must have a real file or folder.
+    Linked
+    /// Neither a file nor a folder, or a name that is not UTF-8.
+    UnsupportedEntry
+    DestinationExists
+    /// The destination lies in another bundle.
+    DestinationInBundle
+    /// A daemon or another tool has the project open.
+    Busy
+    /// A file or folder was replaced or edited during the operation.
+    Changed
+    TooManyFiles { maximum: u64 }
+    TooDeep { maximum: u64 }
+    TooLarge { bytes: u64, maximum: u64 }
+    Cancelled
+    Storage
+    ProjectLocked
+    InputLocked { input: u64 }
+    /// Nothing in the project uses this asset.
+    NotReferenced
+    /// The replacement is of another kind than one of its uses needs.
+    WrongKind { input: u64 }
+    /// Numbered pictures need their whole folder, not one file.
+    ImageSequence { input: u64 }
+    Import { fault: ImportFault }
+    Project { error: PersistenceError }
+}
+
+pub fn WorkflowFault.message(fault: WorkflowFault) -> str {
+    match fault {
+        .InvalidPath => "use a normalized absolute path that ends in <name>.freemix",
+        .InvalidName => "the project name must have 1 to ${freemix.model.MAX_INPUT_NAME_BYTES} bytes and no control characters",
+        .NotFound => "the project or the destination folder does not exist",
+        .NotABundle => "this is not a .freemix project",
+        .Linked => "the project contains a symbolic link, which is not followed",
+        .UnsupportedEntry => "the project contains an entry that cannot be copied",
+        .DestinationExists => "the destination already exists and was not changed",
+        .DestinationInBundle => "the destination is inside another project",
+        .Busy => "the project is open in another program",
+        .Changed => "a file changed during the operation; try again",
+        .TooManyFiles { maximum } => "the project has more than ${maximum} files and folders",
+        .TooDeep { maximum } => "the project has folders more than ${maximum} levels deep",
+        .TooLarge { bytes, maximum } => "the copy needs ${bytes} bytes, but only ${maximum} are allowed",
+        .Cancelled => "cancelled",
+        .Storage => "the disk refused a read or write; check its space and permissions",
+        .ProjectLocked => "the project is locked against edits",
+        .InputLocked { input } => "input ${input} is locked against edits",
+        .NotReferenced => "the project does not use this asset",
+        .WrongKind { input } => "the replacement cannot be used by input ${input}",
+        .ImageSequence { input } => "input ${input} plays numbered pictures; relink their folder instead of one file",
+        .Import { fault } => "the media file was not imported: ${std.text.show(fault)}",
+        .Project { error } => error.message(),
+    }
+}
+
+/// `clean` is false when something this call created may remain on disk.
+@derive(Eq, Show)
+pub struct WorkflowFailure {
+    pub fault: WorkflowFault
+    pub clean: bool = true
+}
+
+// ---- Projects --------------------------------------------------------------
+
+pub fn check_workflow_name(name: str) fails { WorkflowFault } {
+    if name.trim().is_empty() || name.len() > freemix.model.MAX_INPUT_NAME_BYTES { fail WorkflowFault.InvalidName }
+    for ch in name.chars() { if ch < 32 || (ch >= 127 && ch < 160) { fail WorkflowFault.InvalidName } }
+}
+
+/// The show that `freemix-cli new` makes: four simulated inputs and outputs.
+pub fn starter_project(name: str) -> freemix.model.Project fails { WorkflowFault } {
+    check_workflow_name(name)?
+    let made: Result<freemix.model.Project, freemix.model.ModelError> = try {
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, name)?
+        for n in 1..=4 {
+            project.add_input(freemix.model.Input {
+                id: freemix.types.InputId { value: n }, name: "Input ${n}", kind: .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} },
+            })?
+        }
+        project
+    }
+    let project = match made { .Ok(p) => p, .Err(_) => fail WorkflowFault.InvalidName }
+    project.main_mix = .Some(freemix.model.MainMix {
+        desired_program: freemix.types.InputId { value: 1 }, desired_preview: freemix.types.InputId { value: 3 },
+    })
+    project.add_starter_outputs()
+    validate_persistable_project(project) catch { error => fail WorkflowFault.Project { error } }
+    move project
+}
+
+/// What a template left out. Counts only, never the values.
+@derive(Copy, Eq, Show, Default)
+pub struct TemplateReport {
+    pub streams: u64 = 0
+    pub network_inputs: u64 = 0
+    pub browser_inputs: u64 = 0
+    pub live_lan_pin: bool = false
+    pub capture_tokens: u64 = 0
+}
+
+pub fn TemplateReport.is_empty(report: TemplateReport) -> bool { report == TemplateReport {} }
+
+/// The project without credentials, addresses, host paths and run state. A
+/// stream key can hide in any part of an address, so whole addresses go. The
+/// placeholders use `.invalid`, which never resolves. Text the operator typed
+/// into titles, scripts and names is kept.
+pub fn template_project(project: freemix.model.Project) -> (freemix.model.Project, TemplateReport) {
+    let next = project.clone()
+    let report = TemplateReport {}
+    for i in 0..next.stream_targets.len() {
+        let old = next.stream_targets[i].clone()
+        let keyed = freemix.model.StreamProtocol.carries_key(old.protocol)
+        next.stream_targets[i] = freemix.model.StreamTarget {
+            endpoint: "rtmp://stream-${old.id}.invalid/live", backup_endpoint: .None,
+            key: if keyed { .Some("replace-me") } else { .None },
+            startup: .Stopped, running: false, srt_passphrase: .None, ..old
+        }
+        report.streams += 1
+    }
+    for i in 0..next.inputs.len() {
+        // Read from the original, so that the copy can be written.
+        match project.inputs[i].kind {
+            .NetworkStream { config } => {
+                let scheme = freemix.model.url_scheme(config.url)
+                next.inputs[i].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
+                    url: "${scheme}://input-${project.inputs[i].id.value}.invalid/live", mode: .Caller,
+                    stream_id: .None, stream_key: .None, passphrase: .None, ..config.clone()
+                } }
+                report.network_inputs += 1
+            },
+            .Browser { browser } => {
+                if browser.url == "about:blank" { continue }
+                next.inputs[i].kind = .Browser { browser: freemix.model.BrowserInput { url: "about:blank", ..browser.clone() } }
+                report.browser_inputs += 1
+            },
+            _ => (),
+        }
+    }
+    report.live_lan_pin = next.live_lan.pin.is_some()
+    next.live_lan.pin = .None
+    next.live_lan.enabled = false
+    report.capture_tokens = next.screen_capture_restore_tokens.len()
+    next.screen_capture_restore_tokens = []
+    next.replay.storage_root = .None
+    next.audio_monitor_output.device = .None
+    next.display_outputs = []
+    // Reels name moments of recordings that stay behind.
+    next.reels = []
+    next.recording_desired = freemix.model.default_recording_desired()
+    next.playlist.state = .Stopped
+    next.playlist.next_take = 1
+    next.playlist.observed_frame = 0
+    next.playlist.movie = .None
+    next.cue_cursors = []
+    next.script_run = freemix.model.default_script_run_state()
+    next.script_resume = []
+    next.title_timelines = []
+    (next, report)
+}
+
+// ---- Media -----------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MediaUse { Media, Picture, Sequence, Folder, Document, Template, Lut }
+
+@derive(Eq, Show)
+pub struct MediaReference {
+    pub uri: str
+    pub used: MediaUse
+    /// Zero for a LUT, which belongs to the whole show.
+    pub input: u64 = 0
+}
+
+/// Every file or folder below assets/ that the project names.
+pub fn media_references(project: freemix.model.Project) -> Vec<MediaReference> {
+    let out: Vec<MediaReference> = []
+    for row in project.inputs {
+        let input = row.id.value
+        match row.kind {
+            .Media { asset_uri, .. } => out.push(MediaReference { uri: asset_uri.clone(), used: .Media, input }),
+            .Image { config } => out.push(MediaReference {
+                uri: config.asset_uri.clone(), used: if config.sequence.is_some() { .Sequence } else { .Picture }, input,
+            }),
+            .Document { document } => out.push(MediaReference { uri: document.asset_uri.clone(), used: .Document, input }),
+            .Slideshow { config } => match config.source {
+                .Folder { folder } => {
+                    let end = if folder.ends_with("/") { folder.len() - 1 } else { folder.len() }
+                    out.push(MediaReference { uri: folder[0..end].clone(), used: .Folder, input })
+                },
+                .List { items } => for item in items { out.push(MediaReference { uri: item.asset_uri.clone(), used: .Picture, input }) },
+            },
+            .Title { title } => {
+                if title.template_uri != RUNTIME_TITLE_URI {
+                    out.push(MediaReference { uri: title.template_uri.clone(), used: .Template, input })
+                }
+                for field in title.fields {
+                    if field.value is .Image { asset_uri } && asset_uri.starts_with(ASSET_URI_PREFIX) {
+                        out.push(MediaReference { uri: asset_uri.clone(), used: .Picture, input })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for entry in project.media_lists {
+        for item in entry.list.items {
+            out.push(MediaReference { uri: item.asset_uri.clone(), used: .Media, input: entry.input.value })
+        }
+    }
+    for lut in project.grading.luts { out.push(MediaReference { uri: asset_uri("${LUTS_DIRECTORY}/${lut.id}.cube"), used: .Lut }) }
+    move out
+}
+
+priv fn same_extension(a: str, b: str) -> bool {
+    freemix.model.ascii_lowercase(freemix.model.extension_of(a)) == freemix.model.ascii_lowercase(freemix.model.extension_of(b))
+}
+
+priv fn check_relink(project: freemix.model.Project, from: str, to: str) -> u64 fails { WorkflowFault } {
+    if project.locked { fail WorkflowFault.ProjectLocked }
+    if !freemix.model.validate_asset_uri(to, MAX_ASSET_URI_BYTES) { fail WorkflowFault.WrongKind { input: 0 } }
+    let count = 0u64
+    for r in media_references(project) {
+        if r.uri != from { continue }
+        let input = r.input
+        if project.is_input_locked(freemix.types.InputId { value: input }) { fail WorkflowFault.InputLocked { input } }
+        let fits = match r.used {
+            // A movie input may not become a still, or the reverse.
+            .Media => freemix.model.is_media_file_name(to) && freemix.model.is_image_file_name(to) == freemix.model.is_image_file_name(from),
+            .Picture => freemix.model.is_image_file_name(to),
+            .Document | .Template => same_extension(from, to),
+            .Sequence => fail WorkflowFault.ImageSequence { input },
+            // Folders and LUTs are not single replaceable files.
+            .Folder | .Lut => false,
+        }
+        if !fits { fail WorkflowFault.WrongKind { input } }
+        count += 1
+    }
+    if count == 0 { fail WorkflowFault.NotReferenced }
+    count
+}
+
+/// Replaces every use of one asset, or changes nothing. Marks, captions and
+/// other settings of each use stay as they are.
+pub fn relink_project(project: freemix.model.Project, from: str, to: str) -> (freemix.model.Project, u64) fails { WorkflowFault } {
+    let count = check_relink(project, from, to)?
+    let next = project.clone()
+    for i in 0..next.inputs.len() {
+        let kind = next.inputs[i].kind.clone()
+        match next.inputs[i].kind {
+            .Media { asset_uri, playback } => {
+                if asset_uri == from { kind = .Media { asset_uri: to.clone(), playback: playback.clone() } }
+            },
+            .Image { config } => {
+                if config.asset_uri == from {
+                    kind = .Image { config: freemix.model.ImageInputConfig { asset_uri: to.clone(), ..config.clone() } }
+                }
+            },
+            .Document { document } => {
+                if document.asset_uri == from {
+                    kind = .Document { document: freemix.model.DocumentInput { asset_uri: to.clone(), page: document.page } }
+                }
+            },
+            .Slideshow { config } => {
+                if config.source is .List { items } {
+                    let list = items.clone()
+                    for k in 0..list.len() { if list[k].asset_uri == from { list[k].asset_uri = to.clone() } }
+                    kind = .Slideshow { config: freemix.model.SlideshowConfig { source: .List { items: list }, ..config.clone() } }
+                }
+            },
+            .Title { title } => {
+                let copy = title.clone()
+                if copy.template_uri == from { copy.template_uri = to.clone() }
+                for k in 0..copy.fields.len() {
+                    if title.fields[k].value is .Image { asset_uri } && asset_uri == from {
+                        copy.fields[k].value = .Image { asset_uri: to.clone() }
+                    }
+                }
+                kind = .Title { title: copy }
+            },
+            _ => (),
+        }
+        next.inputs[i].kind = kind
+    }
+    for i in 0..next.media_lists.len() {
+        for k in 0..next.media_lists[i].list.items.len() {
+            if next.media_lists[i].list.items[k].asset_uri == from { next.media_lists[i].list.items[k].asset_uri = to.clone() }
+        }
+    }
+    validate_persistable_project(next) catch { error => fail WorkflowFault.Project { error } }
+    (next, count)
+}
+
+// ---- Copy ------------------------------------------------------------------
+
+@derive(Eq)
+pub struct WorkflowEntry {
+    pub name: str
+    pub kind: std.sys.FileKind
+    pub bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WorkflowFile {
+    /// Relative to both bundles.
+    pub path: str
+    pub bytes: u64
+}
+
+@derive(Eq, Show, Default)
+pub struct CopyPlan {
+    pub folders: Vec<str> = []
+    pub files: Vec<WorkflowFile> = []
+    pub bytes: u64 = 0
+    /// Top-level entries that stay behind and are not known to be FreeMix's.
+    pub left_out: u64 = 0
+}
+
+/// One held source and one reserved destination. Paths are relative and come
+/// only from `list`. A layer refuses links and anything replaced meanwhile.
+priv service BundleCopier {
+    fn list(folder: str) -> Vec<WorkflowEntry> fails { WorkflowFault }
+    fn make_folder(folder: str) fails { WorkflowFault }
+    /// Creates the file. One already there is refused, never opened.
+    fn begin(file: WorkflowFile) fails { WorkflowFault }
+    fn copy(file: WorkflowFile, at: u64, bytes: u64) fails { WorkflowFault }
+    /// Flushes the file and proves that its source did not change.
+    fn finish(file: WorkflowFile) fails { WorkflowFault }
+    /// Writes project.json, the step that makes the destination a project.
+    fn publish(project: freemix.model.Project) fails { WorkflowFault }
+    /// Removes one thing this copy created. False if it may remain.
+    fn undo(path: str) -> bool
+}
+
+priv fn known_leftover(name: str) -> bool {
+    name == MANIFEST_FILE_NAME || name == JOURNAL_DIRECTORY || name == AUTOSAVE_DIRECTORY || name == ".writer.lock"
+}
+
+/// Reads names and sizes only, and refuses before anything is created.
+priv fn plan_copy(maximum: u64) -> CopyPlan needs { BundleCopier } fails { WorkflowFault } {
+    let plan = CopyPlan {}
+    let count = 0u64
+    let queue: Vec<(str, u64)> = [("", 0u64)].to_vec()
+    let at = 0u64
+    while at < queue.len() {
+        let (folder, depth) = queue[at].clone()
+        at += 1
+        for entry in BundleCopier.list(folder)? {
+            if depth == 0 && !(WORKFLOW_FOLDERS.any { name => name == entry.name }) {
+                if !known_leftover(entry.name) { plan.left_out += 1 }
+                continue
+            }
+            count += 1
+            if count > MAX_WORKFLOW_FILES { fail WorkflowFault.TooManyFiles { maximum: MAX_WORKFLOW_FILES } }
+            let path = if depth == 0 { entry.name.clone() } else { "${folder}/${entry.name}" }
+            if !is_safe_relative(path) || entry.name.contains("/") { fail WorkflowFault.UnsupportedEntry }
+            match entry.kind {
+                .Symlink => fail WorkflowFault.Linked,
+                .Other => fail WorkflowFault.UnsupportedEntry,
+                .Dir => {
+                    if depth >= MAX_WORKFLOW_DEPTH { fail WorkflowFault.TooDeep { maximum: MAX_WORKFLOW_DEPTH } }
+                    plan.folders.push(path.clone())
+                    queue.push((path, depth + 1))
+                },
+                .File => {
+                    if depth == 0 { fail WorkflowFault.UnsupportedEntry }
+                    plan.bytes = plan.bytes.saturating_add(entry.bytes)
+                    if plan.bytes > maximum { fail WorkflowFault.TooLarge { bytes: plan.bytes, maximum } }
+                    plan.files.push(WorkflowFile { path, bytes: entry.bytes })
+                },
+            }
+        }
+    }
+    move plan
+}
+
+/// Folders, then files, then the manifest. A crash before the last step leaves
+/// a folder that no program takes for a project. `proceed` receives the bytes
+/// copied so far, at least once per MiB and file; false cancels.
+priv fn run_copy(plan: CopyPlan, project: freemix.model.Project, proceed: |u64| -> bool from { proceed })
+    needs { BundleCopier } fails { WorkflowFailure } {
+    let made: Vec<str> = []
+    let result = try { copy_steps(plan, project, mut made, proceed)? }
+    let .Err(fault) = result else { return }
+    let clean = true
+    let left = made.len()
+    while left > 0 {
+        left -= 1
+        // One failure does not keep the others.
+        if !BundleCopier.undo(made[left]) { clean = false }
+    }
+    fail WorkflowFailure { fault, clean }
+}
+
+priv fn copy_steps(plan: CopyPlan, project: freemix.model.Project, mut made: Vec<str>, proceed: |u64| -> bool from { proceed })
+    needs { BundleCopier } fails { WorkflowFault } {
+    let total = 0u64
+    if !proceed(total) { fail WorkflowFault.Cancelled }
+    for folder in plan.folders {
+        BundleCopier.make_folder(folder)?
+        made.push(folder.clone())
+    }
+    for file in plan.files {
+        if !proceed(total) { fail WorkflowFault.Cancelled }
+        BundleCopier.begin(file)?
+        made.push(file.path.clone())
+        let at = 0u64
+        while at < file.bytes {
+            let want = std.num.min<u64>(IMPORT_CHUNK_BYTES, file.bytes - at)
+            BundleCopier.copy(file, at, want)?
+            at += want
+            total += want
+            if !proceed(total) { fail WorkflowFault.Cancelled }
+        }
+        BundleCopier.finish(file)?
+    }
+    if !proceed(total) { fail WorkflowFault.Cancelled }
+    // Its rename may succeed and only the flush after it fail.
+    made.push(MANIFEST_FILE_NAME.clone())
+    BundleCopier.publish(project)?
+}

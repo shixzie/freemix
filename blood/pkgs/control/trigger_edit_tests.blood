@@ -1,0 +1,281 @@
+namespace freemix.control
+
+// `it_show` has shortcuts 1 to 4 to take that input, 5 to mute input 1, 6 to
+// write title text and 7 to take the selected input.
+
+priv struct TecRig {
+    core: ControlCore
+    grants: TriggerGrants = TriggerGrants {}
+    rows: Vec<freemix.model.InputTriggerRule>
+}
+
+priv fn tec_rig(rows: Vec<freemix.model.InputTriggerRule>) -> TecRig fails { freemix.model.ModelError } {
+    TecRig { core: ControlCore.new(it_show(), pc_new_project()?, ControlConfig.demo()), rows: freemix.model.canonical_input_triggers(rows) }
+}
+
+priv fn tec_ask(mut rig: TecRig, role: freemix.protocol.Role, action: freemix.protocol.TriggerEditAction)
+    -> Option<freemix.protocol.TriggerEditReply> needs { freemix.auth.AuthGate } {
+    let request = freemix.protocol.TriggerEditRequest { request_id: "q1", action: action.clone() }
+    let msg = trigger_edit_answer(mut rig.core, mut rig.grants, rig.rows, pc_caller(role), request)?
+    assert msg.answers(request) && msg.revision == rig.core.revision()
+    .Some(msg.reply.clone())
+}
+
+priv fn tec_sheet(mut rig: TecRig, input: u64) -> freemix.protocol.TriggerEditSheet needs { freemix.auth.AuthGate } {
+    if tec_ask(mut rig, .Operator, .Input { input }) is .Some(.Sheet { sheet }) { return sheet.clone() }
+    assert false
+    freemix.protocol.TriggerEditSheet { input, generation: 0, fingerprint: 0, locked: false, next_rule: 0, rows: [] }
+}
+
+priv fn tec_arming(mut rig: TecRig, input: u64) -> freemix.protocol.TriggerEditAction needs { freemix.auth.AuthGate } {
+    let sheet = tec_sheet(mut rig, input)
+    .Arm { input, generation: sheet.generation, fingerprint: sheet.fingerprint, revision: rig.core.revision(), server: rig.core.server.clone() }
+}
+
+/// The issue of a refusal, or nothing once armed.
+priv fn tec_arm(mut rig: TecRig, input: u64) -> str needs { freemix.auth.AuthGate } {
+    let action = tec_arming(mut rig, input)
+    match tec_ask(mut rig, .Operator, action) {
+        .Some(.Sheet { .. }) => "",
+        .Some(.Refused { issue }) => issue.clone(),
+        _ => "no answer",
+    }
+}
+
+priv fn tec_states(mut rig: TecRig, input: u64) -> Vec<freemix.protocol.TriggerEditState> needs { freemix.auth.AuthGate } {
+    tec_sheet(mut rig, input).rows.map { row => row.state }
+}
+
+/// A command through the real authority, then the hook behind each commit.
+priv fn tec_do(mut rig: TecRig, tag: str, payload: freemix.protocol.CommandPayload) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let now = rig.core.now_ms
+    let result = try control_submit_at(mut rig.core, pc_caller(.Admin), pc_cmd(tag, tag, payload), now)
+    settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+    result is .Ok(.Accepted { .. })
+}
+
+priv fn tec_tick(mut rig: TecRig, frame: u64) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+    let _ = tick_control(mut rig.core, frame, frame * 33)
+}
+
+priv fn tec_program(rig: TecRig) -> u64 { if rig.core.show().current_program() is .Some(id) { id.value } else { 0 } }
+
+/// Applies an edit as the reducer will, and returns the edit that undoes it.
+priv fn tec_edit(mut rig: TecRig, input: u64, operation: freemix.protocol.TriggerEditOperation)
+    -> Option<freemix.engine.InputTriggerEdit> needs { freemix.auth.AuthGate } {
+    let sheet = tec_sheet(mut rig, input)
+    let command = freemix.protocol.TriggerEditCommand { input, generation: sheet.generation, fingerprint: sheet.fingerprint, operation: operation.clone() }
+    let show = rig.core.show()
+    let .Ok(edit) = trigger_edit_plan(show, rig.rows, pc_caller(.Graphics), 7, .Some(7), command) else { return .None }
+    let back = freemix.engine.input_triggers_inverse(rig.rows, edit)
+    if freemix.engine.plan_input_triggers(show, rig.rows, edit) is .Ok(.Some(next)) { rig.rows = next.clone() }
+    settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+    .Some(back)
+}
+
+priv fn tec_wire(id: u64, shortcut: u64) -> freemix.protocol.TriggerEditRule {
+    freemix.protocol.TriggerEditRule { rule: id, event: .TransitionIn, shortcut }
+}
+
+test "trigger edit: a saved rule does nothing until an operator arms it, and then runs as any other" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 3)])?
+        tec_tick(mut rig, 1)
+        assert tec_states(mut rig, 2) == [.Held]
+        assert tec_do(mut rig, "in", .Cut)
+        tec_tick(mut rig, 2)
+        assert tec_program(rig) == 2 && rig.core.input_watch.is_off()
+        assert tec_do(mut rig, "out", .Cut)
+        assert tec_arm(mut rig, 2) == "" && tec_states(mut rig, 2) == [.Armed]
+        // Arming is no commit and fires nothing by itself.
+        assert rig.core.revision() == 2
+        tec_tick(mut rig, 3)
+        assert rig.core.revision() == 2
+        assert tec_do(mut rig, "again", .Cut)
+        tec_tick(mut rig, 4)
+        assert tec_program(rig) == 3 && rig.core.revision() == 4
+        assert tec_ask(mut rig, .Operator, .Disarm { input: 2 }).is_some()
+        assert rig.core.input_watch.is_off() && tec_states(mut rig, 2) == [.Held]
+    }
+}
+
+test "trigger edit: editing and undoing cancel waiting work and never bring the grant back" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 3, 5), it_rule(2, 2, .TransitionIn, 5, 5)])?
+        tec_tick(mut rig, 1)
+        assert tec_arm(mut rig, 2) == "" && tec_do(mut rig, "in", .Cut)
+        tec_tick(mut rig, 2)
+        assert rig.core.input_triggers.pending_len() == 2
+        let changed = freemix.protocol.TriggerEditRule { delay_frames: 5, ..tec_wire(1, 4) }
+        let .Some(back) = tec_edit(mut rig, 2, .Replace { rule: changed }) else { assert false; return }
+        // Only the edited rule lost its grant and what it had queued.
+        assert tec_states(mut rig, 2) == [.Held, .Armed] && rig.core.input_triggers.pending_len() == 1
+        let .Ok(.Some(old)) = freemix.engine.replay_input_triggers(rig.core.show(), rig.rows, back) else { assert false; return }
+        rig.rows = old.clone()
+        settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+        assert tec_states(mut rig, 2) == [.Held, .Armed]
+        tec_tick(mut rig, 9)
+        assert tec_program(rig) == 2 && rig.core.show().inputs[0].strip.muted
+        // Removing the last armed rule turns the watch off.
+        assert tec_edit(mut rig, 2, .Remove { rule: 2 }).is_some() && rig.core.input_watch.is_off()
+    }
+}
+
+test "trigger edit: a new order runs in that order without a new grant" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 3), it_rule(2, 2, .TransitionIn, 4)])?
+        tec_tick(mut rig, 1)
+        assert tec_arm(mut rig, 2) == "" && tec_edit(mut rig, 2, .Move { rule: 2, index: 0 }).is_some()
+        assert tec_states(mut rig, 2) == [.Armed, .Armed] && tec_do(mut rig, "in", .Cut)
+        tec_tick(mut rig, 2)
+        assert (rig.core.input_triggers.reports().map { r => r.rule }) == [2, 1] && tec_program(rig) == 3
+    }
+}
+
+test "trigger edit: a changed shortcut or a reopened input ends the grant for good" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 4, .TransitionIn, 5), it_rule(2, 3, .TransitionIn, 1)])?
+        tec_tick(mut rig, 1)
+        assert tec_arm(mut rig, 4) == "" && tec_arm(mut rig, 3) == ""
+        let rename = freemix.protocol.ShortcutPatch { name: .Some("Quiet") }
+        assert tec_do(mut rig, "name", .Shortcut { operation: .Update { shortcut: 5, patch: rename } })
+        assert tec_states(mut rig, 4) == [.Armed]
+        let action = freemix.protocol.ShortcutPatch { action: .Some(.Actions([.Take { input: .Some(.Input(pc_id(1))), effect: .Cut, duration_frames: 1 }])) }
+        assert tec_do(mut rig, "action", .Shortcut { operation: .Update { shortcut: 5, patch: action } })
+        assert tec_states(mut rig, 4) == [.Held] && tec_states(mut rig, 3) == [.Armed]
+        let steps = rig.core.show().history.undo
+        assert tec_do(mut rig, "undo", .Undo { expected_edit: steps[steps.len() - 1].edit })
+        assert tec_states(mut rig, 4) == [.Held]
+        // Another opening of the input is not the one that was armed.
+        rig.core.engine.runtime_update { mut s => s.inputs[2].generation += 1 }
+        settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+        assert tec_states(mut rig, 3) == [.Held] && rig.core.input_watch.is_off()
+    }
+}
+
+test "trigger edit: arming names what was read and needs a native operator" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 3)])?
+        let good = tec_arming(mut rig, 2)
+        let .Arm { generation, fingerprint, revision, server, .. } = good else { assert false; return }
+        let other = freemix.protocol.ServerIdentity { log_id: "log-2", ..server.clone() }
+        let stale: Vec<(freemix.protocol.TriggerEditAction, str)> = [
+            (.Arm { input: 2, generation: generation + 1, fingerprint, revision, server: server.clone() }, "input_changed"),
+            (.Arm { input: 2, generation, fingerprint: fingerprint ^ 1, revision, server: server.clone() }, "triggers_changed"),
+            (.Arm { input: 2, generation, fingerprint, revision: revision + 1, server: server.clone() }, "revision_conflict"),
+            (.Arm { input: 2, generation, fingerprint, revision, server: other }, "revision_conflict"),
+            (.Arm { input: 9, generation, fingerprint, revision, server: server.clone() }, "unknown_input"),
+        ]
+        for row in stale { assert tec_ask(mut rig, .Operator, row.0) == .Some(.Refused { issue: row.1.clone() }) }
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] { assert tec_ask(mut rig, role, good).is_none() }
+        let browser = pc_caller(.Admin)
+        browser.web = true
+        for action in [good.clone(), .Overview, .Input { input: 2 }, .DisarmAll] {
+            let request = freemix.protocol.TriggerEditRequest { request_id: "q1", action: action.clone() }
+            assert trigger_edit_answer(mut rig.core, mut rig.grants, rig.rows, browser, request).is_none()
+        }
+        assert rig.core.input_watch.is_off() && tec_arm(mut rig, 3) == "nothing_to_arm"
+        assert tec_ask(mut rig, .Operator, good) is .Some(.Sheet { .. })
+    }
+}
+
+test "trigger edit: arming lends no rights and shows nothing of the action" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // Shortcut 6 writes the title text "SECRET", which an operator may not.
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 6), it_rule(2, 2, .TransitionIn, 3)])?
+        let sheet = tec_sheet(mut rig, 2)
+        assert sheet.rows[0].issue == .Some("shortcut_forbidden") && sheet.rows[1].issue.is_none()
+        assert !std.json.encode(sheet).contains("SECRET")
+        let action = tec_arming(mut rig, 2)
+        // All or none, and an administrator cannot lend the rule more.
+        assert tec_ask(mut rig, .Admin, action) == .Some(.Refused { issue: "shortcut_forbidden" })
+        assert tec_states(mut rig, 2) == [.Held, .Held]
+        let off = freemix.protocol.TriggerEditRule { enabled: false, ..tec_wire(1, 6) }
+        assert tec_edit(mut rig, 2, .Replace { rule: off }).is_some() && tec_arm(mut rig, 2) == ""
+        assert tec_states(mut rig, 2) == [.Disabled, .Armed]
+        rig.core.engine.runtime_update { mut s => s.shortcuts[2].enabled = false }
+        assert tec_sheet(mut rig, 2).rows[1].issue == .Some("shortcut_disabled")
+    }
+}
+
+test "trigger edit: rules of a launch file keep running beside the saved ones" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 3, .TransitionIn, 4), it_rule(8, 2, .TransitionIn, 5)])?
+        assert rig.core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 3)] }).is_ok()
+        tec_tick(mut rig, 1)
+        assert tec_arm(mut rig, 3) == "id_in_use" && tec_sheet(mut rig, 2).next_rule == 2
+        assert tec_arm(mut rig, 2) == "" && tec_do(mut rig, "in", .Cut)
+        tec_tick(mut rig, 2)
+        assert tec_program(rig) == 3 && (rig.core.input_triggers.reports().map { r => r.rule }) == [1, 8]
+        let .Some(.Overview { inputs }) = tec_ask(mut rig, .Operator, .DisarmAll) else { assert false; return }
+        assert inputs.len() == 2 && inputs[0].input == 2 && inputs[0].armed == 0 && inputs[1].rules == 1
+        assert (rig.core.input_watch.rules().map { rule => rule.id }) == [1]
+    }
+}
+
+test "trigger edit: a stopped rule starts again only when its input is armed again" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let rig = tec_rig([it_rule(1, 2, .TransitionIn, 3)])?
+        assert tec_arm(mut rig, 2) == ""
+        rig.core.input_triggers.rows[0].stopped = true
+        settle_saved_triggers(mut rig.core, mut rig.grants, rig.rows)
+        assert tec_states(mut rig, 2) == [.Stopped] && tec_arm(mut rig, 2) == "" && tec_states(mut rig, 2) == [.Armed]
+        // Arming what is armed keeps the cooldown.
+        rig.core.input_triggers.rows[0].last = .Some(4)
+        assert tec_arm(mut rig, 2) == "" && rig.core.input_triggers.rows[0].last == .Some(4)
+    }
+}
+
+test "trigger edit: a plan needs an editor, the exact revision and the rules that were read" {
+    let show = it_show()
+    let rows: Vec<freemix.model.InputTriggerRule> = [it_rule(1, 2, .TransitionIn, 3)]
+    let command = freemix.protocol.TriggerEditCommand { input: 2, generation: 0, fingerprint: trigger_rows_fingerprint(rows),
+        operation: .Add { rule: tec_wire(4, 1), index: .Some(0) } }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let caller = pc_caller(role)
+            caller.web = web
+            assert trigger_edit_plan(show, rows, caller, 7, .Some(7), command).is_ok() == (!web && role is .Graphics | .Admin)
+        }
+    }
+    let .Ok(edit) = trigger_edit_plan(show, rows, pc_caller(.Admin), 7, .Some(7), command) else { assert false; return }
+    assert (edit.rules.map { rule => rule.id }) == [4, 1]
+    let locked = show.clone()
+    locked.inputs[1].locked = true
+    let bad: Vec<(freemix.protocol.TriggerEditCommand, Option<u64>, str)> = [
+        (command.clone(), .None, "missing_revision"), (command.clone(), .Some(6), "revision_conflict"),
+        (freemix.protocol.TriggerEditCommand { fingerprint: 0, ..command.clone() }, .Some(7), "triggers_changed"),
+        (freemix.protocol.TriggerEditCommand { generation: 3, ..command.clone() }, .Some(7), "input_changed"),
+        (freemix.protocol.TriggerEditCommand { input: 9, ..command.clone() }, .Some(7), "unknown_input"),
+        (freemix.protocol.TriggerEditCommand { operation: .Remove { rule: 5 }, ..command.clone() }, .Some(7), "unknown_rule"),
+        (freemix.protocol.TriggerEditCommand { operation: .Move { rule: 1, index: 1 }, ..command.clone() }, .Some(7), "out_of_range"),
+        (freemix.protocol.TriggerEditCommand { operation: .Add { rule: tec_wire(1, 1), index: .None }, ..command.clone() }, .Some(7), "id_in_use"),
+        (freemix.protocol.TriggerEditCommand { operation: .Add { rule: tec_wire(4, 99), index: .None }, ..command.clone() }, .Some(7), "unknown_shortcut"),
+    ]
+    for row in bad {
+        let .Err(why) = trigger_edit_plan(show, rows, pc_caller(.Admin), 7, row.1, row.0) else { assert false; return }
+        assert why.issue == row.2
+    }
+    let .Err(held) = trigger_edit_plan(locked, rows, pc_caller(.Admin), 7, .Some(7), command) else { assert false; return }
+    assert held.issue == "input_locked" && held.reason == .Some(.Conflict)
+    assert trigger_edit_audit(command) == "{\"operation\":\"trigger_add\",\"input\":2,\"rule\":4}"
+}
+
+test "trigger edit: both sides of the wire have the same limits and events" {
+    assert freemix.protocol.MAX_TRIGGER_EDIT_RULES == freemix.model.MAX_INPUT_TRIGGERS
+    assert freemix.protocol.MAX_TRIGGER_EDIT_FRAMES == freemix.model.MAX_INPUT_TRIGGER_FRAMES
+    assert freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_MS == freemix.model.MAX_INPUT_TRIGGER_CLOCK_MS
+    assert freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES == freemix.model.MAX_INPUT_TRIGGER_CLOCK_NAME_BYTES
+    let every: Vec<freemix.model.InputTriggerEvent> = [
+        .TransitionIn, .TransitionOut, .OverlayIn, .OverlayOut, .Completed, .PlaybackTime { frames: 2 }, .PlaybackRemaining { frames: 3 },
+        .CountdownCompleted { clock: "a" }, .CountdownTime { clock: "a", value_ms: -1 }, .CountdownRemaining { clock: "a", remaining_ms: 4 },
+        .ReplayCompleted,
+    ]
+    for event in every {
+        let rule = freemix.model.InputTriggerRule { enabled: false, cooldown_frames: 9, ..it_rule(5, 2, event, 3, 4) }
+        assert trigger_saved_rule(it_in(2), trigger_wire_rule(rule)) == rule
+    }
+}

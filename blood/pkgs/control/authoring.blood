@@ -1,0 +1,37 @@
+namespace freemix.control
+
+/// Private reads and live decisions run under the command authority's lock.
+/// Only a deliberate Arm creates a grant. Restoring a definition or a whole
+/// project never starts a trigger.
+pub fn editor_trigger(mut core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.TriggerEditRequest)
+    -> Option<freemix.protocol.TriggerEditMessage> needs { freemix.auth.AuthGate } {
+    if !request.action.allowed(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
+    let rows = freemix.engine.authority_show_view(core.engine).input_triggers.clone()
+    let grants = std.mem.replace(mut core.trigger_grants, TriggerGrants {})
+    let answer = trigger_edit_answer(mut core, mut grants, rows, caller, request)
+    core.trigger_grants = move grants
+    let .Some(msg) = answer else { return .None }
+    if !msg.answers(request) || !msg.safe_for(caller.role, caller.web) { return .None }
+    .Some(move msg)
+}
+
+priv fn check_trigger_grants(mut core: ControlCore) {
+    if core.trigger_grants.rows.is_empty() { return }
+    let rows = freemix.engine.authority_show_view(core.engine).input_triggers.clone()
+    let grants = std.mem.replace(mut core.trigger_grants, TriggerGrants {})
+    settle_saved_triggers(mut core, mut grants, rows)
+    core.trigger_grants = move grants
+}
+
+pub fn editor_cue_definition(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
+    -> Option<freemix.protocol.CueEditMessage> {
+    cue_edit_reply(freemix.engine.authority_show_view(core.engine), caller, core.server, core.revision(), request)
+}
+
+pub fn editor_design(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
+    -> Result<freemix.protocol.TitleDesignMessage, ControlRefusal> {
+    design_access(caller)?
+    let show = freemix.engine.authority_show_view(core.engine)
+    let current = freemix.engine.saved_title_design(show, wire_input(request.query.input)?)
+    title_design_reply(show, caller, core.server, core.revision(), request, current)
+}

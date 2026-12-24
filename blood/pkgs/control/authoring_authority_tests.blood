@@ -1,0 +1,459 @@
+namespace freemix.control
+
+// The eight authoring desks through the command authority: from a wire command
+// to its receipt, the show, the project and the event batch. What each desk
+// accepts is tested beside it. Everything is in memory.
+
+priv bundle AatHost = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory }
+
+@derive(Copy, Eq, Show)
+priv enum AatDesk { Scene, Grade, Dsp, Cue, List, Trigger, Title, Overlay }
+
+priv const AAT_ROOT: str = "authoring.freemix"
+
+priv fn aat_desks() -> Vec<AatDesk> { [.Scene, .Grade, .Dsp, .Cue, .List, .Trigger, .Title, .Overlay] }
+
+priv fn aat_roles() -> Vec<freemix.protocol.Role> { [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] }
+
+/// Input 1 is a list of three files and on air. Scene 5 is shown by nothing,
+/// cue list 1 cuts and shortcut 1 takes input 2.
+priv fn aat_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.inputs[0].kind = .Media { asset_uri: "asset://media/one.mp4", playback: freemix.model.MediaPlaybackSettings {} }
+    project.media_lists = [freemix.model.MediaListEntry { input: project.inputs[0].id, list: freemix.model.MediaList {
+        items: [lc_item(4, "one", .Some("Opening")), lc_item(7, "two", .None), lc_item(9, "three", .None)], active: 4,
+    } }]
+    project.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 5 }, name: "Main" }]
+    project.cue_lists = [freemix.model.CueList { id: 1, name: "Main", cues: [cw_cue(1, [.Cut])] }]
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Two", action: .Actions { actions: [.Take { input: cw_fix(2) }] } }]
+    project
+}
+
+/// Without a bundle: nothing is appended.
+priv fn aat_loose() -> ControlCore fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    ControlCore.from_project(ControlConfig.demo().with_server(pc_server()), aat_project()?)?
+}
+
+/// With a saved bundle in the memory file system and no checkpoints.
+priv fn aat_saved() -> ControlCore needs { freemix.persistence.ProjectPersistence }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let core = ControlCore.from_project(pc_config(AAT_ROOT).with_checkpoint_cadence(0, 0), aat_project()?)?
+    let _ = save_control_project(mut core)?
+    move core
+}
+
+/// One undoable edit of each desk, as a client that has just read `show`.
+priv fn aat_edit(desk: AatDesk, show: freemix.engine.ShowState) -> freemix.protocol.CommandPayload {
+    let two = show.inputs[1]
+    match desk {
+        .Scene => .SceneLifecycle { request: .Rename { scene: freemix.protocol.WireSceneId { value: 5 }, name: "Studio" } },
+        .Grade => .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target: .Program, values: gdc_values() } } },
+        .Dsp => .Dsp { operation: dspc_command(show, .Polarity { inverted: true }) },
+        .Cue => .CueEdit { operation: .Rename { list: 1, name: "Act 1" } },
+        .List => .ListEdit { operation: lc_cmd(.Rename { item: 7, title: .Some("Break") }) },
+        .Trigger => .TriggerEdit { operation: freemix.protocol.TriggerEditCommand {
+            input: 2, generation: two.generation,
+            fingerprint: trigger_rows_fingerprint(freemix.model.input_triggers_of(show.input_triggers, two.id)),
+            operation: .Add { rule: tec_wire(1, 1), index: .None },
+        } },
+        .Title => .TitleDesign { operation: tdc_create(.LowerThird) },
+        .Overlay => .OverlayDesk { operation: odc_command(.Appearance { position: .TopRight, border: .ThinWhite }) },
+    }
+}
+
+/// Whether `show` holds what `aat_edit` asked for.
+priv fn aat_holds(desk: AatDesk, show: freemix.engine.ShowState) -> bool {
+    match desk {
+        .Scene => show.scenes.any { s => s.name == "Studio" },
+        .Grade => grade_desk_state(show, .Program) == .Some(freemix.protocol.GradeDeskState { values: .Some(gdc_values()) }),
+        .Dsp => freemix.engine.heard_strip_dsp(show.inputs[1]).invert_polarity,
+        .Cue => show.cues[0].saved is .Some(list) && list.name == "Act 1",
+        .List => show.media_lists[0].list.items[1].title == .Some("Break"),
+        .Trigger => show.input_triggers.len() == 1 && show.input_triggers[0].shortcut == 1,
+        .Title => freemix.engine.saved_title_design(show, freemix.types.InputId { value: 77 }).is_some(),
+        .Overlay => show.switcher.overlays[0].position == .TopRight && show.switcher.overlays[0].border == .ThinWhite,
+    }
+}
+
+/// The record that tells clients which desk to read again.
+priv fn aat_event(desk: AatDesk) -> str {
+    match desk {
+        .Scene => "scene_lifecycle_changed", .Grade => "grade_changed", .Dsp => "dsp_changed", .Cue => "cue_changed",
+        .List => "input_lifecycle_changed", .Trigger => "trigger_edit_changed", .Title => "title_changed", .Overlay => "desired_switcher",
+    }
+}
+
+priv fn aat_writes(desk: AatDesk, role: freemix.protocol.Role) -> bool {
+    match desk {
+        .Grade => role is .Graphics | .Operator | .Admin,
+        .Dsp => role is .Audio | .Operator | .Admin,
+        _ => role is .Graphics | .Admin,
+    }
+}
+
+priv fn aat_reads(desk: AatDesk, role: freemix.protocol.Role) -> bool {
+    match desk {
+        .Grade | .List | .Trigger | .Overlay => role is .Graphics | .Operator | .Admin,
+        .Dsp => role is .Audio | .Operator | .Admin,
+        _ => role is .Graphics | .Admin,
+    }
+}
+
+/// The least role that may both edit and read.
+priv fn aat_author(desk: AatDesk) -> freemix.ingress.CallerContext { pc_caller(if desk == .Dsp { .Audio } else { .Graphics }) }
+
+priv struct AatAnswer { revision: u64, server: freemix.protocol.ServerIdentity, edited: bool }
+
+/// What the desk's own query tells `caller`. `None` if it is refused.
+priv fn aat_read(mut core: ControlCore, desk: AatDesk, caller: freemix.ingress.CallerContext) -> Option<AatAnswer>
+    needs { freemix.auth.AuthGate } {
+    match desk {
+        .Scene => {
+            let msg = editor_scene(core, caller, freemix.protocol.SceneLayoutRequest { request_id: "q", query: .Index { offset: 0 } })?
+            let edited = msg.reply is .Index { scenes, .. } && (scenes.any { s => s.name == "Studio" })
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited })
+        },
+        .Grade => {
+            let request = freemix.protocol.GradeDeskRequest { request_id: "q", query: freemix.protocol.GradeDeskQuery { part: .Targets, offset: 0 } }
+            let .Ok(msg) = editor_grade_desk(core, caller, request) else { return .None }
+            let edited = msg.reply is .Targets { rows, .. } &&
+                (rows.any { r => r.target == .Program && r.state is .Some(s) && s.values == .Some(gdc_values()) })
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited })
+        },
+        .Dsp => {
+            let request = freemix.protocol.DspDeskRequest { request_id: "q", query: freemix.protocol.DspDeskQuery { input: pc_id(2) } }
+            let .Ok(msg) = editor_dsp(core, caller, request) else { return .None }
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited: msg.state.rack.invert_polarity })
+        },
+        .Cue => {
+            let msg = editor_cue_definition(core, caller, freemix.protocol.CueEditRequest { request_id: "q", list: 1 })?
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited: msg.reply is .Sheet { sheet } && sheet.name == "Act 1" })
+        },
+        .List => {
+            let request = freemix.protocol.ListEditRequest { request_id: "q", part: .Items { input: 1, search: "" } }
+            let .Ok(msg) = editor_media_list(core, [], caller, request) else { return .None }
+            let edited = msg.reply is .Items { sheet } && (sheet.rows.any { r => r.item == 7 && r.title == .Some("Break") })
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited })
+        },
+        .Trigger => {
+            let msg = editor_trigger(mut core, caller, freemix.protocol.TriggerEditRequest { request_id: "q", action: .Input { input: 2 } })?
+            let edited = msg.reply is .Sheet { sheet } && sheet.rows.len() == 1 && sheet.rows[0].rule == tec_wire(1, 1)
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited })
+        },
+        .Title => {
+            let request = freemix.protocol.TitleDesignRequest { request_id: "q",
+                query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 } }
+            let .Ok(msg) = editor_design(core, caller, request) else { return .None }
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited: msg.reply is .Overview { .. } })
+        },
+        .Overlay => {
+            let request = freemix.protocol.OverlayDeskRequest { request_id: "q", query: freemix.protocol.OverlayDeskQuery { part: .Channels, offset: 0 } }
+            let .Ok(msg) = editor_overlay_desk(core, caller, request) else { return .None }
+            let edited = msg.reply is .Channels { channels, .. } && channels[0].position == .TopRight && channels[0].border == .ThinWhite
+            .Some(AatAnswer { revision: msg.revision, server: msg.server.clone(), edited })
+        },
+    }
+}
+
+/// The command as the server decodes it.
+priv fn aat_cmd(key: str, revision: Option<u64>, payload: freemix.protocol.CommandPayload)
+    -> freemix.protocol.CommandMessage fails { freemix.protocol.WireError } {
+    let cmd = pc_cmd(key, key, payload)
+    cmd.expected_revision = revision
+    let .Command(found) = freemix.protocol.decode_client_line(freemix.protocol.encode_client_line(.Command(cmd.clone()))?)? else {
+        assert false
+        return cmd
+    }
+    assert found == cmd
+    found
+}
+
+/// Sends an edit made from the present show and expects the next revision.
+priv fn aat_commit(mut core: ControlCore, caller: freemix.ingress.CallerContext, key: str, payload: freemix.protocol.CommandPayload)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.protocol.WireError, freemix.ingress.AuthorityError } {
+    let from = core.revision()
+    let result = control_submit_at(mut core, caller, aat_cmd(key, .Some(from), payload)?, from + 1)?
+    assert result is .Accepted { id, revision, .. } && id == key && revision == from + 1
+    assert core.revision() == from + 1 && core.receipt_exists(key)
+    result
+}
+
+/// The one batch after `from`, once over the wire. It and each of its records
+/// tell the undo state of the show it leads to.
+priv fn aat_batch(core: ControlCore, from: u64) -> freemix.protocol.DurableEventBatch
+    fails { freemix.protocol.WireError, std.json.Bad } {
+    let page = core.events_page(from, 1)
+    assert page.batches.len() == 1 && page.latest_revision == core.revision()
+    let batch = page.batches[0].clone()
+    assert batch.cursor.revision == from + 1 && batch.cursor.server == pc_server()
+    batch.validate()?
+    let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+    assert freemix.protocol.decode_server_line(line)? == .DurableEventBatch(batch.clone())
+    let history = core.snapshot().edit_history
+    assert batch.edit_history == .Some(history)
+    for e in batch.events {
+        if !aat_record(e.event_type) { continue }
+        let payload = std.json.decode<freemix.protocol.EventPayload>(e.payload)?
+        assert payload.kind() == e.event_type && (payload.history() ?? history) == history
+    }
+    batch
+}
+
+/// Records that hold an `EventPayload`; the others are the engine's own.
+priv fn aat_record(kind: str) -> bool { aat_desks().any { desk => aat_event(desk) == kind } }
+
+priv fn aat_forbidden(result: freemix.protocol.CommandResult) -> bool {
+    result is .Rejected { reason: .Some(.PermissionDenied), retryable: false, .. }
+}
+
+/// Refused at revision 1 as a command that must name its revision.
+priv fn aat_unnamed(result: freemix.protocol.CommandResult) -> bool {
+    result is .Rejected { current_revision: 1, reason: .Some(.InvalidCommand), retryable: false, message, .. } &&
+        message.contains("expected_revision")
+}
+
+/// Nothing was committed, kept, announced or appended.
+priv fn aat_untouched(core: ControlCore, show: freemix.engine.ShowState, project: freemix.model.Project, key: str) -> bool {
+    core.show() == show && core.project_template == project && core.revision() == 0 && core.batches.is_empty() &&
+        core.journal_sequence == 0 && !core.receipt_exists(key)
+}
+
+test "authoring authority: every desk commits its edit to the show, the project, a receipt and one batch" {
+    for desk in aat_desks() {
+        provide { AatHost } {
+            let core = aat_saved()?
+            let author = aat_author(desk)
+            assert !aat_holds(desk, core.show())
+            assert aat_read(mut core, desk, author) is .Some(old) && old.revision == 0 && !old.edited
+            let _ = aat_commit(mut core, author, "edit", aat_edit(desk, core.show()))?
+            assert aat_holds(desk, core.show()) && core.journal_sequence == 1
+            // What was appended opens as the same show, without a replay.
+            assert aat_holds(desk, freemix.engine.from_project(core.project_template)?)
+            let batch = aat_batch(core, 0)?
+            assert batch.events.any { e => e.event_type == aat_event(desk) }
+            assert batch.edit_history is .Some(h) && h.undo_depth == 1 && h.next_undo == .Some(1) && h.redo_depth == 0
+            assert core.events_page(1, 8).batches.is_empty() && core.events_page(1, 8).caught_up
+            assert aat_read(mut core, desk, author) is .Some(new) && new.revision == 1 && new.edited && new.server == pc_server()
+        }
+    }
+}
+
+test "authoring authority: a follower keeps up with all desks and knows what can be undone" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let desks = aat_desks()
+        for i in 0..desks.len() {
+            let _ = aat_commit(mut core, aat_author(desks[i]), "edit-${i}", aat_edit(desks[i], core.show()))?
+            replica.apply_durable_batch(aat_batch(core, i)?)?
+            assert replica.revision == i + 1 && replica.last_edit_history == .Some(core.snapshot().edit_history)
+        }
+        for desk in desks { assert aat_holds(desk, core.show()) }
+        assert replica.snapshot is .Some(seen) && (seen.inputs.any { row => row.input == tdc_wire() })
+        // Undo takes them off one by one, the last first.
+        for i in 0..desks.len() {
+            let n = desks.len() - i
+            let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+            let from = core.revision()
+            let _ = aat_commit(mut core, pc_caller(.Admin), "undo-${i}", .Undo { expected_edit: edit })?
+            replica.apply_durable_batch(aat_batch(core, from)?)?
+            for k in 0..desks.len() { assert aat_holds(desks[k], core.show()) == (k + 1 < n) }
+            assert replica.last_edit_history is .Some(h) && h.undo_depth.to_u64() == n - 1 && h.redo_depth.to_u64() == i + 1
+        }
+        assert replica.snapshot is .Some(last) && !(last.inputs.any { row => row.input == tdc_wire() })
+        assert core.show().scenes[0].name == "Main" && core.show().input_triggers.is_empty()
+    }
+}
+
+test "authoring authority: a missing, old or future revision changes nothing and leaves the key free" {
+    provide { AatHost } {
+        for desk in aat_desks() {
+            let core = aat_loose()?
+            let payload = aat_edit(desk, core.show())
+            let other = pc_cmd("other", "other", .SelectPreview { input: pc_id(3) })
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), other, 1)?) == 1
+            let show = core.show()
+            // No client can send it without a revision, and the authority refuses it too.
+            let bare = pc_cmd("edit", "edit", payload)
+            assert (try freemix.protocol.encode_client_line(.Command(bare.clone()))) is .Err(.InvalidField { field: "expected_revision", .. })
+            assert aat_unnamed(control_submit_at(mut core, aat_author(desk), bare, 2)?)
+            assert core.show() == show && core.revision() == 1 && core.batches.len() == 1 && !core.receipt_exists("edit")
+            for revision in [0u64, 2] {
+                let result = control_submit_at(mut core, aat_author(desk), aat_cmd("edit", .Some(revision), payload)?, 2)?
+                assert result is .Rejected { current_revision: 1, .. } && sc_issue(result).contains("revision_conflict")
+                assert core.show() == show && core.revision() == 1 && core.batches.len() == 1 && !core.receipt_exists("edit")
+            }
+            let _ = aat_commit(mut core, aat_author(desk), "edit", payload)?
+            // A second editor who read the same revision loses.
+            let late = control_submit_at(mut core, pc_caller(.Admin), aat_cmd("late", .Some(1), payload)?, 3)?
+            assert late is .Rejected { current_revision: 2, .. } && sc_issue(late).contains("revision_conflict") && core.revision() == 2
+        }
+    }
+}
+
+test "authoring authority: a repeat gets the first receipt and a reused key never runs another command" {
+    for desk in aat_desks() {
+        provide { AatHost } {
+            let core = aat_saved()?
+            let admin = pc_caller(.Admin)
+            let cmd = aat_cmd("edit", .Some(0), aat_edit(desk, core.show()))?
+            assert read_peer_receipt(core, admin, cmd).is_none()
+            let ack = control_submit_at(mut core, admin, peer_command(admin, cmd), 1)?
+            assert pc_accepted_revision(ack) == 1
+            let show = core.show()
+            // After a reconnect: another ID, and a deadline that has passed.
+            let again = pc_cmd("again", "edit", cmd.payload)
+            again.expected_revision = .Some(0)
+            again.deadline_ms = .Some(5)
+            assert control_submit_at(mut core, admin, peer_command(admin, again), 900)? == ack
+            assert read_peer_receipt(core, admin, again) is .Some(.Accepted { id: "again", revision: 1, .. })
+            let changed = pc_cmd("changed", "edit", .Cut)
+            assert control_submit_at(mut core, admin, peer_command(admin, changed), 901)? == ack
+            assert read_peer_receipt(core, admin, changed) is .Some(.Rejected { id: "changed", code: "conflict", retryable: false, .. })
+            assert core.show() == show && core.revision() == 1 && core.batches.len() == 1 && core.journal_sequence == 1
+            // A receipt belongs to who sent it, for as long as the role allows.
+            let other = freemix.ingress.CallerContext { principal_id: 8, session_id: 9, role: .Admin }
+            assert read_peer_receipt(core, other, cmd).is_none() && read_peer_receipt(core, pc_caller(.Viewer), cmd).is_none()
+            let browser = pc_caller(.Admin)
+            browser.web = true
+            assert read_peer_receipt(core, browser, cmd).is_none()
+            assert aat_forbidden(control_submit_at(mut core, browser, peer_command(admin, cmd), 902)?)
+        }
+    }
+}
+
+test "authoring authority: only a native session with the desk's role edits or reads it" {
+    provide { AatHost } {
+        for desk in aat_desks() {
+            for role in aat_roles() {
+                for web in [false, true] {
+                    let core = aat_loose()?
+                    let show = core.show()
+                    let project = core.project_template.clone()
+                    let caller = pc_caller(role)
+                    caller.web = web
+                    assert aat_read(mut core, desk, caller).is_some() == (!web && aat_reads(desk, role))
+                    let result = control_submit_at(mut core, caller, aat_cmd("edit", .Some(0), aat_edit(desk, show))?, 1)?
+                    if !web && aat_writes(desk, role) {
+                        assert pc_accepted_revision(result) == 1 && aat_holds(desk, core.show())
+                    } else {
+                        assert aat_forbidden(result) && aat_untouched(core, show, project, "edit")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "authoring authority: a failed append keeps the old show and the same command works later" {
+    for desk in aat_desks() {
+        provide { AatHost } {
+            let core = aat_saved()?
+            let show = core.show()
+            let project = core.project_template.clone()
+            let snapshot = core.snapshot()
+            let author = aat_author(desk)
+            let cmd = aat_cmd("edit", .Some(0), aat_edit(desk, show))?
+            provide { NoReturnWrites } {
+                for now in [1u64, 2] {
+                    assert (try control_submit_at(mut core, author, cmd, now)).is_err()
+                    assert aat_untouched(core, show, project, "edit") && core.snapshot() == snapshot
+                    assert core.events_page(0, 8).batches.is_empty() && core.events_page(0, 8).caught_up
+                }
+            }
+            assert aat_read(mut core, desk, author) is .Some(old) && old.revision == 0 && !old.edited
+            assert pc_accepted_revision(control_submit_at(mut core, author, cmd, 3)?) == 1
+            assert aat_holds(desk, core.show()) && core.journal_sequence == 1 && aat_batch(core, 0)?.cursor.revision == 1
+        }
+    }
+}
+
+test "authoring authority: playing an overlay and selecting an item are live, run once and leave no undo step" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let source = odc_source(3, core.show().inputs[2].generation)
+        let lives: Vec<(str, freemix.protocol.CommandPayload)> = [
+            ("take", .OverlayDesk { operation: odc_command(.Take { source, cut: true }) }),
+            ("select", .ListEdit { operation: lc_cmd(.Select { item: 7 }) }),
+        ]
+        for i in 0..lives.len() {
+            let (key, payload) = lives[i].clone()
+            let cmd = aat_cmd(key, .Some(i), payload)?
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+                assert aat_forbidden(control_submit_at(mut core, pc_caller(role), cmd, 1)?)
+            }
+            let browser = pc_caller(.Admin)
+            browser.web = true
+            assert aat_forbidden(control_submit_at(mut core, browser, cmd, 1)?) && core.revision() == i
+            let ack = aat_commit(mut core, pc_caller(.Operator), key, payload)?
+            let show = core.show()
+            // Repeating it must not start the picture or the file again.
+            assert control_submit_at(mut core, pc_caller(.Operator), cmd, 9)? == ack && core.show() == show
+            assert aat_batch(core, i)?.edit_history == .Some(freemix.protocol.EditHistoryStatus.empty())
+        }
+        assert core.show().switcher.overlays[0].source == .Some(freemix.types.InputId { value: 3 })
+        assert core.show().media_lists[0].list.active == 7 && core.show().media_lists[0].cue_generation == 1
+        assert freemix.engine.from_project(core.project_template)?.media_lists[0].list.active == 7
+    }
+}
+
+test "authoring authority: a saved trigger waits for an operator and only a committed edit takes the grant away" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let author = pc_caller(.Graphics)
+        let operator = pc_caller(.Operator)
+        let _ = aat_commit(mut core, author, "add", aat_edit(.Trigger, core.show()))?
+        let _ = tick_control(mut core, 1, 33)
+        assert aat_trigger(mut core, operator, .Input { input: 2 })? is .Some(held) && held.rows[0].state == .Held
+        let .Some(sheet) = aat_trigger(mut core, operator, .Input { input: 2 })? else { assert false; return }
+        let arm: freemix.protocol.TriggerEditAction = .Arm { input: 2, generation: sheet.generation, fingerprint: sheet.fingerprint,
+            revision: core.revision(), server: pc_server() }
+        assert aat_trigger(mut core, author, arm)?.is_none()
+        assert aat_trigger(mut core, operator, arm)? is .Some(armed) && armed.rows[0].state == .Armed
+        // Arming is no commit and has no receipt.
+        assert core.revision() == 1 && core.journal_sequence == 1
+        let slower = freemix.protocol.TriggerEditRule { delay_frames: 5, ..tec_wire(1, 1) }
+        let change = freemix.protocol.TriggerEditCommand { input: 2, generation: sheet.generation, fingerprint: sheet.fingerprint,
+            operation: .Replace { rule: slower } }
+        let cmd = aat_cmd("change", .Some(1), .TriggerEdit { operation: change })?
+        provide { NoReturnWrites } { assert (try control_submit_at(mut core, author, cmd, 40)).is_err() }
+        assert aat_trigger(mut core, operator, .Input { input: 2 })? is .Some(kept) && kept.rows[0].state == .Armed && kept.rows[0].rule == tec_wire(1, 1)
+        assert pc_accepted_revision(control_submit_at(mut core, author, cmd, 41)?) == 2
+        assert aat_trigger(mut core, operator, .Input { input: 2 })? is .Some(gone) && gone.rows[0].state == .Held && gone.rows[0].rule.delay_frames == 5
+        // Undo restores the rule, not the grant.
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        let _ = aat_commit(mut core, author, "undo", .Undo { expected_edit: edit })?
+        assert aat_trigger(mut core, operator, .Input { input: 2 })? is .Some(back) && back.rows[0].state == .Held && back.rows[0].rule == tec_wire(1, 1)
+    }
+}
+
+/// The sheet the authority answers with; `None` if the caller gets nothing.
+priv fn aat_trigger(mut core: ControlCore, caller: freemix.ingress.CallerContext, action: freemix.protocol.TriggerEditAction)
+    -> Option<freemix.protocol.TriggerEditSheet> needs { freemix.auth.AuthGate } fails { freemix.protocol.WireError } {
+    let request = freemix.protocol.TriggerEditRequest { request_id: "q", action: action.clone() }
+    let .Some(msg) = editor_trigger(mut core, caller, request) else { return .None }
+    msg.validate()?
+    assert msg.revision == core.revision() && msg.server == pc_server()
+    if msg.reply is .Sheet { sheet } { .Some(sheet.clone()) } else { .None }
+}
+
+test "authoring authority: a created title takes a second edit made from its new revision" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let author = pc_caller(.Graphics)
+        let _ = aat_commit(mut core, author, "create", aat_edit(.Title, core.show()))?
+        let _ = aat_commit(mut core, author, "rename", .TitleDesign { operation: tdc_edit([.Rename { name: "Final" }]) })?
+        let request = freemix.protocol.TitleDesignRequest { request_id: "q",
+            query: freemix.protocol.TitleDesignQuery { input: tdc_wire(), part: .Overview, offset: 0 } }
+        let .Ok(msg) = editor_design(core, author, request) else { assert false; return }
+        assert msg.revision == 2 && msg.reply is .Overview { overview } && overview.name == "Final"
+        let batch = aat_batch(core, 1)?
+        assert batch.events.any { e => e.event_type == "title_changed" }
+        assert batch.edit_history is .Some(h) && h.undo_depth == 2 && h.next_undo == .Some(2)
+        let opened = freemix.engine.from_project(core.project_template)?
+        let id = freemix.types.InputId { value: 77 }
+        assert freemix.engine.saved_title_design(opened, id) == freemix.engine.saved_title_design(core.show(), id)
+    }
+}

@@ -1,0 +1,39 @@
+namespace freemix.control
+
+/// Who may show a scene as an input, and against which revision. Other
+/// catalogue edits do not need a revision, but a scene ID only means the
+/// scene its sender saw at the revision that was read.
+pub fn scene_input_admission(caller: freemix.ingress.CallerContext, revision: u64, expected_revision: Option<u64>)
+    -> Result<(), ControlRefusal> {
+    scene_lifecycle_access(caller)?
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a scene input must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the request is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    .Ok(())
+}
+
+/// The engine's reason, for a refusal that must not use up the retry key.
+priv fn scene_input_refused(why: freemix.command.Rejection) -> ControlRefusal {
+    let reason = refusal_code_from_rejection(why.code) ?? .Conflict
+    let (field, issue) = if why.fields.is_empty() { ("source", "scene_input_refused") } else {
+        (why.fields[0].field.clone(), why.fields[0].code.clone())
+    }
+    title_refusal(reason, field, issue, why.message)
+}
+
+/// `show` and `revision` must be the authority's now. The engine is asked
+/// before the command is prepared: a rejection it makes later is kept as the
+/// answer to the retry key, and the sender could not correct the scene.
+priv fn scene_input_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, operation: freemix.protocol.InputCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    scene_input_admission(caller, revision, expected_revision)?
+    let plan = catalogue_plan(operation)?
+    for command in plan.commands {
+        if freemix.engine.step(show, command).rejection is .Some(why) { return .Err(scene_input_refused(why)) }
+    }
+    .Ok(move plan)
+}

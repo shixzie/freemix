@@ -1,0 +1,137 @@
+namespace freemix.control
+
+priv fn cedit_caller(role: freemix.protocol.Role = .Graphics, web: bool = false) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role, web }
+}
+
+priv fn cedit_plan(show: freemix.engine.ShowState, operation: freemix.protocol.CueEditCommand) -> Result<freemix.engine.CueListEdit, ControlRefusal> {
+    cue_edit_plan(show, cedit_caller(), 7, .Some(7), operation)
+}
+
+priv fn cedit_issue(show: freemix.engine.ShowState, operation: freemix.protocol.CueEditCommand) -> str {
+    match cedit_plan(show, operation) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn cedit_run(show: freemix.engine.ShowState, operation: freemix.protocol.CueEditCommand) -> freemix.engine.ShowState {
+    let draft = show.clone()
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let .Ok(edit) = cedit_plan(show, operation) else { assert false; return draft }
+    let result = freemix.engine.apply_cue_edit(mut draft, edit, mut events)
+    assert result.is_ok() && !edit.restoring
+    draft
+}
+
+priv fn cedit_ask(show: freemix.engine.ShowState, list: u64, first: u32 = 0) -> freemix.protocol.CueEditMessage {
+    let request = freemix.protocol.CueEditRequest { request_id: "q1", list, first }
+    let .Some(msg) = cue_edit_reply(show, cedit_caller(), ControlConfig.default_server(), 7, request) else {
+        assert false
+        return freemix.protocol.CueEditMessage { request_id: "q1", server: ControlConfig.default_server(), revision: 0, reply: .Unknown { list } }
+    }
+    msg
+}
+
+priv fn cedit_cue(id: u64, steps: Vec<freemix.protocol.CueEditStep>) -> freemix.protocol.CueEditCue {
+    freemix.protocol.CueEditCue { id, name: "Cue ${id}", auto_follow: false, steps: steps.clone() }
+}
+
+test "cue authoring: definitions read back exactly through the wire" {
+    let every: Vec<freemix.model.CueAction> = [
+        .Take { input: .Preview }, .Cut, .Fade { input: cw_fix(2), duration_frames: 9 }, .TitleOn { input: .Selected }, .TitleOff { input: .Program },
+        .TitleText { input: cw_fix(2), field: 3, text: "Ana \"A\"" }, .TitleNumber { input: cw_fix(2), field: 3, update: .Set { value: -4 } },
+        .TitleNumber { input: cw_fix(2), field: 3, update: .Delta { delta: 5 } }, .Media { input: cw_fix(3), operation: .Next },
+        .Media { input: cw_fix(3), operation: .Seek { frame: 8 } }, .Page { input: cw_fix(3), page: 2 }, .Stream { target: 4, on: false },
+        .Overlay { channel: 8, input: cw_fix(1) }, .AudioMute { input: cw_fix(1), muted: true }, .AudioGain { input: cw_fix(1), gain_millidb: -5 },
+        .Wait { frames: 2 }, .Delay { millis: 3 }, .Script { script: 1 }, .Cue { list: 1, cue: 2 },
+    ]
+    for action in every { assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action.clone()) }
+    let show = cw_show([[cw_cue(1, [.Cut], true), cw_cue(2, [.Wait { frames: 3 }, .Cut])]])
+    let msg = cedit_ask(show, 1)
+    let .Sheet { sheet } = msg.reply else { assert false; return }
+    assert msg.revision == 7 && sheet.total == 2 && sheet.unavailable.is_none() && sheet.busy.is_none()
+    let definition = freemix.protocol.CueEditList { list: 1, name: sheet.name.clone(), cues: sheet.cues.clone() }
+    assert cedit_run(show, .Replace { definition: definition.clone() }) == show
+    definition.list = 2
+    let copy = cedit_run(show, .Create { definition, index: .Some(0) })
+    assert copy.cues[0].list == 2 && copy.cues[0].unavailable.is_none() && cedit_ask(show, 9).reply == .Unknown { list: 9 }
+    // The public rows and the saved project follow the edit.
+    let .Some(status) = cue_desk_status(copy, 2) else { assert false; return }
+    assert status.cues == 2 && status.standby == .Some(1)
+    let project = freemix.model.Project {}
+    assert save_cue_sheets(mut project, copy).is_ok() && (project.cue_lists.map { list => list.id }) == [2, 1]
+    let running = cw_run(show, cw_go(1), 10).show
+    let waiting = cw_run(running, cw_go(1, .Some(2)), 11).show
+    let .Sheet { sheet: shut } = cedit_ask(waiting, 1).reply else { assert false; return }
+    assert shut.busy == .Some(1)
+}
+
+test "cue authoring: edits need a native editor and the exact revision" {
+    let show = cw_show([[cw_cue(1, [.TitleText { input: cw_fix(2), field: 1, text: "SECRET" }])]])
+    let edit: freemix.protocol.CueEditCommand = .Rename { list: 1, name: "New" }
+    let request = freemix.protocol.CueEditRequest { request_id: "q1", list: 1 }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let allowed = !web && role is .Graphics | .Admin
+            assert cue_edit_plan(show, cedit_caller(role, web), 7, .Some(7), edit).is_ok() == allowed
+            assert cue_edit_reply(show, cedit_caller(role, web), ControlConfig.default_server(), 7, request).is_some() == allowed
+        }
+    }
+    let revisions: Vec<(Option<u64>, str)> = [(.None, "missing_revision"), (.Some(6), "revision_conflict"), (.Some(8), "revision_conflict")]
+    for row in revisions {
+        let .Err(why) = cue_edit_plan(show, cedit_caller(), 7, row.0, edit) else { assert false; return }
+        assert why.issue == row.1
+    }
+    assert cedit_issue(show, .AddCue { list: 1, cue: cedit_cue(1, []), index: .None }) == "id_in_use"
+    assert cedit_issue(show, .ReplaceCue { list: 1, cue: cedit_cue(2, []) }) == "unknown_cue"
+    assert cedit_issue(show, .AddCue { list: 4, cue: cedit_cue(1, []), index: .None }) == "unknown_cue_list"
+}
+
+test "cue authoring: text stays out of audits, refusals and public rows" {
+    let show = cw_show([[cw_cue(1, [.Cut])]])
+    let text: freemix.protocol.CueEditStep = .TitleText { input: .Preview, field: 1, text: "SECRET" }
+    let add: freemix.protocol.CueEditCommand = .AddCue { list: 1, cue: cedit_cue(2, [text.clone()]), index: .None }
+    assert cue_edit_audit(add) == "{\"operation\":\"cue_add\",\"list\":1,\"cue\":2}"
+    assert cue_edit_audit(.Reorder { lists: [1] }) == "{\"operation\":\"cue_list_reorder\"}"
+    let bad: freemix.protocol.CueEditCommand = .AddCue { list: 1, cue: cedit_cue(2, [text, .Wait { frames: 0 }]), index: .None }
+    let .Err(why) = cedit_plan(show, bad) else { assert false; return }
+    assert why.issue == "invalid_cue_edit" && !why.message.contains("SECRET")
+    let after = cedit_run(show, add)
+    assert !std.json.encode(cw_ask(after, .List { list: 1 })).contains("SECRET")
+    assert std.json.encode(cedit_ask(after, 1)).contains("SECRET")
+}
+
+test "cue authoring: saving a step grants nothing to whoever fires it" {
+    let show = cw_show([[cw_cue(1, [.Cut])]])
+    let go: freemix.model.ShortcutAction = .Cue { list: 1, operation: .Go { cue: .Some(1) } }
+    show.shortcuts.push(freemix.model.Shortcut { id: 3, name: "Go", action: go })
+    show.shortcuts.push(freemix.model.Shortcut { id: 4, name: "Cut", action: .Actions { actions: [.Cut] } })
+    assert cw_needs(show, cw_go(1)) == [.Transition]
+    let gain: freemix.protocol.CueEditStep = .AudioGain { input: .Program, gain_millidb: 0 }
+    let after = cedit_run(show, .ReplaceCue { list: 1, cue: cedit_cue(1, [gain]) })
+    assert cw_needs(after, cw_go(1)) == [.Transition, .ControlAudio]
+    let events = cue_edit_shortcut_events(after, 8)
+    assert events.len() == 1
+    let .ShortcutChanged { change: .Set { row }, .. } = events[0] else { assert false; return }
+    assert row.id == 3 && row.needs_audio
+}
+
+test "cue authoring: a full list is read in pages of whole cues" {
+    let text = ""
+    for _ in 0..128 { text.push("\u{1}") }
+    let steps: Vec<freemix.model.CueAction> = []
+    for _ in 0..16 { steps.push(.TitleText { input: .Preview, field: 1, text: text.clone() }) }
+    let cues: Vec<freemix.model.Cue> = []
+    for i in 0..64u64 { cues.push(cw_cue(i + 1, steps)) }
+    let show = cw_show([cues])
+    let seen: Vec<u64> = []
+    let first: Option<u32> = .Some(0)
+    while first is .Some(at) {
+        let msg = cedit_ask(show, 1, at)
+        let .Sheet { sheet } = msg.reply else { assert false; return }
+        for cue in sheet.cues { seen.push(cue.id) }
+        first = msg.next_first()
+    }
+    assert seen.len() == 64 && seen[63] == 64
+    let .Sheet { sheet: past } = cedit_ask(show, 1, 64).reply else { assert false; return }
+    assert past.cues.is_empty()
+}

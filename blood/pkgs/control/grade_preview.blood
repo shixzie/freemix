@@ -1,0 +1,69 @@
+namespace freemix.control
+
+// Who may see which grade preview (SW-019). A picture cannot be redacted, so
+// whoever may not read a title's hidden fields gets no still that can show one.
+
+/// A checked draft, in the terms of the engine.
+pub struct GradePreviewDraft {
+    pub target: freemix.engine.GradeTarget
+    pub values: freemix.model.GradeValues
+}
+
+/// Checks a request by the rules of the grade desk. `show` must be the state
+/// the still is taken from. Ask again before the still is sent.
+pub fn grade_preview_draft(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.GradePreviewRequest) -> Result<GradePreviewDraft, freemix.protocol.GradePreviewFault> {
+    if grade_desk_access(caller).is_err() { return .Err(.Denied) }
+    if (try request.validate()).is_err() { return .Err(.Invalid) }
+    if grade_desk_known(show, request.target).is_err() { return .Err(.UnknownTarget) }
+    if !caller.role.allows_edit() && grade_preview_hides(show, request.target) { return .Err(.Hidden) }
+    .Ok(GradePreviewDraft { target: grade_desk_engine_target(request.target), values: grade_desk_model_values(request.values) })
+}
+
+/// The grade of the target now, for a comparison with what a still shows.
+pub fn grade_preview_saved(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget)
+    -> Option<freemix.protocol.GradeDeskState> { grade_desk_state(show, target) }
+
+/// Whether the target's own picture can show a title with fields that are not
+/// exposed. The program is on every monitor already, and so are the buses that
+/// an input may repeat. A layer that is off counts, because its still is drawn.
+priv fn grade_preview_hides(show: freemix.engine.ShowState, target: freemix.protocol.GradeDeskTarget) -> bool {
+    let inputs: Vec<freemix.types.InputId> = []
+    let scenes: Vec<freemix.types.SceneId> = []
+    match target {
+        .Program => return false,
+        .Input { input } => inputs.push(freemix.types.InputId { value: input }),
+        .Layer { scene, layer } => {
+            let .Some(at) = show.scene_index(freemix.types.SceneId { value: scene }) else { return true }
+            let .Some(n) = show.scenes[at].layer_index(freemix.types.LayerId { value: layer }) else { return true }
+            grade_preview_sources(show.scenes[at].layers[n], mut inputs, mut scenes)
+        },
+    }
+    // Each input and scene is looked at once, so a cycle ends too.
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < inputs.len() || k < scenes.len() {
+        if i < inputs.len() {
+            let id = inputs[i]
+            i += 1
+            if show.title_index(id) is .Some(t) && (show.titles[t].runtime.scene.fields.definitions.any { d => !d.exposed }) { return true }
+            let .Some(at) = show.input_index(id) else { continue }
+            if show.inputs[at].saved_kind is .Some(.Alias { target: other, .. }) && !inputs.contains(other) { inputs.push(other) }
+            if show.inputs[at].source is .Scene { scene } && !scenes.contains(scene) { scenes.push(scene) }
+            continue
+        }
+        let scene = scenes[k]
+        k += 1
+        let .Some(at) = show.scene_index(scene) else { continue }
+        for layer in show.scenes[at].layers { grade_preview_sources(layer, mut inputs, mut scenes) }
+    }
+    false
+}
+
+priv fn grade_preview_sources(layer: freemix.model.Layer, mut inputs: Vec<freemix.types.InputId>, mut scenes: Vec<freemix.types.SceneId>) {
+    match layer.source {
+        .Input { id } => if !inputs.contains(id) { inputs.push(id) },
+        .Scene { id } => if !scenes.contains(id) { scenes.push(id) },
+    }
+    if layer.key is .Some(.Fill(key)) && !inputs.contains(key.key_input) { inputs.push(key.key_input) }
+}
