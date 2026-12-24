@@ -17,7 +17,7 @@ pub extern service Displays {
 }
 
 pub fn displays() -> Vec<Device> needs { Displays } fails { DeviceError } {
-    if !std.os.macos() { fail DeviceError.Unsupported }
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let ids: [u32; 32] = [0u32; 32]
     let count = 0u32
     if Displays.active(32, mut ids, mut count) != 0 { fail DeviceError.ProbeFailed }

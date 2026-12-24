@@ -180,8 +180,8 @@ priv fn run_capture(args: Vec<str>, n: u64) -> Vec<u8> needs { std.sys.Process, 
 /// No media is opened. Inventory is separate from authorization and driver
 /// availability; TCC and device contention may still prevent opening.
 pub fn discover(kind: Kind) -> Vec<Device> needs { Displays, std.sys.Process, std.sys.Env } fails { DeviceError } {
-    if std.os.linux() { return linux_devices(kind)? }
-    if !std.os.macos() { fail DeviceError.Unsupported }
+    if std.os.target() is .Linux { return linux_devices(kind)? }
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if kind == .Screen { return displays()? }
     let out: Vec<Device> = []
     let all_devices = av_list()?
@@ -208,7 +208,7 @@ priv fn check_av(device: Device, inventory: Vec<Device>) fails { DeviceError } {
 pub fn probe(kind: Kind, key: str) -> Device needs { Displays, std.sys.Process, std.sys.Env } fails { DeviceError } {
     if key.trim().len() == 0 { fail DeviceError.InvalidSelection }
     if kind != .Screen { return probe_capture(kind, key)? }
-    if std.os.macos() {
+    if std.os.target() is .MacOs {
         let av = av_list()?
         let device = resolve(displays()?, kind, key)?
         check_av(device, av)?
@@ -221,7 +221,7 @@ pub fn probe(kind: Kind, key: str) -> Device needs { Displays, std.sys.Process, 
 /// It has no authority to enumerate or choose a display.
 pub fn probe_capture(kind: Kind, key: str) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
     if kind == .Screen || key.trim().len() == 0 { fail DeviceError.InvalidSelection }
-    if std.os.macos() {
+    if std.os.target() is .MacOs {
         let av = av_list()?
         let device = resolve(av, kind, key)?
         check_av(device, av)?
@@ -247,7 +247,7 @@ pub fn refresh_x11(bound: Device) -> Device needs { std.sys.Process, std.sys.Env
 }
 
 priv fn probe_linux(kind: Kind, key: str) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
-    if !std.os.linux() { fail DeviceError.Unsupported }
+    if !(std.os.target() is .Linux) { fail DeviceError.Unsupported }
     let device = resolve(linux_devices(kind)?, kind, key)?
     let driver = match device.backend {
         .V4l2 => "v4l2"

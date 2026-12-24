@@ -53,6 +53,7 @@ priv struct Engine {
 }
 
 priv fn new_string(text: str) -> Obj needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     let bytes = std.bytes.of_str(text)
     let made = MetalSys.string(MetalSys.alloc(MetalSys.string_class()), bytes, bytes.len(), UTF8)
     let .Some(s) = made else { fail MetalError.CreationFailed { object: "string" } }
@@ -60,6 +61,7 @@ priv fn new_string(text: str) -> Obj needs { MetalSys } fails { MetalError } {
 }
 
 priv fn read_string(obj: Option<Obj>) -> str needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     let .Some(s) = obj else { return "unknown" }
     let buffer: Vec<u8> = Vec.zeroed_u8(4096)
     if !MetalSys.c_string(s, mut buffer, 4096, UTF8) { return "unknown" }
@@ -70,11 +72,13 @@ priv fn read_string(obj: Option<Obj>) -> str needs { MetalSys } {
 
 /// Text of an `NSError **` result; the error itself is autoreleased.
 priv fn read_error(raw: u64) -> str needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     if raw == 0 { return "unknown" }
     read_string(MetalSys.description(Obj { raw }))
 }
 
 priv fn open_engine(device: Option<Obj>, config: MetalConfig, source: str) -> Engine needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     let .Some(gpu) = device else { fail MetalError.NoDevice }
     errdefer MetalSys.release(gpu)
     if config.input_buffers < 2 || config.input_buffers > 64 {
@@ -101,6 +105,7 @@ priv fn open_engine(device: Option<Obj>, config: MetalConfig, source: str) -> En
 }
 
 priv fn build_pipeline(gpu: Obj, source: str, name: str) -> Obj needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     let error: [u64; 1] = [0u64]
     let text = new_string(source)?
     defer MetalSys.release(text)
@@ -123,6 +128,7 @@ priv fn build_pipeline(gpu: Obj, source: str, name: str) -> Obj needs { MetalSys
 }
 
 priv fn engine_close(mut e: Engine) needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return }
     engine_trim(mut e)
     MetalSys.release(e.pipeline)
     MetalSys.release(e.fill)
@@ -132,6 +138,7 @@ priv fn engine_close(mut e: Engine) needs { MetalSys } {
 }
 
 priv fn engine_trim(mut e: Engine) needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return }
     let pool = MetalSys.pool()
     defer MetalSys.drain(pool)
     while e.inputs.try_pop() is .Some(slot) { free_slot(mut e.stats, slot) }
@@ -140,12 +147,14 @@ priv fn engine_trim(mut e: Engine) needs { MetalSys } {
 }
 
 priv fn free_slot(mut stats: MetalStats, slot: Slot) needs { MetalSys } {
+    if !(std.os.target() is .MacOs) { return }
     MetalSys.release(slot.buffer)
     stats.buffers_released += 1
     stats.pooled_bytes -= slot.bytes
 }
 
 priv fn new_slot(mut e: Engine, size: MetalSize, bytes: u64) -> Slot needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     // Options 0: shared storage, default CPU cache mode, tracked hazards.
     let .Some(buffer) = MetalSys.buffer(e.device, bytes, 0) else { fail MetalError.OutOfMemory { bytes } }
     e.stats.buffers_created += 1
@@ -198,6 +207,7 @@ priv fn choose_slot(mut e: Engine, size: MetalSize, bytes: u64, key: Option<Meta
 /// Index of an input buffer holding `frame`, uploading only when its key is not resident.
 priv fn resident(mut e: Engine, size: MetalSize, bytes: u64, frame: MetalFrame, pinned: [u64]) -> u64
     needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     e.tick += 1
     if frame.key is .Some(wanted) {
         for i in 0..e.inputs.len() {
@@ -236,6 +246,7 @@ priv fn keep_output(mut e: Engine, slot: Slot) needs { MetalSys } {
 /// Renders under the lock, then reads back without it: the output buffer belongs to this call.
 priv fn compose_locked(state: std.sync.Mutex<Engine>, size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8])
     needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     let bytes = frame_bytes(size)?
     check_layout(bytes, out.len())?
     let rendered = state.with { mut e => try engine_render(mut e, size, base, top, blend) }
@@ -251,6 +262,7 @@ priv fn check_layout(expected: u64, actual: u64) fails { MetalError } {
 /// Uploads what is not resident, runs the kernel to completion and returns the output buffer.
 priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Slot
     needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     let bytes = frame_bytes(size)?
     check_layout(bytes, base.pixels.len())?
     check_layout(bytes, top.pixels.len())?
@@ -282,6 +294,7 @@ priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: Met
 
 /// Runs an encoded command buffer to completion and returns its GPU time.
 priv fn finish(commands: Obj) -> u64 needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     MetalSys.commit(commands)
     MetalSys.wait(commands)
     let status = MetalSys.status(commands)

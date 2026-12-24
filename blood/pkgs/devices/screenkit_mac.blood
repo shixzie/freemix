@@ -221,6 +221,7 @@ priv const HOST_PCM: u64 = 24
 /// An error is never mistaken for `0`, still waiting, or `1`, good.
 @overflow(wrap)
 priv fn kit_answer(error: u64) -> i64 needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     if error == 0 { return 1 }
     let code = KitSys.code(KitObj { raw: error })
     if code == 0 || code == 1 { -1 } else { code }
@@ -333,10 +334,12 @@ priv struct KitHost {
 priv fn kit_words(at: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(at) }
 
 priv fn kit_load(memory: u64, word: u64) -> i64 needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     KitSys.kit_add(0, kit_words(memory).add(word))
 }
 
 priv fn kit_store(memory: u64, word: u64, value: u64) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let at = kit_words(memory).add(word)
     while !KitSys.kit_swap(KitSys.kit_add(0, at), value.to_i64(), at) { () }
 }
@@ -349,6 +352,7 @@ priv fn kit_types(memory: u64, word: u64, text: str) needs { std.Unsafe } {
 /// A global block: copying and releasing it does nothing, so it may stay in
 /// memory of ours for as long as the process lives.
 priv fn kit_block(memory: u64, word: u64, call: u64, shape: u64, capture: u64) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let at = kit_words(memory).add(word)
     at.write_at(0, KitSys.kit_symbol(KIT_LOADED, c"_NSConcreteGlobalBlock"))
     // BLOCK_IS_GLOBAL and BLOCK_HAS_SIGNATURE.
@@ -367,6 +371,7 @@ priv fn kit_shape(memory: u64, word: u64, types: u64) -> u64 needs { std.Unsafe 
 
 /// The class of the objects ScreenCaptureKit reports to. It stays registered.
 priv fn kit_sink() -> u64 needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let known = KitSys.kit_class(c"FreemixScreenKitSink")
     if known != 0 { return known }
     let cls = KitSys.kit_class_new(KitSys.kit_class(c"NSObject"), c"FreemixScreenKitSink", 0)
@@ -385,12 +390,13 @@ priv fn kit_sink() -> u64 needs { KitSys } {
 
 /// The value of a string constant, or zero.
 priv fn kit_constant(image: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let at = KitSys.kit_symbol(image, name)
     if at == 0 { 0 } else { kit_words(at).read() }
 }
 
 priv fn kit_ready(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
-    if !std.os.macos() { fail DeviceError.Unsupported }
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     // Asking ScreenCaptureKit anything without permission would show the
     // system's prompt. The operator grants it in System Settings.
     if !KitSys.kit_allowed() { fail DeviceError.Denied }
@@ -426,6 +432,7 @@ priv fn kit_ready(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceErr
 }
 
 priv fn kit_refresh(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_ready(mut h)?
     if h.asking { return h.serial }
     let pool = KitSys.kit_pool()
@@ -437,6 +444,7 @@ priv fn kit_refresh(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { 
 }
 
 priv fn kit_text(value: Option<KitObj>) -> str needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     let .Some(obj) = value else { return "" }
     let bytes: [u8; 1024] = [0u8; 1024]
     // NSUTF8StringEncoding. A text that does not fit is left out.
@@ -446,12 +454,14 @@ priv fn kit_text(value: Option<KitObj>) -> str needs { KitSys } {
 
 /// PROC_PIDTBSDINFO. Zero when the process ended or belongs to the system.
 priv fn kit_born(pid: i32) -> u64 needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let info: [u64; 17] = [0u64; 17]
     if pid < 2 || KitSys.kit_process(pid, 3, 0, mut info, 136) != 136 { return 0 }
     info[15] * 1_000_000 + info[16]
 }
 
 priv fn kit_app(app: KitObj) -> Option<KitApp> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let pid = KitSys.process_id(app)
     let started = kit_born(pid)
     if started == 0 { return .None }
@@ -461,10 +471,12 @@ priv fn kit_app(app: KitObj) -> Option<KitApp> needs { KitSys } {
 priv fn kit_points(value: f64) -> u64 { if value >= 1.0 && value <= 65536.0 { value.to_u64() } else { 0 } }
 
 priv fn kit_display_key(id: u32) -> str needs { Displays } {
+    if !(std.os.target() is .MacOs) { return "" }
     kit_key(Displays.vendor(id), Displays.model(id), Displays.serial(id), id)
 }
 
 priv fn kit_list(content: KitObj, serial: u64) -> KitInventory needs { KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let out = KitInventory { serial }
     let displays = KitSys.displays(content)
     let apps = KitSys.applications(content)
@@ -501,6 +513,7 @@ priv fn kit_list(content: KitObj, serial: u64) -> KitInventory needs { KitSys, D
 }
 
 priv fn kit_inventory(mut h: KitHost) -> Option<KitInventory> needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if !h.asking { return .None }
     let answer = kit_load(h.memory, HOST_ANSWER)
     if answer == 0 { return .None }
@@ -520,6 +533,7 @@ priv fn kit_inventory(mut h: KitHost) -> Option<KitInventory> needs { std.Unsafe
 }
 
 priv fn kit_find_display(content: KitObj, key: str) -> KitObj needs { KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let list = KitSys.displays(content)
     let found: Option<KitObj> = .None
     for i in 0..KitSys.count(list) {
@@ -535,6 +549,7 @@ priv fn kit_find_display(content: KitObj, key: str) -> KitObj needs { KitSys, Di
 /// The filter, owned by the caller. The owner is checked again here, on the
 /// very object that is captured.
 priv fn kit_filter(content: KitObj, target: KitTarget) -> KitObj needs { KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let cls = KitObj { raw: KitSys.kit_class(c"SCContentFilter") }
     let arrays = KitObj { raw: KitSys.kit_class(c"NSArray") }
     let made: Option<KitObj> = .None
@@ -574,6 +589,7 @@ priv fn kit_filter(content: KitObj, target: KitTarget) -> KitObj needs { KitSys,
 
 /// The settings, owned by the caller.
 priv fn kit_config(h: KitHost, spec: KitStart) -> KitObj needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return KitObj { raw: 0 } }
     let config = KitSys.init(KitSys.alloc(KitObj { raw: KitSys.kit_class(c"SCStreamConfiguration") }))
     KitSys.set_width(config, spec.width)
     KitSys.set_height(config, spec.height)
@@ -601,6 +617,7 @@ priv fn kit_config(h: KitHost, spec: KitStart) -> KitObj needs { KitSys } {
 
 /// A slot's memory, queue and object are made once and never freed.
 priv fn kit_slot(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let busy: u64 = 0
     for s in h.slots { if s.phase == .Running { busy += 1 } }
     if busy >= MAX_KIT_CAPTURES { fail DeviceError.Busy }
@@ -633,6 +650,7 @@ priv fn kit_slot(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { Dev
 }
 
 priv fn kit_start(mut h: KitHost, spec: KitStart) -> u64 needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_ready(mut h)?
     if h.content == 0 { fail DeviceError.Lost }
     if spec.sound && !h.sound { fail DeviceError.Unsupported }
@@ -678,6 +696,7 @@ priv fn kit_start(mut h: KitHost, spec: KitStart) -> u64 needs { std.Unsafe, Kit
 }
 
 priv fn kit_empty(memory: u64, word: u64) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     let fifo = kit_words(memory).read_at(word)
     let sample = KitSys.kit_get(fifo)
     while sample != 0 {
@@ -688,6 +707,7 @@ priv fn kit_empty(memory: u64, word: u64) needs { std.Unsafe, KitSys } {
 
 /// Cuts the capture off at once. `kit_sweep` ends it in the system.
 priv fn kit_close(mut s: KitSlot) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     if s.phase != .Running { return }
     kit_store(s.memory, SLOT_STREAM, 0)
     KitSys.kit_queue_sync(s.queue, 0, KitSys.kit_barrier_fn().raw())
@@ -702,6 +722,7 @@ priv fn kit_close(mut s: KitSlot) needs { std.Unsafe, KitSys } {
 /// Stops cut-off captures once they have started, and frees the slots of
 /// those that have stopped.
 priv fn kit_sweep(mut h: KitHost) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     for i in 0..h.slots.len() {
         let s = h.slots[i].clone()
         if s.phase == .Closing {
@@ -725,6 +746,7 @@ priv fn kit_sweep(mut h: KitHost) needs { std.Unsafe, KitSys } {
 
 /// Whether the sample holds a finished picture.
 priv fn kit_complete(h: KitHost, sample: u64) -> bool needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let notes = KitSys.kit_notes(sample, 0)
     if notes.raw == 0 || KitSys.count(notes) == 0 { return false }
     let .Some(status) = KitSys.lookup(KitSys.object(notes, 0), KitObj { raw: h.status_key }) else { return false }
@@ -733,6 +755,7 @@ priv fn kit_complete(h: KitHost, sample: u64) -> bool needs { KitSys } {
 }
 
 priv fn kit_picture(s: KitSlot, sample: u64) -> Option<Vec<u8>> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let pixels = KitSys.kit_image(sample)
     if pixels == 0 || KitSys.kit_kind(pixels) != KIT_BGRA { return .None }
     let (width, height, row) = (KitSys.kit_wide(pixels), KitSys.kit_high(pixels), KitSys.kit_row(pixels))
@@ -755,6 +778,7 @@ priv fn kit_picture(s: KitSlot, sample: u64) -> Option<Vec<u8>> needs { KitSys }
 
 /// Appends the sample's sound. False when its form is not what was asked for.
 priv fn kit_sound(h: KitHost, sample: u64, mut out: Vec<f32>) -> bool needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let format = KitSys.kit_format(sample)
     if format == 0 { return false }
     let about = KitSys.kit_stream_format(format)
@@ -795,6 +819,7 @@ priv fn kit_sound(h: KitHost, sample: u64, mut out: Vec<f32>) -> bool needs { st
 }
 
 priv fn kit_take(mut h: KitHost, id: u64) -> KitDelivery needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_sweep(mut h)
     let found: Option<KitSlot> = .None
     for s in h.slots { if s.id == id && s.phase == .Running { found = .Some(s.clone()) } }
@@ -852,6 +877,7 @@ priv fn kit_shut(state: std.sync.Mutex<KitHost>) needs { std.Unsafe, KitSys } {
 }
 
 priv fn kit_end_all(mut h: KitHost) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     for i in 0..h.slots.len() { kit_close(mut h.slots[i]) }
     for _ in 0..100 {
         kit_sweep(mut h)

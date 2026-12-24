@@ -77,6 +77,7 @@ priv fn bonjour_error(operation: str, code: i32, instance: str) -> DiscoveryErro
 }
 
 priv fn bonjour_host() -> str needs { BonjourSys } fails { DiscoveryError } {
+    if !(std.os.target() is .MacOs) { fail absent() }
     let .Some(name) = BonjourSys.host_name(0) else { fail DiscoveryError.HostUnknown }
     defer BonjourSys.cf_release(name)
     let buf: [u8; 256] = [0u8; 256]
@@ -89,6 +90,7 @@ priv fn bonjour_host() -> str needs { BonjourSys } fails { DiscoveryError } {
 
 priv fn call_register(record: ServiceRecord, reply: std.ffi.MutPtr<Reply>, mut out: [u64]) -> i32
     needs { BonjourSys } fails { std.Malformed } {
+    if !(std.os.target() is .MacOs) { return -1 }
     let txt = txt_wire(record.txt)
     let port_be = (record.port << 8) | (record.port >> 8)
     provide { std.mem.Arena } {
@@ -104,6 +106,7 @@ priv fn call_register(record: ServiceRecord, reply: std.ffi.MutPtr<Reply>, mut o
 
 priv fn bonjour_register(mut t: Registrations, record: ServiceRecord) -> u64
     needs { BonjourSys } fails { DiscoveryError } {
+    if !(std.os.target() is .MacOs) { fail absent() }
     let reply = BonjourSys.new_reply(1, 8)
     if reply.is_null() { fail DiscoveryError.Backend { operation: "calloc", code: 12 } }
     let out: [u64; 1] = [0u64; 1]
@@ -125,6 +128,7 @@ priv fn bonjour_register(mut t: Registrations, record: ServiceRecord) -> u64
 
 /// Handles at most one waiting reply. The socket is checked first since processing blocks without one.
 priv fn bonjour_poll(r: Registration) -> RecordState needs { BonjourSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .Failed { error: absent() } }
     let fd = BonjourSys.dns_socket(r.service)
     if fd < 0 { return .Failed { error: DiscoveryError.Backend { operation: "DNSServiceRefSockFD", code: fd } } }
     let set = std.os.poll_batch(fd, std.os.POLLIN)
@@ -142,6 +146,7 @@ priv fn bonjour_poll(r: Registration) -> RecordState needs { BonjourSys, std.os.
 }
 
 priv fn read_reply(reply: std.ffi.MutPtr<Reply>) -> Reply needs { BonjourSys } {
+    if !(std.os.target() is .MacOs) { return Reply { answered: 0, code: 0 } }
     let words: [i32; 2] = [0i32; 2]
     let _ = BonjourSys.copy_reply(mut words, reply, 8)
     Reply { answered: words[0], code: words[1] }
@@ -155,6 +160,7 @@ priv fn reply_state(got: Reply, instance: str) -> RecordState {
 
 /// Releasing the reference withdraws the service, after which no callback can run.
 priv fn bonjour_release(r: Registration) needs { BonjourSys } {
+    if !(std.os.target() is .MacOs) { return }
     BonjourSys.dns_release(r.service)
     BonjourSys.free_reply(r.reply)
 }
@@ -168,6 +174,7 @@ priv fn bonjour_index(t: Registrations, id: u64) -> u64 fails { DiscoveryError }
 
 /// mDNSResponder's version: a read-only round trip that proves the responder answers.
 pub fn bonjour_version() -> u32 needs { BonjourSys } fails { DiscoveryError } {
+    if !(std.os.target() is .MacOs) { fail absent() }
     let out: [u32; 1] = [0u32; 1]
     let size: [u32; 1] = [4u32; 1]
     let code = BonjourSys.dns_property(c"DaemonVersion", mut out, mut size)

@@ -52,12 +52,14 @@ priv fn close_rig(move state: std.sync.Mutex<Rig>, visible: bool) needs { Presen
 }
 
 priv fn ns(value: str) -> Obj needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return Obj { raw: 0 } }
     let bytes = std.bytes.of_str(value)
     let obj = PresenterSys.alloc(PresenterSys.string_class())
     PresenterSys.autorelease(PresenterSys.string(obj, bytes.view_of(), value.len, UTF8))
 }
 
 priv fn read_name(obj: Obj, fallback: str) -> str needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     let buffer: Vec<u8> = Vec.zeroed_u8(1024)
     if !PresenterSys.c_string(obj, mut buffer, 1024, UTF8) { return fallback.clone() }
     let n: u64 = 0
@@ -72,6 +74,7 @@ priv fn read_name(obj: Obj, fallback: str) -> str needs { PresenterSys } {
 }
 
 priv fn rig_begin(mut r: Rig, visible: bool) needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     if PresenterSys.main_thread() == 0 { fail PresenterError.MainThreadRequired }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
@@ -86,6 +89,7 @@ priv fn rig_begin(mut r: Rig, visible: bool) needs { PresenterSys } fails { Pres
 }
 
 priv fn active_ids() -> Vec<u32> needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let ids: [u32; 32] = [0u32; 32]
     let count = 0u32
     if PresenterSys.active_displays(32, mut ids, mut count) != 0 || count >= 32 { fail PresenterError.InventoryFailed }
@@ -95,6 +99,7 @@ priv fn active_ids() -> Vec<u32> needs { PresenterSys } fails { PresenterError }
 }
 
 priv fn find_screen(number: u32) -> Option<Obj> needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let screens = PresenterSys.screens(PresenterSys.screen_class())
     let key = ns("NSScreenNumber")
     for i in 0..PresenterSys.count(screens) {
@@ -108,6 +113,7 @@ priv fn find_screen(number: u32) -> Option<Obj> needs { PresenterSys } {
 
 // `top` is the upper edge of the primary display: AppKit counts y upwards, inventories downwards.
 priv fn describe(screen: Obj, id: freemix.io.DisplayId, label: str, top: f64) -> freemix.io.DisplayInfo needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return freemix.io.DisplayInfo.new(id, label, freemix.io.DisplayMode.new(0, 0, 0)) }
     let area = PresenterSys.frame(screen)
     let scale = PresenterSys.scale(screen)
     let rate = PresenterSys.rate(screen)
@@ -123,6 +129,7 @@ priv fn describe(screen: Obj, id: freemix.io.DisplayId, label: str, top: f64) ->
 // Ids are the `freemix.devices` keys, so a display has one name across capture and output.
 priv fn rig_displays(mut r: Rig) -> Vec<freemix.io.DisplayInfo>
     needs { PresenterSys, freemix.devices.Displays } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     if PresenterSys.main_thread() == 0 { fail PresenterError.MainThreadRequired }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
@@ -155,12 +162,14 @@ priv fn rig_displays(mut r: Rig) -> Vec<freemix.io.DisplayInfo>
 }
 
 priv fn new_layer() -> Obj needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return Obj { raw: 0 } }
     let layer = PresenterSys.layer(PresenterSys.layer_class())
     PresenterSys.clip(layer, true)
     layer
 }
 
 priv fn new_pane(output: u64, area: Area) -> Pane needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let made = PresenterSys.window(PresenterSys.alloc(PresenterSys.window_class()), area, 0, 2, false)
     let .Some(win) = made else { fail PresenterError.WindowFailed }
     PresenterSys.release_on_close(win, false)
@@ -181,6 +190,7 @@ priv fn new_pane(output: u64, area: Area) -> Pane needs { PresenterSys } fails {
 
 priv fn rig_attach(mut r: Rig, output: u64, display: freemix.io.DisplayId, visible: bool)
     needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     if r.app is .None { fail PresenterError.NotStarted }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
@@ -199,6 +209,7 @@ priv fn rig_attach(mut r: Rig, output: u64, display: freemix.io.DisplayId, visib
 }
 
 priv fn rig_detach(mut r: Rig, output: u64) needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return }
     let .Some(pane) = r.panes[output] else { return }
     r.panes[output] = .None
     let pool = PresenterSys.pool()
@@ -210,6 +221,7 @@ priv fn rig_detach(mut r: Rig, output: u64) needs { PresenterSys } {
 
 // Without this, Core Animation cross-fades between pictures.
 priv fn set_contents(layer: Obj, image: Option<Obj>) needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return }
     let cls = PresenterSys.transaction_class()
     PresenterSys.begin(cls)
     PresenterSys.no_actions(cls, true)
@@ -224,6 +236,7 @@ priv fn rig_blank(r: Rig, output: u64) needs { PresenterSys } {
 
 /// An owned CGImage holding its own copy of the frame's bytes.
 priv fn make_image(frame: freemix.types.RawVideo) -> Obj needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let d = frame.format.dims
     let name = if frame.format.color.primaries is .DisplayP3 { "kCGColorSpaceDisplayP3" } else { "kCGColorSpaceSRGB" }
     let .Some(space) = PresenterSys.color_space(ns(name)) else { fail PresenterError.ImageFailed }
@@ -241,6 +254,7 @@ priv fn make_image(frame: freemix.types.RawVideo) -> Obj needs { PresenterSys } 
 
 priv fn show_picture(layer: Obj, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, scale: f64)
     needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let image = make_image(frame)?
     defer PresenterSys.drop(image)
     PresenterSys.gravity(layer, ns(match scaling {
@@ -256,6 +270,7 @@ priv fn show_picture(layer: Obj, frame: freemix.types.RawVideo, scaling: freemix
 
 priv fn rig_paint(r: Rig, output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
     needs { PresenterSys } fails { PresenterError } {
+    if !(std.os.target() is .MacOs) { fail PresenterError.Unsupported }
     let .Some(pane) = r.panes[output] else { fail PresenterError.NotAttached }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
@@ -263,11 +278,13 @@ priv fn rig_paint(r: Rig, output: u64, frame: freemix.types.RawVideo, scaling: f
 }
 
 priv fn is_stop(event: Obj) -> bool needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return false }
     // `isARepeat` raises for anything but a key event.
     PresenterSys.kind(event) == KEY_DOWN && PresenterSys.key(event) == ESCAPE && !PresenterSys.repeating(event)
 }
 
 priv fn rig_pump(mut r: Rig, visible: bool) -> bool needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let .Some(app) = r.app else { return false }
     let pool = PresenterSys.pool()
     defer PresenterSys.drain(pool)
@@ -302,6 +319,7 @@ priv fn inside(area: Area, at: Spot) -> bool {
 
 // NSCursor counts hides, so each one is paired with exactly one unhide.
 priv fn set_cursor(mut r: Rig, hidden: bool) needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return }
     if r.cursor_hidden == hidden { return }
     r.cursor_hidden = hidden
     let cls = PresenterSys.cursor_class()
@@ -309,6 +327,7 @@ priv fn set_cursor(mut r: Rig, hidden: bool) needs { PresenterSys } {
 }
 
 priv fn rig_end(mut r: Rig, visible: bool) needs { PresenterSys } {
+    if !(std.os.target() is .MacOs) { return }
     let .Some(app) = r.app else { return }
     for i in 0..r.panes.len() { rig_detach(mut r, i) }
     set_cursor(mut r, false)

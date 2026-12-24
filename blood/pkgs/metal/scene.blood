@@ -164,6 +164,7 @@ priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.
 /// Renders under the lock and reads back outside it, like `compose_locked`.
 priv fn plan_locked(state: std.sync.Mutex<Engine>, plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8>
     needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     if plan.width > 16_384 || plan.height > 16_384 { fail refuse("canvas size") }
     let size = MetalSize { width: plan.width.to_u32(), height: plan.height.to_u32() }
     let bytes = frame_bytes(size)?
@@ -179,6 +180,7 @@ priv fn plan_locked(state: std.sync.Mutex<Engine>, plan: freemix.compositor.Rend
 priv fn scene_render(
     mut e: Engine, size: MetalSize, bytes: u64, bg: freemix.compositor.Rgba8, draws: [SceneDraw], frames: [freemix.types.RawVideo],
 ) -> Slot needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
     if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
     let pool = MetalSys.pool()
     defer MetalSys.drain(pool)

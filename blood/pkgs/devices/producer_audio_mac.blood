@@ -94,6 +94,7 @@ pub fn producer_on_output(user: u64, queue: u64, buffer: u64) {
 
 @overflow(wrap)
 priv fn producer_done(user: u64, queue: u64, buffer: u64) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     if user == 0 || queue == 0 || buffer == 0 { return }
     let side: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(user)
     // From a device that was closed.
@@ -123,11 +124,13 @@ priv struct PaHost {
 
 /// Owned by the caller; zero if it failed.
 priv fn pa_make(text: str) -> u64 needs { ProducerSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     ProducerSys.pa_string(0, std.bytes.of_str(text), text.len().to_i64(), PA_UTF8, 0)
 }
 
 /// "" for a text that does not fit.
 priv fn pa_text(text: u64) -> str needs { ProducerSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     let bytes: [u8; 1024] = [0u8; 1024]
     if text == 0 || ProducerSys.pa_chars(text, mut bytes, 1024, PA_UTF8) == 0 { return "" }
     kit_label(bytes[0..1024])
@@ -136,7 +139,7 @@ priv fn pa_text(text: u64) -> str needs { ProducerSys } {
 // ---- Permission ----------------------------------------------------------
 
 priv fn pa_ready(mut h: PaHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
-    if !std.os.macos() { fail DeviceError.Unsupported }
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.devices != 0 { return }
     let image = KitSys.kit_open(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 2)
     if image == 0 { fail DeviceError.Unsupported }
@@ -148,6 +151,7 @@ priv fn pa_ready(mut h: PaHost) needs { std.Unsafe, KitSys } fails { DeviceError
 
 /// Whether the application's Info.plist says why it needs the microphone.
 priv fn pa_purpose() -> bool needs { KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let .Some(bundle) = ProducerSys.pa_bundle(KitObj { raw: KitSys.kit_class(c"NSBundle") }) else { return false }
     let key = pa_make("NSMicrophoneUsageDescription")
     if key == 0 { return false }
@@ -157,6 +161,7 @@ priv fn pa_purpose() -> bool needs { KitSys, ProducerSys } {
 }
 
 priv fn pa_access(mut h: PaHost) -> ProducerAccess needs { std.Unsafe, KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return .Unsupported }
     if (try pa_ready(mut h)).is_err() { return .Unsupported }
     let pool = KitSys.kit_pool()
     defer KitSys.kit_pool_end(pool)
@@ -164,6 +169,7 @@ priv fn pa_access(mut h: PaHost) -> ProducerAccess needs { std.Unsafe, KitSys, P
 }
 
 priv fn pa_question(mut h: PaHost) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     match pa_access(mut h) {
         .Granted => return,
         .NotAsked => {},
@@ -188,12 +194,14 @@ priv fn pa_question(mut h: PaHost) needs { std.Unsafe, KitSys, ProducerSys } fai
 
 /// A number, or zero if the device does not have it.
 priv fn pa_number(id: u32, what: u32, scope: u32) -> u32 needs { ProducerSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
     let size: [u32; 1] = [4u32]
     let out: [u32; 1] = [0u32]
     if ProducerSys.pa_read(id, [what, scope, 0u32], 0, 0, mut size, mut out) != 0 { 0 } else { out[0] }
 }
 
 priv fn pa_name(id: u32, what: u32) -> str needs { KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return "" }
     let size: [u32; 1] = [8u32]
     let out: [u64; 1] = [0u64]
     if ProducerSys.pa_read_ref(id, [what, PA_GLOBAL, 0u32], 0, 0, mut size, mut out) != 0 || out[0] == 0 { return "" }
@@ -203,12 +211,13 @@ priv fn pa_name(id: u32, what: u32) -> str needs { KitSys, ProducerSys } {
 }
 
 priv fn pa_streams(id: u32, scope: u32) -> bool needs { ProducerSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let size: [u32; 1] = [0u32]
     ProducerSys.pa_size(id, [PA_STREAMS, scope, 0u32], 0, 0, mut size) == 0 && size[0] > 0
 }
 
 priv fn pa_list() -> Vec<ProducerDevice> needs { KitSys, ProducerSys } fails { DeviceError } {
-    if !std.os.macos() { fail DeviceError.Unsupported }
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let size: [u32; 1] = [0u32]
     let ids: [u32; 64] = [0u32; 64]
     if ProducerSys.pa_size(PA_SYSTEM, [PA_DEVICES, PA_GLOBAL, 0u32], 0, 0, mut size) != 0 { fail DeviceError.ProbeFailed }
@@ -240,6 +249,7 @@ priv fn pa_format(channels: u64) -> [u64; 5] {
 }
 
 priv fn pa_shut(mut s: PaSide) needs { std.Unsafe, KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return }
     if s.queue == 0 { return }
     let pool = KitSys.kit_pool()
     defer KitSys.kit_pool_end(pool)
@@ -254,6 +264,7 @@ priv fn pa_shut(mut s: PaSide) needs { std.Unsafe, KitSys, ProducerSys } {
 }
 
 priv fn pa_memory() -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let block = KitSys.kit_memory(PA_WORDS, 8)
     if block.is_null() { fail DeviceError.Overflow }
     let fifo: [u64; 1] = [0u64]
@@ -267,6 +278,7 @@ priv fn pa_memory() -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
 
 /// Binds the queue to the device and reads back that it did.
 priv fn pa_bind(queue: u64, uid: str) -> bool needs { KitSys, ProducerSys } {
+    if !(std.os.target() is .MacOs) { return false }
     let text = pa_make(uid)
     if text == 0 { return false }
     let want: [u64; 1] = [text]
@@ -280,6 +292,7 @@ priv fn pa_bind(queue: u64, uid: str) -> bool needs { KitSys, ProducerSys } {
 }
 
 priv fn pa_buffers(s: PaSide, count: u64, bytes: u64, played: bool) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     for _ in 0..count {
         let made: [u64; 1] = [0u64]
         if ProducerSys.pa_buffer(s.queue, bytes.to_u32(), mut made) != 0 || made[0] == 0 { fail DeviceError.Overflow }
@@ -295,6 +308,7 @@ priv fn pa_buffers(s: PaSide, count: u64, bytes: u64, played: bool) needs { std.
 }
 
 priv fn pa_begin(mut s: PaSide, mic: bool, uid: str) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let memory = pa_memory()?
     let out: [u64; 1] = [0u64]
     // Without a run loop of ours, AudioQueue calls back on its own thread.
@@ -323,6 +337,7 @@ priv fn pa_open(mut h: PaHost, side: ProducerSide, key: str) needs { std.Unsafe,
 }
 
 priv fn pa_attempt(mut s: PaSide, mic: bool, uid: str) needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     let pool = KitSys.kit_pool()
     defer KitSys.kit_pool_end(pool)
     pa_shut(mut s)
@@ -333,6 +348,7 @@ priv fn pa_attempt(mut s: PaSide, mic: bool, uid: str) needs { std.Unsafe, KitSy
 }
 
 priv fn pa_hear(h: PaHost) -> Vec<f32> needs { std.Unsafe, KitSys, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.mic.queue == 0 { fail DeviceError.InvalidSelection }
     let out: Vec<f32> = []
     let fifo = kit_words(h.mic.memory).read_at(PA_READY)
@@ -350,6 +366,7 @@ priv fn pa_hear(h: PaHost) -> Vec<f32> needs { std.Unsafe, KitSys, ProducerSys }
 }
 
 priv fn pa_room(mut h: PaHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.ear.queue == 0 { fail DeviceError.InvalidSelection }
     let fifo = kit_words(h.ear.memory).read_at(PA_READY)
     while h.ear.empty.len() < PA_EAR_BUFFERS {
@@ -361,6 +378,7 @@ priv fn pa_room(mut h: PaHost) -> u64 needs { std.Unsafe, KitSys } fails { Devic
 }
 
 priv fn pa_play(mut h: PaHost, samples: [f32]) needs { std.Unsafe, ProducerSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.ear.queue == 0 { fail DeviceError.InvalidSelection }
     let at = 0u64
     while at + PRODUCER_BLOCK <= samples.len() && h.ear.empty.try_remove(0) is .Some(buffer) {
