@@ -8,7 +8,7 @@ pub struct ReplayExportSettings {
     pub video_kbps: u64 = 12_000
     pub audio_kbps: u64 = 192
     /// `Camera` takes the sound of every clip from one camera, such as a recorded program feed.
-    /// `PitchCorrect` is not supported.
+    /// `PitchCorrect` keeps the pitch at every speed and blends cuts for 20 ms.
     pub audio: freemix.replay.AudioPolicy = freemix.replay.AudioPolicy {
         source: .FollowAngle, variable_speed: .Mute, gain_milli_db: 0
     }
@@ -48,12 +48,13 @@ pub struct ReplayExporter {
     video: Vec<u8>
     part: Vec<f32>
     audio: Vec<f32>
+    /// Voices of the running job.
+    pitch: PitchMix
 }
 
 pub fn ReplayExporter.new(settings: ReplayExportSettings) -> ReplayExporter fails { ReplayIoError } {
-    if settings.audio.variable_speed == .PitchCorrect { bad_config("pitch correction is not supported")? }
     if settings.audio.gain_milli_db > 24_000 || settings.audio.gain_milli_db < -120_000 { bad_config("gain is out of range")? }
-    ReplayExporter { settings, active: .None, raw: std.bytes.Bytes.new(), under: [], video: [], part: [], audio: [] }
+    ReplayExporter { settings, active: .None, raw: std.bytes.Bytes.new(), under: [], video: [], part: [], audio: [], pitch: new_pitch_mix() }
 }
 
 priv fn remove_partial(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
@@ -155,6 +156,7 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
         .Err(x) => give_up(mut s, job, "${x}")?,
         .Ok(handle) => {
             let total = reel.total_frames
+            e.pitch = new_pitch_mix()
             e.active = .Some(Active { job, reel, handle, output, partial, queue: spec.queue_frames, next: 0 })
             .Rendering { job, frame: 0, total }
         }
@@ -171,7 +173,11 @@ priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: 
         .Err(x) => fail ReplayIoError.State { detail: "${x}" },
     }
     render_video(s, chunk.resolved[0], e.settings.width, e.settings.height, mut e.raw, mut e.under, mut e.video)?
-    render_audio(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.part, mut e.audio)?
+    if e.settings.audio.variable_speed == .PitchCorrect {
+        render_pitched(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.pitch, mut e.part, mut e.audio)?
+    } else {
+        render_audio(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.part, mut e.audio)?
+    }
     match (try freemix.live_sink.Sinks.push(a.handle, e.video.view_of(), e.audio.view_of())) {
         .Ok(outcome) => { if outcome != .Queued { fail ReplayIoError.State { detail: "encoder refused a frame: ${outcome}" } } }
         .Err(x) => fail ReplayIoError.State { detail: "${x}" },

@@ -68,10 +68,10 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
         },
         export: freemix.replay_io.ReplayExportSettings {
             width: canvas.width, height: canvas.height, encoder: if c.video_toolbox { .VideoToolbox } else { .X264 },
-            audio: freemix.replay.AudioPolicy { source: .FollowAngle, variable_speed: .Resample, gain_milli_db: 0 },
+            audio: freemix.replay.AudioPolicy { source: .FollowAngle, variable_speed: options.replay_audio ?? .Resample, gain_milli_db: 0 },
         },
         recording: .Some(recording_cameras(settings)), export_dir: exports, minimum_free_bytes: SPACE_FLOOR,
-        fps_num: canvas.rate.num, fps_den: canvas.rate.den, resample_audio: true,
+        fps_num: canvas.rate.num, fps_den: canvas.rate.den, resample_audio: true, variable_audio: options.replay_audio,
     }
     if (try freemix.live_replay.check_live_replay_config(config)).is_err() {
         fail MediaError { message: "invalid replay grants, storage budget or frame rate" }

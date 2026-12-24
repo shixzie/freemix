@@ -1,0 +1,205 @@
+namespace freemix.replay_io
+
+// Reels are compiled from an event in memory, and `pcm` stands in for recorded sound.
+
+@derive(Copy)
+priv struct PcmClip { camera: u64 = 1, from_ms: u64 = 0, to_ms: u64 = 1000, num: u64 = 1, den: u64 = 1, reverse: bool = false, dissolve: u64 = 0, sound: bool = true }
+
+/// Camera 1 is a 440 Hz tone, 2 a 1000 Hz tone, and 3 never repeats.
+priv fn pcm(camera: u64, n: i64) -> f32 {
+    if camera == 3 { return ((n.to_u64() * 40_503 % 65_521).to_f64() / 65_521.0 - 0.5).to_f32() }
+    let hz = if camera == 1 { 440.0f64 } else { 1000.0 }
+    (0.5 * std.f64.sin(std.f64.TAU * std.f64.fract(hz * n.to_f64() / 48_000.0))).to_f32()
+}
+
+priv fn pcm_reel(clips: Vec<PcmClip>, num: u64, den: u64) -> freemix.replay.CompiledReel fails { freemix.replay.ReelError } {
+    let reel = freemix.replay.CompiledReel {
+        frame_rate: freemix.replay.ReelFrameRate.new(num, den)?, clips: [], total_frames: 0, fade_in_frames: 0, fade_out_frames: 0
+    }
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let source = freemix.replay.TimelineRange { start_ns: c.from_ms.to_i64() * 1_000_000, end_ns: c.to_ms.to_i64() * 1_000_000 }
+        // Rounded up to whole frames, as `compile` does. `validate_compiled_reel` checks it.
+        let top = (c.to_ms - c.from_ms) * num * c.den
+        let bottom = 1000 * den * c.num
+        let frames = (top + bottom - 1) / bottom
+        let start = reel.total_frames - c.dissolve
+        reel.clips.push(freemix.replay.CompiledClip {
+            id: freemix.replay.HighlightId { value: i + 1 }, event_id: freemix.replay.EventId { value: 1 }
+            angle: freemix.replay.CameraId { value: c.camera }, source, speed: freemix.replay.ReelSpeed.new(c.num, c.den)?
+            reverse: c.reverse, output_start: start, frame_count: frames, transition_in_frames: c.dissolve, program_audio: c.sound
+        })
+        reel.total_frames = start + frames
+    }
+    freemix.replay.validate_compiled_reel(reel)?
+    reel
+}
+
+priv fn pcm_policy() -> freemix.replay.AudioPolicy {
+    freemix.replay.AudioPolicy { source: .FollowAngle, variable_speed: .PitchCorrect, gain_milli_db: 0 }
+}
+
+/// The frame without its pictures, which the sound does not look at.
+priv fn pcm_frame(reel: freemix.replay.CompiledReel, n: u64) -> freemix.replay.ReelFrame fails { freemix.replay.ReelError } {
+    let layers: Vec<freemix.replay.ReelLayer> = []
+    for plan in freemix.replay.CompiledReel.layers_at(reel, n)? {
+        layers.push(freemix.replay.ReelLayer {
+            plan, segment_id: freemix.replay.SegmentId { value: 1 }, offset_nanos: 0
+            observation: freemix.replay.SourceObservation {
+                synchronized_at_ns: plan.target_ns, source_sequence: 1, source_frame: 1, discontinuity_epoch: 0
+            }
+        })
+    }
+    freemix.replay.ReelFrame { output_frame: n, fade: freemix.replay.CompiledReel.fade_weight_at(reel, n)?, layers }
+}
+
+/// Renders the whole reel and checks every read and every block on the way.
+priv fn pcm_render(reel: freemix.replay.CompiledReel, policy: freemix.replay.AudioPolicy) -> Vec<f32> fails { freemix.replay.ReelError } {
+    let mix = new_pitch_mix()
+    let out: Vec<f32> = []
+    for n in 0..reel.total_frames {
+        let frame = pcm_frame(reel, n)?
+        mix_begin(mut mix, reel, frame, policy)
+        assert mix.voices.len() <= 2
+        while mix_wants(mix) is .Some(r) {
+            assert r.count <= freemix.replay.PITCH_MAX_READ
+            let sound: Vec<f32> = []
+            for k in r.first..r.first + r.count {
+                let at = if r.reverse { sample_at(r.source.end_ns) - 1 - k.to_i64() } else { sample_at(r.source.start_ns) + k.to_i64() }
+                // Only the last frame of a clip may play a little past its trim, as in the other modes.
+                assert at >= sample_at(r.source.start_ns) - 2002 && at < sample_at(r.source.end_ns) + 2002
+                let x = pcm(r.camera.value, at)
+                sound.push(x)
+                sound.push(0.0 - x)
+            }
+            mix_give(mut mix, sound.view_of())
+        }
+        let part: Vec<f32> = []
+        mix_finish(mut mix, frame, policy, mut part)
+        assert part.len() == 2 * (reel_sample(reel, n + 1) - reel_sample(reel, n))
+        for x in part { out.push(x) }
+    }
+    assert out.len() == 2 * freemix.replay.CompiledReel.total_samples(reel, REPLAY_AUDIO_RATE)
+    out
+}
+
+/// Share of the left channel's power that is one tone.
+priv fn pcm_share(sound: Vec<f32>, from: u64, count: u64, hz: f64) -> f64 {
+    let re = 0.0f64
+    let im = 0.0f64
+    let all = 0.0f64
+    for i in 0..count {
+        let x = sound[2 * (from + i)].to_f64()
+        let turn = std.f64.TAU * std.f64.fract(hz * i.to_f64() / 48_000.0)
+        re = re + x * std.f64.cos(turn)
+        im = im + x * std.f64.sin(turn)
+        all = all + x * x
+    }
+    2.0 * (re * re + im * im) / (all * count.to_f64())
+}
+
+priv fn pcm_step(sound: Vec<f32>, from: u64, to: u64) -> f64 {
+    let most = 0.0f64
+    for i in from + 1..to { most = std.f64.max(most, std.f64.abs(sound[2 * i].to_f64() - sound[2 * i - 2].to_f64())) }
+    most
+}
+
+test "pitch export: slow, fast and reverse clips keep their pitch and exact length at 30000/1001" {
+    for (num, den) in [(1u64, 4u64), (1, 2), (3, 4), (3, 2), (2, 1)] {
+        for reverse in [false, true] {
+            let reel = pcm_reel([PcmClip { num, den, reverse, from_ms: 100, to_ms: 1300 }], 30_000, 1001)?
+            let out = pcm_render(reel, pcm_policy())?
+            assert pcm_share(out, 4_800, 19_200, 440.0) > 0.97
+            assert pcm_share(out, 4_800, 19_200, 440.0 * num.to_f64() / den.to_f64()) < 0.02
+            assert pcm_step(out, 0, out.len() / 2) < 0.04
+            // Both channels are read and moved together.
+            for i in 0..out.len() / 2 { assert std.f32.abs(out[2 * i] + out[2 * i + 1]) < 0.0001 }
+        }
+    }
+}
+
+test "pitch export: real time stays sample exact, also where one recording was cut in two" {
+    let one = pcm_reel([PcmClip { camera: 3, from_ms: 200, to_ms: 1700 }], 30, 1)?
+    let two = pcm_reel([PcmClip { camera: 3, from_ms: 200, to_ms: 1200 }, PcmClip { camera: 3, from_ms: 1200, to_ms: 1700 }], 30, 1)?
+    let whole = pcm_render(one, pcm_policy())?
+    for i in 0..whole.len() / 2 { assert whole[2 * i] == pcm(3, 9_600 + i.to_i64()) }
+    assert pcm_render(two, pcm_policy())? == whole
+    let back = pcm_render(pcm_reel([PcmClip { camera: 3, reverse: true }], 30, 1)?, pcm_policy())?
+    for i in 0..48_000 { assert back[2 * i] == pcm(3, 47_999 - i.to_i64()) }
+}
+
+test "pitch export: a cut blends for 20 ms, moves nothing and is the same every time" {
+    let clips = [
+        PcmClip { num: 1, den: 2, to_ms: 507 }, PcmClip { from_ms: 3011, to_ms: 3500 }
+        PcmClip { num: 1, den: 4, from_ms: 5003, to_ms: 5200 }, PcmClip { reverse: true, from_ms: 7001, to_ms: 7300 }
+    ].to_vec()
+    let reel = pcm_reel(clips, 30_000, 1001)?
+    let out = pcm_render(reel, pcm_policy())?
+    // The tone itself never moves more than 0.0288 between two samples.
+    assert pcm_step(out, 0, out.len() / 2) < 0.045
+    let second = reel_sample(reel, reel.clips[1].output_start)
+    for i in freemix.replay.PITCH_HOP..reel_sample(reel, reel.clips[2].output_start) - second {
+        assert out[2 * (second + i)] == pcm(1, sample_at(3_011_000_000) + i.to_i64())
+    }
+    assert pcm_render(reel, pcm_policy())? == out
+}
+
+test "pitch export: dissolves, fades, gain and silent clips keep their exact levels and frames" {
+    let reel = pcm_reel([
+        PcmClip { num: 1, den: 2 }, PcmClip { camera: 2, num: 1, den: 2, dissolve: 10 }
+        PcmClip { sound: false }, PcmClip { camera: 2 }
+    ].to_vec(), 30, 1)?
+    reel.fade_out_frames = 9
+    let policy = pcm_policy()
+    let out = pcm_render(reel, policy)?
+    // Before the dissolve only the first tone, after it only the second.
+    // Pieces join at whole samples, which may shift a tone by up to a cent, so no window is very long.
+    for at in [4_800u64, 28_800, 57_600] {
+        assert pcm_share(out, at, 19_200, 440.0) > 0.97 && pcm_share(out, at, 19_200, 1000.0) < 0.02
+        assert pcm_share(out, 91_200 + at, 19_200, 1000.0) > 0.97 && pcm_share(out, 91_200 + at, 19_200, 440.0) < 0.02
+    }
+    let start = reel_sample(reel, reel.clips[2].output_start)
+    let sound = reel_sample(reel, reel.clips[3].output_start)
+    for i in start..sound { assert out[2 * i] == 0.0 }
+    // No voice was left to blend with, so the last clip starts exactly.
+    for i in 0..9_600 { assert out[2 * (sound + i)] == pcm(2, i.to_i64()) }
+    let last = reel_sample(reel, reel.total_frames - 1)
+    for i in 0..1_600 { assert std.f32.abs(out[2 * (last + i)] - pcm(2, 46_400 + i.to_i64()) * 0.1) < 0.00001 }
+    policy.gain_milli_db = -20_000
+    let quiet = pcm_render(reel, policy)?
+    for i in 0..out.len() { assert std.f32.abs(quiet[i] - out[i] * 0.1) < 0.00001 }
+    policy.source = .Muted
+    for x in pcm_render(reel, policy)? { assert x == 0.0 }
+    policy.source = .Camera(freemix.replay.CameraId { value: 2 })
+    policy.gain_milli_db = 0
+    assert pcm_share(pcm_render(reel, policy)?, 4_800, 19_200, 1000.0) > 0.97
+}
+
+test "pitch export: reads stay inside the clip and very short clips are safe" {
+    for limit in [1u64, 2, 500, 959, 960, 1_920, 5_000] {
+        for first in [0u64, 1, 499, 2_000, 4_999, 5_000, 9_000] {
+            for count in [960u64, 1_920, 2_880] {
+                let (from, n) = clip_part(freemix.replay.PitchRead { first, count }, limit)
+                assert n > 0 && n <= count && from + n <= limit
+                for k in first..first + count {
+                    let at = clip_place(k, limit)
+                    assert at >= from && at < from + n
+                }
+            }
+        }
+    }
+    assert clip_part(freemix.replay.PitchRead { first: 0, count: 960 }, 0) == (0, 0)
+    // Mirrored, the sound goes on without a step.
+    assert clip_place(4_999, 5_000) == 4_999 && clip_place(5_000, 5_000) == 4_999 && clip_place(5_001, 5_000) == 4_998
+    for (num, den) in [(1u64, 16u64), (1, 1), (16, 1)] {
+        let reel = pcm_reel([PcmClip { num, den, to_ms: 1 }, PcmClip { num, den, from_ms: 50, to_ms: 91, reverse: true }].to_vec(), 60_000, 1001)?
+        for x in pcm_render(reel, pcm_policy())? { assert std.f32.abs(x) <= 0.75 }
+    }
+}
+
+test "pitch export: the mode is accepted and the other limits still hold" {
+    let settings = ReplayExportSettings { width: 64, height: 48, audio: pcm_policy() }
+    assert (try ReplayExporter.new(settings)).is_ok()
+    settings.audio.gain_milli_db = 24_001
+    assert (try ReplayExporter.new(settings)).is_err()
+}

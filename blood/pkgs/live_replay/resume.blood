@@ -17,6 +17,9 @@ priv struct SavedDeck {
     angle: freemix.replay.CameraId
     sound: SavedSound
     resample: bool
+    /// Written only when true, so other decks keep the file they had.
+    @std.Json(omit_empty: true)
+    pitch: Option<bool> = .None
     gain_milli_db: i64
     cue: Option<ReplayRecall>
     recall: Option<ReplayRecall>
@@ -54,7 +57,9 @@ priv fn saved_deck(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> SavedDec
             .Camera(id) => .Camera { id: id.value },
             .Muted => .Muted,
         }
-        resample: c.audio.variable_speed == .Resample, gain_milli_db: c.audio.gain_milli_db, cue, recall: p.recall
+        resample: c.audio.variable_speed == .Resample
+        pitch: if c.audio.variable_speed == .PitchCorrect { .Some(true) } else { .None }
+        gain_milli_db: c.audio.gain_milli_db, cue, recall: p.recall
         live: p.live, permille: p.permille, playlist: p.playlist.clone(), playlist_index: p.playlist_index
     }
 }
@@ -83,6 +88,7 @@ priv fn good_place(place: Option<ReplayRecall>) -> bool {
 
 priv fn good_deck(d: SavedDeck) -> bool {
     if d.angle.value == 0 || d.gain_milli_db > 24_000 || d.gain_milli_db < -120_000 { return false }
+    if d.pitch is .Some(on) { if !on || d.resample { return false } }
     if d.sound is .Camera { id } { if id == 0 { return false } }
     if !good_place(d.cue) || !good_place(d.recall) || !is_replay_speed(d.permille) { return false }
     if d.live && d.cue is .Some(_) { return false }
@@ -158,6 +164,10 @@ priv fn knows_camera(w: Worker, camera: freemix.replay.CameraId) -> bool {
         freemix.replay.RollingSegmentCatalog.coverage_bounds(w.store.state.catalog, camera) is .Some(_)
 }
 
+priv fn saved_speed(d: SavedDeck) -> freemix.replay.VariableSpeedAudio {
+    if d.pitch == .Some(true) { .PitchCorrect } else if d.resample { .Resample } else { .Mute }
+}
+
 priv fn resume_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, d: SavedDeck, mut lost: u64) {
     let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
     if w.config.store.cameras.contains(d.angle) { c.angle = d.angle } else if d.cue is .None { lost += 1 }
@@ -172,7 +182,7 @@ priv fn resume_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, d: Save
             }
         }
     }
-    c.audio.variable_speed = if d.resample { .Resample } else { .Mute }
+    c.audio.variable_speed = saved_speed(d)
     c.audio.gain_milli_db = d.gain_milli_db
     let place = place_now(w, d.cue, mut lost)
     if place is .Some(r) {

@@ -1,0 +1,128 @@
+namespace freemix.live_replay
+
+// Decks and voices without a store: the test itself supplies the sound that `voice_audio` would read.
+
+priv fn pitch_deck(permille: i64, end_ns: i64) -> freemix.replay.ReplayChannel {
+    let c = freemix.replay.ReplayChannel.new(.A, freemix.replay.CameraId { value: 1 }, 0)
+    c.mode = .Recorded {
+        event_id: freemix.replay.EventId { value: 1 }, timeline: freemix.replay.TimelineRange { start_ns: 0, end_ns }
+    }
+    c.audio.variable_speed = .PitchCorrect
+    c.cursor_ns = 0
+    freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille })
+    c
+}
+
+/// Plays one tick of a 440 Hz tone that both cameras hear, then moves the deck like the worker does.
+priv fn pitch_tick(
+    mut c: freemix.replay.ReplayChannel, mut p: Player, mut v: freemix.replay.PitchVoice, tick: u64, mut out: Vec<f32>,
+) -> Option<DeckSound> {
+    let rate = TickRate { num: 30_000, den: 1001 }
+    let count = tick_sample(rate, tick + 1) - tick_sample(rate, tick)
+    let .Some((_, clip)) = cued(c) else { return .None }
+    let from = deck_sound(c, clip, mut p, mut v)
+    if from is .Some(s) {
+        p.skip += count
+        let sound: Vec<f32> = []
+        while v.ready() < count {
+            let r = v.request()
+            sound.clear()
+            // Position in the recording at 48 kHz, counted back from the end when playing backwards.
+            let base = (if s.reverse { s.range.end_ns } else { s.range.start_ns }).to_f64() * 0.000048
+            for n in r.first..r.first + r.count {
+                let at = if s.reverse { base - n.to_f64() } else { base + n.to_f64() }
+                let x = (0.5 * std.f64.sin(std.f64.TAU * 440.0 * at / 48_000.0)).to_f32()
+                sound.push(x)
+                sound.push(x)
+            }
+            v.feed(sound.view_of())
+        }
+        let part: Vec<f32> = []
+        v.take(count, mut part)
+        for x in part { out.push(x) }
+    }
+    freemix.replay.ReplayChannel.advance(mut c, tick_ns(rate, tick + 1) - tick_ns(rate, tick), 0)
+    p.expect_ns = c.cursor_ns
+    from
+}
+
+priv fn pitch_steps_ok(out: Vec<f32>) -> bool {
+    // A 440 Hz tone at this level never moves further between two samples than 0.0288.
+    for i in 1..out.len() / 2 { if std.f32.abs(out[2 * i] - out[2 * i - 2]) > 0.038 { return false } }
+    true
+}
+
+test "replay pitch: a deck blends through speeds, angles, direction and playlist entries with exact blocks" {
+    let c = pitch_deck(500, 60_000_000_000)
+    let p = Player {}
+    let v = freemix.replay.PitchVoice.new()
+    let out: Vec<f32> = []
+    for tick in 0..60 {
+        if tick == 10 { freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille: 250 }) }
+        if tick == 20 { c.angle = freemix.replay.CameraId { value: 2 } }
+        if tick == 30 { freemix.replay.ReplayChannel.play(mut c, freemix.replay.RATE_FORWARD_1X) }
+        // `cue_entry` resets the player but keeps the voice.
+        if tick == 40 {
+            c.cursor_ns = 7_000_000_000
+            p = Player {}
+        }
+        if tick == 50 { freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille: -500 }) }
+        let begins = tick % 10 == 0
+        assert pitch_tick(mut c, mut p, mut v, tick, mut out) is .Some(_)
+        assert (p.skip < 1700) == begins
+    }
+    // Sixty ticks at 30000/1001 are exactly 96096 samples.
+    assert out.len() == 2 * 96_096 && pitch_steps_ok(out)
+}
+
+test "replay pitch: pausing, muting and other policies drop the voice, and a failed read resumes in place" {
+    let c = pitch_deck(500, 60_000_000_000)
+    let p = Player {}
+    let v = freemix.replay.PitchVoice.new()
+    let out: Vec<f32> = []
+    for tick in 0..3 { let _ = pitch_tick(mut c, mut p, mut v, tick, mut out) }
+    // What `deck_audio` does after a read fails: time went on, the sound is gone.
+    let skip = p.skip
+    v.stop()
+    let clip = freemix.replay.TimelineRange { start_ns: 0, end_ns: 60_000_000_000 }
+    assert deck_sound(c, clip, mut p, mut v) is .Some(_) && p.skip == skip
+    assert v.request().first == skip / 2 && v.is_playing()
+    freemix.replay.ReplayChannel.pause(mut c)
+    assert deck_sound(c, clip, mut p, mut v) is .None && !v.is_playing() && !p.playing
+    freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille: 500 })
+    assert deck_sound(c, clip, mut p, mut v) is .Some(_) && v.is_playing() && p.skip == 0
+    c.audio.source = .Muted
+    assert deck_sound(c, clip, mut p, mut v) is .None && !v.is_playing()
+    c.audio.source = .FollowAngle
+    c.audio.variable_speed = .Resample
+    assert deck_sound(c, clip, mut p, mut v) is .Some(_) && !v.is_playing()
+    c.audio.variable_speed = .Mute
+    assert deck_sound(c, clip, mut p, mut v) is .None
+}
+
+test "replay pitch: the saved decks keep the setting, and files without it do not change" {
+    let c = pitch_deck(500, 1_000_000_000)
+    let deck = saved_deck(c, ReplayPlayer {})
+    assert deck.pitch == .Some(true) && !deck.resample && good_deck(deck) && saved_speed(deck) == .PitchCorrect
+    let text = std.json.encode<SavedDeck>(deck)
+    assert text.contains("\"pitch\":true") && std.json.decode<SavedDeck>(text)? == deck
+    deck.resample = true
+    assert !good_deck(deck)
+    for old in [freemix.replay.VariableSpeedAudio.Mute, .Resample] {
+        c.audio.variable_speed = old
+        let plain = saved_deck(c, ReplayPlayer {})
+        let kept = std.json.encode<SavedDeck>(plain)
+        assert !kept.contains("pitch") && std.json.decode<SavedDeck>(kept)? == plain && saved_speed(plain) == old
+    }
+}
+
+test "replay pitch: the launch setting wins over saved decks only when it is given" {
+    let config = test_config("/unused")
+    let decks = freemix.replay.ReplayDecks.new(freemix.replay.CameraId { value: 1 }, freemix.replay.CameraId { value: 2 }, 0)
+    decks.a.audio.variable_speed = .Resample
+    launch_audio(mut decks, config)
+    assert decks.a.audio.variable_speed == .Resample && decks.b.audio.variable_speed == .Mute
+    config.variable_audio = .Some(.PitchCorrect)
+    launch_audio(mut decks, config)
+    assert decks.a.audio.variable_speed == .PitchCorrect && decks.b.audio.variable_speed == .PitchCorrect
+}

@@ -61,6 +61,7 @@ pub struct DaemonRuntimeOptions {
     guests: GuestLaunch = GuestLaunch {}
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
+    replay_audio: Option<freemix.replay.VariableSpeedAudio> = .None
     mic_automix: Option<MicLaunch> = .None
     plugins: PluginLaunch = PluginLaunch {}
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
@@ -117,6 +118,7 @@ priv struct Credentials {
     discs: DiscLaunch = DiscLaunch {}
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
+    replay_audio: Option<freemix.replay.VariableSpeedAudio> = .None
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
     device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
     headphones: HeadphoneGrant = HeadphoneGrant {}
@@ -150,7 +152,8 @@ priv fn extract_extra_tokens(
             continue
         }
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" && name != "--input-triggers" && name != "--social" && !is_iso_option(name) && !is_headphone_option(name) &&
+            name != "--data-feeds" && name != "--input-triggers" && name != "--social" && name != "--replay-audio" &&
+            !is_iso_option(name) && !is_headphone_option(name) &&
             !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
             !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) && !is_disc_option(name) {
             filtered.push(raw.clone())
@@ -166,6 +169,18 @@ priv fn extract_extra_tokens(
             args[at - 1].clone()
         }
         if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if name == "--replay-audio" {
+            if secrets.replay_audio.is_some() {
+                fail freemix.daemon_arguments.ArgError { message: "duplicate option `--replay-audio`" }
+            }
+            secrets.replay_audio = .Some(match value {
+                "pitch" => freemix.replay.VariableSpeedAudio.PitchCorrect,
+                "resample" => .Resample,
+                "mute" => .Mute,
+                _ => fail freemix.daemon_arguments.ArgError { message: "--replay-audio expects pitch, resample or mute" },
+            })
+            continue
+        }
         if is_headphone_option(name) {
             headphone_option(mut secrets.headphones, name, value)?
             continue
@@ -305,6 +320,9 @@ pub fn daemon_help_text() -> str {
     out.push("  Replay records the cameras selected in project settings; grant each with\n")
     out.push("  --allow-replay. Choose a dedicated --replay-dir and a separate existing\n")
     out.push("  --replay-export-dir. An empty camera selection keeps playback available.\n")
+    out.push("  --replay-audio MODE            slow and fast sound for both decks and reel exports:\n")
+    out.push("                                pitch (preserve pitch), resample or mute. Without a\n")
+    out.push("                                choice, decks resume their mode and exports resample.\n")
     out.push("  --recover-to-checkpoint archives the old journal in journal/ before discarding\n")
     out.push("  uncheckpointed edits. It requires an existing, valid project manifest.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
@@ -606,6 +624,12 @@ priv fn resolve_options_with_tokens(
             check_rendition_launch(renditions, options.native, options.key_fill)?
             options.renditions = move renditions
             options.linear_video = secrets.linear_video
+            if secrets.replay_audio.is_some() {
+                if !(options.native is .Some(c) && c.replay_dir.is_some()) {
+                    fail freemix.daemon_arguments.ArgError { message: "--replay-audio requires --native-media and --replay-dir" }
+                }
+                options.replay_audio = secrets.replay_audio
+            }
             check_virtual_launch(secrets.virtual_cameras, options.native.is_some())?
             options.virtual_cameras = move secrets.virtual_cameras
             check_device_ports(secrets.device_ports, options.native.is_some())?

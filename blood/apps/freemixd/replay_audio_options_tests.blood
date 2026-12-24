@@ -1,0 +1,22 @@
+namespace freemixd_main
+
+// Parsing only. The test does not mount a store or open a file.
+test "pitch launch: audio modes require replay and never grant any camera" {
+    assert opt_error(iso_args(["--replay-audio=pitch"])).contains("--replay-dir")
+    assert opt_error(iso_args(["--native-media", "--replay-audio=mute"])).contains("--replay-dir")
+    let args = iso_args(["--native-media", "--allow-replay=2", "--replay-dir=/media/replay", "--replay-export-dir=/media/exports"])
+    assert opt_serve(args)?.replay_audio.is_none()
+    for (name, mode) in [("mute", freemix.replay.VariableSpeedAudio.Mute), ("resample", .Resample), ("pitch", .PitchCorrect)] {
+        let test_args = args.clone()
+        test_args.push("--replay-audio=${name}")
+        let options = opt_serve(test_args)?
+        assert options.replay_audio == .Some(mode)
+        assert options.native is .Some(c) && c.replay_inputs == [2u64] && c.capture_inputs.is_empty()
+        test_args.push("--replay-audio")
+        test_args.push("mute")
+        assert opt_error(test_args).contains("duplicate")
+    }
+    args.push("--replay-audio=unknown")
+    assert opt_error(args).contains("pitch, resample or mute") && !opt_error(args).contains("unknown")
+    assert daemon_help_text().contains("--replay-audio")
+}

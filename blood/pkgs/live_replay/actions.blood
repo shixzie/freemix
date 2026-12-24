@@ -202,7 +202,13 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
 /// Otherwise a second cue at the same time can suppress its first picture.
 priv fn reset_output(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
     ReplayFeed.clear(deck)
-    if deck == .A { w.a = Player {} } else { w.b = Player {} }
+    if deck == .A {
+        w.a = Player {}
+        w.voice_a.stop()
+    } else {
+        w.b = Player {}
+        w.voice_b.stop()
+    }
 }
 
 /// Makes a deck's next tick read its picture again, because the last one may have been cleared.
@@ -356,7 +362,6 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             .Done
         }
         .Audio { deck, policy } => {
-            if policy.variable_speed == .PitchCorrect { refuse("pitch correction is not supported")? }
             if policy.gain_milli_db > 24_000 || policy.gain_milli_db < -120_000 { refuse("gain is out of range")? }
             if policy.source is .Camera(id) { if !knows_camera(w, id) { refuse("camera ${id.value} is not recorded")? } }
             freemix.replay.ReplayDecks.set_audio_policy(mut w.decks, deck, policy)

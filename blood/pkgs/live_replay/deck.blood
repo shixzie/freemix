@@ -44,11 +44,15 @@ priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId,
     }
 }
 
-/// One tick of a deck's sound, always `count` stereo samples.
-priv fn deck_audio(
-    s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
-    count: u64, mut out: Vec<f32>,
-) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+/// Where a deck's sound comes from during one tick.
+@derive(Copy, Eq, Show)
+priv struct DeckSound { camera: freemix.replay.CameraId, range: freemix.replay.TimelineRange, reverse: bool }
+
+/// Follows the deck for one tick, or stops its sound. A deck that keeps playing through a new angle, speed
+/// or playlist entry starts a new clip here, which a pitch-corrected voice blends into.
+priv fn deck_sound(
+    c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player, mut voice: freemix.replay.PitchVoice,
+) -> Option<DeckSound> {
     let rate = c.rate.permille
     let camera: Option<freemix.replay.CameraId> = match c.audio.source {
         .FollowAngle => .Some(c.angle),
@@ -56,18 +60,15 @@ priv fn deck_audio(
         .Muted => .None,
     }
     let moving = rate != 0 && (c.transport == .Playing || c.transport == .Shuttle)
-    let audible = moving && (rate == 1000 || c.audio.variable_speed == .Resample)
-    let .Some(from) = camera else {
-        silence(count, mut out)
+    let audible = moving && (rate == 1000 || c.audio.variable_speed != .Mute)
+    let from = camera ?? c.angle
+    if camera is .None || !audible {
         p.playing = false
-        return
+        voice.stop()
+        return .None
     }
-    if !audible {
-        silence(count, mut out)
-        p.playing = false
-        return
-    }
-    if !p.playing || p.camera != from.value || p.permille != rate || p.expect_ns != c.cursor_ns {
+    let begin = !p.playing || p.camera != from.value || p.permille != rate || p.expect_ns != c.cursor_ns
+    if begin {
         p.playing = true
         p.camera = from.value
         p.permille = rate
@@ -80,19 +81,65 @@ priv fn deck_audio(
     } else {
         freemix.replay.TimelineRange { start_ns: p.base_ns, end_ns: clip.end_ns }
     }
-    let size = freemix.replay.abs_i64(rate).to_u64()
-    let speed = freemix.replay.ReelSpeed { numerator: size, denominator: 1000 }
-    if rate == 1000 { speed = freemix.replay.REEL_SPEED_REAL_TIME }
+    if c.audio.variable_speed != .PitchCorrect { voice.stop() } else if begin || !voice.is_playing() {
+        // After a tick that could not be read, `skip` still says where the sound has to be.
+        voice.start(freemix.replay.abs_i64(rate).to_u64(), 1000, clip_samples(range), p.skip)
+    }
+    .Some(DeckSound { camera: from, range, reverse })
+}
+
+priv fn clip_samples(r: freemix.replay.TimelineRange) -> u64 {
+    let ns = std.num.max<i64>(r.end_ns - r.start_ns, 0).to_u64()
+    let rate = freemix.replay_io.REPLAY_AUDIO_RATE
+    ns / 1_000_000_000 * rate + ns % 1_000_000_000 * rate / 1_000_000_000
+}
+
+/// One tick of a deck's sound, always `count` stereo samples.
+priv fn deck_audio(
+    s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
+    mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>,
+) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+    let .Some(from) = deck_sound(c, clip, mut p, mut voice) else {
+        silence(count, mut out)
+        return
+    }
     let skip = p.skip
     // Time passes even when this tick cannot be read.
     p.skip += count
-    if (try s.audio_at(from, range, speed, reverse, skip, count, mut out)) is .Err(e) {
+    let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
+        let speed = freemix.replay.ReelSpeed { numerator: freemix.replay.abs_i64(p.permille).to_u64(), denominator: 1000 }
+        if p.permille == 1000 { speed = freemix.replay.REEL_SPEED_REAL_TIME }
+        try s.audio_at(from.camera, from.range, speed, from.reverse, skip, count, mut out)
+    }
+    if got is .Err(e) {
         silence(count, mut out)
+        voice.stop()
         fail e
     }
     if c.audio.gain_milli_db != 0 {
         let gain = std.f64.pow(10.0, c.audio.gain_milli_db.to_f64() / 20_000.0).to_f32()
         for i in 0..out.len() { out[i] = out[i] * gain }
+    }
+}
+
+/// Reads the source at real time, a bounded piece per hop, for a voice that changes its speed.
+priv fn voice_audio(
+    s: freemix.replay_io.ReplayStore, from: DeckSound, mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>,
+) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+    let sound: Vec<f32> = []
+    while voice.ready() < count {
+        let r = voice.request()
+        s.audio_at(from.camera, from.range, freemix.replay.REEL_SPEED_REAL_TIME, from.reverse, r.first, r.count, mut sound)?
+        voice.feed(sound.view_of())
+    }
+    voice.take(count, mut out)
+}
+
+/// A launch setting for both decks wins over what they were saved with.
+priv fn launch_audio(mut decks: freemix.replay.ReplayDecks, c: LiveReplayConfig) {
+    if c.variable_audio is .Some(x) {
+        decks.a.audio.variable_speed = x
+        decks.b.audio.variable_speed = x
     }
 }
 

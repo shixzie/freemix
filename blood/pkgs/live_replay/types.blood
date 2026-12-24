@@ -24,6 +24,9 @@ pub struct LiveReplayConfig {
     /// grant; an explicit empty list leaves playback and exports available.
     pub recording: Option<Vec<freemix.replay.CameraId>> = .None
     pub resample_audio: bool = false
+    /// How both decks sound at other speeds, also after a restart. Without it they keep what was saved,
+    /// or start from `resample_audio`. `PitchCorrect` keeps the pitch.
+    pub variable_audio: Option<freemix.replay.VariableSpeedAudio> = .None
     /// Frames each camera may have waiting for the disk.
     pub queue_frames: u64 = 60
     /// Bytes all cameras together may have waiting. The worker holds one more frame.

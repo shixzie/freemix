@@ -19,6 +19,9 @@ priv struct Worker {
     tick: u64 = 0
     a: Player = Player {}
     b: Player = Player {}
+    /// Pitch-corrected sound of each deck. Kept through a `Player` reset so that playlist entries blend.
+    voice_a: freemix.replay.PitchVoice
+    voice_b: freemix.replay.PitchVoice
     export: freemix.replay_io.ExportStep = .Idle
     unsaved: bool = false
     retry_ns: u64 = 0
@@ -71,9 +74,11 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
         config: c.clone(), recording, store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
         decks, marks: freemix.replay.ReplayMarks.new(), sequences, rates: c.store.cameras.map { id => CameraRate { id } }
+        voice_a: freemix.replay.PitchVoice.new(), voice_b: freemix.replay.PitchVoice.new()
         rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
     resume_decks(mut w)
+    launch_audio(mut w.decks, c)
     align_live_angles(mut w)
     w
 }
@@ -144,14 +149,22 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
     let p = if id == .A { w.a } else { w.b }
     let .Some((event, clip)) = cued(c) else {
         p = Player {}
-        if id == .A { w.a = p } else { w.b = p }
+        if id == .A {
+            w.a = p
+            w.voice_a.stop()
+        } else {
+            w.b = p
+            w.voice_b.stop()
+        }
         return .None
     }
     let out = ReplayOutput {
         event, position_ns: c.cursor_ns, picture: .None, audio: [], lost_samples: 0,
         moving: c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle),
     }
-    if (try deck_audio(w.store, c, clip, mut p, count, mut out.audio)) is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
+    let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio) }
+        else { try deck_audio(w.store, c, clip, mut p, mut w.voice_b, count, mut out.audio) }
+    if heard is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
     if picture {
         // Reading the same picture again, or the same broken one, would only load the disk.
         let shown = match (try freemix.replay.SourceTimeline.resolve(w.store.timeline, c.angle, c.cursor_ns)) {

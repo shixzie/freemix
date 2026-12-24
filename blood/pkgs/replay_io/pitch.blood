@@ -1,0 +1,175 @@
+namespace freemix.replay_io
+
+// Pitch-corrected export sound. `PitchMix` decides and mixes without touching the store: `begin` a frame,
+// `give` what `wants` names until it wants nothing, then `finish`. Frames have to come in order.
+//
+// A clip after a cut fades in over the end of the one before it, 20 ms from the cut on, so that nothing
+// moves in time. Only sound inside the trimmed clips is used: where a voice looks past the end of its
+// clip it gets the last samples mirrored, which goes on without a step.
+
+/// A piece of a clip at real time, in samples from where playback of it begins.
+@derive(Copy, Eq, Show)
+priv struct ClipRead {
+    camera: freemix.replay.CameraId
+    source: freemix.replay.TimelineRange
+    reverse: bool
+    first: u64
+    count: u64
+}
+
+/// The sound of one clip that is on screen.
+priv struct ClipVoice {
+    clip: u64
+    camera: freemix.replay.CameraId
+    source: freemix.replay.TimelineRange
+    reverse: bool
+    /// Samples of the source that may be read.
+    limit: u64
+    /// Output samples of the clip that were mixed.
+    next: u64
+    voice: freemix.replay.PitchVoice
+}
+
+/// At most two voices, because no more than two clips overlap.
+priv struct PitchMix {
+    voices: Vec<ClipVoice>
+    count: u64
+    part: Vec<f32>
+}
+
+priv fn new_pitch_mix() -> PitchMix { PitchMix { voices: [], count: 0, part: [] } }
+
+priv fn reel_sample(reel: freemix.replay.CompiledReel, frame: u64) -> u64 {
+    freemix.replay.CompiledReel.frame_start_sample(reel, frame, REPLAY_AUDIO_RATE)
+}
+
+/// Output samples of a clip. The last frame is played to its end, also when the clip ends within it.
+priv fn clip_output(reel: freemix.replay.CompiledReel, clip: freemix.replay.CompiledClip) -> u64 {
+    reel_sample(reel, freemix.replay.CompiledClip.output_end(clip)) - reel_sample(reel, clip.output_start)
+}
+
+/// The camera a clip's sound comes from, if it has any.
+priv fn clip_camera(clip: freemix.replay.CompiledClip, policy: freemix.replay.AudioPolicy) -> Option<freemix.replay.CameraId> {
+    if !clip.program_audio { return .None }
+    match policy.source {
+        .FollowAngle => .Some(clip.angle),
+        .Camera(id) => .Some(id),
+        .Muted => .None,
+    }
+}
+
+/// Clips that were one recording at real time stay sample exact across the cut between them.
+priv fn clip_goes_on(old: ClipVoice, before: freemix.replay.CompiledClip, clip: freemix.replay.CompiledClip, camera: freemix.replay.CameraId) -> bool {
+    old.camera == camera && before.speed.is_real_time() && clip.speed.is_real_time() && !before.reverse && !clip.reverse &&
+        sample_at(before.source.start_ns) + old.limit.to_i64() == sample_at(clip.source.start_ns)
+}
+
+priv fn mix_begin(
+    mut m: PitchMix, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
+) {
+    let start = reel_sample(reel, frame.output_frame)
+    m.count = reel_sample(reel, frame.output_frame + 1) - start
+    let old = std.mem.take(mut m.voices)
+    for layer in frame.layers {
+        let index = layer.plan.clip_index
+        let clip = reel.clips[index]
+        let .Some(camera) = clip_camera(clip, policy) else { continue }
+        let skip = start - reel_sample(reel, clip.output_start)
+        let real_time = clip.speed.is_real_time()
+        let v = ClipVoice {
+            clip: index, camera, source: clip.source, reverse: clip.reverse, next: skip, voice: freemix.replay.PitchVoice.new()
+            limit: if real_time { clip_output(reel, clip) } else {
+                (sample_at(clip.source.end_ns) - sample_at(clip.source.start_ns)).to_u64()
+            }
+        }
+        let same: Option<u64> = .None
+        let before: Option<u64> = .None
+        for i in 0..old.len() {
+            if old[i].clip == index && old[i].next == skip { same = .Some(i) }
+            if old[i].clip + 1 == index && skip == 0 && clip.transition_in_frames == 0 { before = .Some(i) }
+        }
+        if same is .Some(i) {
+            v.voice = std.mem.replace(mut old[i].voice, freemix.replay.PitchVoice.new())
+        } else {
+            if before is .Some(i) {
+                let last = reel.clips[index - 1]
+                if old[i].next == clip_output(reel, last) && !clip_goes_on(old[i], last, clip, camera) {
+                    v.voice = std.mem.replace(mut old[i].voice, freemix.replay.PitchVoice.new())
+                }
+            }
+            v.voice.start(clip.speed.numerator, clip.speed.denominator, v.limit, skip)
+        }
+        m.voices.push(move v)
+    }
+}
+
+/// The voice that has too little sound for this frame.
+priv fn mix_short(m: PitchMix) -> Option<u64> {
+    for i in 0..m.voices.len() { if m.voices[i].voice.ready() < m.count { return .Some(i) } }
+    .None
+}
+
+/// Where a voice's sample is in the clip, mirrored behind its end.
+priv fn clip_place(n: u64, limit: u64) -> u64 { if n < limit { n } else { (2 * limit).saturating_sub(n + 1) } }
+
+/// The shortest read with every sample of a request, never longer than the request or outside the clip.
+priv fn clip_part(r: freemix.replay.PitchRead, limit: u64) -> (u64, u64) {
+    if limit == 0 || r.count == 0 { return (0, 0) }
+    let last = r.first + r.count - 1
+    let a = clip_place(r.first, limit)
+    let b = clip_place(last, limit)
+    let high = if r.first < limit && last >= limit { limit - 1 } else { std.num.max<u64>(a, b) }
+    let low = std.num.min<u64>(a, b)
+    (low, high - low + 1)
+}
+
+priv fn mix_wants(m: PitchMix) -> Option<ClipRead> {
+    let .Some(i) = mix_short(m) else { return .None }
+    let (first, count) = clip_part(m.voices[i].voice.request(), m.voices[i].limit)
+    .Some(ClipRead { camera: m.voices[i].camera, source: m.voices[i].source, reverse: m.voices[i].reverse, first, count })
+}
+
+/// Takes the interleaved stereo that `wants` named.
+priv fn mix_give(mut m: PitchMix, sound: [f32]) {
+    let .Some(i) = mix_short(m) else { return }
+    let limit = m.voices[i].limit
+    let r = m.voices[i].voice.request()
+    let (first, count) = clip_part(r, limit)
+    assert sound.len() == 2 * count
+    m.part.clear()
+    for n in r.first..r.first + r.count {
+        let at = clip_place(n, limit)
+        for c in 0..2 { m.part.push(if count == 0 { 0.0f32 } else { sound[2 * (at - first) + c] }) }
+    }
+    m.voices[i].voice.feed(m.part.view_of())
+}
+
+/// Mixes the frame like the other modes do: the same gain, fades and dissolve weights.
+priv fn mix_finish(mut m: PitchMix, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy, mut out: Vec<f32>) {
+    out.clear()
+    for _ in 0..m.count * 2 { out.push(0.0) }
+    let gain = std.f64.pow(10.0, policy.gain_milli_db.to_f64() / 20_000.0)
+    let fade = gain * frame.fade.numerator.to_f64() / frame.fade.denominator.to_f64()
+    for i in 0..m.voices.len() {
+        for layer in frame.layers {
+            if layer.plan.clip_index != m.voices[i].clip { continue }
+            m.voices[i].voice.take(m.count, mut m.part)
+            m.voices[i].next += m.count
+            let level = (fade * layer.plan.weight.numerator.to_f64() / layer.plan.weight.denominator.to_f64()).to_f32()
+            for n in 0..out.len() { out[n] = out[n] + m.part[n] * level }
+        }
+    }
+}
+
+/// `render_audio` for `PitchCorrect`.
+priv fn render_pitched(
+    s: ReplayStore, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
+    mut mix: PitchMix, mut part: Vec<f32>, mut out: Vec<f32>,
+) needs { std.sys.Fs } fails { ReplayIoError } {
+    mix_begin(mut mix, reel, frame, policy)
+    while mix_wants(mix) is .Some(r) {
+        s.audio_at(r.camera, r.source, freemix.replay.REEL_SPEED_REAL_TIME, r.reverse, r.first, r.count, mut part)?
+        mix_give(mut mix, part.view_of())
+    }
+    mix_finish(mut mix, frame, policy, mut out)
+}
