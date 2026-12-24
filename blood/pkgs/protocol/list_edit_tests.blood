@@ -1,0 +1,61 @@
+namespace freemix.protocol
+
+priv fn lw_options() -> MediaListOptionsSpec {
+    MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .None,
+        transition: MediaListTransitionSpec { kind: .Cut, duration_frames: 1 } }
+}
+
+priv fn lw_ok(operation: ListEditOperation) -> bool {
+    (try ListEditCommand { input: 5, operation: operation.clone() }.validate()).is_ok()
+}
+
+test "list edit: commands survive the wire and only valid ones pass" {
+    let file = ListEditItem { uri: "asset://a.mp4", title: .Some("A"), mark_in: 2, mark_out: .Some(9) }
+    let good: Vec<ListEditOperation> = [
+        .Create { items: [file.clone()], options: lw_options() }, .Insert { items: [file.clone()], index: .Some(0) },
+        .ImportM3u { text: "a.mp4\n", folder: "", index: .None }, .Remove { items: [1, 2] }, .Reorder { items: [2, 1] },
+        .Replace { item: 1, uri: "asset://b.mp4", title: .None }, .Trim { item: 1, mark_in: 0, mark_out: .None },
+        .Rename { item: 1, title: .None }, .Options { options: lw_options() }, .Select { item: 1 },
+    ]
+    for operation in good {
+        assert lw_ok(operation)
+        let command = ListEditCommand { input: 5, operation: operation.clone() }
+        assert std.json.decode<ListEditCommand>(std.json.encode(command))? == command
+    }
+    assert !lw_ok(.Remove { items: [] }) && !lw_ok(.Remove { items: [1, 1] }) && !lw_ok(.Reorder { items: [0] })
+    assert !lw_ok(.Trim { item: 1, mark_in: 4, mark_out: .Some(4) }) && !lw_ok(.Select { item: MAX_MEDIA_LIST_ITEM_ID + 1 })
+    assert !lw_ok(.Insert { items: [], index: .None }) && !lw_ok(.ImportM3u { text: "", folder: "", index: .None })
+    assert !lw_ok(.ImportM3u { text: "x".repeat(MAX_LIST_EDIT_TEXT_BYTES + 1), folder: "", index: .None })
+    let wide: Vec<ListEditItem> = []
+    for i in 0..60 { wide.push(ListEditItem { uri: "asset://${"x".repeat(1000)}.mp4" }) }
+    assert !lw_ok(.Insert { items: wide, index: .None })
+    assert (try ListEditCommand { input: 0, operation: .Select { item: 1 } }.validate()).is_err()
+}
+
+test "list edit: graphics edits, operators select, browsers get nothing" {
+    let edit = ListEditCommand { input: 5, operation: .Remove { items: [1] } }
+    let select = ListEditCommand { input: 5, operation: .Select { item: 1 } }
+    assert edit.allowed(.Graphics, false) && edit.allowed(.Admin, false) && !edit.allowed(.Operator, false)
+    assert select.allowed(.Operator, false) && select.allowed(.Admin, false) && !select.allowed(.Graphics, false)
+    for role in [Role.Graphics, .Operator, .Admin] {
+        assert !edit.allowed(role, true) && !select.allowed(role, true) && !ListEditPart.Lists.allowed(role, true)
+    }
+    assert !ListEditPart.M3u { input: 5 }.allowed(.Operator, false) && ListEditPart.Lists.allowed(.Operator, false)
+}
+
+test "list edit: later pages name their revision and an empty page only ends a list" {
+    let req = ListEditRequest { request_id: "r1", part: .Items { input: 5, search: "" } }
+    assert (try req.validate()).is_ok()
+    req.offset = 3
+    assert (try req.validate()).is_err()
+    req.at = .Some(8)
+    assert (try req.validate()).is_ok()
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let row = ListEditSummary { input: 5, name: "Movie", items: 2, locked: false }
+    let msg = ListEditMessage { request_id: "r1", server, revision: 8, reply: .Lists { offset: 0, total: 2, lists: [row] } }
+    assert (try msg.validate()).is_ok() && msg.next_offset() == .Some(1)
+    msg.reply = .Lists { offset: 0, total: 2, lists: [] }
+    assert (try msg.validate()).is_err()
+    msg.reply = .M3u { input: 5, text: "a.mp4" }
+    assert msg.safe_for(.Graphics, false) && !msg.safe_for(.Operator, false) && !msg.safe_for(.Admin, true)
+}

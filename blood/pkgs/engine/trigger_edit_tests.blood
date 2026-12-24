@@ -1,0 +1,116 @@
+namespace freemix.engine
+
+priv fn tee_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+
+priv fn tee_rule(id: u64, input: u64, event: freemix.model.InputTriggerEvent = freemix.model.InputTriggerEvent.TransitionIn,
+    shortcut: u64 = 1) -> freemix.model.InputTriggerRule {
+    freemix.model.InputTriggerRule { id, input: tee_in(input), event: event.clone(), shortcut }
+}
+
+priv fn tee_show() -> ShowState {
+    let show = ShowState.demo()
+    for id in 1..=2u64 {
+        show.shortcuts.push(freemix.model.Shortcut { id, name: "Key ${id}", action: .Actions { actions: [.Cut] } })
+    }
+    show
+}
+
+priv fn tee_edit(input: u64, rules: Vec<freemix.model.InputTriggerRule>, generation: u64 = 0) -> InputTriggerEdit {
+    InputTriggerEdit { input: tee_in(input), generation, rules: rules.clone() }
+}
+
+priv fn tee_issue(show: ShowState, rows: Vec<freemix.model.InputTriggerRule>, edit: InputTriggerEdit) -> str {
+    match plan_input_triggers(show, rows, edit) {
+        .Ok(_) => "",
+        .Err(why) => if why.fields.is_empty() { "?" } else { why.fields[0].code.clone() },
+    }
+}
+
+test "trigger edit: an edit and its inverse are exact and a repeated edit changes nothing" {
+    let show = tee_show()
+    let rows: Vec<freemix.model.InputTriggerRule> = [tee_rule(1, 1), tee_rule(5, 2), tee_rule(3, 2), tee_rule(4, 3)]
+    let edit = tee_edit(2, [tee_rule(3, 2), tee_rule(6, 2, .OverlayOut, 2)])
+    let back = input_triggers_inverse(rows, edit)
+    let .Ok(.Some(next)) = plan_input_triggers(show, rows, edit) else { assert false; return }
+    assert (next.map { row => row.id }) == [1, 3, 6, 4]
+    assert plan_input_triggers(show, next, edit) == .Ok(.None)
+    assert replay_input_triggers(show, next, back) == .Ok(.Some(rows.clone()))
+    assert replay_input_triggers(show, rows, edit) == .Ok(.Some(next))
+}
+
+test "trigger edit: padlocks, a reopened input and rules that cannot run are refused" {
+    let show = tee_show()
+    let good = tee_edit(2, [tee_rule(1, 2)])
+    let locked = show.clone()
+    locked.inputs[1].locked = true
+    let closed = show.clone()
+    closed.project_locked = true
+    assert tee_issue(locked, [], good) == "input_locked" && tee_issue(closed, [], good) == "project_locked"
+    assert replay_input_triggers(locked, [], good).is_err() && replay_input_triggers(closed, [], good).is_err()
+    assert tee_issue(show, [], tee_edit(2, [tee_rule(1, 2)], 9)) == "input_changed"
+    assert tee_issue(show, [], tee_edit(8, [])) == "unknown_input"
+    assert tee_issue(show, [], tee_edit(2, [tee_rule(1, 2, .TransitionIn, 7)])) == "unknown_shortcut"
+    assert tee_issue(show, [], tee_edit(2, [tee_rule(1, 2, .Completed)])) == "wrong_input"
+    assert tee_issue(show, [tee_rule(1, 1)], good) == "id_in_use"
+    assert tee_issue(show, [], tee_edit(2, [tee_rule(1, 2, .PlaybackTime { frames: 0 })])) == "invalid_trigger"
+    // A disabled rule is checked as well: enabling it is a separate edit.
+    let off = tee_rule(1, 2, .TransitionIn, 7)
+    off.enabled = false
+    assert tee_issue(show, [], tee_edit(2, [off])) == "unknown_shortcut"
+}
+
+test "trigger edit: an old rule that no longer fits may stay while others are repaired" {
+    let show = tee_show()
+    let stale = tee_rule(1, 2, .Completed)
+    assert input_trigger_issue(show, stale) == .Some(.WrongInput { rule: 1 })
+    let .Ok(.Some(next)) = plan_input_triggers(show, [stale.clone()], tee_edit(2, [stale.clone(), tee_rule(2, 2)])) else { assert false; return }
+    assert next.len() == 2
+    assert plan_input_triggers(show, next, tee_edit(2, [tee_rule(2, 2)])) == .Ok(.Some([tee_rule(2, 2)].to_vec()))
+}
+
+test "trigger edit: undo after a reopen still works and a missing target changes nothing" {
+    let show = tee_show()
+    show.inputs[1].generation = 5
+    let edit = tee_edit(2, [tee_rule(1, 2)])
+    assert replay_input_triggers(show, [], edit) == .Ok(.Some([tee_rule(1, 2)].to_vec()))
+    assert replay_input_triggers(show, [], tee_edit(9, [tee_rule(1, 9)])) == .Ok(.None)
+    assert replay_input_triggers(show, [], tee_edit(2, [tee_rule(1, 2, .TransitionIn, 7)])) == .Ok(.None)
+    assert check_trigger_shortcut([tee_rule(1, 2)], 2).is_ok() && check_trigger_shortcut([tee_rule(1, 2)], 1).is_err()
+}
+
+test "trigger edit: a replaced watch drops only what the leaving rule had seen" {
+    let show = tee_show()
+    let stays = tee_rule(1, 2)
+    let watch = InputTriggerWatch.off()
+    watch.replace_rules([stays.clone(), tee_rule(2, 2)], show)
+    let out = step(show, .Cut)
+    watch.observe(out.show, out.events, 4)
+    watch.replace_rules([stays, tee_rule(3, 1)], out.show)
+    let seen = watch.drain()
+    assert seen.len() == 1 && seen[0] is .Hit { rule: 1, frame: 4, .. }
+    let back = step(out.show, .Cut)
+    watch.observe(back.show, back.events, 5)
+    assert watch.drain().len() == 1
+    watch.replace_rules([], back.show)
+    assert watch.is_off()
+    // Off again and on again starts from the picture it finds.
+    let on_air = step(back.show, .TakeOverlay { channel: 1, source: tee_in(3) })
+    watch.replace_rules([tee_rule(4, 3, .OverlayIn)], on_air.show)
+    watch.observe(on_air.show, [], 6)
+    assert watch.drain().is_empty()
+}
+
+test "trigger edit: what a rule leads to changes with the action and with any script behind it" {
+    let show = tee_show()
+    show.shortcuts[1].action = .Script { script: 4 }
+    show.scripts.push(ShowScript { script: 4, name: "Go", source: "cut" })
+    let plain = input_trigger_reach(show, 1)
+    let script = input_trigger_reach(show, 2)
+    assert plain.is_some() && input_trigger_reach(show, 9).is_none()
+    let named = show.clone()
+    named.shortcuts[0].name = "Other name"
+    named.scripts[0].source = "wait 1"
+    assert input_trigger_reach(named, 1) == plain && input_trigger_reach(named, 2) != script
+    named.shortcuts[0].enabled = false
+    assert input_trigger_reach(named, 1) != plain
+}

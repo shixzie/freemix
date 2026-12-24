@@ -1,0 +1,296 @@
+namespace freemix.protocol
+
+// Saved trigger rules of an input over the wire (IN-027). Saving a rule and
+// letting it act are separate rights: editors save, operators arm. A rule
+// names a shortcut by its number and never says what that shortcut does.
+// Reading, saving and arming are for native sessions.
+
+pub const MAX_TRIGGER_EDIT_RULES: u64 = 64
+pub const MAX_TRIGGER_EDIT_FRAMES: u32 = 90_000
+pub const MAX_TRIGGER_EDIT_CLOCK_MS: i64 = 360_000_000
+pub const MAX_TRIGGER_EDIT_CLOCK_BYTES: u64 = 64
+/// Room for one answer. Every rule a project can hold fits.
+pub const MAX_TRIGGER_EDIT_BYTES: u64 = 48 * 1024
+priv const MAX_TRIGGER_EDIT_ISSUE_BYTES: u64 = 32
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerEditEvent {
+    TransitionIn
+    TransitionOut
+    OverlayIn
+    OverlayOut
+    Completed
+    PlaybackTime { frames: u32 }
+    PlaybackRemaining { frames: u32 }
+    CountdownCompleted { clock: str }
+    CountdownTime { clock: str, value_ms: i64 }
+    CountdownRemaining { clock: str, remaining_ms: i64 }
+    ReplayCompleted
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditRule {
+    /// Unique in the project, not only for this input.
+    pub rule: u64
+    pub event: TriggerEditEvent
+    pub shortcut: u64
+    pub enabled: bool = true
+    pub delay_frames: u32 = 0
+    pub cooldown_frames: u32 = 0
+    /// Only with `TransitionIn` and `OverlayIn`.
+    pub while_active: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerEditOperation {
+    /// At the end without `index`.
+    Add { rule: TriggerEditRule, index: Option<u32> }
+    /// The rule with the same number, where it stands.
+    Replace { rule: TriggerEditRule }
+    /// `index` is the position afterwards.
+    Move { rule: u64, index: u32 }
+    Remove { rule: u64 }
+}
+
+/// One saved edit. The command message must name the revision as well.
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditCommand {
+    pub input: u64
+    pub generation: u64
+    /// Of the rules the edit was made from.
+    pub fingerprint: u32
+    pub operation: TriggerEditOperation
+}
+
+/// What a durable event says. Whoever may see the rules reads them again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TriggerEditChange { pub input: u64 }
+
+pub fn TriggerEditCommand.token(command: TriggerEditCommand) -> str {
+    match command.operation {
+        .Add { .. } => "trigger_add", .Replace { .. } => "trigger_replace",
+        .Move { .. } => "trigger_move", .Remove { .. } => "trigger_remove",
+    }
+}
+
+pub fn TriggerEditCommand.rule(command: TriggerEditCommand) -> u64 {
+    match command.operation {
+        .Add { rule, .. } | .Replace { rule } => rule.rule,
+        .Move { rule, .. } | .Remove { rule } => rule,
+    }
+}
+
+pub fn trigger_edit_allows(role: Role, web: bool) -> bool { !web && role.allows_edit() }
+
+pub fn trigger_arm_allows(role: Role, web: bool) -> bool { !web && role.allows_transition() }
+
+/// Changes with any rule of the input and with their order.
+pub fn trigger_edit_fingerprint(rules: [TriggerEditRule]) -> u32 {
+    let hash: u64 = rules.len()
+    for rule in rules { hash = std.hash.xxh64(std.bytes.of_str(std.json.encode(rule)), hash) }
+    (hash & 0xffff_ffff).to_u32()
+}
+
+// ------------------------------- validation -------------------------------
+
+priv fn bad_trigger(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid trigger rule" } }
+
+priv fn check_trigger_event(event: TriggerEditEvent) fails { WireError } {
+    match event {
+        .CountdownCompleted { clock } | .CountdownTime { clock, .. } | .CountdownRemaining { clock, .. } =>
+            if !valid_label(clock, MAX_TRIGGER_EDIT_CLOCK_BYTES) { fail bad_trigger("clock") },
+        .PlaybackTime { frames } | .PlaybackRemaining { frames } => if frames == 0 { fail bad_trigger("frames") },
+        _ => {},
+    }
+    let most = MAX_TRIGGER_EDIT_CLOCK_MS
+    if event is .CountdownTime { value_ms, .. } && (value_ms < -most || value_ms > most) { fail bad_trigger("value_ms") }
+    if event is .CountdownRemaining { remaining_ms, .. } && (remaining_ms <= 0 || remaining_ms > most) { fail bad_trigger("remaining_ms") }
+}
+
+pub fn TriggerEditRule.validate(rule: TriggerEditRule) fails { WireError } {
+    if rule.rule == 0 { fail bad_trigger("rule") }
+    if rule.shortcut == 0 { fail bad_trigger("shortcut") }
+    if rule.delay_frames > MAX_TRIGGER_EDIT_FRAMES { fail bad_trigger("delay_frames") }
+    if rule.cooldown_frames > MAX_TRIGGER_EDIT_FRAMES { fail bad_trigger("cooldown_frames") }
+    if rule.while_active && !(rule.event is .TransitionIn | .OverlayIn) { fail bad_trigger("while_active") }
+    check_trigger_event(rule.event)?
+}
+
+pub fn TriggerEditCommand.validate(command: TriggerEditCommand) fails { WireError } {
+    if command.input == 0 { fail bad_trigger("input") }
+    if command.rule() == 0 { fail bad_trigger("rule") }
+    match command.operation {
+        .Add { rule, index } => {
+            rule.validate()?
+            if index is .Some(at) && at.to_u64() >= MAX_TRIGGER_EDIT_RULES { fail bad_trigger("index") }
+        },
+        .Replace { rule } => rule.validate()?,
+        .Move { index, .. } => if index.to_u64() >= MAX_TRIGGER_EDIT_RULES { fail bad_trigger("index") },
+        .Remove { .. } => {},
+    }
+}
+
+pub fn TriggerEditChange.validate(change: TriggerEditChange) fails { WireError } {
+    if change.input == 0 { fail bad_trigger("input") }
+}
+
+// ------------------------------- reading and arming -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerEditAction {
+    /// The inputs that have rules.
+    Overview
+    /// One input, also without rules, to add the first one.
+    Input { input: u64 }
+    /// Lets the enabled rules of the input act until they are edited, the
+    /// input is reopened or the engine restarts. It names all that was read,
+    /// and the opening of the project it was read from.
+    Arm { input: u64, generation: u64, fingerprint: u32, revision: u64, server: ServerIdentity }
+    /// Never refused for being out of date.
+    Disarm { input: u64 }
+    DisarmAll
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditRequest {
+    pub request_id: str
+    pub action: TriggerEditAction
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TriggerEditState {
+    /// The rule itself is switched off.
+    Disabled
+    /// Saved, and waiting for an operator.
+    Held
+    Armed
+    /// It fired too often. Arming the input again starts it.
+    Stopped
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditRow {
+    pub rule: TriggerEditRule
+    pub state: TriggerEditState
+    /// Why it cannot be armed, as a token.
+    pub issue: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditSheet {
+    pub input: u64
+    pub generation: u64
+    pub fingerprint: u32
+    /// A padlock of the input or the project holds the rules.
+    pub locked: bool
+    /// A number that no rule uses. 0 when the project is full.
+    pub next_rule: u64
+    pub rows: Vec<TriggerEditRow>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TriggerEditInput {
+    pub input: u64
+    pub rules: u32
+    pub armed: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerEditReply {
+    Overview { inputs: Vec<TriggerEditInput> }
+    /// After arming and disarming too.
+    Sheet { sheet: TriggerEditSheet }
+    UnknownInput { input: u64 }
+    /// Nothing was armed.
+    Refused { issue: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerEditMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: TriggerEditReply
+}
+
+pub fn TriggerEditAction.allowed(action: TriggerEditAction, role: Role, web: bool) -> bool {
+    match action {
+        .Overview | .Input { .. } => trigger_edit_allows(role, web) || trigger_arm_allows(role, web),
+        .Arm { .. } | .Disarm { .. } | .DisarmAll => trigger_arm_allows(role, web),
+    }
+}
+
+/// Check again on sending: the role may have changed since.
+pub fn TriggerEditMessage.safe_for(msg: TriggerEditMessage, role: Role, web: bool) -> bool {
+    let _ = msg
+    TriggerEditAction.Overview.allowed(role, web)
+}
+
+pub fn TriggerEditRequest.validate(req: TriggerEditRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.action {
+        .Input { input } | .Arm { input, .. } | .Disarm { input } => if input == 0 { fail bad_trigger("input") },
+        .Overview | .DisarmAll => {},
+    }
+}
+
+priv fn trigger_issue_is_valid(issue: str) -> bool {
+    if issue.is_empty() || issue.len() > MAX_TRIGGER_EDIT_ISSUE_BYTES { return false }
+    for ch in issue.chars() { if !((ch >= 'a' && ch <= 'z') || ch == '_') { return false } }
+    true
+}
+
+pub fn TriggerEditSheet.rules(sheet: TriggerEditSheet) -> Vec<TriggerEditRule> { sheet.rows.map { row => row.rule.clone() } }
+
+pub fn TriggerEditSheet.validate(sheet: TriggerEditSheet) fails { WireError } {
+    if sheet.input == 0 { fail bad_trigger("input") }
+    if sheet.rows.len() > MAX_TRIGGER_EDIT_RULES {
+        fail WireError.TooManyItems { field: "rules", count: sheet.rows.len(), maximum: MAX_TRIGGER_EDIT_RULES }
+    }
+    for i in 0..sheet.rows.len() {
+        let row = sheet.rows[i]
+        row.rule.validate()?
+        if row.issue is .Some(issue) && !trigger_issue_is_valid(issue) { fail bad_trigger("issue") }
+        if (row.state is .Disabled) == row.rule.enabled { fail bad_trigger("state") }
+        if row.rule.rule == sheet.next_rule { fail bad_trigger("next_rule") }
+        for j in 0..i { if sheet.rows[j].rule.rule == row.rule.rule { fail bad_trigger("rules") } }
+    }
+    let rules = sheet.rules()
+    if trigger_edit_fingerprint(rules.view_of()) != sheet.fingerprint { fail bad_trigger("fingerprint") }
+}
+
+pub fn TriggerEditMessage.validate(msg: TriggerEditMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Overview { inputs } => {
+            if inputs.len() > MAX_TRIGGER_EDIT_RULES { fail bad_trigger("inputs") }
+            for i in 0..inputs.len() {
+                let row = inputs[i]
+                if row.input == 0 || row.rules == 0 || row.rules.to_u64() > MAX_TRIGGER_EDIT_RULES || row.armed > row.rules {
+                    fail bad_trigger("inputs")
+                }
+                for j in 0..i { if inputs[j].input == row.input { fail bad_trigger("inputs") } }
+            }
+        },
+        .Sheet { sheet } => sheet.validate()?,
+        .UnknownInput { input } => if input == 0 { fail bad_trigger("input") },
+        .Refused { issue } => if !trigger_issue_is_valid(issue) { fail bad_trigger("issue") },
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_TRIGGER_EDIT_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_TRIGGER_EDIT_BYTES } }
+}
+
+/// Whether this can be the answer to `request`.
+pub fn TriggerEditMessage.answers(msg: TriggerEditMessage, request: TriggerEditRequest) -> bool {
+    if msg.request_id != request.request_id { return false }
+    let input: Option<u64> = match request.action {
+        .Input { input } | .Arm { input, .. } | .Disarm { input } => .Some(input),
+        .Overview | .DisarmAll => .None,
+    }
+    match msg.reply {
+        .Overview { .. } => input.is_none(),
+        .Sheet { sheet } => input == .Some(sheet.input),
+        .UnknownInput { input: id } => input == .Some(id),
+        .Refused { .. } => request.action is .Arm { .. },
+    }
+}

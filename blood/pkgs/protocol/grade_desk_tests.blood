@@ -1,0 +1,128 @@
+namespace freemix.protocol
+
+priv fn gwt_values() -> GradeDeskValues { GradeDeskValues { exposure: -250, contrast: 1_100, saturation: 900, temperature: 7_200, tint: -40 } }
+
+priv fn gwt_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" } }
+
+priv fn gwt_message(revision: u64, reply: GradeDeskReply) -> GradeDeskMessage {
+    GradeDeskMessage { request_id: "r-1", server: gwt_server(), revision, reply: reply.clone() }
+}
+
+priv fn gwt_row(input: u64) -> GradeDeskRow {
+    GradeDeskRow { target: .Input { input }, name: "Camera ${input}", locked: false, state: .Some(GradeDeskState { values: .Some(gwt_values()) }) }
+}
+
+priv fn gwt_page(revision: u64, offset: u32, total: u32, ids: [u64]) -> GradeDeskMessage {
+    gwt_message(revision, .Targets { offset, total, rows: ids.to_vec().map { id => gwt_row(id) } })
+}
+
+priv fn gwt_lut(size: u32, cube: bool) -> GradeDeskMessage {
+    gwt_message(1, .Luts { offset: 0, total: 1, luts: [GradeDeskLut { lut: 3, name: "Film", cube, size }] })
+}
+
+test "grade desk: every operation round trips with its own token" {
+    let layer: GradeDeskTarget = .Layer { scene: 5, layer: 2 }
+    let operations: Vec<(GradeDeskOperation, str)> = [
+        (.Set { target: .Program, values: gwt_values() }, "grade_set"), (.Preset { target: layer, preset: .BlackWhite }, "grade_preset"),
+        (.Use { target: .Input { input: 3 }, grade: 7 }, "grade_use"), (.Clear { target: layer }, "grade_clear"),
+        (.LibraryAdd { name: "Stage \"A\"", values: gwt_values() }, "grade_library_add"),
+        (.LibraryEdit { grade: 7, name: .None, values: .Some(gwt_values()) }, "grade_library_edit"),
+        (.LibraryRemove { grade: 7 }, "grade_library_remove")]
+    for item in operations {
+        let command = GradeDeskCommand { operation: item.0.clone() }
+        command.validate()?
+        assert command.token() == item.1 && std.json.decode<GradeDeskCommand>(std.json.encode(command))? == command
+    }
+    for preset in GRADE_DESK_PRESETS { assert std.json.decode<GradeDeskPreset>(std.json.encode(preset))? == preset }
+}
+
+test "grade desk: commands are bounded to what a picture can be drawn with" {
+    let low = GradeDeskValues { exposure: -4_000, contrast: 0, saturation: 0, temperature: 2_000, tint: -1_000 }
+    let high = GradeDeskValues { exposure: 4_000, contrast: 2_000, saturation: 3_000, temperature: 12_000, tint: 1_000 }
+    let good: Vec<GradeDeskValues> = [low, high, GradeDeskValues.neutral()]
+    for v in good {
+        v.validate()?
+        assert v.drawable()
+    }
+    let bad: Vec<GradeDeskValues> = [
+        GradeDeskValues { exposure: -4_001, ..low }, GradeDeskValues { exposure: 4_001, ..high }, GradeDeskValues { contrast: 2_001, ..high },
+        GradeDeskValues { saturation: 3_001, ..high }, GradeDeskValues { temperature: 1_999, ..low }, GradeDeskValues { temperature: 12_001, ..high },
+        GradeDeskValues { tint: -1_001, ..low }, GradeDeskValues { tint: 1_001, ..high }]
+    for v in bad {
+        assert !v.drawable()
+        assert (try v.validate()).is_err()
+        assert (try GradeDeskCommand { operation: .LibraryAdd { name: "A", values: v } }.validate()).is_err()
+    }
+    let ok = gwt_values()
+    let refused: Vec<GradeDeskOperation> = [.Set { target: .Input { input: 0 }, values: ok }, .Clear { target: .Layer { scene: 0, layer: 1 } },
+        .Preset { target: .Layer { scene: 1, layer: 0 }, preset: .Warm }, .Use { target: .Program, grade: 0 }, .LibraryRemove { grade: 0 },
+        .LibraryAdd { name: "", values: ok }, .LibraryAdd { name: " A", values: ok }, .LibraryAdd { name: "a\nb", values: ok },
+        .LibraryAdd { name: "n".repeat(129), values: ok }, .LibraryEdit { grade: 7, name: .None, values: .None },
+        .LibraryEdit { grade: 0, name: .Some("A"), values: .None }]
+    for operation in refused { assert (try GradeDeskCommand { operation: operation.clone() }.validate()).is_err() }
+}
+
+test "grade desk: native Graphics, Operator and Admin only" {
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        let allowed = role is .Graphics | .Operator | .Admin
+        assert grade_desk_allowed(role, false) == allowed && !grade_desk_allowed(role, true)
+        assert gwt_page(1, 0, 1, [1]).safe_for(role, false) == allowed && !gwt_page(1, 0, 1, [1]).safe_for(role, true)
+    }
+}
+
+test "grade desk: answers fit their request and a page cannot stall a reader" {
+    let request = GradeDeskRequest { request_id: "r-1", query: GradeDeskQuery { part: .Targets, offset: 2, at: .Some(7) } }
+    request.validate()?
+    assert std.json.decode<GradeDeskRequest>(std.json.encode(request))? == request
+    assert gwt_page(7, 2, 3, [3]).answers(request) && !gwt_page(7, 0, 3, [1]).answers(request)
+    // The show moved on, so it starts over.
+    assert gwt_page(8, 0, 3, [1]).answers(request) && !gwt_page(8, 2, 3, [3]).answers(request)
+    assert !gwt_message(7, .Luts { offset: 2, total: 2, luts: [] }).answers(request)
+    let layers = GradeDeskRequest { request_id: "r-1", query: GradeDeskQuery { part: .Layers { scene: 5 }, offset: 0 } }
+    assert gwt_message(8, .UnknownScene { scene: 5 }).answers(layers) && !gwt_message(8, .UnknownScene { scene: 6 }).answers(layers)
+    request.query.at = .None
+    assert (try request.validate()).is_err()
+    request.query = GradeDeskQuery { part: .Luts, offset: 65, at: .Some(7) }
+    assert (try request.validate()).is_err()
+    layers.query.part = .Layers { scene: 0 }
+    assert (try layers.validate()).is_err()
+    for page in [gwt_page(7, 0, 3, []), gwt_page(7, 4, 3, []), gwt_page(7, 2, 3, [3, 4]), gwt_page(7, 0, 258, [1]), gwt_page(7, 0, 2, [1, 1])] {
+        assert (try page.validate()).is_err()
+    }
+}
+
+test "grade desk: rows belong to their part and keep saved values that cannot be drawn" {
+    let whole = gwt_page(7, 0, 2, [1, 2])
+    whole.validate()?
+    assert std.json.decode<GradeDeskMessage>(std.json.encode(whole))? == whole
+    assert (try gwt_message(1, .Layers { scene: 5, offset: 0, total: 1, rows: [gwt_row(1)] }).validate()).is_err()
+    let row = gwt_row(1)
+    row.state = .Some(GradeDeskState { values: .Some(GradeDeskValues { exposure: 10_000, contrast: 4_000, saturation: 4_000, temperature: 2_000, tint: 0 }) })
+    gwt_message(1, .Targets { offset: 0, total: 1, rows: [row.clone()] }).validate()?
+    row.state = .Some(GradeDeskState { library: .Some(9) })
+    gwt_message(1, .Targets { offset: 0, total: 1, rows: [row.clone()] }).validate()?
+    row.state = .Some(GradeDeskState {})
+    assert (try gwt_message(1, .Targets { offset: 0, total: 1, rows: [row.clone()] }).validate()).is_err()
+    gwt_lut(33, true).validate()?
+    gwt_lut(65_536, false).validate()?
+    for page in [gwt_lut(129, true), gwt_lut(65_537, false), gwt_lut(1, true)] { assert (try page.validate()).is_err() }
+}
+
+test "grade desk: a view joins pages of one revision and starts over on a newer one" {
+    let view = GradeDeskView.new(gwt_server(), .Targets)
+    assert view.next_query() == .Some(GradeDeskQuery { part: .Targets, offset: 0 })
+    assert view.install(gwt_page(7, 0, 3, [1, 2]))?
+    assert view.next_query() == .Some(GradeDeskQuery { part: .Targets, offset: 2, at: .Some(7) })
+    assert !view.install(gwt_page(7, 0, 3, [1, 2]))? && !view.install(gwt_page(6, 2, 3, [3]))? && view.rows.len() == 2
+    assert (try view.install(gwt_page(7, 2, 3, [2]))).is_err() && (try view.install(gwt_page(7, 2, 4, [3]))).is_err() && view.rows.len() == 2
+    let other = gwt_page(7, 2, 3, [3])
+    other.server.project_id = "other"
+    assert !view.install(other)?
+    assert view.install(gwt_page(9, 0, 3, [4, 5]))? && view.install(gwt_page(9, 2, 3, [6]))? && view.is_complete()
+    assert view.rows.len() == 3 && view.revision == .Some(9)
+    let gone = GradeDeskView.new(gwt_server(), .Layers { scene: 5 })
+    assert gone.install(gwt_message(7, .UnknownScene { scene: 5 }))? && gone.missing && gone.is_complete()
+    let empty = GradeDeskView.new(gwt_server(), .Library)
+    assert empty.install(gwt_message(7, .Library { offset: 0, total: 0, grades: [] }))? && empty.is_complete()
+}

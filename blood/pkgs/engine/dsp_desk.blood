@@ -1,0 +1,188 @@
+namespace freemix.engine
+
+// Edits of an input's saved processing rack (AU-005).
+//
+// A strip has a saved rack and, in `EngineStrip.dsp`, a live record. Unless it
+// is the default, the live record replaces every switch of the rack. An edit
+// therefore starts from what is heard: it saves the live switches with the
+// change and clears the live record. No other stage switches with it, and the
+// value just edited cannot stay hidden behind an old switch.
+
+@derive(Eq, Show)
+pub enum StripDspChange {
+    Bypass { bypass: bool }
+    Delay { delay: freemix.model.StripDelay }
+    Polarity { inverted: bool }
+    HighPass { high_pass: freemix.model.StripHighPass }
+    EqSwitch { enabled: bool }
+    /// `at` counts from zero.
+    EqBand { at: u64, band: freemix.model.StripEqBand }
+    Gate { gate: freemix.model.StripGate }
+    Expander { expander: freemix.model.StripExpander }
+    Compressor { compressor: freemix.model.StripCompressor }
+    Limiter { limiter: freemix.model.StripLimiter }
+    Rack { dsp: freemix.model.StripDsp }
+}
+
+@derive(Eq, Show)
+pub struct StripDspEdit {
+    pub input: freemix.types.InputId
+    /// Of the row it was made for. Undo and redo do not look at it.
+    pub generation: u64
+    pub change: StripDspChange
+}
+
+@derive(Eq, Show)
+pub struct StripDspOutcome {
+    pub dsp: freemix.model.StripDsp
+    /// False for an edit that says what is already heard.
+    pub changed: bool
+}
+
+/// The rack a strip plays with: the saved one under its live switches.
+pub fn heard_strip_dsp(row: ShowInput) -> freemix.model.StripDsp {
+    let out = freemix.model.StripDsp {}
+    if row.saved_strip is .Some(strip) { out = strip.dsp.clone() }
+    let live = row.strip.dsp
+    if live == EngineStripDsp.default() { return move out }
+    out.bypass = live.bypass
+    out.delay.enabled = live.delay_us > 0
+    // A delay switched off keeps its time for when it is switched on again.
+    if live.delay_us > 0 { out.delay.delay_us = live.delay_us }
+    out.invert_polarity = live.invert_polarity
+    out.high_pass.enabled = live.high_pass_enabled
+    out.high_pass.frequency_hz = live.high_pass_hz
+    out.eq.enabled = live.eq_enabled
+    out.gate.enabled = live.gate_enabled
+    out.gate.threshold_millidb = live.gate_threshold_millidb
+    out.compressor.enabled = live.compressor_enabled
+    out.limiter.enabled = live.limiter_enabled
+    out.limiter.ceiling_millidb = live.limiter_ceiling_millidb
+    move out
+}
+
+priv fn changed_dsp(dsp: freemix.model.StripDsp, change: StripDspChange) -> freemix.model.StripDsp {
+    let out = dsp.clone()
+    match change {
+        .Bypass { bypass } => out.bypass = bypass,
+        .Delay { delay } => out.delay = delay,
+        .Polarity { inverted } => out.invert_polarity = inverted,
+        .HighPass { high_pass } => out.high_pass = high_pass,
+        .EqSwitch { enabled } => out.eq.enabled = enabled,
+        .EqBand { at, band } => if at < out.eq.bands.len() { out.eq.bands[at] = band },
+        .Gate { gate } => out.gate = gate,
+        .Expander { expander } => out.expander = expander,
+        .Compressor { compressor } => out.compressor = compressor,
+        .Limiter { limiter } => out.limiter = limiter,
+        .Rack { dsp: whole } => return whole.clone(),
+    }
+    move out
+}
+
+priv fn dsp_time(us: u32, high: u32) -> bool { us >= 100 && us <= high }
+
+priv fn band_plays(b: freemix.model.StripEqBand) -> bool {
+    b.frequency_hz > 20 && b.frequency_hz <= 20_000 && b.gain_millidb >= -24_000 && b.gain_millidb <= 24_000 &&
+        b.q_milli >= 100 && b.q_milli <= 10_000
+}
+
+/// Whether the mixer can play the new values. It checks a stage even while
+/// that is off, and one bad value would silence the whole show. The model
+/// accepts more, so that old projects open.
+priv fn dsp_plays(change: StripDspChange) -> bool {
+    match change {
+        .Bypass { .. } | .Polarity { .. } | .EqSwitch { .. } => true,
+        .Delay { delay: d } => d.delay_us <= 500_000,
+        .HighPass { high_pass: h } => h.frequency_hz >= 20 && h.frequency_hz <= 2_000,
+        .EqBand { at, band } => at < 5 && band_plays(band),
+        .Gate { gate: g } => g.threshold_millidb >= -80_000 && g.threshold_millidb <= 0 && g.range_millidb <= 80_000 &&
+            dsp_time(g.attack_us, 1_000_000) && g.hold_us <= 1_000_000 && dsp_time(g.release_us, 5_000_000),
+        .Expander { expander: e } => e.threshold_millidb >= -80_000 && e.threshold_millidb <= 0 && e.range_millidb <= 80_000 &&
+            e.ratio_milli >= 1_000 && e.ratio_milli <= 20_000 && dsp_time(e.attack_us, 1_000_000) && dsp_time(e.release_us, 5_000_000),
+        .Compressor { compressor: c } => c.threshold_millidb >= -60_000 && c.threshold_millidb <= 0 &&
+            c.ratio_milli >= 1_000 && c.ratio_milli <= 20_000 && c.knee_millidb <= 24_000 && c.makeup_millidb <= 24_000 &&
+            dsp_time(c.attack_us, 1_000_000) && dsp_time(c.release_us, 1_000_000),
+        .Limiter { limiter: l } => l.ceiling_millidb >= -60_000 && l.ceiling_millidb <= 0 && dsp_time(l.release_us, 1_000_000),
+        .Rack { dsp: d } => {
+            for band in d.eq.bands { if !band_plays(band) { return false } }
+            d.eq.bands.len() == 5 && dsp_plays(.Delay { delay: d.delay }) && dsp_plays(.HighPass { high_pass: d.high_pass }) &&
+                dsp_plays(.Gate { gate: d.gate }) && dsp_plays(.Expander { expander: d.expander }) &&
+                dsp_plays(.Compressor { compressor: d.compressor }) && dsp_plays(.Limiter { limiter: d.limiter })
+        },
+    }
+}
+
+/// Checks an edit and changes nothing. Both padlocks hold it.
+pub fn check_strip_dsp(show: ShowState, edit: StripDspEdit) -> Result<StripDspOutcome, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(index) = show.input_index(edit.input) else { return .Err(reject_unknown_input(edit.input)) }
+    if show.inputs[index].locked { return .Err(reject_input_locked(edit.input)) }
+    if show.inputs[index].generation != edit.generation {
+        return .Err(reject_conflict("generation", "input_changed", "the input was replaced or reopened; read its processing again"))
+    }
+    if !dsp_plays(edit.change) {
+        return .Err(reject_invalid("dsp", "out_of_range", "a processing value is out of range"))
+    }
+    let old = heard_strip_dsp(show.inputs[index])
+    let next = changed_dsp(old, edit.change)
+    if (try next.validate()).is_err() {
+        // Only a live record made by hand can hold such a value.
+        return .Err(reject_conflict("dsp", "live_dsp_unsupported", "another stage has a value that cannot be saved; replace the whole rack"))
+    }
+    .Ok(StripDspOutcome { changed: next != old, dsp: move next })
+}
+
+priv fn save_strip_dsp(mut row: ShowInput, dsp: freemix.model.StripDsp) {
+    let saved = row.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: row.id }
+    saved.dsp = dsp.clone()
+    row.saved_strip = .Some(move saved)
+    row.strip.dsp = EngineStripDsp.default()
+}
+
+/// Returns whether the rack changed. Without a change there is no event,
+/// nothing to undo, and the live switches stay unsaved.
+pub fn apply_strip_dsp(mut show: ShowState, edit: StripDspEdit) -> Result<bool, freemix.command.Rejection> {
+    let outcome = check_strip_dsp(show, edit)?
+    if outcome.changed && show.input_index(edit.input) is .Some(index) {
+        save_strip_dsp(mut show.inputs[index], outcome.dsp)
+    }
+    .Ok(outcome.changed)
+}
+
+/// Undo and redo. They set one part and leave what was switched live on the
+/// others since. The input may have been reopened. A step whose input is gone
+/// changes nothing, because a refusal would block every older one.
+pub fn replay_strip_dsp(mut show: ShowState, edit: StripDspEdit) -> Result<bool, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(index) = show.input_index(edit.input) else { return .Ok(false) }
+    if show.inputs[index].locked { return .Err(reject_input_locked(edit.input)) }
+    let old = heard_strip_dsp(show.inputs[index])
+    let next = changed_dsp(old, edit.change)
+    if next == old || (try next.validate()).is_err() { return .Ok(false) }
+    save_strip_dsp(mut show.inputs[index], next)
+    .Ok(true)
+}
+
+/// The edit that takes `edit` back, from the show before it. It restores what
+/// was heard; switches that the edit saved stay saved.
+pub fn strip_dsp_inverse(show: ShowState, edit: StripDspEdit) -> Option<StripDspEdit> {
+    let index = show.input_index(edit.input)?
+    let old = heard_strip_dsp(show.inputs[index])
+    let change: StripDspChange = match edit.change {
+        .Bypass { .. } => .Bypass { bypass: old.bypass },
+        .Delay { .. } => .Delay { delay: old.delay },
+        .Polarity { .. } => .Polarity { inverted: old.invert_polarity },
+        .HighPass { .. } => .HighPass { high_pass: old.high_pass },
+        .EqSwitch { .. } => .EqSwitch { enabled: old.eq.enabled },
+        .EqBand { at, .. } => {
+            if at >= old.eq.bands.len() { return .None }
+            .EqBand { at, band: old.eq.bands[at] }
+        },
+        .Gate { .. } => .Gate { gate: old.gate },
+        .Expander { .. } => .Expander { expander: old.expander },
+        .Compressor { .. } => .Compressor { compressor: old.compressor },
+        .Limiter { .. } => .Limiter { limiter: old.limiter },
+        .Rack { .. } => .Rack { dsp: old },
+    }
+    .Some(StripDspEdit { input: edit.input, generation: edit.generation, change })
+}

@@ -1,0 +1,132 @@
+namespace freemix.protocol
+
+priv fn odt_channel(number: u8) -> WireOverlayChannelId { WireOverlayChannelId { number } }
+priv fn odt_input(value: u64) -> WireInputId { WireInputId { value } }
+priv fn odt_source(value: u64) -> OverlayDeskSource { OverlayDeskSource { input: odt_input(value), generation: 4 } }
+priv fn odt_place(at: u32, value: u64 = 2) -> OverlayDeskPlace { OverlayDeskPlace { at, input: odt_input(value) } }
+priv fn odt_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" } }
+
+priv fn odt_message(revision: u64, reply: OverlayDeskReply) -> OverlayDeskMessage {
+    OverlayDeskMessage { request_id: "r-1", server: odt_server(), revision, reply: reply.clone() }
+}
+
+priv fn odt_rows(ids: [u64]) -> Vec<OverlayDeskInput> {
+    ids.to_vec().map { id => OverlayDeskInput { input: odt_input(id), generation: 0, name: "Camera ${id}", closed: false } }
+}
+
+priv fn odt_queue(revision: u64, offset: u32, total: u32, ids: [u64]) -> OverlayDeskMessage {
+    odt_message(revision, .Queue { channel: odt_channel(3), offset, total, inputs: odt_rows(ids) })
+}
+
+priv fn odt_row(number: u8) -> OverlayDeskChannel {
+    OverlayDeskChannel { channel: odt_channel(number), air: .Off, transition: .Fade, duration_frames: 30, position: .TopLeft,
+        border: .ThinWhite, queued: 0, locked: false }
+}
+
+priv fn odt_channels(from: u8, to: u8) -> OverlayDeskMessage {
+    let rows: Vec<OverlayDeskChannel> = []
+    for n in from..=to { rows.push(odt_row(n)) }
+    odt_message(7, .Channels { offset: (from - 1).to_u32(), total: 8, channels: rows })
+}
+
+priv fn odt_operations() -> Vec<(OverlayDeskOperation, str, bool)> {
+    [(.Take { source: odt_source(2), cut: true }, "overlay_desk_take", true), (.Update { source: odt_source(2) }, "overlay_desk_update", true),
+        (.Off { cut: false }, "overlay_desk_off", true), (.Next { input: odt_input(2) }, "overlay_desk_next", true),
+        (.Enqueue { source: odt_source(2), at: .Some(3) }, "overlay_desk_enqueue", true),
+        (.Enqueue { source: odt_source(2), at: .None }, "overlay_desk_enqueue", true),
+        (.Dequeue { place: odt_place(63) }, "overlay_desk_dequeue", true), (.Move { place: odt_place(0), to: 63 }, "overlay_desk_move", true),
+        (.ClearQueue, "overlay_desk_clear_queue", true),
+        (.Transition { kind: .CubeZoom, duration_frames: 3_600 }, "overlay_desk_transition", false),
+        (.Appearance { position: .BottomLeft, border: .ThickWhite }, "overlay_desk_appearance", false),
+        (.Output { output: WireOutputId { value: 4 }, included: true }, "overlay_desk_output", false),
+        (.Output { output: WireOutputId { value: 4 }, included: false }, "overlay_desk_output", false)]
+}
+
+test "overlay desk: every operation round trips on every channel and has one kind of role" {
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for item in odt_operations() {
+        for n in 1..=8u8 {
+            let command = OverlayDeskCommand { channel: odt_channel(n), operation: item.0 }
+            command.validate()?
+            assert std.json.decode<OverlayDeskCommand>(std.json.encode(command))? == command && command.token() == item.1
+        }
+        for n in [0u8, 9] { assert (try OverlayDeskCommand { channel: odt_channel(n), operation: item.0 }.validate()).is_err() }
+        assert item.0.is_live() == item.2
+        for role in roles {
+            assert item.0.allowed(role, false) == (role == .Admin || role == (if item.2 { .Operator } else { .Graphics }))
+            assert !item.0.allowed(role, true)
+        }
+    }
+}
+
+test "overlay desk: values outside the channel's limits are refused" {
+    let refused: Vec<OverlayDeskOperation> = [.Take { source: odt_source(0), cut: false }, .Update { source: odt_source(0) },
+        .Next { input: odt_input(0) }, .Enqueue { source: odt_source(0), at: .None }, .Enqueue { source: odt_source(1), at: .Some(64) },
+        .Dequeue { place: odt_place(64) }, .Dequeue { place: odt_place(0, 0) }, .Move { place: odt_place(0), to: 64 },
+        .Move { place: odt_place(64), to: 0 }, .Transition { kind: .Cut, duration_frames: 0 }, .Transition { kind: .Fade, duration_frames: 3_601 },
+        .Output { output: WireOutputId { value: 0 }, included: true }]
+    for operation in refused { assert (try OverlayDeskCommand { channel: odt_channel(1), operation }.validate()).is_err() }
+}
+
+test "overlay desk: only native editors and operators read, and an answer fits its question" {
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        assert odt_queue(7, 0, 0, []).safe_for(role, false) == (role is .Graphics | .Operator | .Admin)
+        assert !odt_queue(7, 0, 0, []).safe_for(role, true)
+    }
+    let request = OverlayDeskRequest { request_id: "r-1", query: OverlayDeskQuery { part: .Queue { channel: odt_channel(3) }, offset: 2, at: .Some(7) } }
+    request.validate()?
+    assert std.json.decode<OverlayDeskRequest>(std.json.encode(request))? == request
+    assert odt_queue(7, 2, 3, [1]).answers(request) && !odt_queue(7, 0, 3, [1]).answers(request)
+    assert odt_queue(8, 0, 3, [1]).answers(request) && !odt_queue(8, 2, 3, [1]).answers(request)
+    assert !odt_message(7, .Sources { offset: 2, total: 3, inputs: odt_rows([3]) }).answers(request)
+    request.query.part = .Queue { channel: odt_channel(4) }
+    assert !odt_queue(7, 2, 3, [1]).answers(request)
+    request.query.at = .None
+    assert (try request.validate()).is_err()
+    for query in [OverlayDeskQuery { part: .Channels, offset: 9, at: .Some(1) }, OverlayDeskQuery { part: .Sources, offset: 257, at: .Some(1) },
+        OverlayDeskQuery { part: .Queue { channel: odt_channel(3) }, offset: 65, at: .Some(1) },
+        OverlayDeskQuery { part: .Queue { channel: odt_channel(9) }, offset: 0 }] {
+        assert (try OverlayDeskRequest { request_id: "r", query }.validate()).is_err()
+    }
+}
+
+test "overlay desk: pages are bounded, in order and cannot stall a reader" {
+    let whole = odt_channels(1, 8)
+    whole.validate()?
+    assert std.json.decode<OverlayDeskMessage>(std.json.encode(whole))? == whole
+    odt_queue(7, 0, 3, [2, 2, 2]).validate()?
+    for page in [odt_queue(7, 0, 3, []), odt_queue(7, 4, 3, []), odt_queue(7, 2, 3, [1, 2]), odt_queue(7, 0, 65, [1]), odt_queue(7, 0, 1, [0]),
+        odt_message(7, .Channels { offset: 0, total: 8, channels: [odt_row(2)] }),
+        odt_message(7, .Channels { offset: 0, total: 1, channels: [odt_row(1)] }),
+        odt_message(7, .Sources { offset: 0, total: 2, inputs: odt_rows([4, 4]) }),
+        odt_message(7, .Sources { offset: 0, total: 257, inputs: odt_rows([4]) })] {
+        assert (try page.validate()).is_err()
+    }
+    let on = odt_row(1)
+    on.air = .On
+    assert (try odt_message(7, .Channels { offset: 0, total: 8, channels: [on] }).validate()).is_err()
+    let named = odt_rows([1])
+    named[0].name = "a\nb"
+    assert (try odt_message(7, .Sources { offset: 0, total: 1, inputs: named }).validate()).is_err()
+}
+
+test "overlay desk: a view joins pages of one revision and starts over on a newer one" {
+    let part: OverlayDeskPart = .Queue { channel: odt_channel(3) }
+    let view = OverlayDeskView.new(odt_server(), part)
+    assert view.next_query() == .Some(OverlayDeskQuery { part, offset: 0 })
+    assert view.install(odt_queue(7, 0, 3, [1, 2]))? && view.next_query() == .Some(OverlayDeskQuery { part, offset: 2, at: .Some(7) })
+    assert !view.install(odt_queue(7, 0, 3, [1, 2]))? && !view.install(odt_queue(6, 2, 3, [3]))? && !view.install(odt_queue(8, 2, 3, [3]))?
+    assert (try view.install(odt_queue(7, 2, 4, [1]))).is_err() && view.inputs.len() == 2
+    assert view.install(odt_queue(7, 2, 3, [1]))? && view.is_complete()
+    assert view.install(odt_queue(9, 0, 0, []))? && view.inputs.is_empty() && view.is_complete() && view.revision == .Some(9)
+    let other = odt_queue(10, 0, 1, [1])
+    other.server.log_id = "another"
+    assert !view.install(other)? && !view.install(odt_channels(1, 8))?
+
+    let channels = OverlayDeskView.new(odt_server(), .Channels)
+    assert channels.install(odt_channels(1, 5))? && !channels.is_complete() && channels.install(odt_channels(6, 8))? && channels.is_complete()
+    let sources = OverlayDeskView.new(odt_server(), .Sources)
+    assert sources.install(odt_message(7, .Sources { offset: 0, total: 3, inputs: odt_rows([1, 2]) }))?
+    assert (try sources.install(odt_message(7, .Sources { offset: 2, total: 3, inputs: odt_rows([1]) }))).is_err() && sources.inputs.len() == 2
+}

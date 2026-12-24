@@ -1,0 +1,21 @@
+namespace freemix.protocol
+
+test "scene input: a scene can be created as an input but never replaces one" {
+    let source: WireInputSource = .Scene { scene: WireSceneId { value: 0x100000005 } }
+    let create: InputCommand = .Create { input: id2(), name: "Inner view", source: source.clone() }
+    create.validate()?
+    assert create.token() == "input_add" && !create.is_live() && !create.requests_import()
+    assert std.json.decode<InputCommand>(std.json.encode(create))? == create
+    assert (try InputCommand.Replace { input: id1(), source: source.clone() }.validate()).is_err()
+    assert (try InputCommand.Create { input: id2(), name: "Inner view", source: .Scene { scene: WireSceneId { value: 0 } } }.validate()).is_err()
+    assert (try InputCommand.Create { input: WireInputId { value: 0 }, name: "Inner view", source: source.clone() }.validate()).is_err()
+    assert (try InputCommand.Create { input: id2(), name: " ", source }.validate()).is_err()
+}
+
+test "scene input: only creating one asks for a revision" {
+    let source: WireInputSource = .Scene { scene: WireSceneId { value: 2 } }
+    assert InputCommand.Create { input: id2(), name: "A", source }.adds_scene()
+    assert !InputCommand.Create { input: id2(), name: "A", source: .Replay }.adds_scene()
+    assert !InputCommand.Duplicate { source: id1(), input: id2(), name: .None }.adds_scene()
+    assert !InputCommand.Remove { inputs: [id1()] }.adds_scene()
+}

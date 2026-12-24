@@ -1,0 +1,61 @@
+namespace freemix.protocol
+
+test "freeze state: a full sample fits in a line, and one without freezes still decodes" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    for i in 0..MAX_LIST_ITEMS {
+        let input = WireInputId { value: std.u64.MAX - i }
+        sample.issues.push(InputIssue { input, reason: .Some(.NetworkUnavailable) })
+        sample.freezes.push(InputFreezeStatus { input, refusal: .Some(.SourceMissing) })
+    }
+    assert decode_server_line(encode_server_line(.InputAvailability(sample.clone()))?)? == .InputAvailability(sample.clone())
+    sample.freezes.push(InputFreezeStatus { input: id1() })
+    assert (try sample.validate()).is_err()
+    for bad in [[InputFreezeStatus { input: id1() }, InputFreezeStatus { input: id1(), refusal: .Some(.Revoked) }].to_vec(),
+        [InputFreezeStatus { input: WireInputId { value: 0 } }].to_vec()] {
+        sample.freezes = bad.clone()
+        assert (try encode_server_line(.InputAvailability(sample.clone()))).is_err()
+        let snapshot = test_snapshot()
+        snapshot.freeze_states = bad.clone()
+        assert (try encode_server_line(.Snapshot(snapshot))).is_err()
+    }
+    // As sent before this field existed.
+    sample.freezes.clear()
+    sample.issues.clear()
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert line.contains(",\"freezes\":[]")
+    assert decode_server_line(line.replace(",\"freezes\":[]", ""))? == .InputAvailability(sample)
+    let old = encode_server_line(.Snapshot(test_snapshot()))?
+    assert old.contains("\"freeze_states\":[],")
+    assert decode_server_line(old.replace("\"freeze_states\":[],", ""))? == .Snapshot(test_snapshot())
+}
+
+test "freeze state: a client tells live, requested, held and refused apart, and a browser gets no reason" {
+    let rows = [InputFreezeStatus { input: id1() }, InputFreezeStatus { input: id2(), refusal: .Some(.Revoked) }].to_vec()
+    assert input_freeze(true, rows, id1()) == .Held && input_freeze(true, rows, id2()) == .Declined(.Revoked)
+    assert input_freeze(false, rows, id2()) == .Live && input_freeze(true, [], id2()) == .Requested
+    let public = public_freezes(rows)
+    assert input_freeze(true, public, id1()) == .Held && input_freeze(true, public, id2()) == .Declined(.NotHeld)
+}
+
+test "freeze state: a snapshot keeps states of its frozen inputs only, and gives them up before it fails to send" {
+    let snapshot = test_snapshot()
+    snapshot.frozen_inputs = [id1()]
+    snapshot.set_freezes([InputFreezeStatus { input: id1(), refusal: .Some(.OverBudget) }, InputFreezeStatus { input: id2() }])
+    assert snapshot.freeze_states == [InputFreezeStatus { input: id1(), refusal: .Some(.OverBudget) }].to_vec()
+    // Two hundred frozen inputs, in a line with little room left.
+    let states: Vec<InputFreezeStatus> = []
+    snapshot.frozen_inputs.clear()
+    for i in 0..200 {
+        let input = WireInputId { value: std.u64.MAX - i }
+        snapshot.frozen_inputs.push(input)
+        states.push(InputFreezeStatus { input, refusal: if i == 0 { .Some(.Revoked) } else { .None } })
+    }
+    snapshot.freeze_states.clear()
+    let used = encode_server_line(.Snapshot(snapshot.clone()))?.len()
+    snapshot.show_name = std.text.repeat("n", MAX_LINE_BYTES - used - 1_000)
+    if (try encode_server_line(.Snapshot(snapshot.clone()))).is_ok() {
+        snapshot.set_freezes(states)
+        assert snapshot.freeze_states == [states[0]].to_vec()
+        let _ = encode_server_line(.Snapshot(snapshot.clone()))?
+    } else { assert false }
+}

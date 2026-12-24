@@ -1,0 +1,41 @@
+namespace freemix.engine
+
+// Which outputs show an overlay channel (SW-005). It matters only to outputs
+// whose overlay policy is `Routed`, but may be set before one is. Unlike the
+// rest of the overlay desk this is a project edit: padlocks hold it, also in
+// Undo, and it can be undone.
+
+/// Checks and changes nothing.
+pub fn check_overlay_inclusion(show: ShowState, channel: u8, output: freemix.types.OutputId) -> Result<(), freemix.command.Rejection> {
+    if show.switcher.overlay_channel(channel).is_none() {
+        return .Err(reject_invalid("channel", "invalid_channel", "overlay channel must be 1 through 8"))
+    }
+    if show.project_locked { return .Err(reject_project_locked()) }
+    if overlay_desk_lock(show, channel) is .Some(input) { return .Err(reject_input_locked(input)) }
+    // The switcher does not know the project's outputs.
+    if !show.has_output(output) { return .Err(reject_invalid("output", "unknown_output", "choose an existing project output")) }
+    .Ok(())
+}
+
+/// Saying what is already so changes nothing and tells nothing. The outputs
+/// stay in order, so that undo gives back the same show.
+priv fn apply_overlay_inclusion(mut show: ShowState, channel: u8, output: freemix.types.OutputId, included: bool,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    check_overlay_inclusion(show, channel, output)?
+    let index = (channel - 1).to_u64()
+    if show.switcher.overlays[index].is_included_in(output) == included { return .Ok(()) }
+    apply_switcher(mut show, .SetOverlayOutputInclusion { channel, output, included }, mut events)?
+    show.switcher.overlays[index].included_outputs.sort()
+    .Ok(())
+}
+
+/// Whether a desk edit plays the channel. The other kind edits the project.
+pub fn OverlayDeskEdit.is_live(edit: OverlayDeskEdit) -> bool { !(edit.change is .Output { .. }) }
+
+/// The edit that puts back what `edit` is about to change in `show`. `None`
+/// for a live edit, which has no undo.
+pub fn overlay_inclusion_inverse(show: ShowState, edit: OverlayDeskEdit) -> Option<OverlayDeskEdit> {
+    let .Output { output, .. } = edit.change else { return .None }
+    let ch = show.switcher.overlay_channel(edit.channel)?
+    .Some(OverlayDeskEdit { channel: edit.channel, change: .Output { output, included: ch.is_included_in(output) } })
+}

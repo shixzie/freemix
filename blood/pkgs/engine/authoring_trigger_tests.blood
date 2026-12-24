@@ -1,0 +1,96 @@
+namespace freemix.engine
+
+// Saved trigger rules through `step`: real undo and redo, and what holds a
+// shortcut or an input. What a rule may say is tested beside the editor.
+
+priv fn at_set(input: u64, rules: Vec<freemix.model.InputTriggerRule>) -> EngineCommand {
+    .SetInputTriggers { edit: tee_edit(input, rules) }
+}
+
+priv fn at_ids(show: ShowState) -> Vec<u64> { show.input_triggers.map { row => row.id } }
+
+test "authoring trigger: an edit is one undo step with its own event, also in undo and redo" {
+    let show = tee_show()
+    let one = ok(show, at_set(3, [tee_rule(1, 3)]))
+    assert one.events == [EngineEvent.InputTriggersChanged { input: input3() }] && am_class(one) == .Some(.ProjectEdit)
+    let two = ok(one.show, at_set(2, [tee_rule(5, 2), tee_rule(4, 2, .OverlayOut, 2)])).show
+    // Grouped by input, in the editor's order inside one.
+    assert at_ids(two) == [5, 4, 1] && two.history.undo.len() == 2
+    let air = ok(two, .Cut).show
+    let back = ok(air, .Undo { expected_edit: .Some(2) })
+    assert back.events == [EngineEvent.InputTriggersChanged { input: input2() }, EngineEvent.Undo { edit: 2 }]
+    assert back.show.input_triggers == one.show.input_triggers && back.show.current_program() == .Some(input2())
+    let empty = ld_undo(back.show)
+    assert empty.input_triggers.is_empty()
+    assert ld_redo(ld_redo(empty)).input_triggers == two.input_triggers
+    assert scheduled_domains(at_set(2, [])) == [EngineDomain.Automation]
+}
+
+test "authoring trigger: an edit that changes nothing keeps the redo step" {
+    let show = ld_undo(ok(tee_show(), at_set(3, [tee_rule(1, 3)])).show)
+    let idle = ok(show, at_set(3, []))
+    assert idle.events.is_empty() && idle.show.history == show.history
+    assert ok(show, at_set(2, [tee_rule(1, 2)])).show.history.redo.is_empty()
+}
+
+test "authoring trigger: padlocks and a rule that names a shortcut refuse" {
+    let show = ok(tee_show(), at_set(2, [tee_rule(1, 2)])).show
+    assert ld_issue(show, .RemoveShortcut { shortcut: 1 }) == "conflict shortcut trigger_reference"
+    assert ld_issue(show, .RemoveShortcut { shortcut: 9 }) == "not_found shortcut unknown_shortcut"
+    let free = ok(show, .RemoveShortcut { shortcut: 2 }).show
+    assert ld_issue(free, at_set(3, [tee_rule(2, 3, .TransitionIn, 2)])) == "not_found shortcut unknown_shortcut"
+    let held = ok(show, .SetEditLock { scope: .Input(input2()), locked: true }).show
+    assert ld_issue(held, at_set(2, [])) == "conflict input input_locked"
+    assert ld_issue(held, .Undo { expected_edit: .None }) == "conflict input input_locked"
+    let shut = ok(show, .SetEditLock { scope: .Project, locked: true }).show
+    assert ld_issue(shut, at_set(2, [])) == "conflict lock project_locked"
+    // Without the rule the shortcut may go, and undo brings both back.
+    let gone = ok(ok(show, at_set(2, [])).show, .RemoveShortcut { shortcut: 1 }).show
+    let back = ld_undo(ld_undo(gone))
+    assert back.shortcuts.len() == 2 && back.input_triggers == show.input_triggers
+}
+
+test "authoring trigger: a removed input takes its rules and their history along" {
+    let show = ok(tee_show(), at_set(4, [tee_rule(1, 4)])).show
+    show = ok(show, at_set(3, [tee_rule(2, 3)])).show
+    let removals: Vec<EngineCommand> = [.RemoveInput { input: input4() }, .Catalogue { edit: .Remove { inputs: [input4()] } }]
+    for removal in removals {
+        let out = ok(show, removal).show
+        assert at_ids(out) == [2] && out.history.undo.map { e => e.edit } == [2]
+        assert ld_undo(out).input_triggers.is_empty()
+        // The shortcut is still held by the other rule.
+        assert ld_issue(out, .RemoveShortcut { shortcut: 1 }) == "conflict shortcut trigger_reference"
+    }
+}
+
+test "authoring trigger: a project keeps its rules, and broken ones do not load" {
+    let project = freemix.model.Project { name: "Loaded",
+        inputs: [freemix.model.Input { id: input1(), name: "A", kind: .Color }, freemix.model.Input { id: input2(), name: "B", kind: .Color }],
+        input_audio_strips: [freemix.model.InputAudioStrip { input: input1() }, freemix.model.InputAudioStrip { input: input2() }],
+        shortcuts: [freemix.model.Shortcut { id: 1, name: "Key", action: .Actions { actions: [.Cut] } }] }
+    // Projects without rules look as they did before.
+    assert !std.json.encode(project).contains("input_triggers")
+    project.input_triggers = [tee_rule(3, 2), tee_rule(1, 1), tee_rule(2, 2)]
+    let text = std.json.encode(project)
+    let read = std.json.decode<freemix.model.Project>(text)?
+    assert read.input_triggers == project.input_triggers
+    let show = from_project(read)?
+    assert at_ids(show) == [1, 3, 2]
+    // Replacing the running project takes the new rules over.
+    assert at_ids(ok(ok(tee_show(), at_set(3, [tee_rule(9, 3)])).show, .ReplaceProject { project: project.clone() }).show) == [1, 3, 2]
+    let broken: Vec<Vec<freemix.model.InputTriggerRule>> = [
+        [tee_rule(1, 7)], [tee_rule(1, 1, .TransitionIn, 7)], [tee_rule(1, 1), tee_rule(1, 2)], [tee_rule(0, 1)],
+    ]
+    for rows in broken {
+        project.input_triggers = rows.clone()
+        assert !can_load(project)
+    }
+}
+
+test "authoring trigger: a closed input cannot be frozen but can be released" {
+    let show = ok(ShowState.demo(), .FreezeInput { input: input4(), frozen: true }).show
+    assert show.inputs[3].frozen
+    show.inputs[3].lifecycle.closed = true
+    assert ld_issue(show, .FreezeInput { input: input4(), frozen: true }) == "conflict frozen input_closed"
+    assert !ok(show, .FreezeInput { input: input4(), frozen: false }).show.inputs[3].frozen
+}

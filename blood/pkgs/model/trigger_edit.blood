@@ -1,0 +1,58 @@
+namespace freemix.model
+
+// Trigger rules saved with a project (IN-027). They are data, never
+// permission: an opened project has no armed rule. Rows are kept grouped by
+// ascending input ID, so an edit of one input has an exact inverse and never
+// moves the rules of another. Inside an input the order is the editor's, and
+// one event runs its rules in that order.
+
+/// The rules of one input, in the order they run.
+pub fn input_triggers_of(rows: Vec<InputTriggerRule>, input: freemix.types.InputId) -> Vec<InputTriggerRule> {
+    rows.filter { row => row.input == input }
+}
+
+/// The saved order. Use it on whatever a file holds.
+pub fn canonical_input_triggers(rows: Vec<InputTriggerRule>) -> Vec<InputTriggerRule> {
+    let inputs: Vec<u64> = []
+    for row in rows { if !inputs.contains(row.input.value) { inputs.push(row.input.value) } }
+    inputs.sort()
+    let out: Vec<InputTriggerRule> = []
+    for id in inputs { for row in rows { if row.input.value == id { out.push(row.clone()) } } }
+    out
+}
+
+pub fn without_input_triggers(rows: Vec<InputTriggerRule>, input: freemix.types.InputId) -> Vec<InputTriggerRule> {
+    rows.filter { row => row.input != input }
+}
+
+/// `rows` with all rules of `input` replaced. The limits of a launch file
+/// hold for the whole project.
+pub fn with_input_triggers(rows: Vec<InputTriggerRule>, input: freemix.types.InputId, rules: Vec<InputTriggerRule>)
+    -> Vec<InputTriggerRule> fails { ModelError } {
+    let all = without_input_triggers(rows, input)
+    for rule in rules {
+        if rule.input != input { fail ModelError.Invalid { field: "input_triggers.input", detail: "the rule belongs to another input" } }
+        all.push(rule.clone())
+    }
+    validate_input_triggers(InputTriggerConfig { rules: all.clone() })?
+    canonical_input_triggers(all)
+}
+
+/// A rule that names this shortcut. It has to go before the shortcut does.
+pub fn input_trigger_naming_shortcut(rows: Vec<InputTriggerRule>, shortcut: u64) -> Option<u64> {
+    for row in rows { if row.shortcut == shortcut { return .Some(row.id) } }
+    .None
+}
+
+/// For the project validator. Whether an event still suits its input is left
+/// to arming, so replacing a source never makes a project unreadable.
+pub fn validate_saved_input_triggers(rows: Vec<InputTriggerRule>, inputs: Vec<freemix.types.InputId>, shortcuts: Vec<u64>)
+    fails { ModelError } {
+    validate_input_triggers(InputTriggerConfig { rules: rows.clone() })?
+    for row in rows {
+        if !inputs.contains(row.input) { fail ModelError.UnknownInput { id: row.input.value } }
+        if !shortcuts.contains(row.shortcut) {
+            fail ModelError.Invalid { field: "input_triggers.shortcut", detail: "the shortcut does not exist" }
+        }
+    }
+}

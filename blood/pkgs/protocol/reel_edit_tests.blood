@@ -1,0 +1,56 @@
+namespace freemix.protocol
+
+priv fn reel_edit_clip() -> ReelClip {
+    ReelClip { event: 4, angle: WireInputId { value: 2 }, trim_in_frames: 1, trim_out_frames: 2, speed_percent: 50, reverse: false, dissolve_frames: 0 }
+}
+
+priv fn reel_edit_spec() -> ReelSpec {
+    ReelSpec { id: 3, name: "Best", clips: [reel_edit_clip()], music: .Some(ReelMusic { path: "/bed.wav", level_percent: 50, duck_percent: 20 }) }
+}
+
+test "reel guard: a fingerprint covers every field and survives the wire" {
+    let spec = reel_edit_spec()
+    let base = spec.fingerprint()
+    assert std.json.decode<ReelSpec>(std.json.encode(spec))?.fingerprint() == base
+    let others: Vec<ReelSpec> = []
+    for _ in 0..12 { others.push(spec.clone()) }
+    others[0].id = 4
+    others[1].name = "best"
+    others[2].music = .None
+    others[3].music = .Some(ReelMusic { path: "/bed.wav", level_percent: 51, duck_percent: 20 })
+    others[4].clips.push(reel_edit_clip())
+    others[5].clips[0].event = 5
+    others[6].clips[0].angle = WireInputId { value: 3 }
+    others[7].clips[0].trim_in_frames = 2
+    others[8].clips[0].trim_out_frames = 1
+    others[9].clips[0].speed_percent = 75
+    others[10].clips[0].reverse = true
+    others[11].clips[0].dissolve_frames = 1
+    for other in others { assert other.fingerprint() != base }
+}
+
+test "reel guard: an edit keeps its base on the wire and names no music" {
+    for base in [ReelEditBase.New, .Read { fingerprint: std.u64.MAX }, .Read { fingerprint: 0 }] {
+        let op = ReelOperation.Edit { edit: ReelEdit { reel: 3, base, name: "Best", clips: [reel_edit_clip()] } }
+        assert op.is_valid() && op.token() == "reel_edit"
+        let message = ClientMessage.Command(CommandMessage {
+            protocol: CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(1), deadline_ms: .None,
+            payload: .Reel { operation: op.clone() },
+        })
+        let line = encode_client_line(message)?
+        assert !line.contains("music") && decode_client_line(line)? == message
+    }
+}
+
+test "reel guard: an edit is checked like a whole reel" {
+    let good = ReelEdit { reel: 3, base: .New, name: "Best", clips: [reel_edit_clip()] }
+    let bad: Vec<ReelEdit> = []
+    for _ in 0..6 { bad.push(good.clone()) }
+    bad[0].reel = 0
+    bad[1].name = " "
+    bad[2].clips = []
+    bad[3].clips[0].event = 0
+    bad[4].clips[0].dissolve_frames = 5
+    bad[5].clips[0].angle = WireInputId { value: 0 }
+    for edit in bad { assert !ReelOperation.Edit { edit: edit.clone() }.is_valid() }
+}

@@ -1,0 +1,237 @@
+namespace freemix.engine
+
+// The eight overlay channels of Main as a desk plays them (SW-005). Unlike the
+// plain overlay commands, these use the channel's own transition, can edit its
+// queue, and keep titles in step with the channel they are on. How a channel
+// looks and moves is a project edit and has its own commands.
+
+/// An input as the operator saw it. It may since have been replaced or reopened.
+@derive(Copy, Eq, Show)
+pub struct OverlayDeskSource {
+    pub input: freemix.types.InputId
+    pub generation: u64
+}
+
+/// One place of a queue, counted from zero, and what was seen there. The same
+/// input may wait more than once.
+@derive(Copy, Eq, Show)
+pub struct OverlayDeskPlace {
+    pub at: u64
+    pub input: freemix.types.InputId
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayDeskChange {
+    /// With the channel's transition, or at once with `cut`.
+    Take { source: OverlayDeskSource, cut: bool }
+    /// Another picture in a channel that is on, without a transition.
+    Update { source: OverlayDeskSource }
+    /// `cut` also ends a transition that is already taking it off.
+    Off { cut: bool }
+    /// Takes the first in the queue, which must still be `input`.
+    Next { input: freemix.types.InputId }
+    /// At the end unless `at` says where.
+    Enqueue { source: OverlayDeskSource, at: Option<u64> }
+    Dequeue { place: OverlayDeskPlace }
+    Move { place: OverlayDeskPlace, to: u64 }
+    ClearQueue
+    /// Whether an output that routes its own overlays shows this channel. The
+    /// only project edit here: see `overlay_inclusion_inverse`.
+    Output { output: freemix.types.OutputId, included: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayDeskEdit {
+    pub channel: u8
+    pub change: OverlayDeskChange
+}
+
+/// Whether the channel is on or coming on. One that is leaving is not.
+pub fn overlay_desk_wanted(ch: freemix.switcher.OverlayChannelState) -> bool {
+    if ch.automatic is .Some(run) { run.target_active } else { ch.active }
+}
+
+/// The input whose padlock holds the settings of this channel: the one it
+/// shows. A channel that shows nothing is held by the project's padlock only.
+pub fn overlay_desk_lock(show: ShowState, channel: u8) -> Option<freemix.types.InputId> {
+    let ch = show.switcher.overlay_channel(channel)?
+    let source = ch.source?
+    let row = show.input_by_id(source)?
+    if row.locked && ch.shows(source) { .Some(source) } else { .None }
+}
+
+/// For the reducer: refuses a settings edit, also by Undo, that a padlock holds.
+pub fn check_overlay_desk_locks(show: ShowState, command: EngineCommand) -> Result<(), freemix.command.Rejection> {
+    let channel = match command {
+        .ConfigureOverlayTransition { channel, .. } | .ConfigureOverlayAppearance { channel, .. } => channel,
+        _ => return .Ok(()),
+    }
+    if overlay_desk_lock(show, channel) is .Some(input) { return .Err(reject_input_locked(input)) }
+    .Ok(())
+}
+
+/// Whether the input and all that it shows is open, so that it can be taken.
+pub fn overlay_desk_open(show: ShowState, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
+    check_input_open(show, input)
+}
+
+priv fn overlay_desk_source(show: ShowState, source: OverlayDeskSource) -> Result<(), freemix.command.Rejection> {
+    let .Some(row) = show.input_by_id(source.input) else { return .Err(reject_unknown_input(source.input)) }
+    if row.generation != source.generation {
+        return .Err(reject_conflict("generation", "input_changed", "the input was replaced or reopened; read the channel again"))
+    }
+    check_input_open(show, source.input)
+}
+
+priv fn overlay_desk_place(queue: [freemix.types.InputId], place: OverlayDeskPlace) -> Result<(), freemix.command.Rejection> {
+    if place.at < queue.len() && queue[place.at] == place.input { return .Ok(()) }
+    .Err(reject_conflict("place", "queue_changed", "that input is no longer at this place of the queue"))
+}
+
+/// A title already elsewhere on air cannot play twice.
+priv fn overlay_desk_title(show: ShowState, channel: u8, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
+    if show.title_index(input).is_none() { return .Ok(()) }
+    for i in 0..show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i].clone()
+        if (i + 1).to_u8() != channel && ch.source == .Some(input) && overlay_desk_wanted(ch) {
+            return .Err(reject_conflict("source", "title_on_air", "the title is on another overlay channel"))
+        }
+    }
+    .Ok(())
+}
+
+/// Checks an edit and changes nothing.
+pub fn check_overlay_desk(show: ShowState, edit: OverlayDeskEdit) -> Result<(), freemix.command.Rejection> {
+    let channel = edit.channel
+    let .Some(ch) = show.switcher.overlay_channel(channel) else {
+        return .Err(reject_invalid("channel", "invalid_channel", "overlay channel must be 1 through 8"))
+    }
+    let room = ch.queue.len()
+    match edit.change {
+        .Take { source, .. } => {
+            overlay_desk_source(show, source)?
+            overlay_desk_title(show, channel, source.input)?
+            if ch.source == .Some(source.input) && overlay_desk_wanted(ch) {
+                return .Err(reject_conflict("source", "already_on_air", "the channel already shows this input"))
+            }
+        },
+        .Update { source } => {
+            overlay_desk_source(show, source)?
+            overlay_desk_title(show, channel, source.input)?
+            if !overlay_desk_wanted(ch) {
+                return .Err(reject_conflict("channel", "overlay_off", "the channel is off; take the input instead"))
+            }
+            if ch.source == .Some(source.input) {
+                return .Err(reject_conflict("source", "already_on_air", "the channel already shows this input"))
+            }
+        },
+        .Off { cut } => {
+            if !(overlay_desk_wanted(ch) || (cut && ch.is_transitioning())) {
+                return .Err(reject_conflict("channel", "overlay_off", "the channel is already off"))
+            }
+        },
+        .Next { input } => {
+            if ch.queue.is_empty() { return .Err(reject_conflict("queue", "overlay_queue_empty", "the queue is empty")) }
+            overlay_desk_place(ch.queue, OverlayDeskPlace { at: 0, input })?
+            check_input_open(show, input)?
+            overlay_desk_title(show, channel, input)?
+        },
+        .Enqueue { source, at } => {
+            overlay_desk_source(show, source)?
+            if room >= freemix.switcher.MAX_OVERLAY_QUEUE_DEPTH {
+                return .Err(reject_conflict("queue", "overlay_queue_full", "the queue is full"))
+            }
+            if at is .Some(to) && to > room { return .Err(reject_invalid("at", "out_of_range", "the queue has no such place")) }
+        },
+        .Dequeue { place } => overlay_desk_place(ch.queue, place)?,
+        .Move { place, to } => {
+            overlay_desk_place(ch.queue, place)?
+            if to >= room { return .Err(reject_invalid("to", "out_of_range", "the queue has no such place")) }
+        },
+        .ClearQueue => {},
+        .Output { output, .. } => check_overlay_inclusion(show, channel, output)?,
+    }
+    .Ok(())
+}
+
+/// Titles that `channel` no longer brings to air. Left as they were, the end
+/// of such a title would turn off whatever the channel shows by then.
+priv fn overlay_desk_release(mut show: ShowState, channel: u8, keep: Option<freemix.types.InputId>, mut events: Vec<EngineEvent>) {
+    for i in 0..show.titles.len() {
+        let input = show.titles[i].input
+        if show.titles[i].on_air_channel != .Some(channel) || keep == .Some(input) { continue }
+        show.titles[i].runtime.off_air()
+        show.titles[i].on_air_channel = .None
+        events.push(.TitleOffAir { input })
+        events.push(.TitlePlaybackChanged { input, state: "out" })
+    }
+}
+
+/// `channel` now shows `input`, with its title playing in if it is one.
+priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+    overlay_desk_release(mut show, channel, .Some(input), mut events)
+    let .Some(i) = show.title_index(input) else { return }
+    show.titles[i].runtime.take_air()
+    show.titles[i].on_air_channel = .Some(channel)
+    events.push(.TitleTaken { input, channel })
+    events.push(.TitlePlaybackChanged { input, state: "in" })
+}
+
+/// Applies an edit whole or not at all. Returns whether it changed a queue in
+/// a way that `events` does not tell: the caller then has to say so.
+pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events: Vec<EngineEvent>)
+    -> Result<bool, freemix.command.Rejection> {
+    check_overlay_desk(show, edit)?
+    let channel = edit.channel
+    let index = (channel - 1).to_u64()
+    match edit.change {
+        .Take { source, cut } => {
+            let input = source.input
+            let command: freemix.switcher.SwitcherCommand =
+                if cut { .TakeOverlay { channel, source: input } } else { .RequestOverlayTake { channel, source: input } }
+            apply_switcher(mut show, command, mut events)?
+            overlay_desk_shown(mut show, channel, input, mut events)
+        },
+        .Update { source } => {
+            apply_switcher(mut show, .UpdateOverlay { channel, source: source.input }, mut events)?
+            overlay_desk_shown(mut show, channel, source.input, mut events)
+        },
+        .Off { cut } => {
+            let command: freemix.switcher.SwitcherCommand = if cut { .OverlayOff { channel } } else { .RequestOverlayOff { channel } }
+            apply_switcher(mut show, command, mut events)?
+            overlay_desk_release(mut show, channel, .None, mut events)
+        },
+        .Next { input } => {
+            apply_switcher(mut show, .TakeNextOverlay { channel }, mut events)?
+            overlay_desk_shown(mut show, channel, input, mut events)
+        },
+        .Enqueue { source, at } => {
+            let end = show.switcher.overlays[index].queue.len()
+            apply_switcher(mut show, .QueueOverlay { channel, source: source.input }, mut events)?
+            // The event tells the depth, and whoever reads the queue reads it whole.
+            if at is .Some(to) { overlay_desk_move(mut show.switcher.overlays[index].queue, end, to) }
+        },
+        .Dequeue { place } => {
+            let _ = show.switcher.overlays[index].queue.try_remove(place.at)
+            return .Ok(true)
+        },
+        .Move { place, to } => {
+            overlay_desk_move(mut show.switcher.overlays[index].queue, place.at, to)
+            return .Ok(place.at != to)
+        },
+        .ClearQueue => {
+            let had = !show.switcher.overlays[index].queue.is_empty()
+            show.switcher.overlays[index].queue.clear()
+            return .Ok(had)
+        },
+        .Output { output, included } => apply_overlay_inclusion(mut show, channel, output, included, mut events)?,
+    }
+    .Ok(false)
+}
+
+/// The rest keep their order.
+priv fn overlay_desk_move(mut queue: Vec<freemix.types.InputId>, from: u64, to: u64) {
+    let i = from
+    while i < to { queue.swap(i, i + 1); i += 1 }
+    while i > to { queue.swap(i, i - 1); i -= 1 }
+}

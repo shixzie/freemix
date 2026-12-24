@@ -1,0 +1,258 @@
+namespace freemix.engine
+
+priv fn ce_edit(change: CueListChange) -> CueListEdit { CueListEdit { change: change.clone() } }
+
+/// The issue token of a refusal, or "" when the edit is accepted. A refusal
+/// must leave the show and the events alone.
+priv fn ce_issue(show: ShowState, change: CueListChange) -> str {
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    match apply_cue_edit(mut draft, ce_edit(change), mut events) {
+        .Ok(_) => "",
+        .Err(why) => {
+            assert draft == show && events.is_empty()
+            if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() }
+        },
+    }
+}
+
+priv fn ce_do(show: ShowState, edit: CueListEdit) -> ShowState {
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    let result = apply_cue_edit(mut draft, edit, mut events)
+    assert result.is_ok()
+    draft
+}
+
+priv fn ce_apply(show: ShowState, change: CueListChange) -> ShowState { ce_do(show, ce_edit(change)) }
+
+priv fn ce_ids(show: ShowState, at: u64 = 0) -> Vec<u64> {
+    if show.cues[at].saved is .Some(saved) { saved.cues.map { cue => cue.id } } else { [] }
+}
+
+priv fn ce_saved(show: ShowState) -> Vec<freemix.model.CueList> {
+    match saved_cue_sheets(show, show.current_frame) { .Ok(sheets) => sheets.lists.clone(), .Err(_) => [] }
+}
+
+/// Three plain cues in list 1, and list 2 whose cue fires cue 2 of list 1.
+priv fn ce_show() -> ShowState {
+    cs_show([
+        cs_list(1, [cs_cue(1, [.Cut]), cs_cue(2, [.AudioMute { input: cs_fix(3), muted: true }]), cs_cue(3, [.Wait { frames: 5 }, .Cut])]),
+        cs_list(2, [cs_cue(1, [.Wait { frames: 4 }, .Cue { list: 1, cue: 2 }]), cs_cue(2, [.Cut])]),
+    ])
+}
+
+test "cue authoring: every edit lands in order and its inverse restores the lists" {
+    let show = ce_show()
+    let changes: Vec<CueListChange> = [
+        .Create { list: cs_list(7, [cs_cue(1, [.Take { input: .Preview }])]), index: .Some(1) },
+        .Rename { list: 2, name: "Encore 入" },
+        .Replace { list: cs_list(1, [cs_cue(9, [.Cut]), cs_cue(2, [.Cut], true), cs_cue(8, [])]) },
+        .PutCue { list: 1, cue: cs_cue(4, [.Fade { input: cs_fix(2), duration_frames: 10 }]), index: .Some(1) },
+        .PutCue { list: 1, cue: cs_cue(5, [.Cut]) },
+        .PutCue { list: 1, cue: cs_cue(3, [.Overlay { channel: 2, input: cs_fix(4) }]) },
+        .MoveCue { list: 1, cue: 1, index: 2 },
+        .RemoveCue { list: 1, cue: 1 },
+        .Remove { list: 2 },
+        .Reorder { lists: [2, 1] },
+    ]
+    for change in changes {
+        let edit = ce_edit(change)
+        let .Some(back) = cue_edit_inverse(show, edit) else { assert false; return }
+        let after = ce_do(show, edit)
+        assert after != show && (after.cues.all { row => row.unavailable.is_none() })
+        assert ce_do(after, back) == show
+        // Redo is the same edit again.
+        assert ce_do(ce_do(after, back), edit) == after
+        // What the project saves loads as the same rows.
+        assert restore_cue_sheets(after, ce_saved(after), []) == after.cues
+    }
+    assert ce_ids(ce_apply(show, changes[3])) == [1, 4, 2, 3] && ce_ids(ce_apply(show, changes[4])) == [1, 2, 3, 5]
+    assert ce_ids(ce_apply(show, changes[6])) == [2, 3, 1] && ce_apply(show, changes[0]).cues[1].list == 7
+    let edited = ce_apply(show, .PutCue { list: 1, cue: cs_cue(1, [.Take { input: cs_fix(3) }]) })
+    assert cs_go(edited)?.show.current_program() == .Some(cs_in(3))
+    assert std.json.decode<CueListEdit>(std.json.encode(ce_edit(changes[0])))? == ce_edit(changes[0])
+}
+
+test "cue authoring: IDs, names, sizes and positions are bounded" {
+    let show = ce_show()
+    let many: Vec<freemix.model.Cue> = []
+    for i in 0..freemix.model.MAX_CUES { many.push(cs_cue(i + 1, [.Cut])) }
+    let steps: Vec<freemix.model.CueAction> = []
+    for _ in 0..=freemix.model.MAX_CUE_ACTIONS { steps.push(.Cut) }
+    let text = ""
+    for _ in 0..=freemix.model.MAX_CUE_TEXT_BYTES { text.push("x") }
+    let rows: Vec<(CueListChange, str)> = [
+        (.Create { list: cs_list(1, []) }, "id_in_use"), (.Create { list: cs_list(0, []) }, "invalid_id"),
+        (.Create { list: cs_list(3, []), index: .Some(3) }, "out_of_range"),
+        (.Create { list: cs_list(3, [cs_cue(4, []), cs_cue(4, [])]) }, "duplicate_id"),
+        (.Create { list: cs_list(3, [cs_cue(0, [])]) }, "invalid_id"),
+        (.Rename { list: 1, name: " " }, "invalid_name"), (.Rename { list: 1, name: "a\nb" }, "invalid_name"),
+        (.Rename { list: 5, name: "x" }, "unknown_cue_list"), (.Replace { list: cs_list(5, []) }, "unknown_cue_list"),
+        (.PutCue { list: 1, cue: cs_cue(4, []), index: .Some(4) }, "out_of_range"),
+        (.PutCue { list: 1, cue: cs_cue(4, steps) }, "too_many"),
+        (.PutCue { list: 1, cue: cs_cue(4, [.Wait { frames: 0 }]) }, "out_of_range"),
+        (.PutCue { list: 1, cue: cs_cue(4, [.TitleText { input: .Preview, field: 1, text }]) }, "out_of_range"),
+        (.MoveCue { list: 1, cue: 1, index: 3 }, "out_of_range"), (.MoveCue { list: 1, cue: 4, index: 0 }, "unknown_cue"),
+        (.RemoveCue { list: 1, cue: 4 }, "unknown_cue"), (.Remove { list: 5 }, "unknown_cue_list"),
+        (.Reorder { lists: [1] }, "incomplete_order"), (.Reorder { lists: [1, 1] }, "duplicate_id"),
+        (.Reorder { lists: [1, 5] }, "unknown_cue_list"),
+    ]
+    for row in rows { assert ce_issue(show, row.0) == row.1 }
+    let full = ce_apply(show, .Create { list: cs_list(3, many) })
+    assert ce_issue(full, .PutCue { list: 3, cue: cs_cue(65, []) }) == "too_many" && ce_issue(full, .PutCue { list: 3, cue: cs_cue(64, []) }) == ""
+    for i in 4..=freemix.model.MAX_CUE_LISTS { full = ce_apply(full, .Create { list: cs_list(i, []) }) }
+    assert ce_issue(full, .Create { list: cs_list(99, []) }) == "too_many"
+    // The same definition again is no edit, so it says nothing.
+    let events: Vec<EngineEvent> = []
+    let draft = show.clone()
+    let same = ce_edit(.Rename { list: 1, name: "List 1" })
+    assert apply_cue_edit(mut draft, same, mut events).is_ok() && events.is_empty() && draft == show
+    let locked = show.clone()
+    locked.project_locked = true
+    assert ce_issue(locked, .Remove { list: 2 }) == "project_locked"
+}
+
+test "cue authoring: new steps must name what exists and what a cue can run" {
+    let show = cv_title(ce_show())
+    show.inputs[3].source = .Media { asset_uri: "fake.mov" }
+    show.scripts.push(ShowScript { script: 1, name: "Opening", source: "" })
+    let rows: Vec<(freemix.model.CueAction, str)> = [
+        (.Take { input: cs_fix(99) }, "unknown_input"), (.TitleOn { input: cs_fix(3) }, "not_a_title"), (.TitleOn { input: cs_fix(2) }, ""),
+        (cv_text(1, "hello"), ""), (cv_text(5, "SECRET"), "unknown_field"), (cv_add(6, 1), "unknown_field"),
+        (.Media { input: cs_fix(3), operation: .Play }, "not_media"), (.Media { input: cs_fix(4), operation: .Play }, ""),
+        (.Stream { target: 77, on: true }, "unknown_stream"), (.Cue { list: 1, cue: 99 }, "missing_cue"), (.Cue { list: 9, cue: 1 }, "missing_cue"),
+        (.Script { script: 1 }, "script_unsupported"), (.Page { input: cs_fix(3), page: 1 }, "page_unsupported"),
+        (.Take { input: .Selected }, ""), (.Cue { list: 1, cue: 1 }, ""),
+    ]
+    for row in rows {
+        assert ce_issue(show, .PutCue { list: 2, cue: cs_cue(5, [row.0.clone()]) }) == row.1
+        assert ce_issue(show, .Create { list: cs_list(6, [cs_cue(5, [row.0.clone()])]) }) == row.1
+    }
+    // A refusal does not repeat the text of the step.
+    let bad = ce_edit(.PutCue { list: 2, cue: cs_cue(5, [cv_text(5, "SECRET")]) })
+    let .Err(why) = plan_cue_edit(show, bad) else { assert false; return }
+    assert !why.message.contains("SECRET") && !why.fields[0].message.contains("SECRET")
+}
+
+test "cue authoring: cues cannot be made to lead back to themselves" {
+    let show = ce_show()
+    assert ce_issue(show, .PutCue { list: 1, cue: cs_cue(1, [.Cue { list: 1, cue: 1 }]) }) == "cue_loop"
+    // List 2 fires cue 2 of list 1 already.
+    assert ce_issue(show, .PutCue { list: 1, cue: cs_cue(2, [.Wait { frames: 9 }, .Cue { list: 2, cue: 1 }]) }) == "cue_loop"
+    // A follow closes the circle as well, also when only the order changes.
+    let follows = cs_show([cs_list(1, [cs_cue(1, [.Cue { list: 1, cue: 2 }]), cs_cue(3, [.Cut]), cs_cue(2, [.Cut], true)])])
+    assert ce_issue(follows, .MoveCue { list: 1, cue: 2, index: 0 }) == "cue_loop"
+    assert ce_issue(follows, .MoveCue { list: 1, cue: 3, index: 2 }) == ""
+}
+
+test "cue authoring: what other cues and shortcuts use stays" {
+    let show = ce_show()
+    assert ce_issue(show, .RemoveCue { list: 1, cue: 2 }) == "cue_reference" && ce_issue(show, .Remove { list: 1 }) == "cue_reference"
+    assert ce_issue(show, .Replace { list: cs_list(1, [cs_cue(1, [])]) }) == "cue_reference"
+    assert ce_issue(show, .RemoveCue { list: 1, cue: 3 }) == "" && ce_issue(show, .Remove { list: 2 }) == ""
+    let actions: Vec<freemix.model.ShortcutAction> = [
+        .Cue { list: 2, operation: .Go { cue: .Some(2) } }, .Actions { actions: [.Cut, .Cue { list: 2, cue: 2 }] },
+    ]
+    for action in actions {
+        let used = show.clone()
+        used.shortcuts.push(freemix.model.Shortcut { id: 4, name: "Private name", action: action.clone() })
+        assert ce_issue(used, .RemoveCue { list: 2, cue: 2 }) == "cue_reference" && ce_issue(used, .RemoveCue { list: 2, cue: 1 }) == ""
+        assert ce_issue(used, .Remove { list: 2 }) == "cue_reference"
+        let .Err(why) = plan_cue_edit(used, ce_edit(.Remove { list: 2 })) else { assert false; return }
+        assert why.message.contains("shortcut 4") && !why.message.contains("Private")
+    }
+    let stops = show.clone()
+    stops.shortcuts.push(freemix.model.Shortcut { id: 4, action: .Cue { list: 2, operation: .Stop } })
+    assert ce_issue(stops, .Remove { list: 2 }) == "cue_reference" && ce_issue(stops, .RemoveCue { list: 2, cue: 2 }) == ""
+}
+
+test "cue authoring: a list is closed while a timer can reach it" {
+    let idle = ce_apply(ce_show(), .Create { list: cs_list(3, [cs_cue(1, [.Cut])]) })
+    let waits = cs_go(idle, 2)?.show
+    let .Ok(armed) = plan_cue(idle, 2, .Arm { cue: .Some(1), due_frame: 50 }, 10) else { assert false; return }
+    let held = waits.clone()
+    hold_cue_timers(mut held, 11)
+    for show in [waits, armed.show, held] {
+        // Its waiting step fires list 1 with the rights checked at its GO.
+        assert cue_edit_busy(show, 1) == .Some(2) && cue_edit_busy(show, 2) == .Some(2) && cue_edit_busy(show, 3).is_none()
+        for list in [1u64, 2] {
+            assert ce_issue(show, .PutCue { list, cue: cs_cue(8, [.Cut]) }) == "cue_running"
+            assert ce_issue(show, .MoveCue { list, cue: 1, index: 1 }) == "cue_running"
+        }
+        let other = ce_apply(show, .PutCue { list: 3, cue: cs_cue(8, [.Cut]) })
+        assert other.cues[1] == show.cues[1] && other.cues[0] == show.cues[0]
+        // Names and the order of lists do not touch a timer.
+        let named = ce_apply(show, .Rename { list: 2, name: "Encore" })
+        assert named.cues[1].state == show.cues[1].state && named.cues[1].held == show.cues[1].held
+        assert ce_apply(show, .Reorder { lists: [3, 2, 1] }).cues[1] == show.cues[1]
+        // An undo is no way around it.
+        let .Some(back) = cue_edit_inverse(show, ce_edit(.RemoveCue { list: 2, cue: 2 })) else { assert false; return }
+        assert plan_cue_edit(ce_apply(idle, .RemoveCue { list: 2, cue: 2 }), back).is_ok()
+        let .Ok(stopped) = plan_cue(show, 2, .Stop, 12) else { assert false; return }
+        assert ce_issue(stopped.show, .PutCue { list: 1, cue: cs_cue(8, [.Cut]) }) == ""
+    }
+}
+
+test "cue authoring: the position follows the cues that stay" {
+    let show = cs_show([cs_list(1, [cs_cue(1, [.Cut]), cs_cue(2, []), cs_cue(3, []), cs_cue(4, [])])])
+    // Nothing ran yet: a new first cue is the one on standby.
+    assert ce_apply(show, .PutCue { list: 1, cue: cs_cue(9, []), index: .Some(0) }).cues[0].state.standby == .Some(9)
+    let ran = cs_go(show)?.show
+    assert ran.cues[0].state.live == .Some(1) && ran.cues[0].state.standby == .Some(2)
+    let ahead = ce_apply(ran, .PutCue { list: 1, cue: cs_cue(9, []), index: .Some(0) })
+    assert ahead.cues[0].state == ran.cues[0].state && cs_go(ahead)?.events.contains(.CueFired { list: 1, cue: 2 })
+    let gone = ce_apply(ran, .Replace { list: cs_list(1, [cs_cue(4, []), cs_cue(3, [])]) })
+    assert gone.cues[0].state.standby == .Some(3) && gone.cues[0].state.live.is_none() && gone.cues[0].state.played.is_empty()
+    assert ce_apply(ran, .Replace { list: cs_list(1, [cs_cue(1, [])]) }).cues[0].state.standby.is_none()
+    // A disabled cue stays disabled, also through a removal and its undo.
+    let off = cs_show([cs_list(1, [cs_cue(1, [.Cut]), cs_cue(2, []), cs_cue(3, [])])], [
+        freemix.model.CueCursor { list: 1, standby: .Some(1), disabled: [2] },
+    ])
+    assert !ce_apply(off, .PutCue { list: 1, cue: cs_cue(2, [.Cut]) }).cues[0].stack.cues[1].enabled
+    let edit = ce_edit(.RemoveCue { list: 1, cue: 2 })
+    let .Some(back) = cue_edit_inverse(off, edit) else { assert false; return }
+    assert ce_do(ce_do(off, edit), back).cues == off.cues
+    // Every position still saves and fits.
+    for row in [ran, ahead, gone, off] {
+        let .Ok(sheets) = saved_cue_sheets(row, 20) else { assert false; return }
+        for cursor in sheets.cursors { assert cursor.fits(sheets.lists[0], row.frame_rate) }
+    }
+}
+
+test "cue authoring: a list that cannot run can be repaired and its scripts cannot spread" {
+    let script: freemix.model.CueAction = .Script { script: 1 }
+    let show = cs_show([cs_list(1, [cs_cue(1, [script.clone(), .Cut]), cs_cue(2, [.Cut])]), cs_list(2, [cs_cue(1, [.Cut])])])
+    show.scripts.push(ShowScript { script: 1, name: "Opening", source: "" })
+    assert show.cues[0].unavailable.is_some()
+    let kept = ce_apply(show, .PutCue { list: 1, cue: cs_cue(1, [script.clone()], true) })
+    assert kept.cues[0].unavailable.is_some() && ce_ids(kept) == [1, 2]
+    assert ce_issue(show, .PutCue { list: 1, cue: cs_cue(2, [script.clone()]) }) == "script_unsupported"
+    assert ce_issue(show, .PutCue { list: 2, cue: cs_cue(1, [script.clone()]) }) == "script_unsupported"
+    let edit = ce_edit(.RemoveCue { list: 1, cue: 1 })
+    let .Some(back) = cue_edit_inverse(show, edit) else { assert false; return }
+    let fixed = ce_do(show, edit)
+    assert fixed.cues[0].unavailable.is_none() && cs_go(fixed)?.actions == 1
+    // Undo may bring the script back, but it still cannot run.
+    let undone = ce_do(fixed, back)
+    assert ce_saved(undone) == ce_saved(show) && undone.cues[0].unavailable.is_some() && cs_issue(plan_cue(undone, 1, .Go { cue: .None }, 1)) == "script_unsupported"
+    // Creating the missing list makes the one that names it run again.
+    let missing = cs_show([cs_list(1, [cs_cue(1, [.Cue { list: 2, cue: 1 }])])])
+    let events: Vec<EngineEvent> = []
+    assert apply_cue_edit(mut missing, ce_edit(.Create { list: cs_list(2, [cs_cue(1, [.Cut])]) }), mut events).is_ok()
+    assert events == [.CueListSet { list: 2 }, .CueListSet { list: 1 }] && missing.cues[0].unavailable.is_none()
+}
+
+test "cue authoring: history names the inputs of the steps it would write" {
+    let show = ce_show()
+    let edit = ce_edit(.RemoveCue { list: 1, cue: 2 })
+    let .Some(back) = cue_edit_inverse(show, edit) else { assert false; return }
+    assert !cue_edit_names_input(edit, cs_in(3)) && cue_edit_names_input(back, cs_in(3)) && !cue_edit_names_input(back, cs_in(4))
+    let put = CueListEdit { change: .PutCue { list: 1, cue: cs_cue(9, [.Take { input: cs_fix(77) }]) }, restoring: true }
+    assert plan_cue_edit(show, put).is_err()
+    assert cue_edit_inverse(show, ce_edit(.Remove { list: 9 })).is_none()
+    // A list set by command has no saved form to edit.
+    let set = step(show, .SetCueList { list: 5, cues: [] })
+    assert set.accepted() && ce_issue(set.show, .Rename { list: 5, name: "x" }) == "unsaved_list"
+    assert ce_issue(set.show, .Reorder { lists: [5, 2, 1] }) == ""
+}

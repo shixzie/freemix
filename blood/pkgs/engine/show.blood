@@ -379,6 +379,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         let slot: u64 = route.slot
         switcher.logical_outputs[slot - 1] = .Some(loaded_logical_output(route))
     }
+    switcher.overlays = loaded_overlay_channels(project.overlay_channels, project.output_ids())?
     if freemix.switcher.validate_logical_outputs(switcher, switcher.logical_outputs) is .Err(reason) {
         fail EngineLoadError.SwitcherRefused { token: switcher_refusal_token(reason) }
     }
@@ -404,7 +405,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     }
     let outputs: Vec<ShowOutput> = []
     for out in project.outputs {
-        let row = ShowOutput { id: out.id, name: out.name.clone() }
+        let row = ShowOutput { id: out.id, name: out.name.clone(), video_source: .Some(out.video_source) }
         for a in project.output_aux_buses { if a.output == out.id { row.aux_bus = .Some(a.bus.to_u8()) } }
         for a in project.output_mix_minus { if a.output == out.id { row.mix_minus = .Some(a.input) } }
         for a in project.fade_to_black_output_durations { if a.output == out.id { row.fade_duration = .Some(a.frames) } }
@@ -444,6 +445,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         scripts
         script_runs: []
         shortcuts: project.shortcuts.clone()
+        input_triggers: freemix.model.canonical_input_triggers(project.input_triggers)
         replay: ShowReplay.default()
         replay_settings: project.replay.clone()
         clocks: restore_production_clocks(project.production_clocks, project.production_clock_setups)

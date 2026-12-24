@@ -1,0 +1,82 @@
+namespace freemix.protocol
+
+priv fn oip_out(value: u64) -> WireOutputId { WireOutputId { value } }
+
+priv fn oip_page(outputs: Vec<WireOutputId>) -> OverlayDeskMessage {
+    let rows: Vec<OverlayDeskChannel> = []
+    for n in 1..=8u8 { rows.push(odt_row(n)) }
+    rows[2].outputs = outputs.clone()
+    odt_message(7, .Channels { offset: 0, total: 8, channels: rows })
+}
+
+test "overlay inclusion: a command round trips and is for native editors" {
+    for n in 1..=8u8 {
+        for included in [true, false] {
+            let command = OverlayInclusionCommand { channel: odt_channel(n), output: oip_out(4), included }
+            command.validate()?
+            assert std.json.decode<OverlayInclusionCommand>(std.json.encode(command))? == command
+            assert command.token() == "overlay_desk_output"
+        }
+    }
+    for bad in [OverlayInclusionCommand { channel: odt_channel(0), output: oip_out(1), included: true },
+        OverlayInclusionCommand { channel: odt_channel(9), output: oip_out(1), included: true },
+        OverlayInclusionCommand { channel: odt_channel(1), output: oip_out(0), included: true }] {
+        assert (try bad.validate()).is_err()
+    }
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        assert overlay_inclusion_allowed(role, false) == (role is .Graphics | .Admin)
+        assert !overlay_inclusion_allowed(role, true)
+    }
+}
+
+test "overlay inclusion: a channel reads its outputs back, and a page without any is as before" {
+    let page = oip_page([oip_out(1), oip_out(4)])
+    page.validate()?
+    assert std.json.decode<OverlayDeskMessage>(std.json.encode(page))? == page
+    let none = std.json.encode(oip_page([]))
+    assert !none.contains("outputs") && std.json.decode<OverlayDeskMessage>(none)? == oip_page([])
+    let view = OverlayDeskView.new(odt_server(), .Channels)
+    assert view.install(page)? && view.channels[2].outputs == [oip_out(1), oip_out(4)] && view.channels[1].outputs.is_empty()
+
+    let many: Vec<WireOutputId> = []
+    for n in 1..=MAX_LIST_ITEMS { many.push(oip_out(n)) }
+    oip_page(many).validate()?
+    many.push(oip_out(MAX_LIST_ITEMS + 1))
+    for bad in [[oip_out(0)].to_vec(), [oip_out(2), oip_out(2)].to_vec(), [oip_out(2), oip_out(1)].to_vec(), many] {
+        assert (try oip_page(bad).validate()).is_err()
+    }
+}
+
+test "overlay inclusion: only a routed output goes by it now" {
+    let policies: Vec<(WireLogicalOutputOverlays, bool)> = [(.All, false), (.Clean, false), (.Channels([odt_channel(3)]), false), (.Routed, true)]
+    for row in policies {
+        let routes: Vec<WireLogicalOutputConfig> = [WireLogicalOutputConfig { slot: WireLogicalOutputSlot { number: 2 }, output: oip_out(4), source: .Program,
+            overlays: row.0.clone(), audio: .Master }]
+        assert overlay_inclusion_applies(routes, oip_out(4)) == row.1 && !overlay_inclusion_applies(routes, oip_out(1))
+    }
+    assert !overlay_inclusion_applies([], oip_out(4))
+}
+
+priv fn oip_row(id: u64, routed: bool = false) -> OverlayDeskOutput { OverlayDeskOutput { output: oip_out(id), name: "Output ${id}", routed } }
+
+priv fn oip_outputs(offset: u32, total: u32, outputs: Vec<OverlayDeskOutput>) -> OverlayDeskMessage {
+    odt_message(7, .Outputs { offset, total, outputs: outputs.clone() })
+}
+
+test "overlay inclusion: the outputs to choose from join from pages without a repeat" {
+    let request = OverlayDeskRequest { request_id: "r-1", query: OverlayDeskQuery { part: .Outputs, offset: 2, at: .Some(7) } }
+    request.validate()?
+    assert std.json.decode<OverlayDeskRequest>(std.json.encode(request))? == request
+    let last = oip_outputs(2, 3, [oip_row(9)])
+    assert last.answers(request) && std.json.decode<OverlayDeskMessage>(std.json.encode(last))? == last
+    let view = OverlayDeskView.new(odt_server(), .Outputs)
+    assert view.install(oip_outputs(0, 3, [oip_row(4, true), oip_row(1)]))? && !view.is_complete()
+    assert (try view.install(oip_outputs(2, 3, [oip_row(4)]))).is_err() && view.outputs.len() == 2
+    assert view.install(last)? && view.is_complete() && view.outputs == [oip_row(4, true), oip_row(1), oip_row(9)]
+    let named = oip_row(1)
+    named.name = "a\nb"
+    for bad in [oip_outputs(0, 2, [oip_row(1), oip_row(1)]), oip_outputs(0, 1, [oip_row(0)]), oip_outputs(0, 1, [named]), oip_outputs(0, 257, [oip_row(1)])] {
+        assert (try bad.validate()).is_err()
+    }
+}

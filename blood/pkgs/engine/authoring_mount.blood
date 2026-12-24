@@ -1,0 +1,70 @@
+namespace freemix.engine
+
+// Where the authoring editors meet the reducer: scenes, cue lists, media
+// lists, strip racks and overlay channels. Each editor checks and applies its
+// own edits; this file holds what concerns more than one of them.
+
+/// Undo and redo may send edits that an operator may not: they put back what
+/// the project held before. Only the operator's path asks this.
+priv fn check_not_history_only(command: EngineCommand) -> Result<(), freemix.command.Rejection> {
+    let internal = match command {
+        .EditCues { edit } => edit.restoring,
+        .EditMediaList { edit } => edit.change is .Restore { .. } | .Dissolve,
+        .PutTitleDesign { put, .. } => put.back.is_some(),
+        _ => false,
+    }
+    if internal { return .Err(reject_invalid("edit", "history_only", "only undo and redo may send this edit")) }
+    .Ok(())
+}
+
+/// One scene edit with its event and, for an operator, its undo step. An edit
+/// that changes nothing leaves no trace, so the redo steps stay.
+priv fn mount_scene_lifecycle(mut show: ShowState, edit: SceneLifecycleEdit, record: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let outputs = known_output_scenes(show)
+    let result = commit_scene_lifecycle(mut show, edit, outputs)?
+    let .Some(done) = result else { return .Ok(()) }
+    events.push(.SceneLifecycleChanged { change: done.change.clone() })
+    if record {
+        let _ = record_edit(mut show, .SceneLifecycle { edit: done.forward.clone() },
+            .Some(.SceneLifecycle { edit: done.inverse.clone() }))
+    }
+    .Ok(())
+}
+
+/// What the strip plays changed, and so did its saved rack.
+priv fn announce_strip_dsp(input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+    events.push(.StripChanged { input })
+    events.push(.InputDspChanged { input })
+}
+
+/// Whether an entry adds or drops links from or to cues. A cue can name
+/// inputs, streams and other cues, and positions count every list. So once
+/// such an entry is forgotten, undoing an older one could be refused for good.
+priv fn edits_cue_links(command: EngineCommand) -> bool {
+    match command {
+        .EditCues { .. } => true,
+        .SetShortcut { shortcut } => match shortcut.action {
+            .Cue { .. } => true,
+            .Actions { actions } => actions.any { action => action is .Cue { .. } },
+            .Script { .. } => false,
+        },
+        _ => false,
+    }
+}
+
+/// The saved list with a media step for `input`. Such a project only opens
+/// while the input is a media file.
+priv fn cue_playing_media(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions { if action.is_media() && action.input() == .Some(input) { return .Some(row.list) } }
+        }
+    }
+    .None
+}
+
+priv fn definition_plays_media(definition: SourceDefinition) -> bool {
+    match definition.kind { .Some(.Media { .. }) => true, .Some(_) => false, .None => definition.source is .Media { .. } }
+}

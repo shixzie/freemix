@@ -1,0 +1,58 @@
+namespace freemix.model
+
+priv fn ovs_out(n: u64) -> freemix.types.OutputId { freemix.types.OutputId { value: n } }
+
+priv fn ovs_why(rows: Vec<OverlayChannelSettings>) -> Option<ModelError> {
+    try {
+        validate_overlay_channels(rows, [ovs_out(1), ovs_out(2)])?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "overlay settings: a saved row reads back, and what it leaves out is the default" {
+    let bare = std.json.decode<OverlayChannelSettings>("{\"channel\":8}")?
+    assert bare.is_default() && bare == OverlayChannelSettings { channel: OverlayChannel(8) }
+    assert !std.json.encode(bare).contains("included_outputs")
+    let rows: Vec<OverlayChannelSettings> = [
+        OverlayChannelSettings { channel: OverlayChannel(1), transition: .CubeZoom, duration_frames: 45 },
+        OverlayChannelSettings { channel: OverlayChannel(8), position: .BottomRight, border: .ThickWhite, included_outputs: [ovs_out(1), ovs_out(2)] },
+    ]
+    assert std.json.decode<Vec<OverlayChannelSettings>>(std.json.encode(rows))? == rows
+    assert ovs_why(rows) is .None
+    for text in ["{\"channel\":0}", "{\"channel\":9}", "{\"channel\":1,\"transition\":\"Spin\"}", "{}"] {
+        assert (try std.json.decode<OverlayChannelSettings>(text)).is_err()
+    }
+}
+
+test "overlay settings: each setting on its own makes a row worth saving" {
+    let one = OverlayChannel(1)
+    let rows: Vec<OverlayChannelSettings> = [
+        OverlayChannelSettings { channel: one, transition: .Fade },
+        OverlayChannelSettings { channel: one, duration_frames: 2 },
+        OverlayChannelSettings { channel: one, position: .TopLeft },
+        OverlayChannelSettings { channel: one, border: .ThinWhite },
+        OverlayChannelSettings { channel: one, included_outputs: [ovs_out(1)] },
+    ]
+    for row in rows { assert !row.is_default() }
+}
+
+test "overlay settings: order, duration and output references are checked" {
+    let one = OverlayChannelSettings { channel: OverlayChannel(1) }
+    let two = OverlayChannelSettings { channel: OverlayChannel(2) }
+    assert ovs_why([]) is .None
+    assert ovs_why([one.clone(), two.clone()]) is .None
+    assert ovs_why([two.clone(), one.clone()]) is .Some(.OutOfRange { .. })
+    assert ovs_why([one.clone(), one.clone()]) is .Some(.DuplicateId { .. })
+    let many: Vec<OverlayChannelSettings> = []
+    for _ in 0..9u64 { many.push(one.clone()) }
+    assert ovs_why(many) is .Some(.TooMany { .. })
+
+    assert ovs_why([OverlayChannelSettings { duration_frames: 3_600, ..one.clone() }]) is .None
+    assert ovs_why([OverlayChannelSettings { duration_frames: 0, ..one.clone() }]) is .Some(.OutOfRange { .. })
+    assert ovs_why([OverlayChannelSettings { duration_frames: 3_601, ..one.clone() }]) is .Some(.OutOfRange { .. })
+
+    assert ovs_why([OverlayChannelSettings { included_outputs: [ovs_out(3)], ..one.clone() }]) == .Some(.UnknownOutput { id: 3 })
+    assert ovs_why([OverlayChannelSettings { included_outputs: [ovs_out(0)], ..one.clone() }]) == .Some(.UnknownOutput { id: 0 })
+    let twice = OverlayChannelSettings { included_outputs: [ovs_out(2), ovs_out(1), ovs_out(2)], ..one.clone() }
+    assert ovs_why([twice]) is .Some(.DuplicateReference { .. })
+}

@@ -1,0 +1,94 @@
+namespace freemix.protocol
+
+priv fn dsp_cmd(operation: DspDeskOperation) -> DspDeskCommand {
+    DspDeskCommand { input: WireInputId { value: 2 }, generation: 3, fingerprint: 9, operation: operation.clone() }
+}
+
+priv fn dsp_bad(operation: DspDeskOperation) -> str {
+    match (try dsp_cmd(operation).validate()) { .Err(.InvalidField { field, .. }) => field.clone(), .Err(_) => "other", .Ok(_) => "" }
+}
+
+/// Differs from a neutral rack in every part.
+priv fn dsp_other() -> DspDeskRack {
+    let r = DspDeskRack.neutral()
+    r.bypass = true
+    r.delay_enabled = true
+    r.delay_us = 20_000
+    r.invert_polarity = true
+    r.high_pass_enabled = true
+    r.high_pass_hz = 120
+    r.eq_enabled = true
+    for band in mut r.bands { band.gain_millidb = -3_500 }
+    r.gate.hold_us = 0
+    r.expander.ratio_milli = 4_000
+    r.compressor.makeup_millidb = 6_000
+    r.limiter.enabled = true
+    r
+}
+
+test "dsp desk: every part goes over the wire and sets itself only" {
+    let from = DspDeskRack.neutral()
+    let to = dsp_other()
+    let walked = from.clone()
+    let tokens: Vec<str> = []
+    for at in 0..DSP_DESK_PARTS {
+        let .Some(operation) = to.part(at) else { assert false; return }
+        let cmd = dsp_cmd(operation)
+        cmd.validate()?
+        assert std.json.decode<DspDeskCommand>(std.json.encode(cmd))? == cmd
+        if !tokens.contains(cmd.token()) { tokens.push(cmd.token()) }
+        let one = from.with(operation)
+        for other in 0..DSP_DESK_PARTS { assert (one.part(other) == from.part(other)) == (other != at) }
+        walked = walked.with(operation)
+    }
+    assert walked == to && from.part(DSP_DESK_PARTS).is_none() && tokens.len() == 10
+    let whole = dsp_cmd(.Rack { rack: to.clone() })
+    whole.validate()?
+    assert std.json.decode<DspDeskCommand>(std.json.encode(whole))? == whole && from.with(whole.operation) == to
+    assert from.with(.Band { band: 5, settings: to.bands[0] }) == from
+}
+
+test "dsp desk: values the mixer cannot play are refused, also while a stage is off" {
+    let r = DspDeskRack.neutral()
+    r.validate()?
+    assert dsp_bad(.Delay { enabled: false, delay_us: 500_001 }) == "delay_us"
+    assert dsp_bad(.HighPass { enabled: false, frequency_hz: 19 }) == "high_pass_hz" && dsp_bad(.HighPass { enabled: true, frequency_hz: 2_001 }) == "high_pass_hz"
+    assert dsp_bad(.Band { band: 5, settings: r.bands[0] }) == "band"
+    assert dsp_bad(.Band { band: 1, settings: DspDeskBand { frequency_hz: 20, ..r.bands[1] } }) == "frequency_hz"
+    assert dsp_bad(.Band { band: 1, settings: DspDeskBand { gain_millidb: 24_001, ..r.bands[1] } }) == "gain_millidb"
+    assert dsp_bad(.Band { band: 1, settings: DspDeskBand { q_milli: 99, ..r.bands[1] } }) == "q_milli"
+    assert dsp_bad(.Gate { settings: DspDeskGate { threshold_millidb: 1, ..r.gate } }) == "threshold_millidb"
+    assert dsp_bad(.Gate { settings: DspDeskGate { attack_us: 0, ..r.gate } }) == "attack_us"
+    assert dsp_bad(.Expander { settings: DspDeskExpander { ratio_milli: 999, ..r.expander } }) == "ratio_milli"
+    assert dsp_bad(.Expander { settings: DspDeskExpander { release_us: 5_000_001, ..r.expander } }) == "release_us"
+    assert dsp_bad(.Compressor { settings: DspDeskCompressor { knee_millidb: 24_001, ..r.compressor } }) == "knee_millidb"
+    assert dsp_bad(.Compressor { settings: DspDeskCompressor { threshold_millidb: -60_001, ..r.compressor } }) == "threshold_millidb"
+    assert dsp_bad(.Limiter { settings: DspDeskLimiter { ceiling_millidb: 1, ..r.limiter } }) == "ceiling_millidb"
+    let short = r.clone()
+    let _ = short.bands.pop()?
+    assert dsp_bad(.Rack { rack: short }) == "bands"
+    r.limiter.release_us = 0
+    assert dsp_bad(.Rack { rack: r }) == "release_us"
+    let nobody = dsp_cmd(.Bypass { bypass: true })
+    nobody.input.value = 0
+    assert (try nobody.validate()).is_err()
+}
+
+test "dsp desk: a read takes any saved value and only native audio roles" {
+    let rack = DspDeskRack.neutral()
+    rack.gate.attack_us = 0
+    let state = DspDeskState {
+        input: WireInputId { value: 2 }, name: "Vocal", generation: 3, fingerprint: 9, locked: false, switched_live: false, rack,
+    }
+    let msg = DspDeskMessage { request_id: "r", server: test_server(), revision: 4, state }
+    msg.validate()?
+    assert std.json.decode<DspDeskMessage>(std.json.encode(msg))? == msg && (try msg.state.rack.validate()).is_err()
+    msg.state.name = "a\nb"
+    assert (try msg.validate()).is_err()
+    let none = DspDeskRequest { request_id: "r", query: DspDeskQuery { input: WireInputId { value: 0 } } }
+    assert (try none.validate()).is_err() && (try DspDeskChange { input: WireInputId { value: 0 } }.validate()).is_err()
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Replay, .Audio, .Operator, .Admin]
+    for role in roles {
+        assert dsp_desk_allowed(role, false) == (role is .Audio | .Operator | .Admin) && !dsp_desk_allowed(role, true)
+    }
+}

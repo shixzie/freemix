@@ -1,0 +1,255 @@
+namespace freemix.protocol
+
+// A still of a grade target with its saved grade and with a draft (SW-019),
+// over a native control session only. Nothing is committed. The answer is one
+// PNG that holds both pictures, and their scopes, in ordered parts, or an
+// ordinary `Error` with the request's id. Neither names anything in the show.
+
+pub const MIN_GRADE_PREVIEW_SIDE: u16 = 16
+/// Largest size of each of the two pictures.
+pub const MAX_GRADE_PREVIEW_WIDTH: u16 = 480
+pub const MAX_GRADE_PREVIEW_HEIGHT: u16 = 270
+pub const MAX_GRADE_PREVIEW_PNG_BYTES: u64 = 1024 * 1024
+/// The waveform: columns across the picture, by levels of luma from 0 up.
+pub const GRADE_PREVIEW_COLUMNS: u64 = 128
+pub const GRADE_PREVIEW_LEVELS: u64 = 64
+/// The vectorscope: V rows of U columns, each this many.
+pub const GRADE_PREVIEW_CHROMA: u64 = 64
+/// The scopes of one picture: its waveform, then its vectorscope. One byte a
+/// bin, 0 where there is nothing.
+pub const GRADE_PREVIEW_SCOPE_BYTES: u64 = 128 * 64 + 64 * 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradePreviewBox {
+    pub width: u16
+    pub height: u16
+}
+
+/// Asks for the target as it is and as it would be with `values`. The pictures
+/// have the show's shape, or a layer's own, and fit in `size`.
+@derive(Eq, Show, std.Json)
+pub struct GradePreviewRequest {
+    pub request_id: str
+    pub target: GradeDeskTarget
+    pub values: GradeDeskValues
+    pub size: GradePreviewBox
+}
+
+/// Measured on every visible pixel of the still, in 8 bits. Luma is a BT.709
+/// video code, where 16 is black and 235 is white.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradePreviewLevels {
+    pub low: u8 = 0
+    pub high: u8 = 0
+    pub mean: u8 = 0
+    /// Thousandths of the pixels with no light left in any channel.
+    pub crushed: u16 = 0
+    /// Thousandths of the pixels with a channel at its maximum.
+    pub clipped: u16 = 0
+    /// Visible pixels. 0 means that there was nothing to measure.
+    pub samples: u32 = 0
+}
+
+/// The same in every part.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradePreviewHead {
+    pub target: GradeDeskTarget
+    /// The draft that the second picture shows.
+    pub values: GradeDeskValues
+    /// The show's revision when the still was taken.
+    pub revision: u64
+    /// Size of each picture. The PNG is as wide and twice as high: the saved
+    /// grade above, the draft below.
+    pub width: u16
+    pub height: u16
+    /// Whether the target has a grade. Without one the first picture is raw.
+    pub graded: bool
+    /// The show is drawn in linear light, which this still is not.
+    pub approximate: bool
+    pub before: GradePreviewLevels
+    pub after: GradePreviewLevels
+    /// Length of the PNG. The scopes of both pictures follow it.
+    pub png_bytes: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradePreviewPart {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub head: GradePreviewHead
+    pub part: u16
+    pub parts: u16
+    pub data: MonitorBytes
+}
+
+/// A whole preview, before it is split or after it is assembled.
+@derive(Eq, Show)
+pub struct GradePreviewPicture {
+    pub head: GradePreviewHead
+    pub png: Vec<u8>
+    /// `GRADE_PREVIEW_SCOPE_BYTES` for the first picture, then the second.
+    pub scopes: Vec<u8>
+}
+
+/// Why there is no picture. Each has one fixed text, so that no refusal can
+/// repeat anything about the show.
+@derive(Copy, Eq, Show)
+pub enum GradePreviewFault {
+    Invalid
+    Denied
+    /// The picture can show title fields that this session may not see.
+    Hidden
+    UnknownTarget
+    /// The target has no picture now.
+    NotReady
+    /// The saved grade has values that no picture can be drawn with.
+    NotDrawable
+    /// The target, its grade or a guest's permission changed while drawing.
+    Stale
+    TooLarge
+    Busy
+    Unavailable
+    Internal
+}
+
+pub fn GradePreviewFault.code(f: GradePreviewFault) -> RefusalCode {
+    match f {
+        .Invalid | .NotDrawable => .InvalidCommand,
+        .Denied | .Hidden => .PermissionDenied,
+        .UnknownTarget => .NotFound,
+        .Stale => .RevisionConflict,
+        .TooLarge | .Busy => .ResourceExhausted,
+        .NotReady | .Unavailable => .Unavailable,
+        .Internal => .Internal,
+    }
+}
+
+pub fn GradePreviewFault.message(f: GradePreviewFault) -> str {
+    match f {
+        .Invalid => "the grade preview request is invalid",
+        .Denied => "grade preview denied",
+        .Hidden => "the picture can show fields this session may not see",
+        .UnknownTarget => "there is no such grade target",
+        .NotReady => "the target has no picture now",
+        .NotDrawable => "the saved grade cannot be drawn",
+        .Stale => "the target changed while it was drawn",
+        .TooLarge => "the target is too complex to preview",
+        .Busy => "another grade preview is being drawn",
+        .Unavailable => "grade previews are not available",
+        .Internal => "the grade preview could not be drawn",
+    }
+}
+
+/// Whether the same request may succeed a little later.
+pub fn GradePreviewFault.retryable(f: GradePreviewFault) -> bool { f is .Busy | .NotReady | .Stale }
+
+/// The desk's own rule: a preview shows nothing to anyone else.
+pub fn GradePreviewPart.safe_for(_part: GradePreviewPart, role: Role, web: bool) -> bool { grade_desk_allowed(role, web) }
+
+priv fn bad_grade_preview(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid grade preview" }
+}
+
+pub fn GradePreviewRequest.validate(req: GradePreviewRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    req.target.validate()?
+    req.values.validate()?
+    if req.size.width < MIN_GRADE_PREVIEW_SIDE || req.size.height < MIN_GRADE_PREVIEW_SIDE ||
+        req.size.width > MAX_GRADE_PREVIEW_WIDTH || req.size.height > MAX_GRADE_PREVIEW_HEIGHT { fail bad_grade_preview("size") }
+}
+
+priv fn check_grade_preview_levels(v: GradePreviewLevels, pixels: u64) fails { WireError } {
+    if v.crushed > 1_000 || v.clipped > 1_000 || v.samples.to_u64() > pixels { fail bad_grade_preview("levels") }
+    if v.samples > 0 && (v.low > v.mean || v.mean > v.high) { fail bad_grade_preview("levels") }
+}
+
+priv fn GradePreviewHead.stream_bytes(head: GradePreviewHead) -> u64 { head.png_bytes.to_u64() + 2 * GRADE_PREVIEW_SCOPE_BYTES }
+
+pub fn GradePreviewHead.validate(head: GradePreviewHead) fails { WireError } {
+    head.target.validate()?
+    head.values.validate()?
+    // A cropped layer can be smaller than anything one may ask for.
+    if head.width == 0 || head.height == 0 || head.width > MAX_GRADE_PREVIEW_WIDTH || head.height > MAX_GRADE_PREVIEW_HEIGHT {
+        fail bad_grade_preview("size")
+    }
+    if head.png_bytes == 0 || head.png_bytes.to_u64() > MAX_GRADE_PREVIEW_PNG_BYTES { fail bad_grade_preview("png_bytes") }
+    let pixels = head.width.to_u64() * head.height.to_u64()
+    check_grade_preview_levels(head.before, pixels)?
+    check_grade_preview_levels(head.after, pixels)?
+}
+
+pub fn GradePreviewPart.validate(p: GradePreviewPart) fails { WireError } {
+    validate_request_id(p.request_id)?
+    p.head.validate()?
+    let bytes = p.head.stream_bytes()
+    if p.parts.to_u64() != preview_part_count(bytes) { fail bad_grade_preview("parts") }
+    if p.part >= p.parts { fail bad_grade_preview("part") }
+    let start = p.part.to_u64() * MAX_TITLE_PREVIEW_PART_BYTES
+    if p.data.len() != std.num.min(bytes - start, MAX_TITLE_PREVIEW_PART_BYTES) { fail bad_grade_preview("data") }
+    if p.part == 0 && !preview_png_starts(p.data.raw, p.head.width, p.head.height * 2) { fail bad_grade_preview("data") }
+}
+
+/// Splits a picture into the parts to send, in order.
+pub fn GradePreviewPicture.parts(p: GradePreviewPicture, server: ServerIdentity, request_id: str)
+    -> Vec<GradePreviewPart> fails { WireError } {
+    if p.png.len() != p.head.png_bytes.to_u64() { fail bad_grade_preview("png_bytes") }
+    if p.scopes.len() != 2 * GRADE_PREVIEW_SCOPE_BYTES { fail bad_grade_preview("scopes") }
+    p.head.validate()?
+    let stream = p.png.clone()
+    for b in p.scopes { stream.push(b) }
+    let count = preview_part_count(stream.len())
+    let out: Vec<GradePreviewPart> = []
+    for i in 0..count {
+        let start = i * MAX_TITLE_PREVIEW_PART_BYTES
+        let part = GradePreviewPart {
+            request_id: request_id.clone(), server: server.clone(), head: p.head, part: i.to_u16(), parts: count.to_u16(),
+            data: MonitorBytes { raw: stream[start..std.num.min(stream.len(), start + MAX_TITLE_PREVIEW_PART_BYTES)].to_vec() },
+        }
+        part.validate()?
+        out.push(move part)
+    }
+    move out
+}
+
+/// Collects the answer to one request. Parts must come in order from the same
+/// server. After any failure, or once complete, it takes nothing more.
+pub struct GradePreviewAssembly {
+    priv request: GradePreviewRequest
+    priv server: ServerIdentity
+    priv head: Option<GradePreviewHead> = .None
+    priv next: u16 = 0
+    priv stream: Vec<u8> = []
+    priv closed: bool = false
+}
+
+pub fn GradePreviewAssembly.new(request: GradePreviewRequest, server: ServerIdentity) -> GradePreviewAssembly {
+    GradePreviewAssembly { request: request.clone(), server: server.clone() }
+}
+
+/// Whether the part answers this request. Ignore one that does not.
+pub fn GradePreviewAssembly.expects(a: GradePreviewAssembly, part: GradePreviewPart) -> bool {
+    !a.closed && a.request.request_id == part.request_id && a.server == part.server
+}
+
+/// The picture once the last part is in.
+pub fn GradePreviewAssembly.add(mut a: GradePreviewAssembly, part: GradePreviewPart)
+    -> Option<GradePreviewPicture> fails { WireError } {
+    if !a.expects(part) { fail bad_grade_preview("request_id") }
+    let same = (try part.validate()).is_ok() && part.part == a.next && part.head.target == a.request.target &&
+        part.head.values == a.request.values && part.head.width <= a.request.size.width && part.head.height <= a.request.size.height &&
+        (part.part == 0 || a.head == .Some(part.head))
+    if !same {
+        a.closed = true
+        a.stream = []
+        fail bad_grade_preview("part")
+    }
+    a.head = .Some(part.head)
+    for b in part.data.raw { a.stream.push(b) }
+    a.next += 1
+    if a.next < part.parts { return .None }
+    a.closed = true
+    let split = part.head.png_bytes.to_u64()
+    let picture = GradePreviewPicture { head: part.head, png: a.stream[0..split].to_vec(), scopes: a.stream[split..a.stream.len()].to_vec() }
+    a.stream = []
+    .Some(move picture)
+}

@@ -112,3 +112,42 @@ test "preview delivery: foreign, reordered, mixed and older parts never make a p
     lies.data.raw.push(0)
     assert (try lies.validate()).is_err()
 }
+
+test "title warnings: text warnings cross the wire bounded, only in the first part, and may be absent" {
+    let picture = pv_picture(MAX_TITLE_PREVIEW_PART_BYTES + 1)
+    picture.warnings.clear()
+    let bare = std.json.encode(picture.parts(pv_server("log"), "p1")?[0])
+    // A sender that knows nothing of them leaves both keys out.
+    assert !bare.contains("\"text_warnings\"")
+    let old = bare.replace("\"text_warnings_truncated\":false,", "")
+    assert !old.contains("text_warnings")
+    assert std.json.decode<TitlePreviewPart>(old)? == std.json.decode<TitlePreviewPart>(bare)?
+
+    for _ in 0..MAX_TITLE_PREVIEW_WARNINGS {
+        picture.warnings.push(.MissingImage { element: std.u64.MAX, field: .Some(std.u64.MAX) })
+        picture.text_warnings.push(.TextTooComplex { element: std.u64.MAX })
+    }
+    picture.text_warnings[0] = .UnshapedText { element: 4 }
+    picture.text_warnings[1] = .DamagedFont { element: 5 }
+    picture.warnings_truncated = true
+    picture.text_warnings_truncated = true
+    let parts = picture.parts(pv_server("log"), "p1")?
+    assert parts.len() == 2 && parts[1].text_warnings.is_empty() && !parts[1].text_warnings_truncated
+    let join = TitlePreviewAssembly.new(pv_request(), pv_server("log"))
+    let line = std.json.encode(parts[0])
+    assert line.len() + 256 < MAX_LINE_BYTES
+    assert join.add(std.json.decode<TitlePreviewPart>(line)?)? == .None
+    assert join.add(parts[1])? == .Some(picture.clone())
+
+    let late = parts[1].clone()
+    late.text_warnings.push(.DamagedFont { element: 5 })
+    assert (try late.validate()).is_err()
+    late = parts[1].clone()
+    late.text_warnings_truncated = true
+    assert (try late.validate()).is_err()
+    let empty = parts[0].clone()
+    empty.text_warnings.clear()
+    assert (try empty.validate()).is_err()
+    picture.text_warnings.push(.DamagedFont { element: 6 })
+    assert (try picture.parts(pv_server("log"), "p1")).is_err()
+}

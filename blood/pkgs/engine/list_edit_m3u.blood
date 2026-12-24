@@ -1,0 +1,72 @@
+namespace freemix.engine
+
+// M3U playlists as media list items (IN-006). A playlist names files relative
+// to its own folder. Here that folder is one inside the project's assets, so an
+// import can never reach a file that is not in the project already. The format
+// has no marks: an export of a trimmed item names the whole file.
+
+/// Largest document one edit may bring.
+pub const MAX_LIST_M3U_BYTES: u64 = 32 * 1024
+
+/// One entry as an asset address, without checking it.
+priv fn m3u_asset(folder: str, path: str) -> Option<str> {
+    if path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':') { return .None }
+    let rest = path.clone()
+    while rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
+    .Some(if folder.is_empty() { "asset://${rest}" } else { "asset://${folder}/${rest}" })
+}
+
+priv fn m3u_refusal(why: freemix.playback.M3uError) -> freemix.command.Rejection {
+    match why {
+        .TooLarge { .. } | .TooManyEntries { .. } =>
+            rejection_with(.ResourceExhausted, "text", "too_many", "the playlist is too long"),
+        .Empty => reject_invalid("text", "empty_edit", "the playlist names no files"),
+        .UrlUnsupported { line } =>
+            reject_unavailable("text", "unapproved_source", "line ${line} is a network address; only project files can be added"),
+        .TitleTooLong { line, .. } => reject_invalid("text", "invalid_title", "the title in line ${line} is too long"),
+        .BlankPath { line } | .PathTooLong { line, .. } | .ControlCharacter { line } | .MissingPath { line } =>
+            reject_invalid("text", "invalid_playlist", "line ${line} of the playlist is invalid"),
+        .InvalidUtf8 => reject_invalid("text", "invalid_playlist", "the playlist is not UTF-8 text"),
+    }
+}
+
+/// The entries of a playlist as items with IDs that `list` does not use. All
+/// of them, or the reason why one of them cannot be added.
+pub fn list_items_from_m3u(list: freemix.model.MediaList, text: str, folder: str)
+    -> Result<Vec<freemix.model.MediaListItem>, freemix.command.Rejection> {
+    if text.len() > MAX_LIST_M3U_BYTES { return .Err(m3u_refusal(.TooLarge { bytes: text.len() })) }
+    let entries = match (try freemix.playback.parse_m3u(text)) {
+        .Ok(rows) => rows,
+        .Err(why) => return .Err(m3u_refusal(why)),
+    }
+    let ids = free_list_items(list, entries.len())
+    if ids.len() != entries.len() { return .Err(m3u_refusal(.TooManyEntries { count: entries.len() })) }
+    let out: Vec<freemix.model.MediaListItem> = []
+    for i in 0..entries.len() {
+        let .Some(uri) = m3u_asset(folder, entries[i].path) else {
+            return .Err(reject_unavailable("text", "unapproved_source", "entry ${i + 1} is outside the project; import the file first"))
+        }
+        if list_source_problem(uri) is .Some(why) {
+            let issue = if why.fields.is_empty() { "invalid_source" } else { why.fields[0].code.clone() }
+            return .Err(rejection_with(why.code, "text", issue, "entry ${i + 1}: ${why.message}"))
+        }
+        let title: Option<str> = .None
+        if entries[i].title is .Some(name) && freemix.model.media_list_title_is_valid(name) { title = .Some(name.clone()) }
+        out.push(freemix.model.MediaListItem { id: ids[i], asset_uri: uri, title })
+    }
+    .Ok(move out)
+}
+
+/// The list in its saved order, with paths relative to the project's assets.
+/// `seconds` holds the known playing times, one for each item.
+pub fn media_list_m3u(list: freemix.model.MediaList, seconds: [Option<u64>]) -> str {
+    let entries: Vec<freemix.playback.M3uEntry> = []
+    for i in 0..list.items.len() {
+        let item = list.items[i]
+        let entry = freemix.playback.M3uEntry.new(item.asset_uri[8..item.asset_uri.len()].clone())
+        entry.title = item.title.clone()
+        if i < seconds.len() && seconds[i] is .Some(s) { entry.duration_seconds = .Some(s.to_i64()) }
+        entries.push(move entry)
+    }
+    freemix.playback.write_m3u(entries)
+}

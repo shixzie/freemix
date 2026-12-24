@@ -1,0 +1,84 @@
+namespace freemix.protocol
+
+priv fn cew_input(id: u64) -> WireInputTarget { .Input(WireInputId { value: id }) }
+
+priv fn cew_cue(id: u64, steps: Vec<CueEditStep>) -> CueEditCue {
+    CueEditCue { id, name: "Cue ${id}", auto_follow: false, steps: steps.clone() }
+}
+
+priv fn cew_valid(cmd: CueEditCommand) -> bool { (try cmd.validate()).is_ok() }
+
+priv fn cew_adds(step: CueEditStep) -> bool { cew_valid(.AddCue { list: 1, cue: cew_cue(1, [step.clone()]), index: .None }) }
+
+test "cue authoring: wire edits round trip and stay in bounds" {
+    let steps: Vec<CueEditStep> = [
+        .Take { input: .Preview }, .Cut, .Fade { input: cew_input(2), duration_frames: 25 }, .TitleOn { input: .Selected }, .TitleOff { input: .Program },
+        .TitleText { input: cew_input(2), field: 1, text: "Ana \"A\"\n" }, .TitleNumber { input: cew_input(2), field: 1, update: .Add { delta: -3 } },
+        .Media { input: cew_input(3), operation: .Seek { frame: 9 } }, .Page { input: cew_input(3), page: 2 }, .Stream { target: 4, on: true },
+        .Overlay { channel: WireOverlayChannelId { number: 8 }, input: cew_input(1) }, .AudioMute { input: cew_input(1), muted: true },
+        .AudioGain { input: cew_input(1), gain_millidb: -6000 }, .Wait { frames: 1 }, .Delay { millis: 0 }, .Cue { list: 2, cue: 1 },
+    ]
+    let definition = CueEditList { list: 1, name: "Main 入", cues: [cew_cue(1, steps), cew_cue(2, [.Script { script: 1 }])] }
+    let good: Vec<CueEditCommand> = [
+        .Create { definition: definition.clone(), index: .Some(7) }, .Rename { list: 1, name: "x" }, .Replace { definition: definition.clone() },
+        .AddCue { list: 1, cue: cew_cue(3, steps), index: .None }, .ReplaceCue { list: 1, cue: cew_cue(3, []) },
+        .MoveCue { list: 1, cue: 3, index: 63 }, .RemoveCue { list: 1, cue: 3 }, .Remove { list: 1 }, .Reorder { lists: [2, 1] },
+    ]
+    for cmd in good { assert cew_valid(cmd) && std.json.decode<CueEditCommand>(std.json.encode(cmd))? == cmd }
+    let bad: Vec<CueEditCommand> = [
+        .Remove { list: 0 }, .RemoveCue { list: 1, cue: 0 }, .Rename { list: 1, name: "" }, .MoveCue { list: 1, cue: 1, index: 64 },
+        .Create { definition: definition.clone(), index: .Some(8) }, .Reorder { lists: [] }, .Reorder { lists: [1, 1] }, .Reorder { lists: [0] },
+        .Replace { definition: CueEditList { list: 1, name: "x", cues: [cew_cue(1, []), cew_cue(1, [])] } },
+        .Create { definition: CueEditList { list: 0, name: "x", cues: [] }, index: .None },
+    ]
+    for cmd in bad { assert !cew_valid(cmd) }
+    let refused: Vec<CueEditStep> = [
+        .Take { input: cew_input(0) }, .Fade { input: .Preview, duration_frames: 0 }, .Fade { input: .Preview, duration_frames: 3601 },
+        .TitleNumber { input: .Preview, field: 1, update: .Set { value: 1_000_000_000_000 } }, .Stream { target: 0, on: true },
+        .Overlay { channel: WireOverlayChannelId { number: 9 }, input: .Preview }, .AudioGain { input: .Preview, gain_millidb: 12_001 },
+        .Wait { frames: 0 }, .Delay { millis: 3_600_001 }, .Script { script: 0 }, .Cue { list: 1, cue: 0 },
+    ]
+    for item in refused { assert !cew_adds(item) }
+}
+
+test "cue authoring: size limits hold and refusals do not repeat text" {
+    let text = "SECRET"
+    while text.len() <= MAX_CUE_EDIT_TEXT_BYTES { text.push("x") }
+    let long: CueEditCommand = .AddCue { list: 1, cue: cew_cue(1, [.TitleText { input: .Preview, field: 1, text }]), index: .None }
+    let .Err(why) = (try long.validate()) else { assert false; return }
+    assert why == .InvalidField { field: "steps", value: "invalid cue edit" }
+    // The widest text a step can hold: six encoded bytes for each one.
+    let wide = ""
+    for _ in 0..MAX_CUE_EDIT_TEXT_BYTES { wide.push("\u{1}") }
+    let steps: Vec<CueEditStep> = []
+    for _ in 0..MAX_CUE_ACTIONS { steps.push(.TitleText { input: cew_input(18_446_744_073_709_551_615), field: 18_446_744_073_709_551_615, text: wide.clone() }) }
+    let widest = cew_cue(18_446_744_073_709_551_615, steps)
+    assert std.json.encode(widest).len() < CUE_EDIT_PAGE_BYTES && cew_valid(.AddCue { list: 1, cue: widest.clone(), index: .None })
+    let cues: Vec<CueEditCue> = []
+    for i in 0..4u64 { cues.push(CueEditCue { id: i + 1, ..widest.clone() }) }
+    assert !cew_valid(.Replace { definition: CueEditList { list: 1, name: "x", cues } })
+    steps.push(.Cut)
+    assert !cew_valid(.AddCue { list: 1, cue: cew_cue(1, steps), index: .None })
+}
+
+test "cue authoring: only native editors get definitions, in pages that advance" {
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    let server = ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    let sheet = CueEditSheet { list: 1, name: "Main", total: 3, first: 0, cues: [cew_cue(1, []), cew_cue(2, [])], unavailable: .None, busy: .None }
+    let msg = CueEditMessage { request_id: "q1", server, revision: 4, reply: .Sheet { sheet: sheet.clone() } }
+    for role in roles {
+        assert !cue_edit_allows(role, true) && !msg.safe_for(role, true)
+        assert msg.safe_for(role, false) == (role is .Graphics | .Admin)
+    }
+    assert (try msg.validate()).is_ok() && msg.next_first() == .Some(2)
+    assert std.json.decode<CueEditMessage>(std.json.encode(msg))? == msg
+    sheet.first = 2
+    sheet.cues = [cew_cue(3, [])]
+    msg.reply = .Sheet { sheet: sheet.clone() }
+    assert (try msg.validate()).is_ok() && msg.next_first().is_none()
+    sheet.cues = []
+    msg.reply = .Sheet { sheet: sheet.clone() }
+    assert (try msg.validate()).is_err()
+    let ask = CueEditRequest { request_id: "q1", list: 0 }
+    assert (try ask.validate()).is_err()
+}

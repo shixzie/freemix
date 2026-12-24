@@ -616,6 +616,8 @@ pub enum EngineCommand {
         position: freemix.switcher.OverlayPositionPreset
         border: freemix.switcher.OverlayBorderPreset
     }
+    /// Plays a channel or edits its queue. Always live, never undone.
+    OverlayDesk { edit: OverlayDeskEdit }
     ConfigureStinger { slot: u8, descriptor: freemix.switcher.StingerDescriptor }
     RemoveStinger { slot: u8 }
     PreloadStinger { slot: u8, media_available: bool }
@@ -663,6 +665,8 @@ pub enum EngineCommand {
     SetStripMasterSend { input: freemix.types.InputId, enabled: bool }
     SetStripSend { input: freemix.types.InputId, aux: u8, send: EngineStripSend }
     ConfigureStripDsp { input: freemix.types.InputId, dsp: EngineStripDsp }
+    /// The saved rack: a padlocked, undoable project edit.
+    StripDsp { edit: StripDspEdit }
     SetBusGain { bus: freemix.types.BusId, gain_millidb: i64 }
     SetBusMute { bus: freemix.types.BusId, muted: bool }
     /// Aux A to G is 1 through 7. Not a project bus.
@@ -674,6 +678,8 @@ pub enum EngineCommand {
     SetMasterMute { muted: bool }
 
     // --- scenes and grading ---
+    /// Creates, renames, duplicates or removes a whole scene.
+    SceneLifecycle { edit: SceneLifecycleEdit }
     EditSceneLayer { edit: SceneLayerEdit }
     AddSceneLayer { scene: freemix.types.SceneId, index: u64, layer: freemix.model.Layer }
     UpdateSceneLayer { scene: freemix.types.SceneId, layer: freemix.model.Layer }
@@ -692,6 +698,10 @@ pub enum EngineCommand {
 
     // --- titles ---
     AddTitle { input: freemix.types.InputId, name: str, template: freemix.titles.TitleTemplate }
+    /// A new title input whose design the project itself holds.
+    CreateDesignedTitle { input: freemix.types.InputId, name: str, design: freemix.titles.TitleDesign }
+    /// Replaces the whole design of such an input. Only undo sets `put.back`.
+    PutTitleDesign { input: freemix.types.InputId, put: TitleDesignPut }
     SetTitleFields {
         input: freemix.types.InputId
         expected_revision: u64
@@ -724,6 +734,8 @@ pub enum EngineCommand {
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
+    /// `Select` is a live operation; the rest are project edits.
+    EditMediaList { edit: MediaListEdit }
     SetLiveLan { config: freemix.model.LiveLanConfig }
     SetMultiview { slot: u8, definition: Option<freemix.model.MultiviewDefinition> }
     SetDisplayOutput { slot: freemix.model.DisplayOutputSlot, config: Option<freemix.model.DisplayOutputConfig> }
@@ -740,7 +752,11 @@ pub enum EngineCommand {
         public_only: bool = false }
     SetShortcut { shortcut: freemix.model.Shortcut }
     RemoveShortcut { shortcut: u64 }
+    /// Replaces the saved trigger rules of one input. It arms nothing.
+    SetInputTriggers { edit: InputTriggerEdit }
     FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false }
+    /// Saved cue lists. `SetCueList` is for lists that only live in memory.
+    EditCues { edit: CueListEdit }
     SetScript { script: u64, name: str, source: str }
     RemoveScript { script: u64 }
     RunScript { script: u64, frame: u64 }
@@ -758,6 +774,8 @@ pub enum EngineCommand {
 @derive(Eq, Show, std.Json)
 pub enum EngineEvent {
     Switcher(freemix.switcher.SwitcherEvent)
+    /// Inputs left the channel's queue or moved in it without going on air.
+    OverlayQueueChanged { channel: u8 }
     InputAdded { input: freemix.types.InputId }
     InputRemoved { input: freemix.types.InputId }
     InputRenamed { input: freemix.types.InputId, name: str }
@@ -768,6 +786,8 @@ pub enum EngineEvent {
     InputFrozenChanged { input: freemix.types.InputId, frozen: bool }
     LockChanged { scope: EditLockScope, locked: bool }
     StripChanged { input: freemix.types.InputId }
+    /// The saved rack changed. Always follows a `StripChanged` of the input.
+    InputDspChanged { input: freemix.types.InputId }
     /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
     BusChanged { bus: freemix.types.BusId, aux: bool = false }
     MasterChanged
@@ -781,6 +801,7 @@ pub enum EngineEvent {
         edit: Option<SceneLayerEdit>
         layout: SceneLayout
     }
+    SceneLifecycleChanged { change: SceneLifecycleChange }
     SceneFlattenChanged { scene: freemix.types.SceneId }
     SceneAnimationChanged { scene: freemix.types.SceneId }
     /// The set was edited or its camera was sent somewhere.
@@ -811,6 +832,8 @@ pub enum EngineEvent {
     CueBudgetExhausted { list: u64 }
     CueStateChanged { list: u64 }
     ShortcutSet { shortcut: u64 }
+    /// Not when the rules went with their input: `InputRemoved` tells that.
+    InputTriggersChanged { input: freemix.types.InputId }
     ShortcutFired { shortcut: u64 }
     ScriptSet { script: u64 }
     ScriptStarted { script: u64, frame: u64 }
@@ -903,6 +926,8 @@ pub struct ShowState {
     pub scripts: Vec<ShowScript>
     pub script_runs: Vec<ShowScriptRun>
     pub shortcuts: Vec<freemix.model.Shortcut>
+    /// Saved trigger rules, grouped by input. The armed ones live in a watch.
+    pub input_triggers: Vec<freemix.model.InputTriggerRule> = []
     pub replay: ShowReplay
     /// Durable recording intent. Storage grants and live decks belong to the host.
     pub replay_settings: freemix.model.ReplaySettings = freemix.model.default_replay_settings()
@@ -940,6 +965,9 @@ pub struct ShowOutput {
     pub name: str = "Output"
     pub aux_bus: Option<u8> = .None
     pub mix_minus: Option<freemix.types.InputId> = .None
+    /// The scene the project gives this output. `None` only for outputs that
+    /// did not come from a project; no scene can be removed beside those.
+    pub video_source: Option<freemix.types.SceneId> = .None
     /// Only the override has an independent clock. The project stores
     /// duration and exclusion; position is live state and starts clear.
     pub fade_duration: Option<u32> = .None

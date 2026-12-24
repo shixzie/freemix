@@ -669,10 +669,44 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
     }
 }
 
+/// Changes with anything a status shows of the reel, music included.
+pub fn ReelSpec.fingerprint(spec: ReelSpec) -> u64 {
+    let text = std.json.encode(spec)
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(std.text.byte(text, i)) }
+    std.hash.xxh64(bytes, 0)
+}
+
+/// What an edit was made from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReelEditBase {
+    /// The reel must not exist yet.
+    New
+    /// `ReelSpec.fingerprint` of the reel that was read, which must still be the same.
+    Read { fingerprint: u64 }
+}
+
+/// A new name and clips for a reel. Music is not part of it, and stays.
+@derive(Eq, Show, std.Json)
+pub struct ReelEdit {
+    pub reel: u64,
+    pub base: ReelEditBase,
+    pub name: str,
+    pub clips: Vec<ReelClip>,
+}
+
+/// The edited part as a definition without music.
+pub fn ReelEdit.spec(edit: ReelEdit) -> ReelSpec {
+    ReelSpec { id: edit.reel, name: edit.name.clone(), clips: edit.clips.clone(), music: .None }
+}
+
 /// One highlight reel command.
 @derive(Eq, Show, std.Json)
 pub enum ReelOperation {
+    /// Replaces the whole reel, whatever it is by now.
     Set { spec: ReelSpec }
+    /// Changes the reel only if it is still the one that was read.
+    Edit { edit: ReelEdit }
     Delete { reel: u64 }
     Export { job: u64, reel: u64, destination: str }
     CancelExport { job: u64 }
@@ -682,6 +716,7 @@ pub enum ReelOperation {
 pub fn ReelOperation.token(op: ReelOperation) -> str {
     match op {
         .Set { .. } => "reel_set",
+        .Edit { .. } => "reel_edit",
         .Delete { .. } => "reel_delete",
         .Export { .. } => "reel_export",
         .CancelExport { .. } => "reel_export_cancel",
@@ -689,13 +724,16 @@ pub fn ReelOperation.token(op: ReelOperation) -> str {
     }
 }
 
+priv fn reel_can_be_set(spec: ReelSpec) -> bool {
+    if spec.id == 0 || (try spec.validate()).is_err() { return false }
+    for clip in spec.clips { if clip.event == 0 || clip.angle.value == 0 { return false } }
+    true
+}
+
 pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
     match op {
-        .Set { spec } => {
-            if spec.id == 0 || (try spec.validate()).is_err() { return false }
-            for clip in spec.clips { if clip.event == 0 || clip.angle.value == 0 { return false } }
-            true
-        },
+        .Set { spec } => reel_can_be_set(spec),
+        .Edit { edit } => reel_can_be_set(edit.spec()),
         .Delete { reel } => reel != 0,
         .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
         .CancelExport { job } | .ForgetExport { job } => job != 0,

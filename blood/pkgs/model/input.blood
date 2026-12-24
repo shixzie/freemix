@@ -610,6 +610,19 @@ pub struct TitleInput {
     pub fields: Vec<TitleFieldEntry> = []
     /// Absent while the input plays its template's animation.
     @std.Json(omit_empty: true) pub animation: Option<SavedTitleAnimation> = .None
+    /// The title's own design, instead of a template file.
+    @std.Json(omit_empty: true) pub design: Option<SavedTitleDesign> = .None
+}
+
+/// Most bytes all title designs of a project may take together. The rest of
+/// the 4 MiB project file is left to everything else.
+pub const MAX_PROJECT_DESIGN_BYTES: u64 = 2 * 1024 * 1024
+
+/// Encoded size of the design in `kind`; 0 without one.
+pub fn InputKind.design_bytes(kind: InputKind) -> u64 {
+    let .Title { title } = kind else { return 0 }
+    let .Some(design) = title.design else { return 0 }
+    std.json.encode(design).len()
 }
 
 @derive(Copy, Eq, Show, std.Json)

@@ -1,0 +1,90 @@
+namespace freemix.protocol
+
+// A frozen input is what an operator asked for; whether the picture is held is
+// for the media side to say. It travels with the other realized input state:
+// complete in every `InputAvailabilityMessage`, and once in a snapshot.
+
+/// Why a frozen input does not show the picture it was frozen on. The input
+/// keeps running, or holds a later picture. Its sound is silent all the same.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FreezeRefusal {
+    /// All held pictures together have reached their memory limit. The freeze
+    /// takes effect by itself once another one ends.
+    OverBudget
+    /// The input has no picture to hold yet.
+    SourceMissing
+    /// The picture was taken back by the person in it.
+    Revoked
+    /// Not held, without a reason that this session may know.
+    NotHeld
+}
+
+pub fn FreezeRefusal.token(reason: FreezeRefusal) -> str {
+    match reason { .OverBudget => "over_budget", .SourceMissing => "source_missing", .Revoked => "revoked", .NotHeld => "not_held" }
+}
+
+/// Realized state of one frozen input.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputFreezeStatus {
+    pub input: WireInputId
+    /// None while the picture is held.
+    pub refusal: Option<FreezeRefusal> = .None
+}
+
+/// What a client knows about one input's freeze.
+@derive(Copy, Eq, Show)
+pub enum InputFreeze {
+    Live
+    /// Frozen in the show. The media side has not reported on it yet.
+    Requested
+    Held
+    Declined(FreezeRefusal)
+}
+
+/// "live", "requested", "held" or the reason of a refusal.
+pub fn InputFreeze.token(state: InputFreeze) -> str {
+    match state { .Live => "live", .Requested => "requested", .Held => "held", .Declined(reason) => reason.token() }
+}
+
+pub fn input_freeze(frozen: bool, states: [InputFreezeStatus], input: WireInputId) -> InputFreeze {
+    if !frozen { return .Live }
+    for row in states {
+        if row.input != input { continue }
+        return if row.refusal is .Some(reason) { .Declined(reason) } else { .Held }
+    }
+    .Requested
+}
+
+pub fn validate_freezes(states: [InputFreezeStatus]) fails { WireError } {
+    if states.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems { field: "freeze_states", count: states.len(), maximum: MAX_LIST_ITEMS }
+    }
+    for i in 0..states.len() {
+        if states[i].input.value == 0 { fail WireError.InvalidField { field: "freeze_states", value: "0" } }
+        for j in 0..i {
+            if states[j].input == states[i].input { fail WireError.InvalidField { field: "freeze_states", value: "duplicate" } }
+        }
+    }
+}
+
+/// For browsers: whether a picture is held, but not why. A reason can tell
+/// that a guest withdrew, or what a scene off the air is made of.
+pub fn public_freezes(states: [InputFreezeStatus]) -> Vec<InputFreezeStatus> {
+    let out: Vec<InputFreezeStatus> = []
+    for row in states {
+        let refusal: Option<FreezeRefusal> = if row.refusal.is_some() { .Some(.NotHeld) } else { .None }
+        out.push(InputFreezeStatus { input: row.input, refusal })
+    }
+    out
+}
+
+/// Put in the states of the snapshot's own frozen inputs. A roster may fill a
+/// line to its end, and a snapshot has to arrive: without room for every state
+/// only refusals stay, or none. The next availability sample has them all.
+pub fn SnapshotMessage.set_freezes(mut snapshot: SnapshotMessage, states: [InputFreezeStatus]) {
+    snapshot.freeze_states.clear()
+    for row in states { if snapshot.frozen_inputs.contains(row.input) { snapshot.freeze_states.push(row) } }
+    if snapshot.freeze_states.is_empty() || (try encode_server_line(.Snapshot(snapshot.clone()))).is_ok() { return }
+    snapshot.freeze_states.retain { row => row.refusal.is_some() }
+    if (try encode_server_line(.Snapshot(snapshot.clone()))).is_err() { snapshot.freeze_states.clear() }
+}

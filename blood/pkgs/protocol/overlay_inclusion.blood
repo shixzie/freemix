@@ -1,0 +1,39 @@
+namespace freemix.protocol
+
+// Which project outputs show an overlay channel, over the wire (SW-005). A
+// command says it of one output, so two editors cannot undo each other's
+// outputs. The answer is `OverlayDeskChannel.outputs`.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayInclusionCommand {
+    pub channel: WireOverlayChannelId
+    pub output: WireOutputId
+    pub included: bool
+}
+
+/// Never a browser. A project edit: Graphics and Admin.
+pub fn overlay_inclusion_allowed(role: Role, web: bool) -> bool { !web && role.allows_edit() }
+
+pub fn OverlayInclusionCommand.token(_command: OverlayInclusionCommand) -> str { "overlay_desk_output" }
+
+pub fn OverlayInclusionCommand.validate(command: OverlayInclusionCommand) fails { WireError } {
+    check_overlay_desk_channel(command.channel)?
+    if command.output.value == 0 { fail bad_overlay_desk("output") }
+}
+
+/// Ascending, so none is there twice.
+priv fn check_overlay_inclusion_list(outputs: [WireOutputId]) fails { WireError } {
+    if outputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems { field: "outputs", count: outputs.len(), maximum: MAX_LIST_ITEMS }
+    }
+    for i in 0..outputs.len() {
+        if outputs[i].value == 0 || (i > 0 && outputs[i - 1].value >= outputs[i].value) { fail bad_overlay_desk("outputs") }
+    }
+}
+
+/// Whether `output` goes by the channels' outputs now. Otherwise its own
+/// overlay policy decides and an inclusion only waits for `Routed`.
+pub fn overlay_inclusion_applies(routes: [WireLogicalOutputConfig], output: WireOutputId) -> bool {
+    for route in routes { if route.output == output { return route.overlays is .Routed } }
+    false
+}

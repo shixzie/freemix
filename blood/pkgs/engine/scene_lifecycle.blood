@@ -1,0 +1,587 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Scenes as project members (IN-020, SW-006): create, rename, duplicate and
+// remove. Every check runs before the first change, so a refusal leaves the
+// show as it was. An accepted edit is one undo step with an exact inverse.
+// ---------------------------------------------------------------------------
+
+pub const MAX_SHOW_SCENES: u64 = 256
+/// The scene index carries names of up to this length whole.
+pub const MAX_SCENE_NAME_BYTES: u64 = 80
+/// Browsers hold ids as doubles, which are exact up to here.
+pub const MAX_ALLOCATED_SCENE_ID: u64 = 9_007_199_254_740_991
+
+/// A scene with everything the project keeps about it elsewhere. Running
+/// camera moves are not part of it: a restored camera rests at its preset.
+@derive(Eq, Show)
+pub struct SceneBundle {
+    pub scene: freemix.model.Scene
+    pub index: u64
+    /// Its row and place in the flatten list. No row means automatic.
+    pub flatten: Option<freemix.model.SceneFlattenMode> = .None
+    pub flatten_index: u64 = 0
+    pub set: Option<freemix.model.VirtualSet> = .None
+    pub grades: Vec<freemix.model.LayerGradeAssignment> = []
+}
+
+@derive(Eq, Show)
+pub enum SceneLifecycleEdit {
+    /// An empty scene on opaque black.
+    Create { scene: freemix.types.SceneId, name: Option<str> }
+    Rename { scene: freemix.types.SceneId, name: str }
+    /// Copies layers, keyframes, flatten mode, virtual set and layer grades.
+    /// Layers keep their ids, which only count within their own scene.
+    Duplicate { source: freemix.types.SceneId, scene: freemix.types.SceneId, name: Option<str> }
+    Remove { scene: freemix.types.SceneId }
+    /// History only. This is deliberately absent on the wire.
+    Restore { bundle: SceneBundle }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SceneLifecycleChange {
+    Created { scene: freemix.types.SceneId, name: str }
+    Renamed { scene: freemix.types.SceneId, name: str }
+    Duplicated { source: freemix.types.SceneId, scene: freemix.types.SceneId, name: str }
+    Removed { scene: freemix.types.SceneId }
+    /// Undo or redo brought it in.
+    Restored { scene: freemix.types.SceneId, name: str }
+}
+
+pub fn SceneLifecycleChange.scene(change: SceneLifecycleChange) -> freemix.types.SceneId {
+    match change {
+        .Created { scene, .. } | .Renamed { scene, .. } | .Duplicated { scene, .. } | .Removed { scene }
+        | .Restored { scene, .. } => scene,
+    }
+}
+
+/// What one accepted edit did, and the pair its undo step holds.
+@derive(Eq, Show)
+pub struct SceneLifecycleCommit {
+    pub change: SceneLifecycleChange
+    pub forward: SceneLifecycleEdit
+    pub inverse: SceneLifecycleEdit
+}
+
+// ------------------------------- shared records -------------------------------
+
+/// The lifecycle edit a command carries. History, padlocks and command
+/// classes all ask here.
+priv fn scene_lifecycle_of(command: EngineCommand) -> Option<SceneLifecycleEdit> {
+    match command {
+        .SceneLifecycle { edit } => .Some(edit.clone()),
+        _ => .None,
+    }
+}
+
+/// The scenes that project outputs name. `None` while the show cannot tell:
+/// a removal is then refused, because the saved project might not open.
+pub fn known_output_scenes(show: ShowState) -> Option<Vec<freemix.types.SceneId>> {
+    let out: Vec<freemix.types.SceneId> = []
+    for row in show.outputs { out.push(row.video_source?) }
+    .Some(move out)
+}
+
+// ------------------------------- names and ids -------------------------------
+
+/// Control characters become spaces; cut to `limit` bytes between characters.
+priv fn fitted_scene_name(text: str, limit: u64) -> str {
+    let end = std.num.min(text.len(), limit)
+    while !text.is_char_boundary(end) { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = text.byte(i)
+        out.push_byte(if b < 32 || b == 127 { 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Compared as the project validator compares them.
+priv fn scene_name_taken(show: ShowState, name: str, except: Option<freemix.types.SceneId>) -> bool {
+    let key = freemix.model.ascii_lowercase(name)
+    for scene in show.scenes {
+        if except is .Some(own) && own == scene.id { continue }
+        if freemix.model.ascii_lowercase(scene.name) == key { return true }
+    }
+    false
+}
+
+/// `base`, or `base 2`, `base 3` and so on. Always a valid, unused name.
+pub fn free_scene_name(show: ShowState, base: str) -> str {
+    let plain = fitted_scene_name(base, MAX_SCENE_NAME_BYTES)
+    if plain.trim().is_empty() { plain = "Scene" }
+    if !scene_name_taken(show, plain, .None) { return plain }
+    let n: u64 = 2
+    // One more candidate than there are scenes, so one of them is free.
+    while n <= show.scenes.len() + 2 {
+        let suffix = " ${n}"
+        let head = fitted_scene_name(plain, MAX_SCENE_NAME_BYTES - suffix.len())
+        let candidate = "${head}${suffix}"
+        if !scene_name_taken(show, candidate, .None) { return candidate }
+        n += 1
+    }
+    plain
+}
+
+priv fn check_scene_name(show: ShowState, name: str, except: Option<freemix.types.SceneId>, restoring: bool)
+    -> Result<(), freemix.command.Rejection> {
+    if name.trim().is_empty() { return .Err(reject_invalid("name", "blank_name", "a scene name must not be blank")) }
+    // A loaded project may hold names that could not be typed today.
+    if !restoring {
+        if name.len() > MAX_SCENE_NAME_BYTES {
+            return .Err(reject_invalid("name", "name_too_long", "a scene name holds at most ${MAX_SCENE_NAME_BYTES} bytes"))
+        }
+        for ch in name.chars() {
+            if ch < 32 || ch == 127 {
+                return .Err(reject_invalid("name", "invalid_name", "a scene name must not hold control characters"))
+            }
+        }
+    }
+    if scene_name_taken(show, name, except) {
+        return .Err(reject_conflict("name", "duplicate_name", "another scene already has this name"))
+    }
+    .Ok(())
+}
+
+/// The id after the highest, or the first gap once ids run out.
+priv fn free_scene_id(used: Vec<freemix.types.SceneId>) -> freemix.types.SceneId {
+    let highest: u64 = 0
+    for id in used { if id.value > highest { highest = id.value } }
+    if highest < MAX_ALLOCATED_SCENE_ID { return freemix.types.SceneId { value: highest + 1 } }
+    let next: u64 = 1
+    while used.contains(freemix.types.SceneId { value: next }) { next += 1 }
+    freemix.types.SceneId { value: next }
+}
+
+/// An id no scene has, nor any scene that undo or redo could still bring
+/// back. A late command for a removed scene thus never reaches a new one.
+pub fn next_scene_id(show: ShowState) -> freemix.types.SceneId {
+    let used: Vec<freemix.types.SceneId> = show.scenes.map { scene => scene.id }
+    for entry in show.history.undo { note_entry_scenes(entry, mut used) }
+    for entry in show.history.redo { note_entry_scenes(entry, mut used) }
+    free_scene_id(used)
+}
+
+priv fn note_entry_scenes(entry: HistoryEntry, mut used: Vec<freemix.types.SceneId>) {
+    for id in command_scenes(entry.forward) { note_scene(mut used, id) }
+    for id in command_scenes(entry.inverse) { note_scene(mut used, id) }
+}
+
+priv fn note_scene(mut out: Vec<freemix.types.SceneId>, id: freemix.types.SceneId) {
+    if !out.contains(id) { out.push(id) }
+}
+
+priv fn check_new_scene(show: ShowState, scene: freemix.types.SceneId, restoring: bool)
+    -> Result<(), freemix.command.Rejection> {
+    if scene.value == 0 { return .Err(reject_invalid("scene", "invalid_scene_id", "a scene id must be nonzero")) }
+    if show.scene_index(scene).is_some() {
+        return .Err(reject_conflict("scene", "duplicate_scene", "scene ${scene.value} already exists"))
+    }
+    if !restoring && show.scenes.len() >= MAX_SHOW_SCENES {
+        return .Err(rejection_with(.ResourceExhausted, "scene", "too_many_scenes", "a show holds at most ${MAX_SHOW_SCENES} scenes"))
+    }
+    .Ok(())
+}
+
+// ------------------------------- references -------------------------------
+
+priv fn input_shows_scene(row: ShowInput, scene: freemix.types.SceneId) -> bool {
+    if row.source is .Scene { scene: id } && id == scene { return true }
+    row.saved_kind is .Some(.Scene { scene_id, .. }) && scene_id == scene
+}
+
+/// Every place that needs `scene` leads through an input showing it, a layer
+/// of another scene, or a project output. Closed inputs, disabled layers and
+/// inactive shortcuts count: each could be used again. Where several hold
+/// it, the refusal names the one that matters most to a running show.
+priv fn check_scene_unused(show: ShowState, scene: freemix.types.SceneId, output_scenes: Option<Vec<freemix.types.SceneId>>,
+    restoring: bool) -> Result<(), freemix.command.Rejection> {
+    let users: Vec<freemix.types.InputId> = []
+    for row in show.inputs {
+        // Through aliases, key inputs and nested scenes too.
+        if input_shows_scene(row, scene) || source_draws_scene(show, .Input { id: row.id }, scene) { users.push(row.id) }
+    }
+    for id in users {
+        if input_on_air(show, id) && active_sources(show, id).contains(.Scene { id: scene }) {
+            return .Err(reject_conflict("scene", "scene_on_air", "scene ${scene.value} is on air through input ${id.value}"))
+        }
+    }
+    for id in users {
+        if cue_naming_input(show, id) is .Some(list) {
+            return .Err(reject_conflict("scene", "cue_reference", "cue list ${list} uses input ${id.value}, which shows this scene"))
+        }
+        for shortcut in show.shortcuts {
+            if shortcut_names_input(shortcut, id) {
+                return .Err(reject_conflict("scene", "shortcut_reference",
+                    "shortcut ${shortcut.id} uses input ${id.value}, which shows this scene"))
+            }
+        }
+    }
+    for row in show.inputs {
+        if input_shows_scene(row, scene) {
+            return .Err(reject_conflict("scene", "input_reference", "remove input ${row.id.value}, which shows this scene, first"))
+        }
+    }
+    for other in show.scenes {
+        if other.id == scene { continue }
+        for layer in other.layers {
+            if layer.source is .Scene { id } && id == scene {
+                return .Err(reject_conflict("scene", "layer_reference",
+                    "layer ${layer.id.value} of scene ${other.id.value} shows this scene"))
+            }
+        }
+    }
+    match output_scenes {
+        .Some(held) => if held.contains(scene) {
+            return .Err(reject_conflict("scene", "output_reference", "a project output uses this scene"))
+        },
+        // Taking back a new scene is safe: no edit points an output at one.
+        .None => if !restoring {
+            return .Err(reject_unavailable("scene", "outputs_unknown", "the scenes of the project outputs are not known"))
+        },
+    }
+    .Ok(())
+}
+
+/// Designs that someone made on purpose are cleared on purpose, as for a
+/// single layer. Undoing a duplicate takes them along.
+priv fn check_scene_plain(show: ShowState, at: u64) -> Result<(), freemix.command.Rejection> {
+    let scene = show.scenes[at].id
+    if freemix.model.virtual_set_index(show.virtual_sets, scene).is_some() {
+        return .Err(reject_conflict("scene", "scene_has_virtual_set", "remove the scene's virtual set first"))
+    }
+    if !show.scenes[at].animation.tracks.is_empty() {
+        return .Err(reject_conflict("scene", "scene_animated", "remove the scene's animation tracks first"))
+    }
+    if (show.grading.layers.any { row => row.target.scene == scene }) {
+        return .Err(reject_conflict("scene", "scene_graded", "clear the grades of the scene's layers first"))
+    }
+    .Ok(())
+}
+
+// ------------------------------- bundles -------------------------------
+
+priv fn scene_bundle(show: ShowState, at: u64) -> SceneBundle {
+    let scene = show.scenes[at].id
+    let out = SceneBundle { scene: show.scenes[at].clone(), index: at, flatten_index: show.scene_flatten.len() }
+    for i in 0..show.scene_flatten.len() {
+        if show.scene_flatten[i].scene == scene {
+            out.flatten = .Some(show.scene_flatten[i].mode)
+            out.flatten_index = i
+        }
+    }
+    if freemix.model.virtual_set_index(show.virtual_sets, scene) is .Some(i) { out.set = .Some(show.virtual_sets[i].clone()) }
+    for row in show.grading.layers { if row.target.scene == scene { out.grades.push(row) } }
+    move out
+}
+
+priv fn copied_bundle(show: ShowState, at: u64, scene: freemix.types.SceneId, name: str) -> SceneBundle {
+    let out = scene_bundle(show, at)
+    out.scene.id = scene
+    out.scene.name = name.clone()
+    out.index = show.scenes.len()
+    out.flatten_index = show.scene_flatten.len()
+    if out.set is .Some(set) {
+        let own = set.clone()
+        own.scene = scene
+        out.set = .Some(move own)
+    }
+    for i in 0..out.grades.len() { out.grades[i].target.scene = scene }
+    move out
+}
+
+priv fn reject_bundle(detail: str) -> freemix.command.Rejection { reject_invalid("scene", "invalid_scene", detail) }
+
+/// Everything the scene names must exist now. Limits that a loaded project
+/// may exceed are not repeated, or an undo step could be stranded.
+priv fn check_bundle(show: ShowState, bundle: SceneBundle) -> Result<(), freemix.command.Rejection> {
+    let scene = bundle.scene.id
+    for i in 0..bundle.scene.layers.len() {
+        let layer = bundle.scene.layers[i]
+        if layer.id.value == 0 { return .Err(reject_bundle("a layer id must be nonzero")) }
+        for j in 0..i {
+            if bundle.scene.layers[j].id == layer.id { return .Err(reject_bundle("the scene has layer ${layer.id.value} twice")) }
+        }
+        // The scene is not in the show yet, so naming itself is unknown too.
+        check_layer_references(show, scene, layer, "scene", "scene")?
+    }
+    if (try bundle.scene.check_animation()).is_err() { return .Err(reject_bundle("the scene's animation is invalid")) }
+    for row in bundle.grades {
+        if row.target.scene != scene || bundle.scene.layer_index(row.target.layer).is_none() {
+            return .Err(reject_bundle("a grade names a layer the scene does not have"))
+        }
+        if (try show.grading.check_source(row.source)).is_err() {
+            return .Err(reject_not_found("scene", "unknown_grade", "a layer's library grade is not part of this show"))
+        }
+    }
+    if !bundle.grades.is_empty() && show.grading.layers.len() + bundle.grades.len() > freemix.model.MAX_PROJECT_LAYER_GRADES {
+        return .Err(rejection_with(.ResourceExhausted, "scene", "layer_grade_limit", "the show holds too many layer grades"))
+    }
+    if bundle.set is .Some(set) {
+        if set.scene != scene { return .Err(reject_bundle("the virtual set belongs to another scene")) }
+        let scenes = [bundle.scene.clone()]
+        let error: Option<freemix.model.ModelError> = try {
+            freemix.model.validate_virtual_sets([set.clone()], scenes)?
+            .None
+        } catch { e => .Some(e) }
+        if error is .Some(e) { return .Err(reject_virtual_set(e)) }
+        if show.virtual_sets.len() >= freemix.model.MAX_VIRTUAL_SETS {
+            return .Err(rejection_with(.ResourceExhausted, "scene", "virtual_set_limit", "the show holds too many virtual sets"))
+        }
+    }
+    .Ok(())
+}
+
+/// Only after `check_new_scene` and `check_bundle`. Nothing else moves, so
+/// taking the scene out again leaves every list as it was.
+priv fn put_bundle(mut show: ShowState, bundle: SceneBundle) {
+    let scene = bundle.scene.id
+    let at = std.num.min(bundle.index, show.scenes.len())
+    try { show.scenes.insert(at, bundle.scene.clone())? } catch { std.NotFound { .. } => {} }
+    if bundle.flatten is .Some(mode) {
+        let place = std.num.min(bundle.flatten_index, show.scene_flatten.len())
+        let row = freemix.model.SceneFlattenEntry { scene, mode }
+        try { show.scene_flatten.insert(place, row)? } catch { std.NotFound { .. } => {} }
+    }
+    if bundle.set is .Some(set) {
+        // Sets are kept in scene order.
+        let place = show.virtual_sets.len()
+        while place > 0 && show.virtual_sets[place - 1].scene.value > scene.value { place -= 1 }
+        try { show.virtual_sets.insert(place, set.clone())? } catch { std.NotFound { .. } => {} }
+    }
+    for row in bundle.grades { show.grading.layers.push(row) }
+}
+
+priv fn drop_scene(mut show: ShowState, scene: freemix.types.SceneId) {
+    show.scenes.retain { row => row.id != scene }
+    show.scene_flatten.retain { row => row.scene != scene }
+    show.virtual_sets.retain { row => row.scene != scene }
+    show.virtual_cameras.retain { row => row.scene != scene }
+    show.grading.layers.retain { row => row.target.scene != scene }
+}
+
+// ------------------------------- edits -------------------------------
+
+/// Changes the show, or refuses and leaves it alone. `None` when the edit
+/// said what was already so. `restoring` replays history. Padlocks are the
+/// caller's.
+priv fn change_scenes(mut show: ShowState, edit: SceneLifecycleEdit, output_scenes: Option<Vec<freemix.types.SceneId>>,
+    restoring: bool) -> Result<Option<SceneLifecycleChange>, freemix.command.Rejection> {
+    match edit {
+        .Create { scene, name } => {
+            check_new_scene(show, scene, restoring)?
+            let label = name.clone() ?? free_scene_name(show, "Scene")
+            check_scene_name(show, label, .None, restoring)?
+            show.scenes.push(freemix.model.Scene { id: scene, name: label.clone(), background: freemix.model.RGBA8_OPAQUE_BLACK })
+            .Ok(.Some(.Created { scene, name: label }))
+        },
+        .Rename { scene, name } => {
+            let at = require_scene_index(show, scene)?
+            if show.scenes[at].name == name { return .Ok(.None) }
+            check_scene_name(show, name, .Some(scene), restoring)?
+            show.scenes[at].name = name.clone()
+            .Ok(.Some(.Renamed { scene, name: name.clone() }))
+        },
+        .Duplicate { source, scene, name } => {
+            let at = require_scene_index(show, source)?
+            check_new_scene(show, scene, restoring)?
+            let label = name.clone() ?? free_scene_name(show, show.scenes[at].name)
+            check_scene_name(show, label, .None, restoring)?
+            let bundle = copied_bundle(show, at, scene, label)
+            check_bundle(show, bundle)?
+            put_bundle(mut show, bundle)
+            .Ok(.Some(.Duplicated { source, scene, name: label }))
+        },
+        .Remove { scene } => {
+            let at = require_scene_index(show, scene)?
+            check_scene_unused(show, scene, output_scenes, restoring)?
+            if !restoring { check_scene_plain(show, at)? }
+            drop_scene(mut show, scene)
+            .Ok(.Some(.Removed { scene }))
+        },
+        .Restore { bundle } => {
+            check_new_scene(show, bundle.scene.id, true)?
+            check_scene_name(show, bundle.scene.name, .None, true)?
+            check_bundle(show, bundle)?
+            put_bundle(mut show, bundle)
+            .Ok(.Some(.Restored { scene: bundle.scene.id, name: bundle.scene.name.clone() }))
+        },
+    }
+}
+
+/// The scene whose design an edit touches or copies. A padlocked Scene input
+/// showing it refuses, as a locked input also refuses to be duplicated.
+pub fn SceneLifecycleEdit.edits_scene(edit: SceneLifecycleEdit, scene: freemix.types.SceneId) -> bool {
+    match edit {
+        .Rename { scene: id, .. } | .Remove { scene: id } | .Duplicate { source: id, .. } => id == scene,
+        .Create { .. } | .Restore { .. } => false,
+    }
+}
+
+priv fn check_scene_locks(show: ShowState, edit: SceneLifecycleEdit) -> Result<(), freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    for row in show.inputs {
+        if row.locked && row.source is .Scene { scene } && edit.edits_scene(scene) { return .Err(reject_input_locked(row.id)) }
+    }
+    .Ok(())
+}
+
+/// Takes `edit` back. Read it before the edit.
+priv fn scene_lifecycle_inverse(show: ShowState, edit: SceneLifecycleEdit) -> Option<SceneLifecycleEdit> {
+    match edit {
+        .Create { scene, .. } | .Duplicate { scene, .. } => .Some(.Remove { scene }),
+        .Restore { bundle } => .Some(.Remove { scene: bundle.scene.id }),
+        .Rename { scene, .. } => {
+            let at = show.scene_index(scene)?
+            .Some(.Rename { scene, name: show.scenes[at].name.clone() })
+        },
+        .Remove { scene } => .Some(.Restore { bundle: scene_bundle(show, show.scene_index(scene)?) }),
+    }
+}
+
+/// What redo repeats. A new scene comes back as it was made: redo neither
+/// picks another name nor copies a source that a live camera has changed.
+priv fn settled_scene_edit(show: ShowState, edit: SceneLifecycleEdit) -> SceneLifecycleEdit {
+    let made = match edit {
+        .Create { scene, .. } | .Duplicate { scene, .. } => scene,
+        _ => return edit.clone(),
+    }
+    let .Some(at) = show.scene_index(made) else { return edit.clone() }
+    .Restore { bundle: scene_bundle(show, at) }
+}
+
+/// One operator edit. Record the pair as one undo step. `None` is an accepted
+/// edit that changed nothing: record nothing and keep the redo steps.
+pub fn commit_scene_lifecycle(mut show: ShowState, edit: SceneLifecycleEdit, output_scenes: Option<Vec<freemix.types.SceneId>>)
+    -> Result<Option<SceneLifecycleCommit>, freemix.command.Rejection> {
+    check_scene_locks(show, edit)?
+    if edit is .Restore { .. } { return .Err(reject_invalid("scene", "history_only", "only undo and redo restore a scene")) }
+    let before = scene_lifecycle_inverse(show, edit)
+    let .Some(change) = change_scenes(mut show, edit, output_scenes, false)? else { return .Ok(.None) }
+    let .Some(inverse) = before else { return .Ok(.None) }
+    .Ok(.Some(SceneLifecycleCommit { change, forward: settled_scene_edit(show, edit), inverse }))
+}
+
+/// Runs one half of a recorded pair. Never records.
+pub fn replay_scene_lifecycle(mut show: ShowState, edit: SceneLifecycleEdit, output_scenes: Option<Vec<freemix.types.SceneId>>)
+    -> Result<Option<SceneLifecycleChange>, freemix.command.Rejection> {
+    check_scene_locks(show, edit)?
+    change_scenes(mut show, edit, output_scenes, true)
+}
+
+// ------------------------------- history -------------------------------
+
+pub fn SceneLifecycleEdit.names_input(edit: SceneLifecycleEdit, input: freemix.types.InputId) -> bool {
+    let .Restore { bundle } = edit else { return false }
+    bundle.scene.layers.any { layer => layer_names_input(layer, input) }
+}
+
+/// Every scene the edit names, also as the source of a layer.
+priv fn lifecycle_scenes(edit: SceneLifecycleEdit) -> Vec<freemix.types.SceneId> {
+    let out: Vec<freemix.types.SceneId> = []
+    match edit {
+        .Create { scene, .. } | .Rename { scene, .. } | .Remove { scene } => out.push(scene),
+        .Duplicate { source, scene, .. } => {
+            out.push(source)
+            note_scene(mut out, scene)
+        },
+        .Restore { bundle } => {
+            out.push(bundle.scene.id)
+            for layer in bundle.scene.layers { note_layer_scene(mut out, layer) }
+        },
+    }
+    move out
+}
+
+priv fn note_layer_scene(mut out: Vec<freemix.types.SceneId>, layer: freemix.model.Layer) {
+    if layer.source is .Scene { id } { note_scene(mut out, id) }
+}
+
+priv fn command_scenes(command: EngineCommand) -> Vec<freemix.types.SceneId> {
+    if scene_lifecycle_of(command) is .Some(edit) { return lifecycle_scenes(edit) }
+    let out: Vec<freemix.types.SceneId> = []
+    if layer_history_scene(command) is .Some(scene) { out.push(scene) }
+    match command {
+        .SetSceneFlatten { scene, .. } => out.push(scene),
+        .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => note_layer_scene(mut out, layer),
+        .EditSceneLayer { edit } => if edit.change is .Add { layer, .. } { note_layer_scene(mut out, layer) },
+        .AddInput { source: .Scene { scene }, .. } => out.push(scene),
+        .Catalogue { edit: .CreateScene { scene, .. } } => out.push(scene),
+        .Catalogue { edit: .RestoreCopy { copy, .. } } => if copy.row.source is .Scene { scene } { out.push(scene) },
+        _ => {},
+    }
+    move out
+}
+
+/// The scene that running or undoing the edit brings in or takes away.
+priv fn lifecycle_member(edit: SceneLifecycleEdit) -> Option<freemix.types.SceneId> {
+    match edit {
+        .Create { scene, .. } | .Duplicate { scene, .. } | .Remove { scene } => .Some(scene),
+        .Restore { bundle } => .Some(bundle.scene.id),
+        .Rename { .. } => .None,
+    }
+}
+
+/// What forgetting an input needs to know of one history entry.
+priv struct HistoryTrace {
+    names_input: bool
+    /// The scene whose layers it addresses by id or position.
+    layers_of: Option<freemix.types.SceneId> = .None
+    reshapes: bool = false
+    member: Option<freemix.types.SceneId> = .None
+    scenes: Vec<freemix.types.SceneId> = []
+    /// Without it, nothing older is sure to run (see `edits_cue_links`).
+    cuts_older: bool = false
+}
+
+priv fn lifecycle_trace(forward: SceneLifecycleEdit, inverse: SceneLifecycleEdit, input: freemix.types.InputId) -> HistoryTrace {
+    let member = lifecycle_member(forward)
+    let scenes = lifecycle_scenes(forward)
+    for id in lifecycle_scenes(inverse) { note_scene(mut scenes, id) }
+    HistoryTrace {
+        names_input: forward.names_input(input) || inverse.names_input(input),
+        layers_of: member, reshapes: member.is_some(), member, scenes: move scenes,
+    }
+}
+
+priv fn history_trace(entry: HistoryEntry, input: freemix.types.InputId) -> HistoryTrace {
+    if scene_lifecycle_of(entry.forward) is .Some(forward) && scene_lifecycle_of(entry.inverse) is .Some(inverse) {
+        return lifecycle_trace(forward, inverse, input)
+    }
+    let scenes = command_scenes(entry.forward)
+    for id in command_scenes(entry.inverse) { note_scene(mut scenes, id) }
+    HistoryTrace {
+        names_input: command_names_input(entry.forward, input) || command_names_input(entry.inverse, input),
+        layers_of: layer_history_scene(entry.forward), reshapes: reshapes_layers(entry.forward), scenes: move scenes,
+        cuts_older: edits_cue_links(entry.forward) || edits_cue_links(entry.inverse),
+    }
+}
+
+/// Positions of the entries that can still run once those naming a removed
+/// input are gone, oldest first. An entry relies on the newer ones above it
+/// being undone first. So forgetting a layer's add or remove also forgets
+/// older edits of that scene, and forgetting a scene's own coming or going
+/// also forgets every older entry naming it. Keeping one would leave an undo
+/// step that can only be refused, blocking all below it. A forgotten cue edit
+/// takes everything older with it.
+priv fn kept_history(traces: [HistoryTrace]) -> Vec<u64> {
+    let stale: Vec<freemix.types.SceneId> = []
+    let gone: Vec<freemix.types.SceneId> = []
+    let newest: Vec<u64> = []
+    let at = traces.len()
+    while at > 0 {
+        at -= 1
+        let severed = traces[at].names_input
+        for id in traces[at].scenes { if gone.contains(id) { severed = true } }
+        let shifted = traces[at].layers_of is .Some(id) && stale.contains(id)
+        if !severed && !shifted {
+            newest.push(at)
+            continue
+        }
+        if traces[at].cuts_older { break }
+        if traces[at].member is .Some(id) { note_scene(mut gone, id) }
+        if traces[at].reshapes && traces[at].layers_of is .Some(id) { note_scene(mut stale, id) }
+    }
+    newest.reverse()
+    move newest
+}

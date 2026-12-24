@@ -698,6 +698,8 @@ pub struct SnapshotMessage {
     pub media_states: u16,
     pub paged_states: u16,
     pub frozen_inputs: Vec<WireInputId>,
+    /// What became of those freezes. One without a row is not reported yet.
+    pub freeze_states: Vec<InputFreezeStatus> = [],
     /// Media inputs still playing with settings older than the saved ones.
     pub media_reload: Vec<WireInputId> = [],
     pub live_lan: LiveLanEntry = LiveLanEntry {},
@@ -759,6 +761,7 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
             maximum: MAX_LIST_ITEMS,
         }
     }
+    validate_freezes(msg.freeze_states)?
     if msg.streams.len() > MAX_LIST_ITEMS {
         fail WireError.TooManyItems {
             field: "streams",
@@ -1059,10 +1062,18 @@ pub enum CommandPayload {
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
     MicAutomix { operation: MicDeskCommand }
-    /// These three always name the revision they were planned against.
+    /// These always name the revision they were planned against.
     Animation { change: AnimationChange }
     VirtualSet { operation: VirtualDeskCommand }
     Plugins { operation: PluginDeskCommand }
+    SceneLifecycle { request: SceneLifecycleRequest }
+    Grade { operation: GradeDeskCommand }
+    Dsp { operation: DspDeskCommand }
+    TriggerEdit { operation: TriggerEditCommand }
+    CueEdit { operation: CueEditCommand }
+    ListEdit { operation: ListEditCommand }
+    TitleDesign { operation: TitleDesignCommand }
+    OverlayDesk { operation: OverlayDeskCommand }
     Cue { operation: CueDeskCommand }
     ProductionClock { operation: ClockDeskCommand }
     Shortcut { operation: ShortcutCommand }
@@ -1119,6 +1130,14 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Animation { .. } => "animation_edit",
         .VirtualSet { operation } => operation.token(),
         .Plugins { operation } => operation.token(),
+        .SceneLifecycle { request } => request.token(),
+        .Grade { operation } => operation.token(),
+        .Dsp { operation } => operation.token(),
+        .TriggerEdit { operation } => operation.token(),
+        .CueEdit { operation } => operation.token(),
+        .ListEdit { operation } => operation.token(),
+        .TitleDesign { operation } => operation.token(),
+        .OverlayDesk { operation } => operation.token(),
         .Cue { operation } => operation.token(),
         .ProductionClock { operation } => operation.token(),
         .Shortcut { operation } => operation.token(),
@@ -1161,6 +1180,13 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
     }
 }
 
+/// Whether the command is refused unless it names an expected revision.
+pub fn CommandPayload.needs_revision(payload: CommandPayload) -> bool {
+    payload is .Animation { .. } | .VirtualSet { .. } | .Plugins { .. } | .SceneLifecycle { .. } | .Grade { .. } | .Dsp { .. } |
+        .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } ||
+        (payload is .Inputs { operation } && operation.adds_scene())
+}
+
 /// A command envelope on the wire.
 @derive(Eq, Show, std.Json)
 pub struct CommandMessage {
@@ -1188,10 +1214,8 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     {
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
-    if command.payload is .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } {
-        if command.expected_revision.is_none() {
-            fail WireError.InvalidField { field: "expected_revision", value: "missing" }
-        }
+    if command.payload.needs_revision() && command.expected_revision.is_none() {
+        fail WireError.InvalidField { field: "expected_revision", value: "missing" }
     }
     match command.payload {
         .Inputs { operation } => operation.validate()?,
@@ -1202,6 +1226,14 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Animation { change } => change.validate()?,
         .VirtualSet { operation } => operation.validate()?,
         .Plugins { operation } => operation.validate()?,
+        .SceneLifecycle { request } => request.validate()?,
+        .Grade { operation } => operation.validate()?,
+        .Dsp { operation } => operation.validate()?,
+        .TriggerEdit { operation } => operation.validate()?,
+        .CueEdit { operation } => operation.validate()?,
+        .ListEdit { operation } => operation.validate()?,
+        .TitleDesign { operation } => operation.validate()?,
+        .OverlayDesk { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
         .ProductionClock { operation } => operation.validate()?,
         .ScriptRecovery { operation } => operation.validate()?,
@@ -1371,6 +1403,10 @@ pub enum EventPayload {
     AnimationChanged { owner: AnimationOwner, history: EditHistoryStatus }
     /// Names the scene and nothing else, as it reaches every role.
     VirtualSetChanged { change: VirtualDeskChange, history: EditHistoryStatus }
+    SceneLifecycleChanged { change: SceneLifecycleRecord, history: EditHistoryStatus }
+    GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
+    DspChanged { change: DspDeskChange, history: EditHistoryStatus }
+    TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
     CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
@@ -1418,6 +1454,10 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .PluginDeskChanged { .. } => "plugin_desk_changed",
         .AnimationChanged { .. } => "animation_changed",
         .VirtualSetChanged { .. } => "virtual_set_changed",
+        .SceneLifecycleChanged { .. } => "scene_lifecycle_changed",
+        .GradeChanged { .. } => "grade_changed",
+        .DspChanged { .. } => "dsp_changed",
+        .TriggerEditChanged { .. } => "trigger_edit_changed",
         .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
@@ -1469,6 +1509,26 @@ pub struct DurableEvent {
 pub struct DurableEventBatch {
     pub cursor: ResumeCursor,
     pub events: Vec<DurableEvent>,
+    /// The edit status after the whole batch. Not every event has its own, so
+    /// without this a reader cannot tell whether a change can be undone.
+    @std.Json(omit_empty: true) pub edit_history: Option<EditHistoryStatus> = .None
+}
+
+/// An event that has its own copy of the edit status must agree with the batch.
+priv fn check_batch_history(batch: DurableEventBatch, payload: EventPayload) fails { WireError } {
+    if batch.edit_history is .Some(summary) && payload.history() is .Some(history) && history != summary {
+        fail WireError.InvalidField { field: "edit_history", value: "inconsistent" }
+    }
+}
+
+/// The events that `validate_editor_event` checks.
+priv fn is_editor_event(kind: str) -> bool {
+    match kind {
+        "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" |
+        "animation_changed" | "virtual_set_changed" | "cue_changed" | "scene_lifecycle_changed" | "grade_changed" |
+        "dsp_changed" | "trigger_edit_changed" => true,
+        _ => false,
+    }
 }
 
 pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireError } {
@@ -1479,30 +1539,32 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             maximum: MAX_BATCH_EVENTS,
         }
     }
+    if batch.edit_history is .Some(history) { validate_edit_history(history, batch.cursor.revision)? }
     for i in 0..batch.events.len() {
         if batch.events[i].sequence.to_u64() != i {
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
         }
         let kind = batch.events[i].event_type
-        if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" ||
-            kind == "mic_automix_changed" || kind == "plugin_desk_changed" ||
-            kind == "animation_changed" || kind == "virtual_set_changed" || kind == "cue_changed" {
+        if is_editor_event(kind) {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
                 fail WireError.InvalidStructure { detail: "invalid editor event" }
             }
             if payload.kind() != kind { fail WireError.InvalidStructure { detail: "editor event kind mismatch" } }
             validate_editor_event(payload, batch.cursor.revision)?
+            check_batch_history(batch, payload)?
         }
         if kind == "input_lifecycle_changed" {
-            let .Ok(.InputLifecycleChanged { change, history }) = (try std.json.decode<EventPayload>(batch.events[i].payload))
-                else { fail catalogue_error("input_lifecycle") }
+            let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail catalogue_error("input_lifecycle") }
+            let .InputLifecycleChanged { change, history } = payload.clone() else { fail catalogue_error("input_lifecycle") }
             validate_edit_history(history, batch.cursor.revision)?
             change.validate()?
+            check_batch_history(batch, payload)?
         }
         if kind == "shortcut_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_shortcut("event") }
             if payload.kind() != kind { fail bad_shortcut("event") }
             validate_shortcut_event(payload, batch.cursor.revision)?
+            check_batch_history(batch, payload)?
         }
         if kind == "playlist_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_playlist() }
@@ -1835,9 +1897,17 @@ pub enum ClientMessage {
     Talkback(TalkbackRequest)
     AnimationRequest(AnimationRequest)
     VirtualDeskRequest(VirtualDeskRequest)
+    GradeDeskRequest(GradeDeskRequest)
+    DspDeskRequest(DspDeskRequest)
+    TriggerEditRequest(TriggerEditRequest)
+    CueEditRequest(CueEditRequest)
+    ListEditRequest(ListEditRequest)
+    TitleDesignRequest(TitleDesignRequest)
+    OverlayDeskRequest(OverlayDeskRequest)
     PluginDeskRequest(PluginDeskRequest)
     PluginRestartRequest(PluginRestartRequest)
     TitlePreviewRequest(TitlePreviewRequest)
+    GradePreviewRequest(GradePreviewRequest)
     ScreenCaptureTargetsRequest(ScreenCaptureTargetsRequest)
     WebAccessRequest(WebAccessRequest)
     MultiviewRequest(MultiviewRequest)
@@ -1891,8 +1961,16 @@ pub enum ServerMessage {
     Talkback(TalkbackMessage)
     Animation(AnimationMessage)
     VirtualDesk(VirtualDeskMessage)
+    GradeDesk(GradeDeskMessage)
+    DspDesk(DspDeskMessage)
+    TriggerEdit(TriggerEditMessage)
+    CueEdit(CueEditMessage)
+    ListEdit(ListEditMessage)
+    TitleDesign(TitleDesignMessage)
+    OverlayDesk(OverlayDeskMessage)
     PluginDesk(PluginDeskMessage)
     TitlePreviewPart(TitlePreviewPart)
+    GradePreviewPart(GradePreviewPart)
     DisplayOutputStatus(DisplayStatusMessage)
     SecondaryMixStatus(MixStatusMessage)
     InputAvailability(InputAvailabilityMessage)

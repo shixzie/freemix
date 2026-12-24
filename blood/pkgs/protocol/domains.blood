@@ -2388,4 +2388,6 @@ pub enum WireInputSource {
     /// The previous picture of a main bus, so a bus may show itself.
     ProgramFeed
     PreviewFeed
+    /// A scene of the same show. Only a new input can have it.
+    Scene { scene: WireSceneId }
 }

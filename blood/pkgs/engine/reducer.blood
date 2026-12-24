@@ -82,6 +82,14 @@ pub fn reduce_command(
         }
         check_locked_inputs(show, command.clone())?
     }
+    if record_history {
+        check_not_history_only(command)?
+        if command is .SceneLifecycle { edit } {
+            // It picks names while it runs, so it makes its own undo pair.
+            mount_scene_lifecycle(mut show, edit, true, mut events)?
+            return .Ok(ApplyMeta { class, scheduled_frame: .None })
+        }
+    }
     let inverse: Option<EngineCommand> = if record_history && class == .ProjectEdit {
         inverse_for(show, command.clone())
     } else {
@@ -91,12 +99,14 @@ pub fn reduce_command(
     let old_events = events.len()
     let scheduled = apply_command_body(mut show, command.clone(), mut events)?
     if record_history && class == .ProjectEdit {
+        check_design_total(show, command)?
         if command is .Catalogue { edit } && show.inputs.len() > old_count {
             record_appended(mut show, edit, old_count)
         } else if command is .EditSceneLayer { edit } {
             record_layer_edit(mut show, edit, inverse)
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
-            .SetTitleAnimation { .. } | .SetVirtualSet { .. }) && events.len() == old_events {
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } |
+            .SetInputTriggers { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -120,6 +130,7 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             | .RemoveInput { input: target }
             | .SetMediaPlayback { input: target, .. }
             | .SetTitleAnimation { input: target, .. }
+            | .PutTitleDesign { input: target, .. }
             | .SetInputVideoDelay { input: target, .. }
             | .SetInputChannelMap { input: target, .. } => {
                 if target == input.id { return .Err(reject_input_locked(input.id)) }
@@ -150,7 +161,7 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             _ => {}
         }
     }
-    .Ok(())
+    check_overlay_desk_locks(show, command)
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +387,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.scripts = source.scripts.clone()
     target.script_runs = source.script_runs.clone()
     target.shortcuts = source.shortcuts.clone()
+    target.input_triggers = source.input_triggers.clone()
     target.replay = source.replay.clone()
     target.replay_settings = source.replay_settings.clone()
     target.clocks = source.clocks.clone()
@@ -739,6 +751,29 @@ fn apply_command_body(
             .Ok(.None)
         }
 
+        .OverlayDesk { edit } => {
+            if apply_overlay_desk(mut show, edit, mut events)? { events.push(.OverlayQueueChanged { channel: edit.channel }) }
+            .Ok(.None)
+        }
+
+        // ------------------------- authoring -------------------------
+        .SceneLifecycle { edit } => {
+            mount_scene_lifecycle(mut show, edit, false, mut events)?
+            .Ok(.None)
+        }
+        .EditCues { edit } => {
+            apply_cue_edit(mut show, edit, mut events)?
+            .Ok(.None)
+        }
+        .EditMediaList { edit } => {
+            apply_media_list_edit(mut show, edit, mut events)?
+            .Ok(.None)
+        }
+        .StripDsp { edit } => {
+            if apply_strip_dsp(mut show, edit)? { announce_strip_dsp(edit.input, mut events) }
+            .Ok(.None)
+        }
+
         // ------------------------- input catalogue -------------------------
         .Catalogue { edit } => {
             apply_catalogue(mut show, edit, mut events)?
@@ -846,6 +881,9 @@ fn apply_command_body(
         }
         .FreezeInput { input, frozen } => {
             let index = require_input_index(show, input)?
+            if frozen && show.inputs[index].lifecycle.closed {
+                return .Err(reject_conflict("frozen", "input_closed", "reopen this input before freezing it"))
+            }
             show.inputs[index].frozen = frozen
             events.push(EngineEvent.InputFrozenChanged { input, frozen })
             .Ok(.None)
@@ -1067,6 +1105,15 @@ fn apply_command_body(
         // ------------------------- titles -------------------------
         .AddTitle { input, name, template } => {
             add_title_impl(mut show, input, name, template, mut events)?
+            .Ok(.None)
+        }
+        .CreateDesignedTitle { input, name, design } => {
+            let record = create_designed_title(mut show, input, name, design, mut events)?
+            hold_title_design(mut show, input, record)
+            .Ok(.None)
+        }
+        .PutTitleDesign { input, put } => {
+            mount_title_design(mut show, input, put, false, mut events)?
             .Ok(.None)
         }
         .SetTitleFields { input, expected_revision, fields } => {
@@ -1386,6 +1433,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .RemoveShortcut { shortcut } => {
+            check_trigger_shortcut(show.input_triggers, shortcut)?
             match show.shortcut_index(shortcut) {
                 .Some(i) => {
                     let _ = show.shortcuts.try_remove(i)
@@ -1393,6 +1441,14 @@ fn apply_command_body(
                 .None => return .Err(reject_not_found("shortcut", "unknown_shortcut", "shortcut ${shortcut} does not exist"))
             }
             events.push(EngineEvent.ShortcutSet { shortcut })
+            .Ok(.None)
+        }
+        .SetInputTriggers { edit } => {
+            let planned = plan_input_triggers(show, show.input_triggers, edit)?
+            if planned is .Some(rows) {
+                show.input_triggers = rows.clone()
+                events.push(.InputTriggersChanged { input: edit.input })
+            }
             .Ok(.None)
         }
         .FireShortcut { shortcut, frame, selected, public_only } => {
@@ -1514,6 +1570,7 @@ fn remove_auxiliary_input_state(mut show: ShowState, input: freemix.types.InputI
         .None => {}
     }
     if show.media_list_index(input) is .Some(i) { let _ = show.media_lists.try_remove(i) }
+    show.input_triggers = freemix.model.without_input_triggers(show.input_triggers, input)
     let kept: Vec<ShowScriptRun> = []
     for run in show.script_runs {
         if run.fault is .None { kept.push(run.clone()) }
@@ -2616,8 +2673,9 @@ fn apply_history(
                 .None => {}
             }
             let _ = show.history.undo.try_remove(count - 1)
+            let forward = title_put_again(show, entry.forward) ?? settled(entry.forward)
             replay_history(mut show, settled(entry.inverse), mut events)?
-            show.history.redo.push(HistoryEntry { forward: settled(entry.forward), ..entry.clone() })
+            show.history.redo.push(HistoryEntry { forward, ..entry.clone() })
             events.push(EngineEvent.Undo { edit: entry.edit })
             .Ok(())
         }
@@ -2634,8 +2692,9 @@ fn apply_history(
                 .None => {}
             }
             let _ = show.history.redo.try_remove(count - 1)
+            let inverse = title_put_again(show, entry.inverse) ?? entry.inverse.clone()
             replay_history(mut show, settled(entry.forward), mut events)?
-            show.history.undo.push(HistoryEntry { forward: settled(entry.forward), ..entry.clone() })
+            show.history.undo.push(HistoryEntry { forward: settled(entry.forward), inverse, ..entry.clone() })
             events.push(EngineEvent.Redo { edit: entry.edit })
             .Ok(())
         }

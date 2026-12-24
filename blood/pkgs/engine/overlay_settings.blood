@@ -1,0 +1,126 @@
+namespace freemix.engine
+
+// Overlay channel settings between a project and the switcher (SW-005). The
+// picture on a channel, its running transition and its queue are not saved.
+
+priv fn loaded_overlay_transition(kind: freemix.model.SavedOverlayTransition) -> freemix.switcher.OverlayTransitionKind {
+    match kind {
+        .Cut => .Cut,
+        .Fade => .Fade,
+        .Wipe => .Wipe,
+        .VerticalWipe => .VerticalWipe,
+        .Slide => .Slide,
+        .VerticalSlide => .VerticalSlide,
+        .Zoom => .Zoom,
+        .Fly => .Fly,
+        .FlyRotate => .FlyRotate,
+        .Cube => .Cube,
+        .CubeZoom => .CubeZoom,
+        .CrossZoom => .CrossZoom,
+        .Merge => .Merge,
+    }
+}
+
+priv fn saved_overlay_transition(kind: freemix.switcher.OverlayTransitionKind) -> freemix.model.SavedOverlayTransition {
+    match kind {
+        .Cut => .Cut,
+        .Fade => .Fade,
+        .Wipe => .Wipe,
+        .VerticalWipe => .VerticalWipe,
+        .Slide => .Slide,
+        .VerticalSlide => .VerticalSlide,
+        .Zoom => .Zoom,
+        .Fly => .Fly,
+        .FlyRotate => .FlyRotate,
+        .Cube => .Cube,
+        .CubeZoom => .CubeZoom,
+        .CrossZoom => .CrossZoom,
+        .Merge => .Merge,
+    }
+}
+
+priv fn loaded_overlay_position(position: freemix.model.SavedOverlayPosition) -> freemix.switcher.OverlayPositionPreset {
+    match position {
+        .FullFrame => .FullFrame,
+        .TopLeft => .TopLeft,
+        .TopRight => .TopRight,
+        .BottomLeft => .BottomLeft,
+        .BottomRight => .BottomRight,
+    }
+}
+
+priv fn saved_overlay_position(position: freemix.switcher.OverlayPositionPreset) -> freemix.model.SavedOverlayPosition {
+    match position {
+        .FullFrame => .FullFrame,
+        .TopLeft => .TopLeft,
+        .TopRight => .TopRight,
+        .BottomLeft => .BottomLeft,
+        .BottomRight => .BottomRight,
+    }
+}
+
+priv fn loaded_overlay_border(border: freemix.model.SavedOverlayBorder) -> freemix.switcher.OverlayBorderPreset {
+    match border {
+        .None => .None,
+        .ThinWhite => .ThinWhite,
+        .ThickWhite => .ThickWhite,
+    }
+}
+
+priv fn saved_overlay_border(border: freemix.switcher.OverlayBorderPreset) -> freemix.model.SavedOverlayBorder {
+    match border {
+        .None => .None,
+        .ThinWhite => .ThinWhite,
+        .ThickWhite => .ThickWhite,
+    }
+}
+
+/// All eight channels of a freshly loaded show: off, without a source or a
+/// queue. Checks every row first and touches no show, so a refused project
+/// leaves the running one alone.
+pub fn loaded_overlay_channels(rows: [freemix.model.OverlayChannelSettings], outputs: [freemix.types.OutputId])
+    -> Vec<freemix.switcher.OverlayChannelState> fails { EngineLoadError } {
+    if (try freemix.model.validate_overlay_channels(rows, outputs)).is_err() {
+        fail EngineLoadError.InvalidProject { errors: 1 }
+    }
+    let channels: Vec<freemix.switcher.OverlayChannelState> = []
+    for _ in 0..freemix.switcher.OVERLAY_CHANNEL_COUNT { channels.push(freemix.switcher.OverlayChannelState.empty()) }
+    for row in rows {
+        let number: u64 = row.channel
+        channels[number - 1] = freemix.switcher.OverlayChannelState {
+            transition: loaded_overlay_transition(row.transition),
+            duration_frames: row.duration_frames,
+            position: loaded_overlay_position(row.position),
+            border: loaded_overlay_border(row.border),
+            included_outputs: row.included_outputs.clone(),
+            ..freemix.switcher.OverlayChannelState.empty()
+        }
+    }
+    move channels
+}
+
+/// The channels that differ from fresh ones, by number, with outputs in
+/// order. An output that the show does not have carries no picture and is
+/// left out, since it would make the project refuse to load.
+pub fn saved_overlay_channels(show: ShowState) -> Vec<freemix.model.OverlayChannelSettings> {
+    let rows: Vec<freemix.model.OverlayChannelSettings> = []
+    for i in 0..show.switcher.overlays.len() {
+        let .Some(channel) = freemix.model.check_overlay_channel(i + 1) else { break }
+        let ch = show.switcher.overlays[i].clone()
+        let included: Vec<freemix.types.OutputId> = []
+        for id in ch.included_outputs {
+            if show.has_output(id) && !included.contains(id) { included.push(id) }
+        }
+        included.sort()
+        let row = freemix.model.OverlayChannelSettings {
+            channel,
+            transition: saved_overlay_transition(ch.transition),
+            duration_frames: ch.duration_frames,
+            position: saved_overlay_position(ch.position),
+            border: saved_overlay_border(ch.border),
+            included_outputs: move included,
+        }
+        if !row.is_default() { rows.push(move row) }
+    }
+    move rows
+}

@@ -53,6 +53,24 @@ priv enum LiveEventJson {
     ScriptRunChanged { script: u64, frame: u64, run: ScriptRunStatus }
 }
 
+/// What the authoring desks changed.
+@derive(std.Json)
+priv enum AuthorEventJson {
+    SceneLifecycleChanged { change: SceneLifecycleRecord, history: EditHistoryStatus }
+    GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
+    DspChanged { change: DspDeskChange, history: EditHistoryStatus }
+    TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
+}
+
+priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
+    match move value {
+        .SceneLifecycleChanged { change, history } => .SceneLifecycleChanged { change, history },
+        .GradeChanged { change, history } => .GradeChanged { change, history },
+        .DspChanged { change, history } => .DspChanged { change, history },
+        .TriggerEditChanged { change, history } => .TriggerEditChanged { change, history },
+    }
+}
+
 priv fn edit_payload(move value: EditEventJson) -> EventPayload {
     match move value {
         .InputOrderChanged { inputs } => .InputOrderChanged { inputs },
@@ -113,6 +131,10 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .PluginDeskChanged { change, history } => std.Json.to_json<EditEventJson>(.PluginDeskChanged { change, history }, mut out, mut at),
         .AnimationChanged { owner, history } => std.Json.to_json<EditEventJson>(.AnimationChanged { owner, history }, mut out, mut at),
         .VirtualSetChanged { change, history } => std.Json.to_json<EditEventJson>(.VirtualSetChanged { change, history }, mut out, mut at),
+        .SceneLifecycleChanged { change, history } => std.Json.to_json<AuthorEventJson>(.SceneLifecycleChanged { change, history }, mut out, mut at),
+        .GradeChanged { change, history } => std.Json.to_json<AuthorEventJson>(.GradeChanged { change, history }, mut out, mut at),
+        .DspChanged { change, history } => std.Json.to_json<AuthorEventJson>(.DspChanged { change, history }, mut out, mut at),
+        .TriggerEditChanged { change, history } => std.Json.to_json<AuthorEventJson>(.TriggerEditChanged { change, history }, mut out, mut at),
         .ShortcutChanged { change, total, history } =>
             std.Json.to_json<EditEventJson>(.ShortcutChanged { change, total, history }, mut out, mut at),
         .InputRenamed { input, name } => std.Json.to_json<EditEventJson>(.InputRenamed { input, name }, mut out, mut at),
@@ -168,7 +190,15 @@ impl std.Json for EventPayload {
                 at = start
                 match (try std.Json.from_json_at<EditEventJson>(bytes, mut at, depth)) {
                     .Ok(value) => edit_payload(move value),
-                    .Err(second) => if first.at > second.at { fail first } else { fail second },
+                    .Err(second) => {
+                        at = start
+                        match (try std.Json.from_json_at<AuthorEventJson>(bytes, mut at, depth)) {
+                            .Ok(value) => author_payload(move value),
+                            // The group that knew the tag got furthest.
+                            .Err(third) => if first.at > second.at && first.at > third.at { fail first }
+                                else if second.at > third.at { fail second } else { fail third },
+                        }
+                    },
                 }
             },
         }

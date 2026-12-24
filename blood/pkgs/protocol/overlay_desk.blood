@@ -1,0 +1,333 @@
+namespace freemix.protocol
+
+// The eight overlay channels of Main over the wire (SW-005), for native
+// sessions. Playing a channel and its queue is live. How it looks and moves is
+// a project edit. Every command names the revision that it was planned against.
+
+pub const OVERLAY_DESK_CHANNELS: u64 = 8
+pub const MAX_OVERLAY_DESK_QUEUE: u64 = 64
+pub const MAX_OVERLAY_DESK_FRAMES: u32 = 3_600
+pub const MAX_OVERLAY_DESK_LABEL_BYTES: u64 = 64
+/// Room for the rows of one page, well under a record.
+pub const MAX_OVERLAY_DESK_PAGE_BYTES: u64 = 4 * 1024
+
+/// `generation` is of the input's row as it was read. A replaced or reopened
+/// input has another one.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayDeskSource {
+    pub input: WireInputId
+    pub generation: u64
+}
+
+/// A place of the queue, counted from zero, and the input that was read there.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayDeskPlace {
+    pub at: u32
+    pub input: WireInputId
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OverlayDeskOperation {
+    /// With the channel's own transition, or at once with `cut`.
+    Take { source: OverlayDeskSource, cut: bool }
+    /// Another picture in a channel that is on, without a transition.
+    Update { source: OverlayDeskSource }
+    Off { cut: bool }
+    /// Takes the first in the queue, which must still be `input`.
+    Next { input: WireInputId }
+    /// At the end unless `at` says where.
+    Enqueue { source: OverlayDeskSource, at: Option<u32> }
+    Dequeue { place: OverlayDeskPlace }
+    Move { place: OverlayDeskPlace, to: u32 }
+    ClearQueue
+    Transition { kind: OverlayTransitionKind, duration_frames: u32 }
+    Appearance { position: OverlayPositionPreset, border: OverlayBorderPreset }
+    /// Whether an output that routes its own overlays shows this channel. The
+    /// rules are those of `OverlayInclusionCommand`.
+    Output { output: WireOutputId, included: bool }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayDeskCommand {
+    pub channel: WireOverlayChannelId
+    pub operation: OverlayDeskOperation
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OverlayDeskPart {
+    /// All channels with their settings.
+    Channels
+    Queue { channel: WireOverlayChannelId }
+    /// The inputs to choose from, with the generations a command needs.
+    Sources
+    /// The project outputs that a channel can be assigned to.
+    Outputs
+}
+
+/// `at` is the revision of the first page. If the show has moved on, the
+/// answer is the first page of the newer revision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayDeskQuery {
+    pub part: OverlayDeskPart
+    pub offset: u32
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayDeskRequest {
+    pub request_id: str
+    pub query: OverlayDeskQuery
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OverlayDeskAir { Off, Entering, On, Leaving }
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayDeskInput {
+    pub input: WireInputId
+    pub generation: u64
+    /// For people. It can differ from the saved name.
+    pub name: str
+    /// It, or something it shows, is closed, so it cannot be taken.
+    pub closed: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayDeskOutput {
+    pub output: WireOutputId
+    /// For people. It can differ from the saved name.
+    pub name: str
+    /// Whether it goes by the channels' outputs now. Otherwise an assignment
+    /// has no effect yet: see `overlay_inclusion_applies`.
+    pub routed: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayDeskChannel {
+    pub channel: WireOverlayChannelId
+    /// The input it shows, or the last one it showed.
+    pub source: Option<OverlayDeskInput> = .None
+    pub air: OverlayDeskAir
+    pub transition: OverlayTransitionKind
+    pub duration_frames: u32
+    pub position: OverlayPositionPreset
+    pub border: OverlayBorderPreset
+    pub queued: u32
+    /// A padlock holds its transition, appearance and outputs.
+    pub locked: bool
+    /// The project outputs that show it when they route their own overlays.
+    @std.Json(omit_empty: true) pub outputs: Vec<WireOutputId> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OverlayDeskReply {
+    Channels { offset: u32, total: u32, channels: Vec<OverlayDeskChannel> }
+    Queue { channel: WireOverlayChannelId, offset: u32, total: u32, inputs: Vec<OverlayDeskInput> }
+    Sources { offset: u32, total: u32, inputs: Vec<OverlayDeskInput> }
+    Outputs { offset: u32, total: u32, outputs: Vec<OverlayDeskOutput> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: OverlayDeskReply
+}
+
+priv fn bad_overlay_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid overlay" }
+}
+
+priv fn check_overlay_desk_channel(channel: WireOverlayChannelId) fails { WireError } {
+    if WireOverlayChannelId.new(channel.number).is_none() { fail bad_overlay_desk("channel") }
+}
+
+/// Whether it plays the channel instead of editing the project.
+pub fn OverlayDeskOperation.is_live(operation: OverlayDeskOperation) -> bool {
+    !(operation is .Transition { .. } | .Appearance { .. } | .Output { .. })
+}
+
+/// Never a browser. Graphics and Admin edit; Operator and Admin play.
+pub fn OverlayDeskOperation.allowed(operation: OverlayDeskOperation, role: Role, web: bool) -> bool {
+    !web && (if operation.is_live() { role.allows_transition() } else { role.allows_edit() })
+}
+
+pub fn OverlayDeskCommand.token(command: OverlayDeskCommand) -> str {
+    match command.operation {
+        .Take { .. } => "overlay_desk_take",
+        .Update { .. } => "overlay_desk_update",
+        .Off { .. } => "overlay_desk_off",
+        .Next { .. } => "overlay_desk_next",
+        .Enqueue { .. } => "overlay_desk_enqueue",
+        .Dequeue { .. } => "overlay_desk_dequeue",
+        .Move { .. } => "overlay_desk_move",
+        .ClearQueue => "overlay_desk_clear_queue",
+        .Transition { .. } => "overlay_desk_transition",
+        .Appearance { .. } => "overlay_desk_appearance",
+        .Output { output, included } => OverlayInclusionCommand { channel: command.channel, output, included }.token(),
+    }
+}
+
+pub fn OverlayDeskCommand.validate(command: OverlayDeskCommand) fails { WireError } {
+    check_overlay_desk_channel(command.channel)?
+    let last = MAX_OVERLAY_DESK_QUEUE - 1
+    match command.operation {
+        .Take { source, .. } | .Update { source } => if source.input.value == 0 { fail bad_overlay_desk("source") },
+        .Next { input } => if input.value == 0 { fail bad_overlay_desk("input") },
+        .Enqueue { source, at } => {
+            if source.input.value == 0 { fail bad_overlay_desk("source") }
+            if at is .Some(to) && to.to_u64() > last { fail bad_overlay_desk("at") }
+        },
+        .Dequeue { place } => if place.input.value == 0 || place.at.to_u64() > last { fail bad_overlay_desk("place") },
+        .Move { place, to } => {
+            if place.input.value == 0 || place.at.to_u64() > last { fail bad_overlay_desk("place") }
+            if to.to_u64() > last { fail bad_overlay_desk("to") }
+        },
+        .Transition { duration_frames, .. } => {
+            if duration_frames == 0 || duration_frames > MAX_OVERLAY_DESK_FRAMES { fail bad_overlay_desk("duration_frames") }
+        },
+        .Output { output, included } => OverlayInclusionCommand { channel: command.channel, output, included }.validate()?,
+        .Off { .. } | .ClearQueue | .Appearance { .. } => {},
+    }
+}
+
+/// Every native role that may edit or play a channel reads all of it.
+pub fn overlay_desk_readable(role: Role, web: bool) -> bool { !web && (role.allows_transition() || role.allows_edit()) }
+
+/// Whether a session may be sent this answer.
+pub fn OverlayDeskMessage.safe_for(_msg: OverlayDeskMessage, role: Role, web: bool) -> bool { overlay_desk_readable(role, web) }
+
+priv fn overlay_desk_most(part: OverlayDeskPart) -> u64 {
+    match part { .Channels => OVERLAY_DESK_CHANNELS, .Queue { .. } => MAX_OVERLAY_DESK_QUEUE, .Sources | .Outputs => MAX_LIST_ITEMS }
+}
+
+pub fn OverlayDeskRequest.validate(req: OverlayDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query.part is .Queue { channel } { check_overlay_desk_channel(channel)? }
+    if req.query.offset.to_u64() > overlay_desk_most(req.query.part) { fail bad_overlay_desk("offset") }
+    if req.query.offset != 0 && req.query.at.is_none() { fail bad_overlay_desk("at") }
+}
+
+/// The part a reply is about, where its page starts, its rows and all rows.
+priv fn overlay_desk_page(reply: OverlayDeskReply) -> (OverlayDeskPart, u32, u64, u32) {
+    match reply {
+        .Channels { offset, total, channels } => (.Channels, offset, channels.len(), total),
+        .Queue { channel, offset, total, inputs } => (.Queue { channel }, offset, inputs.len(), total),
+        .Sources { offset, total, inputs } => (.Sources, offset, inputs.len(), total),
+        .Outputs { offset, total, outputs } => (.Outputs, offset, outputs.len(), total),
+    }
+}
+
+priv fn check_overlay_desk_input(row: OverlayDeskInput) fails { WireError } {
+    if row.input.value == 0 || !valid_label(row.name, MAX_OVERLAY_DESK_LABEL_BYTES) { fail bad_overlay_desk("inputs") }
+}
+
+pub fn OverlayDeskMessage.validate(msg: OverlayDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    let (part, offset, count, total) = overlay_desk_page(msg.reply)
+    let most = overlay_desk_most(part)
+    if total.to_u64() > most { fail WireError.TooManyItems { field: "overlays", count: total.to_u64(), maximum: most } }
+    // A page that brings nothing before the end would be asked for forever.
+    if offset > total || count > (total - offset).to_u64() || (count == 0 && offset != total) { fail bad_overlay_desk("page") }
+    match msg.reply {
+        .Channels { channels, .. } => {
+            if total.to_u64() != OVERLAY_DESK_CHANNELS { fail bad_overlay_desk("total") }
+            for i in 0..channels.len() {
+                let row = channels[i]
+                if row.channel.number.to_u64() != offset.to_u64() + i + 1 { fail bad_overlay_desk("channel") }
+                if row.duration_frames == 0 || row.duration_frames > MAX_OVERLAY_DESK_FRAMES { fail bad_overlay_desk("duration_frames") }
+                check_overlay_inclusion_list(row.outputs)?
+                if row.queued.to_u64() > MAX_OVERLAY_DESK_QUEUE { fail bad_overlay_desk("queued") }
+                if row.source is .Some(source) { check_overlay_desk_input(source)? } else if row.air != .Off { fail bad_overlay_desk("source") }
+            }
+        },
+        // The same input may wait twice.
+        .Queue { channel, inputs, .. } => {
+            check_overlay_desk_channel(channel)?
+            for row in inputs { check_overlay_desk_input(row)? }
+        },
+        .Sources { inputs, .. } => {
+            for i in 0..inputs.len() {
+                check_overlay_desk_input(inputs[i])?
+                for j in 0..i { if inputs[j].input == inputs[i].input { fail bad_overlay_desk("inputs") } }
+            }
+        },
+        .Outputs { outputs, .. } => {
+            for i in 0..outputs.len() {
+                if outputs[i].output.value == 0 || !valid_label(outputs[i].name, MAX_OVERLAY_DESK_LABEL_BYTES) { fail bad_overlay_desk("outputs") }
+                for j in 0..i { if outputs[j].output == outputs[i].output { fail bad_overlay_desk("outputs") } }
+            }
+        },
+    }
+}
+
+/// Whether this can be the answer to `request`.
+pub fn OverlayDeskMessage.answers(msg: OverlayDeskMessage, request: OverlayDeskRequest) -> bool {
+    let page = overlay_desk_page(msg.reply)
+    msg.request_id == request.request_id && page.0 == request.query.part &&
+        page.1 == (if request.query.at == .Some(msg.revision) { request.query.offset } else { 0 })
+}
+
+/// Joins the pages of one part.
+@derive(Eq, Show)
+pub struct OverlayDeskView {
+    pub server: ServerIdentity
+    pub part: OverlayDeskPart
+    pub revision: Option<u64> = .None
+    /// Only with the part `Channels`.
+    pub channels: Vec<OverlayDeskChannel> = []
+    /// Only with the parts `Queue` and `Sources`.
+    pub inputs: Vec<OverlayDeskInput> = []
+    /// Only with the part `Outputs`.
+    pub outputs: Vec<OverlayDeskOutput> = []
+    priv total: Option<u32> = .None
+}
+
+pub fn OverlayDeskView.new(server: ServerIdentity, part: OverlayDeskPart) -> OverlayDeskView {
+    OverlayDeskView { server: server.clone(), part }
+}
+
+/// What to ask next, or `None` when the view is complete.
+pub fn OverlayDeskView.next_query(view: OverlayDeskView) -> Option<OverlayDeskQuery> {
+    let count = (view.channels.len() + view.inputs.len() + view.outputs.len()).to_u32()
+    if view.total == .Some(count) { return .None }
+    .Some(OverlayDeskQuery { part: view.part, offset: count, at: if count == 0 { .None } else { view.revision } })
+}
+
+pub fn OverlayDeskView.is_complete(view: OverlayDeskView) -> bool { view.next_query().is_none() }
+
+/// Adds an answer. An older or repeated one is dropped, and a newer one starts
+/// the view over. Returns whether it was used.
+pub fn OverlayDeskView.install(mut view: OverlayDeskView, msg: OverlayDeskMessage) -> bool fails { WireError } {
+    let (part, offset, _, total) = overlay_desk_page(msg.reply)
+    if msg.server != view.server || part != view.part { return false }
+    msg.validate()?
+    if view.revision is .Some(known) && msg.revision < known { return false }
+    if view.revision != .Some(msg.revision) {
+        if offset != 0 { return false }
+        view = OverlayDeskView.new(msg.server, part)
+        view.revision = .Some(msg.revision)
+    }
+    let .Some(want) = view.next_query() else { return false }
+    if offset != want.offset { return false }
+    if view.total is .Some(known) && known != total { fail bad_overlay_desk("total") }
+    match msg.reply {
+        .Channels { channels, .. } => for row in channels { view.channels.push(row.clone()) },
+        .Queue { inputs, .. } => for row in inputs { view.inputs.push(row.clone()) },
+        .Sources { inputs, .. } => {
+            for row in inputs {
+                if view.inputs.any({ old => old.input == row.input }) { fail bad_overlay_desk("inputs") }
+            }
+            for row in inputs { view.inputs.push(row.clone()) }
+        },
+        .Outputs { outputs, .. } => {
+            for row in outputs {
+                if view.outputs.any({ old => old.output == row.output }) { fail bad_overlay_desk("outputs") }
+            }
+            for row in outputs { view.outputs.push(row.clone()) }
+        },
+    }
+    view.total = .Some(total)
+    true
+}

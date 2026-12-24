@@ -1,0 +1,268 @@
+namespace freemix.protocol
+
+// Colour grades over the wire (SW-019, SW-007): reading. Each part is read in
+// pages of one revision.
+
+pub const MAX_GRADE_DESK_INPUTS: u64 = 256
+pub const MAX_GRADE_DESK_SCENE_LAYERS: u64 = 192
+pub const MAX_GRADE_DESK_LUTS: u64 = 64
+pub const MAX_GRADE_DESK_LABEL_BYTES: u64 = 64
+pub const MAX_GRADE_DESK_LINE_LUT: u32 = 65_536
+pub const MAX_GRADE_DESK_CUBE_LUT: u32 = 128
+/// Room for the rows of one page. Well under a record, so that reading a large
+/// show does not hold up live messages on the same session.
+pub const MAX_GRADE_DESK_PAGE_BYTES: u64 = 16 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradeDeskPart {
+    /// The program, then every input.
+    Targets
+    /// Every layer of one scene.
+    Layers { scene: u64 }
+    Library
+    /// The LUTs the show keeps.
+    Luts
+}
+
+/// `at` is the revision of the first page. If the show has moved on, the
+/// answer is the first page of the newer revision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeDeskQuery {
+    pub part: GradeDeskPart
+    pub offset: u32
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskRequest {
+    pub request_id: str
+    pub query: GradeDeskQuery
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeDeskState {
+    /// The library grade that it follows. `None` has values of its own.
+    pub library: Option<u64> = .None
+    /// `None` if that library grade is gone, which no picture can be drawn with.
+    pub values: Option<GradeDeskValues> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskRow {
+    pub target: GradeDeskTarget
+    /// For people. It can differ from the saved name.
+    pub name: str
+    /// A padlock refuses changes to it.
+    pub locked: bool
+    pub state: Option<GradeDeskState> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskGrade {
+    pub grade: u64
+    /// For people. It can differ from the saved name.
+    pub name: str
+    pub values: GradeDeskValues
+    /// How many targets follow it.
+    pub uses: u32
+    /// A padlock refuses changes to it.
+    pub locked: bool
+}
+
+/// What is known of a LUT. Its file and its contents stay on the server.
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskLut {
+    pub lut: u64
+    /// For people. It can differ from the saved name.
+    pub name: str
+    /// A cube over all three channels, or a line per channel.
+    pub cube: bool
+    pub size: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum GradeDeskReply {
+    Targets { offset: u32, total: u32, rows: Vec<GradeDeskRow> }
+    Layers { scene: u64, offset: u32, total: u32, rows: Vec<GradeDeskRow> }
+    Library { offset: u32, total: u32, grades: Vec<GradeDeskGrade> }
+    Luts { offset: u32, total: u32, luts: Vec<GradeDeskLut> }
+    UnknownScene { scene: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: GradeDeskReply
+}
+
+priv fn GradeDeskPart.most(part: GradeDeskPart) -> u64 {
+    match part {
+        .Targets => MAX_GRADE_DESK_INPUTS + 1,
+        .Layers { .. } => MAX_GRADE_DESK_SCENE_LAYERS,
+        .Library => MAX_GRADE_DESK_GRADES,
+        .Luts => MAX_GRADE_DESK_LUTS,
+    }
+}
+
+/// Whether a session may be sent this answer.
+pub fn GradeDeskMessage.safe_for(msg: GradeDeskMessage, role: Role, web: bool) -> bool { grade_desk_allowed(role, web) }
+
+pub fn GradeDeskRequest.validate(req: GradeDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query.part == (.Layers { scene: 0 }) { fail bad_grade_desk("scene") }
+    if req.query.offset.to_u64() > req.query.part.most() { fail bad_grade_desk("offset") }
+    if req.query.offset != 0 && req.query.at.is_none() { fail bad_grade_desk("at") }
+}
+
+// A page that brings nothing before the end would be asked for forever.
+priv fn check_grade_desk_page(field: str, offset: u32, count: u64, total: u32, maximum: u64) fails { WireError } {
+    if total.to_u64() > maximum { fail WireError.TooManyItems { field: field.clone(), count: total.to_u64(), maximum } }
+    if offset > total || count > (total - offset).to_u64() || (count == 0 && offset != total) { fail bad_grade_desk(field) }
+}
+
+/// `scene` is the scene of the rows, or `None` for the program and inputs.
+priv fn check_grade_desk_rows(rows: [GradeDeskRow], scene: Option<u64>) fails { WireError } {
+    for i in 0..rows.len() {
+        let row = rows[i]
+        row.target.validate()?
+        let fits = match row.target {
+            .Program | .Input { .. } => scene.is_none(),
+            .Layer { scene: own, .. } => scene == .Some(own),
+        }
+        if !fits || !valid_label(row.name, MAX_GRADE_DESK_LABEL_BYTES) { fail bad_grade_desk("rows") }
+        if row.state is .Some(state) {
+            // Values of its own cannot be missing.
+            if state.library == .Some(0) || (state.library.is_none() && state.values.is_none()) { fail bad_grade_desk("state") }
+            if state.values is .Some(v) { check_saved_grade_desk(v)? }
+        }
+        for j in 0..i { if rows[j].target == row.target { fail bad_grade_desk("rows") } }
+    }
+}
+
+pub fn GradeDeskMessage.validate(msg: GradeDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Targets { offset, total, rows } => {
+            check_grade_desk_page("rows", offset, rows.len(), total, GradeDeskPart.Targets.most())?
+            check_grade_desk_rows(rows, .None)?
+        },
+        .Layers { scene, offset, total, rows } => {
+            if scene == 0 { fail bad_grade_desk("scene") }
+            check_grade_desk_page("rows", offset, rows.len(), total, MAX_GRADE_DESK_SCENE_LAYERS)?
+            check_grade_desk_rows(rows, .Some(scene))?
+        },
+        .Library { offset, total, grades } => {
+            check_grade_desk_page("grades", offset, grades.len(), total, MAX_GRADE_DESK_GRADES)?
+            for i in 0..grades.len() {
+                let row = grades[i]
+                if row.grade == 0 || !valid_label(row.name, MAX_GRADE_DESK_LABEL_BYTES) { fail bad_grade_desk("grades") }
+                check_saved_grade_desk(row.values)?
+                for j in 0..i { if grades[j].grade == row.grade { fail bad_grade_desk("grades") } }
+            }
+        },
+        .Luts { offset, total, luts } => {
+            check_grade_desk_page("luts", offset, luts.len(), total, MAX_GRADE_DESK_LUTS)?
+            for i in 0..luts.len() {
+                let row = luts[i]
+                let most = if row.cube { MAX_GRADE_DESK_CUBE_LUT } else { MAX_GRADE_DESK_LINE_LUT }
+                if row.lut == 0 || row.size < 2 || row.size > most || !valid_label(row.name, MAX_GRADE_DESK_LABEL_BYTES) {
+                    fail bad_grade_desk("luts")
+                }
+                for j in 0..i { if luts[j].lut == row.lut { fail bad_grade_desk("luts") } }
+            }
+        },
+        .UnknownScene { scene } => if scene == 0 { fail bad_grade_desk("scene") },
+    }
+}
+
+/// Whether the reply is about `part`, and where its page starts.
+priv fn grade_desk_page_of(part: GradeDeskPart, reply: GradeDeskReply) -> Option<u32> {
+    match reply {
+        .Targets { offset, .. } => if part is .Targets { .Some(offset) } else { .None },
+        .Layers { scene, offset, .. } => if part == (.Layers { scene }) { .Some(offset) } else { .None },
+        .Library { offset, .. } => if part is .Library { .Some(offset) } else { .None },
+        .Luts { offset, .. } => if part is .Luts { .Some(offset) } else { .None },
+        .UnknownScene { scene } => if part == (.Layers { scene }) { .Some(0) } else { .None },
+    }
+}
+
+/// Whether this can be the answer to `request`.
+pub fn GradeDeskMessage.answers(msg: GradeDeskMessage, request: GradeDeskRequest) -> bool {
+    if msg.request_id != request.request_id { return false }
+    let .Some(offset) = grade_desk_page_of(request.query.part, msg.reply) else { return false }
+    if msg.reply is .UnknownScene { .. } { return true }
+    offset == (if request.query.at == .Some(msg.revision) { request.query.offset } else { 0 })
+}
+
+/// Joins the pages of one part.
+@derive(Eq, Show)
+pub struct GradeDeskView {
+    pub server: ServerIdentity
+    pub part: GradeDeskPart
+    pub revision: Option<u64> = .None
+    /// For `Targets` and `Layers`.
+    pub rows: Vec<GradeDeskRow> = []
+    pub grades: Vec<GradeDeskGrade> = []
+    pub luts: Vec<GradeDeskLut> = []
+    /// There is no such scene.
+    pub missing: bool = false
+    priv total: Option<u32> = .None
+}
+
+pub fn GradeDeskView.new(server: ServerIdentity, part: GradeDeskPart) -> GradeDeskView {
+    GradeDeskView { server: server.clone(), part }
+}
+
+priv fn GradeDeskView.count(view: GradeDeskView) -> u32 {
+    (view.rows.len() + view.grades.len() + view.luts.len()).to_u32()
+}
+
+/// What to ask next, or `None` when the view is complete.
+pub fn GradeDeskView.next_query(view: GradeDeskView) -> Option<GradeDeskQuery> {
+    let count = view.count()
+    if view.missing || view.total == .Some(count) { return .None }
+    .Some(GradeDeskQuery { part: view.part, offset: count, at: if count == 0 { .None } else { view.revision } })
+}
+
+pub fn GradeDeskView.is_complete(view: GradeDeskView) -> bool { view.next_query().is_none() }
+
+/// Adds an answer. An older or repeated one is dropped, and a newer one starts
+/// the view over. Returns whether it was used.
+pub fn GradeDeskView.install(mut view: GradeDeskView, msg: GradeDeskMessage) -> bool fails { WireError } {
+    if msg.server != view.server { return false }
+    let .Some(offset) = grade_desk_page_of(view.part, msg.reply) else { return false }
+    msg.validate()?
+    if view.revision is .Some(known) && msg.revision < known { return false }
+    if view.revision != .Some(msg.revision) {
+        view = GradeDeskView.new(msg.server, view.part)
+        view.revision = .Some(msg.revision)
+    }
+    if view.is_complete() || offset != view.count() { return false }
+    let pages: u32 = match msg.reply {
+        .Targets { total, .. } | .Layers { total, .. } | .Library { total, .. } | .Luts { total, .. } => total,
+        .UnknownScene { .. } => {
+            view.missing = true
+            return true
+        },
+    }
+    if view.total is .Some(known) && known != pages { fail bad_grade_desk("total") }
+    match msg.reply {
+        .Targets { rows, .. } | .Layers { rows, .. } => {
+            for row in rows { if view.rows.any({ old => old.target == row.target }) { fail bad_grade_desk("rows") } }
+            for row in rows { view.rows.push(row.clone()) }
+        },
+        .Library { grades, .. } => {
+            for row in grades { if view.grades.any({ old => old.grade == row.grade }) { fail bad_grade_desk("grades") } }
+            for row in grades { view.grades.push(row.clone()) }
+        },
+        .Luts { luts, .. } => {
+            for row in luts { if view.luts.any({ old => old.lut == row.lut }) { fail bad_grade_desk("luts") } }
+            for row in luts { view.luts.push(row.clone()) }
+        },
+        .UnknownScene { .. } => {},
+    }
+    view.total = .Some(pages)
+    true
+}

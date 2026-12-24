@@ -1,0 +1,248 @@
+namespace freemix.protocol
+
+// How the authoring desks hang on the shared envelopes. What each desk
+// accepts is tested beside it.
+
+priv fn awt_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" } }
+priv fn awt_scene(value: u64) -> WireSceneId { WireSceneId { value } }
+priv fn awt_input(value: u64) -> WireInputId { WireInputId { value } }
+priv fn awt_white() -> WireDesignColor { WireDesignColor { red: 255, green: 255, blue: 255, alpha: 255 } }
+
+priv fn awt_message(payload: CommandPayload) -> CommandMessage {
+    CommandMessage { protocol: CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(4),
+        deadline_ms: .None, payload: payload.clone() }
+}
+
+/// The payload, its token, how it starts on the wire, and the same payload
+/// with something its desk refuses.
+priv struct AwtCommand { good: CommandPayload, token: str, wire: str, bad: CommandPayload }
+
+priv fn awt_overlay(number: u8) -> CommandPayload {
+    .OverlayDesk { operation: OverlayDeskCommand { channel: WireOverlayChannelId { number }, operation: .Off { cut: true } } }
+}
+
+priv fn awt_dsp(input: u64) -> CommandPayload {
+    .Dsp { operation: DspDeskCommand { input: awt_input(input), generation: 2, fingerprint: 9, operation: .Bypass { bypass: true } } }
+}
+
+priv fn awt_trigger(input: u64) -> CommandPayload {
+    let rule = TriggerEditRule { rule: 1, event: .CountdownTime { clock: "Main", value_ms: -5 }, shortcut: 3 }
+    .TriggerEdit { operation: TriggerEditCommand { input, generation: 2, fingerprint: 9, operation: .Add { rule, index: .None } } }
+}
+
+priv fn awt_design(id: u64) -> CommandPayload {
+    .TitleDesign { operation: .Edit { input: awt_input(3), edits: [.PutElement { element: awt_element(id) }] } }
+}
+
+priv fn awt_element(id: u64) -> WireDesignElement {
+    let run = WireDesignRun { text: "Ana \"A\"", family: "Sans", weight: .Bold, size: 20, color: awt_white(), spacing: 0, line_height: 0 }
+    WireDesignElement { id, name: "Name", x: -4, y: 0, width: 10, height: 10, z: 0, visible: true, opacity: 255,
+        style: WireDesignStyle { family: "Sans", weight: .Regular, size: 20, color: awt_white(), spacing: 0, line_height: 0,
+            horizontal: .Start, vertical: .End, shadow: .Some(WireDesignShadow { color: awt_white(), x: 1, y: 1 }),
+            fit_min: 0, width_permille: 1_000, max_lines: 0, ellipsis: "" },
+        kind: .Text { field: .None, runs: [run] } }
+}
+
+priv fn awt_commands() -> Vec<AwtCommand> {
+    [
+        AwtCommand { good: .SceneLifecycle { request: .Rename { scene: awt_scene(5), name: "Wide" } }, token: "scene_rename",
+            wire: "{\"SceneLifecycle\":{\"request\":{\"Rename\":{\"scene\":5,\"name\":\"Wide\"}}}}",
+            bad: .SceneLifecycle { request: .Remove { scene: awt_scene(0) } } },
+        AwtCommand { good: .Grade { operation: GradeDeskCommand { operation: .Use { target: .Input { input: 2 }, grade: 7 } } }, token: "grade_use",
+            wire: "{\"Grade\":{\"operation\":{\"operation\":{\"Use\":{\"target\":{\"Input\":{\"input\":2}},\"grade\":7}}}}}",
+            bad: .Grade { operation: GradeDeskCommand { operation: .Use { target: .Program, grade: 0 } } } },
+        AwtCommand { good: awt_dsp(2), token: "dsp_bypass",
+            wire: "{\"Dsp\":{\"operation\":{\"input\":2,\"generation\":2,\"fingerprint\":9,\"operation\":{\"Bypass\":{\"bypass\":true}}}}}",
+            bad: awt_dsp(0) },
+        AwtCommand { good: awt_trigger(2), token: "trigger_add",
+            wire: "{\"TriggerEdit\":{\"operation\":{\"input\":2,\"generation\":2,\"fingerprint\":9,\"operation\":{\"Add\":{", bad: awt_trigger(0) },
+        AwtCommand { good: .CueEdit { operation: .Rename { list: 3, name: "Open" } }, token: "cue_list_rename",
+            wire: "{\"CueEdit\":{\"operation\":{\"Rename\":{\"list\":3,\"name\":\"Open\"}}}}",
+            bad: .CueEdit { operation: .Remove { list: 0 } } },
+        AwtCommand { good: .ListEdit { operation: ListEditCommand { input: 5, operation: .Select { item: 1 } } }, token: "media_list_select",
+            wire: "{\"ListEdit\":{\"operation\":{\"input\":5,\"operation\":{\"Select\":{\"item\":1}}}}}",
+            bad: .ListEdit { operation: ListEditCommand { input: 5, operation: .Remove { items: [] } } } },
+        AwtCommand { good: awt_design(1), token: "title_design_edit",
+            wire: "{\"TitleDesign\":{\"operation\":{\"Edit\":{\"input\":3,\"edits\":[{\"PutElement\":{", bad: awt_design(0) },
+        AwtCommand { good: awt_overlay(2), token: "overlay_desk_off",
+            wire: "{\"OverlayDesk\":{\"operation\":{\"channel\":2,\"operation\":{\"Off\":{\"cut\":true}}}}}", bad: awt_overlay(9) },
+    ]
+}
+
+test "authoring wire: commands keep one flat tag, their token and a required revision" {
+    let rows = awt_commands()
+    assert rows.len() == 8
+    for row in rows {
+        let raw = std.json.encode(row.good)
+        assert raw.starts_with(row.wire)
+        assert std.json.decode<CommandPayload>(raw)? == row.good
+        assert row.good.token() == row.token && row.good.needs_revision()
+        let message = awt_message(row.good)
+        let line = encode_client_line(.Command(message.clone()))?
+        assert decode_client_line(line)? == .Command(message.clone())
+        message.expected_revision = .None
+        assert (try message.validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+        assert (try encode_client_line(.Command(message.clone()))).is_err()
+        assert (try decode_client_line(line.replace("\"expected_revision\":4", "\"expected_revision\":null"))).is_err()
+        // Each desk's own rules are asked in both directions.
+        let bad = awt_message(row.bad)
+        assert (try encode_client_line(.Command(bad.clone()))).is_err()
+        assert (try decode_client_line("${std.json.encode(WireMessage.Client(.Command(bad.clone())))}\n")).is_err()
+    }
+}
+
+test "authoring wire: a command has one known tag and the older ones are unchanged" {
+    let one = "\"CueEdit\":{\"operation\":{\"Remove\":{\"list\":3}}}"
+    assert std.json.decode<CommandPayload>("{${one}}")? == .CueEdit { operation: .Remove { list: 3 } }
+    for bad in ["{${one},${one}}", "{${one},\"Undo\":{\"expected_edit\":1}}", "{\"CueEdit\":{}}", "{\"CueEdit\":{\"operation\":{}}}",
+        "{\"CueEdits\":{\"operation\":{\"Remove\":{\"list\":3}}}}", "{\"SceneLifecycle\":{\"operation\":{\"Create\":{}}}}"] {
+        assert (try std.json.decode<CommandPayload>(bad)).is_err()
+    }
+    // The error points into the command, not at its tag.
+    let broken = "{\"CueEdit\":{\"operation\":{\"Remove\":{\"list\":\"x\"}}}}"
+    assert (try std.json.decode<CommandPayload>(broken)) is .Err(e) && e.at > 12
+    assert std.json.encode(CommandPayload.Undo { expected_edit: 6 }) == "{\"Undo\":{\"expected_edit\":6}}"
+    assert !CommandPayload.Cut.needs_revision() && !(CommandPayload.Undo { expected_edit: 6 }).needs_revision()
+    let undo = awt_message(.Undo { expected_edit: 6 })
+    undo.expected_revision = .None
+    undo.validate()?
+}
+
+test "authoring wire: scene requests are bounded and never repeat a name" {
+    let good: Vec<(SceneLifecycleRequest, str)> = [
+        (.Create { name: .None }, "scene_create"), (.Create { name: .Some("n".repeat(80)) }, "scene_create"),
+        (.Rename { scene: awt_scene(5), name: "Größe" }, "scene_rename"), (.Duplicate { scene: awt_scene(5), name: .None }, "scene_duplicate"),
+        (.Duplicate { scene: awt_scene(5), name: .Some("Copy") }, "scene_duplicate"), (.Remove { scene: awt_scene(5) }, "scene_remove")]
+    for (request, token) in good {
+        request.validate()?
+        assert request.token() == token && std.json.decode<SceneLifecycleRequest>(std.json.encode(request))? == request
+    }
+    assert std.json.decode<SceneLifecycleRequest>("{\"Create\":{}}")? == .Create { name: .None }
+    let bad: Vec<SceneLifecycleRequest> = [
+        .Rename { scene: awt_scene(0), name: "A" }, .Duplicate { scene: awt_scene(0), name: .None }, .Remove { scene: awt_scene(0) },
+        .Create { name: .Some("") }, .Create { name: .Some("n".repeat(81)) }, .Rename { scene: awt_scene(5), name: "  " },
+        .Rename { scene: awt_scene(5), name: "ü".repeat(41) }, .Duplicate { scene: awt_scene(5), name: .Some("a\nb") }]
+    for request in bad { assert (try request.validate()) is .Err(.InvalidField { value: "invalid scene edit", .. }) }
+}
+
+/// A request, and the text of it whose change makes it wrong.
+priv struct AwtRead { ask: ClientMessage, tag: str, from: str, to: str }
+priv struct AwtAnswer { reply: ServerMessage, tag: str, from: str, to: str }
+
+test "authoring wire: every read has its own tag and is checked" {
+    let rows: Vec<AwtRead> = [
+        AwtRead { ask: .GradeDeskRequest(GradeDeskRequest { request_id: "r", query: GradeDeskQuery { part: .Layers { scene: 4 }, offset: 0 } }),
+            tag: "GradeDeskRequest", from: "\"scene\":4", to: "\"scene\":0" },
+        AwtRead { ask: .DspDeskRequest(DspDeskRequest { request_id: "r", query: DspDeskQuery { input: awt_input(4) } }),
+            tag: "DspDeskRequest", from: "\"input\":4", to: "\"input\":0" },
+        AwtRead { ask: .TriggerEditRequest(TriggerEditRequest { request_id: "r",
+                action: .Arm { input: 4, generation: 1, fingerprint: 2, revision: 3, server: awt_server() } }),
+            tag: "TriggerEditRequest", from: "\"input\":4", to: "\"input\":0" },
+        AwtRead { ask: .CueEditRequest(CueEditRequest { request_id: "r", list: 4 }), tag: "CueEditRequest", from: "\"list\":4", to: "\"list\":0" },
+        AwtRead { ask: .ListEditRequest(ListEditRequest { request_id: "r", part: .Items { input: 4, search: "" } }),
+            tag: "ListEditRequest", from: "\"input\":4", to: "\"input\":0" },
+        AwtRead { ask: .TitleDesignRequest(TitleDesignRequest { request_id: "r",
+                query: TitleDesignQuery { input: awt_input(4), part: .Overview, offset: 0 } }),
+            tag: "TitleDesignRequest", from: "\"input\":4", to: "\"input\":0" },
+        AwtRead { ask: .OverlayDeskRequest(OverlayDeskRequest { request_id: "r",
+                query: OverlayDeskQuery { part: .Queue { channel: WireOverlayChannelId { number: 4 } }, offset: 0 } }),
+            tag: "OverlayDeskRequest", from: "\"channel\":4", to: "\"channel\":9" },
+    ]
+    assert rows.len() == 7
+    for row in rows {
+        let line = encode_client_line(row.ask)?
+        assert line.starts_with("{\"Client\":{\"0\":{\"${row.tag}\":{\"0\":{\"request_id\":\"r\"")
+        assert decode_client_line(line)? == row.ask
+        assert line.contains(row.from) && (try decode_client_line(line.replace(row.from, row.to))).is_err()
+        assert (try decode_client_line(line.replace("\"request_id\":\"r\"", "\"request_id\":\"\""))).is_err()
+        assert (try decode_client_line(line.replace(row.tag, "${row.tag}s"))).is_err()
+    }
+}
+
+test "authoring wire: every answer has its own tag and is checked" {
+    let strip = DspDeskState { input: awt_input(4), name: "Desk", generation: 1, fingerprint: 2, locked: false, switched_live: false,
+        rack: DspDeskRack.neutral() }
+    let rows: Vec<AwtAnswer> = [
+        AwtAnswer { reply: .GradeDesk(GradeDeskMessage { request_id: "r", server: awt_server(), revision: 7, reply: .UnknownScene { scene: 4 } }),
+            tag: "GradeDesk", from: "\"scene\":4", to: "\"scene\":0" },
+        AwtAnswer { reply: .DspDesk(DspDeskMessage { request_id: "r", server: awt_server(), revision: 7, state: strip }),
+            tag: "DspDesk", from: "\"input\":4", to: "\"input\":0" },
+        AwtAnswer { reply: .TriggerEdit(TriggerEditMessage { request_id: "r", server: awt_server(), revision: 7, reply: .UnknownInput { input: 4 } }),
+            tag: "TriggerEdit", from: "\"input\":4", to: "\"input\":0" },
+        AwtAnswer { reply: .CueEdit(CueEditMessage { request_id: "r", server: awt_server(), revision: 7, reply: .Unknown { list: 4 } }),
+            tag: "CueEdit", from: "\"list\":4", to: "\"list\":0" },
+        AwtAnswer { reply: .ListEdit(ListEditMessage { request_id: "r", server: awt_server(), revision: 7, reply: .NoList { input: 4 } }),
+            tag: "ListEdit", from: "\"input\":4", to: "\"input\":0" },
+        AwtAnswer { reply: .TitleDesign(TitleDesignMessage { request_id: "r", server: awt_server(), input: awt_input(4), revision: 7,
+                reply: .Elements { offset: 0, rows: [awt_element(1)] } }),
+            tag: "TitleDesign", from: "\"input\":4", to: "\"input\":0" },
+        AwtAnswer { reply: .OverlayDesk(OverlayDeskMessage { request_id: "r", server: awt_server(), revision: 7,
+                reply: .Queue { channel: WireOverlayChannelId { number: 4 }, offset: 0, total: 0, inputs: [] } }),
+            tag: "OverlayDesk", from: "\"channel\":4", to: "\"channel\":9" },
+    ]
+    assert rows.len() == 7
+    for row in rows {
+        let line = encode_server_line(row.reply)?
+        assert line.starts_with("{\"Server\":{\"0\":{\"${row.tag}\":{\"0\":{\"request_id\":\"r\"")
+        assert decode_server_line(line)? == row.reply
+        assert line.contains(row.from) && (try decode_server_line(line.replace(row.from, row.to))).is_err()
+        assert (try decode_server_line(line.replace("\"request_id\":\"r\"", "\"request_id\":\"\""))).is_err()
+        assert (try decode_server_line(line.replace("\"${row.tag}\"", "\"${row.tag}s\""))).is_err()
+    }
+}
+
+priv fn awt_record(kind: SceneLifecycleKind, name: Option<str>, source: Option<WireSceneId>) -> SceneLifecycleRecord {
+    SceneLifecycleRecord { kind, scene: awt_scene(5), name: name.clone(), source }
+}
+
+test "authoring wire: a scene record says what its kind needs and no more" {
+    let name: Option<str> = .Some("Wide")
+    let good = [awt_record(.Created, name, .None), awt_record(.Renamed, name, .None), awt_record(.Duplicated, name, .Some(awt_scene(4))),
+        awt_record(.Removed, .None, .None), awt_record(.Restored, name, .None)].to_vec()
+    for record in good {
+        record.validate()?
+        assert std.json.decode<SceneLifecycleRecord>(std.json.encode(record))? == record
+    }
+    let nowhere = awt_record(.Removed, .None, .None)
+    nowhere.scene = awt_scene(0)
+    let bad = [nowhere, awt_record(.Created, .None, .None), awt_record(.Removed, name, .None), awt_record(.Renamed, name, .Some(awt_scene(4))),
+        awt_record(.Duplicated, name, .None), awt_record(.Duplicated, name, .Some(awt_scene(0))),
+        awt_record(.Duplicated, name, .Some(awt_scene(5))), awt_record(.Restored, .Some("n".repeat(81)), .None)].to_vec()
+    for record in bad { assert (try record.validate()).is_err() }
+}
+
+/// An event, its kind, how it starts on the wire, and a refused one.
+priv struct AwtEvent { good: EventPayload, kind: str, wire: str, bad: EventPayload }
+
+test "authoring wire: events keep one flat tag and are checked alone and in a batch" {
+    let history = EditHistoryStatus.empty()
+    let rows: Vec<AwtEvent> = [
+        AwtEvent { good: .SceneLifecycleChanged { change: awt_record(.Created, .Some("Wide"), .None), history }, kind: "scene_lifecycle_changed",
+            wire: "{\"SceneLifecycleChanged\":{\"change\":{\"kind\":\"Created\",\"scene\":5,\"name\":\"Wide\"",
+            bad: .SceneLifecycleChanged { change: awt_record(.Created, .None, .None), history } },
+        AwtEvent { good: .GradeChanged { change: GradeDeskChange { target: .Input { input: 2 } }, history }, kind: "grade_changed",
+            wire: "{\"GradeChanged\":{\"change\":{\"target\":{\"Input\":{\"input\":2}}},\"history\":",
+            bad: .GradeChanged { change: GradeDeskChange { target: .Input { input: 0 } }, history } },
+        AwtEvent { good: .DspChanged { change: DspDeskChange { input: awt_input(2) }, history }, kind: "dsp_changed",
+            wire: "{\"DspChanged\":{\"change\":{\"input\":2},\"history\":",
+            bad: .DspChanged { change: DspDeskChange { input: awt_input(0) }, history } },
+        AwtEvent { good: .TriggerEditChanged { change: TriggerEditChange { input: 2 }, history }, kind: "trigger_edit_changed",
+            wire: "{\"TriggerEditChanged\":{\"change\":{\"input\":2},\"history\":",
+            bad: .TriggerEditChanged { change: TriggerEditChange { input: 0 }, history } },
+    ]
+    assert rows.len() == 4
+    for row in rows {
+        let raw = std.json.encode(row.good)
+        assert raw.starts_with(row.wire) && std.json.decode<EventPayload>(raw)? == row.good
+        assert row.good.kind() == row.kind && row.good.history() == .Some(history)
+        let batch = DurableEventBatch { cursor: ResumeCursor { server: awt_server(), revision: 5 },
+            events: [DurableEvent { sequence: 0, event_type: row.kind.clone(), payload: raw }] }
+        let line = encode_server_line(.DurableEventBatch(batch.clone()))?
+        assert decode_server_line(line)? == .DurableEventBatch(batch.clone())
+        // A refused change, no event, and another event under this name.
+        for bad in [std.json.encode(row.bad), "{}", std.json.encode(EventPayload.InputRemoved { input: id2() })] {
+            batch.events[0].payload = bad.clone()
+            assert (try batch.validate()).is_err()
+        }
+    }
+}

@@ -1,0 +1,88 @@
+namespace freemix.protocol
+
+priv fn tep_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "log" } }
+
+priv fn tep_rule(rule: u64, event: TriggerEditEvent = TriggerEditEvent.TransitionIn) -> TriggerEditRule {
+    TriggerEditRule { rule, event: event.clone(), shortcut: 3 }
+}
+
+priv fn tep_sheet(rules: Vec<TriggerEditRule>) -> TriggerEditSheet {
+    TriggerEditSheet { input: 2, generation: 4, fingerprint: trigger_edit_fingerprint(rules.view_of()), locked: false, next_rule: 0,
+        rows: rules.map { rule => TriggerEditRow { rule: rule.clone(), state: .Held } } }
+}
+
+priv fn tep_message(reply: TriggerEditReply) -> TriggerEditMessage {
+    TriggerEditMessage { request_id: "q1", server: tep_server(), revision: 7, reply: reply.clone() }
+}
+
+priv fn tep_command(operation: TriggerEditOperation) -> TriggerEditCommand {
+    TriggerEditCommand { input: 2, generation: 4, fingerprint: 9, operation: operation.clone() }
+}
+
+test "trigger edit: commands survive the wire and bad values are refused by field" {
+    let every: Vec<TriggerEditEvent> = [
+        .TransitionIn, .TransitionOut, .OverlayIn, .OverlayOut, .Completed, .PlaybackTime { frames: 1 }, .PlaybackRemaining { frames: 9 },
+        .CountdownCompleted { clock: "Show" }, .CountdownTime { clock: "Show", value_ms: -5 },
+        .CountdownRemaining { clock: "Show", remaining_ms: 5 }, .ReplayCompleted,
+    ]
+    for event in every {
+        let command = tep_command(.Add { rule: tep_rule(1, event), index: .Some(0) })
+        command.validate()?
+        assert std.json.decode<TriggerEditCommand>(std.json.encode(command))? == command
+    }
+    let bad: Vec<TriggerEditRule> = [
+        tep_rule(0), tep_rule(1, .PlaybackTime { frames: 0 }), tep_rule(1, .CountdownCompleted { clock: " " }),
+        tep_rule(1, .CountdownRemaining { clock: "a", remaining_ms: 0 }), tep_rule(1, .CountdownTime { clock: "a", value_ms: 360_000_001 }),
+        TriggerEditRule { delay_frames: 90_001, ..tep_rule(1) }, TriggerEditRule { cooldown_frames: 90_001, ..tep_rule(1) },
+        TriggerEditRule { shortcut: 0, ..tep_rule(1) }, TriggerEditRule { while_active: true, ..tep_rule(1, .Completed) },
+    ]
+    for rule in bad { assert (try tep_command(.Replace { rule: rule.clone() }).validate()).is_err() }
+    assert (try tep_command(.Move { rule: 1, index: 64 }).validate()).is_err()
+    assert (try tep_command(.Remove { rule: 0 }).validate()).is_err()
+}
+
+test "trigger edit: only native editors save and only native operators arm" {
+    let arm: TriggerEditAction = .Arm { input: 2, generation: 0, fingerprint: 0, revision: 7, server: tep_server() }
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        let edits = role is .Graphics | .Admin
+        let arms = role is .Operator | .Admin
+        assert trigger_edit_allows(role, false) == edits && arm.allowed(role, false) == arms
+        assert TriggerEditAction.DisarmAll.allowed(role, false) == arms
+        assert TriggerEditAction.Overview.allowed(role, false) == (edits || arms)
+        assert tep_message(.Overview { inputs: [] }).safe_for(role, false) == (edits || arms)
+        assert !trigger_edit_allows(role, true) && !arm.allowed(role, true) && !TriggerEditAction.Overview.allowed(role, true)
+        assert !tep_message(.Overview { inputs: [] }).safe_for(role, true)
+    }
+}
+
+test "trigger edit: the fingerprint follows every value and the order" {
+    let rules: Vec<TriggerEditRule> = [tep_rule(1), tep_rule(2)]
+    let base = trigger_edit_fingerprint(rules)
+    assert trigger_edit_fingerprint([tep_rule(2), tep_rule(1)]) != base && trigger_edit_fingerprint([tep_rule(1)]) != base
+    assert trigger_edit_fingerprint([TriggerEditRule { enabled: false, ..tep_rule(1) }, tep_rule(2)]) != base
+    let sheet = tep_sheet(rules)
+    sheet.validate()?
+    sheet.rows[0].rule.delay_frames = 5
+    assert (try sheet.validate()).is_err()
+}
+
+test "trigger edit: the largest answer fits one record and only answers its request" {
+    let quotes = ""
+    for _ in 0..64 { quotes.push("\"") }
+    let rules: Vec<TriggerEditRule> = []
+    for i in 0..64u64 {
+        rules.push(TriggerEditRule { rule: std.u64.MAX - i, shortcut: std.u64.MAX, delay_frames: 90_000, cooldown_frames: 90_000,
+            event: .CountdownTime { clock: quotes.clone(), value_ms: -360_000_000 } })
+    }
+    let sheet = tep_sheet(rules)
+    for row in mut sheet.rows { row.issue = .Some("shortcut_forbidden") }
+    let msg = tep_message(.Sheet { sheet })
+    msg.validate()?
+    assert std.json.decode<TriggerEditMessage>(std.json.encode(msg))? == msg
+    let ask = TriggerEditRequest { request_id: "q1", action: .Input { input: 2 } }
+    assert msg.answers(ask) && !msg.answers(TriggerEditRequest { request_id: "q2", ..ask.clone() })
+    assert !msg.answers(TriggerEditRequest { action: .Input { input: 3 }, ..ask.clone() })
+    assert !tep_message(.Refused { issue: "stale" }).answers(ask)
+    assert (try tep_message(.Refused { issue: "Title: SECRET" }).validate()).is_err()
+}

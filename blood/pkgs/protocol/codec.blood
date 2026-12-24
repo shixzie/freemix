@@ -125,9 +125,17 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .Talkback(req) => req.validate()?,
         .AnimationRequest(req) => req.validate()?,
         .VirtualDeskRequest(req) => req.validate()?,
+        .GradeDeskRequest(req) => req.validate()?,
+        .DspDeskRequest(req) => req.validate()?,
+        .TriggerEditRequest(req) => req.validate()?,
+        .CueEditRequest(req) => req.validate()?,
+        .ListEditRequest(req) => req.validate()?,
+        .TitleDesignRequest(req) => req.validate()?,
+        .OverlayDeskRequest(req) => req.validate()?,
         .PluginDeskRequest(req) => req.validate()?,
         .PluginRestartRequest(req) => req.validate()?,
         .TitlePreviewRequest(req) => req.validate()?,
+        .GradePreviewRequest(req) => req.validate()?,
         .ScreenCaptureTargetsRequest(req) => validate_request_id(req.request_id)?,
         .WebAccessRequest(req) => validate_web_access_request(req)?,
         .MultiviewRequest(req) => validate_multiview_request(req)?,
@@ -150,7 +158,9 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } |
         .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } |
         .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } |
-        .VirtualSetChanged { history, .. } => .Some(history),
+        .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } |
+        .GradeChanged { history, .. } | .DspChanged { history, .. } |
+        .TriggerEditChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -164,6 +174,10 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .PluginDeskChanged { change, .. } => change.validate()?,
         .AnimationChanged { owner, .. } => owner.validate()?,
         .VirtualSetChanged { change, .. } => change.validate()?,
+        .SceneLifecycleChanged { change, .. } => change.validate()?,
+        .GradeChanged { change, .. } => change.validate()?,
+        .DspChanged { change, .. } => change.validate()?,
+        .TriggerEditChanged { change, .. } => change.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
         _ => return,
     }
@@ -227,8 +241,16 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .Talkback(msg) => msg.validate()?,
         .Animation(msg) => msg.validate()?,
         .VirtualDesk(msg) => msg.validate()?,
+        .GradeDesk(msg) => msg.validate()?,
+        .DspDesk(msg) => msg.validate()?,
+        .TriggerEdit(msg) => msg.validate()?,
+        .CueEdit(msg) => msg.validate()?,
+        .ListEdit(msg) => msg.validate()?,
+        .TitleDesign(msg) => msg.validate()?,
+        .OverlayDesk(msg) => msg.validate()?,
         .PluginDesk(msg) => msg.validate()?,
         .TitlePreviewPart(msg) => msg.validate()?,
+        .GradePreviewPart(msg) => msg.validate()?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
         .SecondaryMixStatus(msg) => msg.validate()?,
         .InputAvailability(msg) => msg.validate()?,

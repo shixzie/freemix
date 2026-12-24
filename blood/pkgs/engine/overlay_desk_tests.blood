@@ -1,0 +1,226 @@
+namespace freemix.engine
+
+priv fn odk_source(n: u64, generation: u64 = 0) -> OverlayDeskSource {
+    OverlayDeskSource { input: freemix.switcher.input(n), generation }
+}
+
+priv fn odk_place(at: u64, n: u64) -> OverlayDeskPlace { OverlayDeskPlace { at, input: freemix.switcher.input(n) } }
+
+/// "ok", "queue" when the caller has to tell of it, or the issue. A refusal
+/// leaves the show and the events alone.
+priv fn odk_do(mut show: ShowState, channel: u8, change: OverlayDeskChange, mut events: Vec<EngineEvent>) -> str {
+    let before = show.clone()
+    let count = events.len()
+    let edit = OverlayDeskEdit { channel, change }
+    let checked = check_overlay_desk(show, edit).is_ok()
+    match apply_overlay_desk(mut show, edit, mut events) {
+        .Ok(told) => {
+            assert checked && freemix.switcher.invariant_violations(show.switcher).is_empty()
+            assert !told || events.len() == count
+            if told { "queue" } else { "ok" }
+        },
+        .Err(why) => {
+            assert !checked && show == before && events.len() == count
+            why.fields[0].code.clone()
+        },
+    }
+}
+
+priv fn odk_quiet(mut show: ShowState, channel: u8, change: OverlayDeskChange) -> str {
+    let events: Vec<EngineEvent> = []
+    odk_do(mut show, channel, change, mut events)
+}
+
+priv fn odk_queue(show: ShowState, channel: u8) -> Vec<u64> {
+    show.switcher.overlays[(channel - 1).to_u64()].queue.map { id => id.value }
+}
+
+priv fn odk_tick(mut show: ShowState, frames: u64) {
+    for _ in 0..frames {
+        let events: Vec<EngineEvent> = []
+        assert apply_switcher(mut show, .Tick, mut events).is_ok()
+    }
+}
+
+/// Input 4 is a title whose way in and out takes some frames.
+priv fn odk_titled() -> ShowState {
+    let show = ShowState.demo()
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(score_template(), freemix.titles.TitleId.new(1))) else { assert false; return show }
+    show.inputs[3].source = .Title
+    show.titles.push(ShowTitle { input: input4(), runtime, template_id: 1, on_air_channel: .None })
+    show
+}
+
+test "overlay desk: all eight channels keep their own source, transition, look and queue" {
+    let show = ShowState.demo()
+    for n in 1..=8u8 {
+        show = ok(show, .ConfigureOverlayTransition { channel: n, transition: .Fade, duration_frames: n.to_u32() * 2 }).show
+        show = ok(show, .ConfigureOverlayAppearance { channel: n, position: if n % 2 == 0 { .TopLeft } else { .BottomRight }, border: .ThinWhite }).show
+        for k in 0..n { assert odk_quiet(mut show, n, .Enqueue { source: odk_source(k.to_u64() % 4 + 1), at: .None }) == "ok" }
+        assert odk_quiet(mut show, n, .Take { source: odk_source(n.to_u64() % 4 + 1), cut: false }) == "ok"
+    }
+    for n in 1..=8u8 {
+        let ch = show.switcher.overlays[(n - 1).to_u64()].clone()
+        assert ch.source == .Some(freemix.switcher.input(n.to_u64() % 4 + 1)) && ch.queue.len() == n.to_u64()
+        assert ch.duration_frames == n.to_u32() * 2 && ch.border == .ThinWhite && overlay_desk_wanted(ch)
+        assert ch.position == (if n % 2 == 0 { .TopLeft } else { .BottomRight })
+    }
+    for n in [0u8, 9, 255] { assert odk_quiet(mut show, n, .ClearQueue) == "invalid_channel" }
+}
+
+test "overlay desk: take and off use the channel's transition and cut does not" {
+    let show = ok(ShowState.demo(), .ConfigureOverlayTransition { channel: 3, transition: .Fade, duration_frames: 10 }).show
+    let events: Vec<EngineEvent> = []
+    assert odk_do(mut show, 3, .Take { source: odk_source(2), cut: false }, mut events) == "ok"
+    assert events == [EngineEvent.Switcher(.OverlayTaken { channel: 3, source: input2() })].to_vec()
+    assert show.switcher.overlays[2].opacity == 0 && show.switcher.overlays[2].is_transitioning()
+    // A second press must not start the fade over.
+    odk_tick(mut show, 5)
+    assert odk_quiet(mut show, 3, .Take { source: odk_source(2), cut: false }) == "already_on_air"
+    odk_tick(mut show, 5)
+    assert show.switcher.overlays[2].opacity == 255 && !show.switcher.overlays[2].is_transitioning()
+    assert odk_quiet(mut show, 3, .Off { cut: false }) == "ok"
+    odk_tick(mut show, 4)
+    assert show.switcher.overlays[2].active && !overlay_desk_wanted(show.switcher.overlays[2])
+    assert odk_quiet(mut show, 3, .Off { cut: false }) == "overlay_off"
+    assert odk_quiet(mut show, 3, .Update { source: odk_source(1) }) == "overlay_off"
+    // It may be called back, or ended at once.
+    let back = show.clone()
+    assert odk_quiet(mut back, 3, .Take { source: odk_source(2), cut: true }) == "ok" && back.switcher.overlays[2].opacity == 255
+    assert odk_quiet(mut show, 3, .Off { cut: true }) == "ok" && !show.switcher.overlays[2].active
+    assert odk_quiet(mut show, 3, .Off { cut: true }) == "overlay_off"
+    assert show.switcher.overlays[2].source == .Some(input2()) && show.switcher.overlays[2].duration_frames == 10
+}
+
+test "overlay desk: an update changes the picture and keeps the running transition" {
+    let show = ok(ShowState.demo(), .ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 10 }).show
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(2), cut: false }) == "ok"
+    odk_tick(mut show, 5)
+    let before = show.switcher.overlays[0].clone()
+    assert odk_quiet(mut show, 1, .Update { source: odk_source(2) }) == "already_on_air"
+    assert odk_quiet(mut show, 1, .Update { source: odk_source(3) }) == "ok"
+    assert show.switcher.overlays[0].source == .Some(input3()) && show.switcher.overlays[0].automatic == before.automatic
+}
+
+test "overlay desk: queue edits name what they saw and keep the order of the rest" {
+    let show = ShowState.demo()
+    for n in [1u64, 2, 3, 2] { assert odk_quiet(mut show, 5, .Enqueue { source: odk_source(n), at: .None }) == "ok" }
+    assert odk_quiet(mut show, 5, .Enqueue { source: odk_source(4), at: .Some(1) }) == "ok"
+    assert odk_queue(show, 5) == [1u64, 4, 2, 3, 2].to_vec() && odk_queue(show, 4).is_empty()
+    assert odk_quiet(mut show, 5, .Enqueue { source: odk_source(4), at: .Some(6) }) == "out_of_range"
+    assert odk_quiet(mut show, 5, .Move { place: odk_place(0, 1), to: 3 }) == "queue"
+    assert odk_queue(show, 5) == [4u64, 2, 3, 1, 2].to_vec()
+    assert odk_quiet(mut show, 5, .Move { place: odk_place(4, 2), to: 0 }) == "queue"
+    assert odk_queue(show, 5) == [2u64, 4, 2, 3, 1].to_vec()
+    assert odk_quiet(mut show, 5, .Move { place: odk_place(1, 4), to: 1 }) == "ok"
+    assert odk_quiet(mut show, 5, .Move { place: odk_place(1, 4), to: 5 }) == "out_of_range"
+    assert odk_quiet(mut show, 5, .Move { place: odk_place(1, 2), to: 0 }) == "queue_changed"
+    // The second one of two equal inputs goes, not the first.
+    assert odk_quiet(mut show, 5, .Dequeue { place: odk_place(2, 2) }) == "queue" && odk_queue(show, 5) == [2u64, 4, 3, 1].to_vec()
+    for place in [odk_place(2, 2), odk_place(4, 1), odk_place(std.u64.MAX, 1)] {
+        assert odk_quiet(mut show, 5, .Dequeue { place }) == "queue_changed"
+    }
+    assert odk_quiet(mut show, 5, .ClearQueue) == "queue" && odk_queue(show, 5).is_empty()
+    assert odk_quiet(mut show, 5, .ClearQueue) == "ok"
+}
+
+test "overlay desk: next takes the head that was seen and never turns an empty channel off" {
+    let show = ok(ShowState.demo(), .ConfigureOverlayTransition { channel: 2, transition: .Slide, duration_frames: 6 }).show
+    assert odk_quiet(mut show, 2, .Take { source: odk_source(1), cut: true }) == "ok"
+    assert odk_quiet(mut show, 2, .Next { input: input2() }) == "overlay_queue_empty" && show.switcher.overlays[1].active
+    for n in [2u64, 3] { assert odk_quiet(mut show, 2, .Enqueue { source: odk_source(n), at: .None }) == "ok" }
+    assert odk_quiet(mut show, 2, .Next { input: input3() }) == "queue_changed"
+    let events: Vec<EngineEvent> = []
+    assert odk_do(mut show, 2, .Next { input: input2() }, mut events) == "ok"
+    assert events == [EngineEvent.Switcher(.OverlayQueueAdvanced { channel: 2, source: input2(), remaining: 1 })].to_vec()
+    assert odk_queue(show, 2) == [3u64].to_vec() && show.switcher.overlays[1].motion() is .Some(m) && m.kind == .Slide && m.entering
+    for _ in 1..64 { assert odk_quiet(mut show, 2, .Enqueue { source: odk_source(4), at: .None }) == "ok" }
+    assert odk_quiet(mut show, 2, .Enqueue { source: odk_source(4), at: .Some(0) }) == "overlay_queue_full"
+}
+
+test "overlay desk: replaced, closed and unknown inputs are refused before anything changes" {
+    let show = ShowState.demo()
+    show.inputs[1].generation = 7
+    show.inputs[2].lifecycle.closed = true
+    let sources: Vec<(OverlayDeskSource, str)> = [(odk_source(2, 6), "input_changed"), (odk_source(3), "input_closed"), (odk_source(99), "unknown_input")]
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(1), cut: true }) == "ok"
+    for row in sources {
+        for change in [OverlayDeskChange.Take { source: row.0, cut: false }, .Update { source: row.0 }, .Enqueue { source: row.0, at: .None }] {
+            assert odk_quiet(mut show, 1, change) == row.1
+        }
+    }
+    assert odk_quiet(mut show, 1, .Update { source: odk_source(2, 7) }) == "ok"
+    // One that was closed after it was queued stays in the queue.
+    show.switcher.overlays[0].queue = [input3()]
+    assert odk_quiet(mut show, 1, .Next { input: input3() }) == "input_closed" && odk_queue(show, 1) == [3u64].to_vec()
+    assert overlay_desk_open(show, input1()).is_ok() && overlay_desk_open(show, input3()).is_err()
+}
+
+test "overlay desk: the padlock of a shown input holds the settings and never the playing" {
+    let show = ShowState.demo()
+    show.inputs[1].locked = true
+    let look: EngineCommand = .ConfigureOverlayAppearance { channel: 6, position: .TopRight, border: .None }
+    let move_in: EngineCommand = .ConfigureOverlayTransition { channel: 6, transition: .Zoom, duration_frames: 9 }
+    assert check_overlay_desk_locks(show, look).is_ok()
+    assert odk_quiet(mut show, 6, .Take { source: odk_source(2), cut: true }) == "ok"
+    assert overlay_desk_lock(show, 6) == .Some(input2()) && overlay_desk_lock(show, 5).is_none()
+    for command in [look.clone(), move_in] {
+        assert check_overlay_desk_locks(show, command) is .Err(why) && why.fields[0].code == "input_locked"
+    }
+    assert check_overlay_desk_locks(show, .Cut).is_ok()
+    assert odk_quiet(mut show, 6, .Off { cut: true }) == "ok"
+    // The channel remembers the input but does not show it.
+    assert show.switcher.overlays[5].source == .Some(input2()) && check_overlay_desk_locks(show, look).is_ok()
+}
+
+test "overlay desk: titles go on and off with the channel and cannot turn off what replaced them" {
+    let show = odk_titled()
+    let events: Vec<EngineEvent> = []
+    assert odk_do(mut show, 2, .Take { source: odk_source(4), cut: true }, mut events) == "ok"
+    assert events.contains(EngineEvent.TitleTaken { input: input4(), channel: 2 }) && show.titles[0].on_air_channel == .Some(2)
+    assert odk_quiet(mut show, 3, .Take { source: odk_source(4), cut: true }) == "title_on_air"
+    events.clear()
+    assert odk_do(mut show, 2, .Take { source: odk_source(1), cut: true }, mut events) == "ok"
+    assert events.contains(EngineEvent.TitleOffAir { input: input4() }) && show.titles[0].on_air_channel.is_none()
+    let runtime = EngineRuntime.new()
+    for frame in 1..=200u64 {
+        let out = tick_frame(show, runtime, frame, frame * 33)
+        show = out.show.clone()
+        runtime = out.runtime.clone()
+    }
+    assert show.switcher.overlays[1].active && show.switcher.overlays[1].source == .Some(input1())
+
+    assert odk_quiet(mut show, 2, .Update { source: odk_source(4) }) == "ok" && show.titles[0].on_air_channel == .Some(2)
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok" && show.titles[0].on_air_channel.is_none()
+    assert odk_quiet(mut show, 2, .Enqueue { source: odk_source(4), at: .None }) == "ok" && show.titles[0].on_air_channel.is_none()
+    assert odk_quiet(mut show, 2, .Next { input: input4() }) == "ok" && show.titles[0].on_air_channel == .Some(2)
+    // Another channel does not touch it.
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(1), cut: true }) == "ok" && show.titles[0].on_air_channel == .Some(2)
+}
+
+test "overlay desk: any order of edits keeps the bounds and touches one channel" (seed: u64, mut t: std.Tape) {
+    let show = ShowState.demo()
+    for _ in 0..150 {
+        let channel = t.uint_span(1, 8).to_u8()
+        let queue = show.switcher.overlays[(channel - 1).to_u64()].queue.clone()
+        let at = t.uint_span(0, 5)
+        let place = OverlayDeskPlace { at, input: if at < queue.len() { queue[at] } else { input1() } }
+        let source = odk_source(t.uint_span(1, 5))
+        let change: OverlayDeskChange = match t.uint_span(0, 8) {
+            0 => .Take { source, cut: false },
+            1 => .Update { source },
+            2 => .Off { cut: t.uint_span(0, 1) == 1 },
+            3 => .Next { input: if queue.is_empty() { input1() } else { queue[0] } },
+            4 => .Dequeue { place },
+            5 => .Move { place, to: t.uint_span(0, 5) },
+            6 => .Enqueue { source, at: .Some(t.uint_span(0, 5)) },
+            _ => .Enqueue { source, at: .None },
+        }
+        let before = show.switcher.overlays.clone()
+        let _ = odk_quiet(mut show, channel, change)
+        for i in 0..8u64 { if i + 1 != channel.to_u64() { assert show.switcher.overlays[i] == before[i] } }
+        let after = show.switcher.overlays[(channel - 1).to_u64()].queue.len()
+        assert after <= 64 && after <= queue.len() + 1 && after + 1 >= queue.len()
+        odk_tick(mut show, t.uint_span(0, 2))
+    }
+}

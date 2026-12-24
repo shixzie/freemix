@@ -179,6 +179,16 @@ priv fn validate_inputs_report(project: Project, mut errors: Vec<ValidationError
         i += 1
     }
     let _ = scene_count
+    let designs: u64 = 0
+    for input in project.inputs { if input.kind is .Title { title } && title.design.is_some() { designs += 1 } }
+    // Fewer always fit, so most projects are not encoded for this.
+    if designs > MAX_PROJECT_DESIGN_BYTES / MAX_SAVED_DESIGN_BYTES {
+        let bytes: u64 = 0
+        for input in project.inputs { bytes += input.kind.design_bytes() }
+        if bytes > MAX_PROJECT_DESIGN_BYTES {
+            errors.push(ValidationError { entity: Option.None, field: "kind.title.design", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
     // All native-kind counts and duplicate listen endpoints are checked across inputs.
     validate_input_kind_counts(project, mut errors)
 }
@@ -193,7 +203,10 @@ priv fn validate_input_kind(
     match kind {
         .Color | .MixFeed(_) | .Replay => {},
         .Title { title } => {
-            if title.template_uri.trim().is_empty() {
+            if title.design.is_some() {
+                try { check_title_design(title.template_uri, title.design, title.fields.clone(), title.animation)? }
+                catch { e => errors.push(map_model_error(entity, e, "kind.title.design")) }
+            } else if title.template_uri.trim().is_empty() {
                 errors.push(ValidationError { entity, field: "kind.title.template_uri", kind: ValidationErrorKind.Empty })
             }
             try { validate_title_fields(title.field_revision, title.fields.clone())? } catch { e => errors.push(map_title_fields_error(entity, e)) }
@@ -615,6 +628,8 @@ priv fn validate_content_report(project: Project, mut errors: Vec<ValidationErro
     try { validate_script_run(project.script_run.clone(), project.scripts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "script_runs")) }
     try { validate_script_resume(project.script_resume)? } catch { e => errors.push(map_model_error(Option.None, e, "script_resume")) }
     try { validate_shortcuts(project.shortcuts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "shortcuts")) }
+    try { validate_saved_input_triggers(project.input_triggers, project.input_ids(), project.shortcuts.map { row => row.id })? }
+    catch { e => errors.push(map_model_error(Option.None, e, "input_triggers")) }
     if project.media_lists.len() > MAX_MEDIA_LISTS {
         errors.push(ValidationError { entity: Option.None, field: "media_lists", kind: ValidationErrorKind.OutOfRange })
     }
@@ -859,6 +874,7 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
         }
     }
     try { validate_logical_outputs(project.logical_outputs.clone(), project.output_ids(), project.input_ids(), project.bus_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "logical_outputs")) }
+    try { validate_overlay_channels(project.overlay_channels, project.output_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "overlay_channels")) }
     for route in project.logical_outputs {
         if !output_mixes_present(project, route.source) {
             errors.push(ValidationError { entity: .Some(EntityRef.output(route.output)), field: "logical_outputs.source.mix", kind: .OutOfRange })

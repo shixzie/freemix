@@ -1,0 +1,289 @@
+namespace freemix.engine
+
+// These run through `step`, so they cover the reducer, its padlocks and the
+// real Undo and Redo. What each editor accepts is tested beside it.
+
+/// Movie 5 is a list with an open reader, scene 2 is shown by nothing, and
+/// cue 2 of list 6 takes input 4. The history is empty.
+priv fn am_show() -> ShowState {
+    let show = le_show()
+    show.scenes = ld_show().scenes
+    show.cues = restore_cue_sheets(show, [cs_list(6, [cs_cue(1, [.Cut]), cs_cue(2, [.Take { input: cs_fix(4) }])])], [])
+    show.history = ShowHistory.empty()
+    show.next_edit = 1
+    show
+}
+
+priv fn am_cues(change: CueListChange) -> EngineCommand { .EditCues { edit: ce_edit(change) } }
+priv fn am_list(change: MediaListChange) -> EngineCommand { .EditMediaList { edit: MediaListEdit { input: input5(), change: change.clone() } } }
+priv fn am_strip(show: ShowState, change: StripDspChange) -> EngineCommand { .StripDsp { edit: dspd_edit(show, change) } }
+priv fn am_scene(edit: SceneLifecycleEdit) -> EngineCommand { .SceneLifecycle { edit: edit.clone() } }
+priv fn am_desk(change: OverlayDeskChange) -> EngineCommand { .OverlayDesk { edit: OverlayDeskEdit { channel: 1, change } } }
+
+priv fn am_high_pass() -> StripDspChange {
+    .HighPass { high_pass: freemix.model.StripHighPass { enabled: true, frequency_hz: 150 } }
+}
+
+/// One project edit of each kind, two where order matters.
+priv fn am_edits(show: ShowState) -> Vec<EngineCommand> {
+    [
+        am_scene(.Create { scene: ld_scene(3), name: .None }),
+        am_cues(.Create { list: cs_list(7, [cs_cue(1, [.Cue { list: 6, cue: 1 }])]), index: .Some(0) }),
+        am_list(.Remove { items: [9] }),
+        am_strip(show, am_high_pass()),
+        am_scene(.Rename { scene: ld_scene(2), name: "Side" }),
+        am_cues(.RemoveCue { list: 6, cue: 2 }),
+        am_list(.Rename { item: 4, title: .Some("Intro") }),
+        am_strip(show, .Polarity { inverted: true }),
+    ]
+}
+
+priv fn am_same(a: ShowState, b: ShowState) -> bool {
+    a.scenes == b.scenes && ce_saved(a) == ce_saved(b) && a.media_lists == b.media_lists &&
+        heard_strip_dsp(a.inputs[0]) == heard_strip_dsp(b.inputs[0])
+}
+
+priv fn am_class(out: StepOutcome) -> Option<EngineCommandClass> {
+    if out.outcome is .Some(done) { .Some(done.class) } else { .None }
+}
+
+test "authoring mount: every edit is one undo step, and undo and redo keep what is on air" {
+    let show = am_show()
+    let states = [show.clone()].to_vec()
+    for command in am_edits(show) {
+        let out = ok(show, command)
+        assert am_class(out) == .Some(.ProjectEdit) && !out.events.is_empty()
+        show = out.show.clone()
+        assert !am_same(show, states[states.len() - 1])
+        states.push(show.clone())
+        assert show.history.undo.len() == states.len() - 1 && show.history.redo.is_empty()
+    }
+    show = ok(show, .Cut).show
+    let air = show.current_program()
+    assert air == .Some(input2())
+    for back in 0..8u64 {
+        let out = ok(show, .Undo { expected_edit: .Some(8 - back) })
+        // The change is announced, not only the undo.
+        assert out.events.len() >= 2 && out.events[out.events.len() - 1] == .Undo { edit: 8 - back }
+        show = out.show.clone()
+        assert am_same(show, states[7 - back]) && show.current_program() == air
+    }
+    assert show.history.undo.is_empty() && show.history.redo.len() == 8
+    for i in 1..=8u64 {
+        let out = ok(show, .Redo { expected_edit: .Some(i) })
+        assert out.events.len() >= 2 && out.events[out.events.len() - 1] == .Redo { edit: i }
+        show = out.show.clone()
+        assert am_same(show, states[i]) && show.current_program() == air
+    }
+    assert show.history.undo.len() == 8 && show.history.redo.is_empty()
+}
+
+test "authoring mount: each edit tells its own event" {
+    let show = am_show()
+    assert ok(show, am_scene(.Remove { scene: ld_scene(2) })).events
+        == [EngineEvent.SceneLifecycleChanged { change: .Removed { scene: ld_scene(2) } }]
+    assert ok(show, am_cues(.Rename { list: 6, name: "Act 1" })).events == [EngineEvent.CueListSet { list: 6 }]
+    let rack = ok(show, am_strip(show, am_high_pass()))
+    assert rack.events == [EngineEvent.StripChanged { input: input1() }, EngineEvent.InputDspChanged { input: input1() }]
+    let flat = ok(rack.show, .Undo { expected_edit: .None })
+    assert flat.events == [EngineEvent.StripChanged { input: input1() }, EngineEvent.InputDspChanged { input: input1() }, EngineEvent.Undo { edit: 1 }]
+    assert ok(show, am_list(.Rename { item: 4, title: .Some("Intro") })).events
+        == [EngineEvent.InputLifecycleChanged { input: input5(), paused: false, closed: false }]
+    let gone = ok(show, am_scene(.Remove { scene: ld_scene(2) })).show
+    assert ok(gone, .Undo { expected_edit: .None }).events
+        == [EngineEvent.SceneLifecycleChanged { change: .Restored { scene: ld_scene(2), name: "Inner" } }, EngineEvent.Undo { edit: 1 }]
+}
+
+test "authoring mount: an edit that changes nothing keeps the redo step and has no event" {
+    let base = am_show()
+    let undone = ld_undo(ok(base, .RenameInput { input: input3(), name: "Wide" }).show)
+    let idle: Vec<EngineCommand> = [
+        am_scene(.Rename { scene: ld_scene(2), name: "Inner" }),
+        am_cues(.Rename { list: 6, name: "List 6" }),
+        am_cues(.Reorder { lists: [6] }),
+        am_list(.Reorder { items: [4, 7, 9] }),
+        am_strip(base, .Bypass { bypass: false }),
+    ]
+    for command in idle {
+        let out = ok(undone, command)
+        assert out.events.is_empty() && out.show.history == undone.history
+    }
+    // A real one clears it.
+    for command in am_edits(base) {
+        assert ok(undone, command).show.history.redo.is_empty()
+    }
+}
+
+test "authoring mount: only undo and redo put back what the project held" {
+    let show = am_show()
+    let back = CueListEdit { change: .Rename { list: 6, name: "Old" }, restoring: true }
+    assert ld_issue(show, .EditCues { edit: back }) == "invalid_command edit history_only"
+    assert ld_issue(show, am_list(.Dissolve)) == "invalid_command edit history_only"
+    let options = show.media_lists[0].list.options
+    assert ld_issue(show, am_list(.Restore { items: [le_item(1, "x")], options })) == "invalid_command edit history_only"
+    assert ld_issue(show, am_scene(.Restore { bundle: scene_bundle(show, 1) })) == "invalid_command scene history_only"
+}
+
+test "authoring mount: the project padlock stops edits, undo and redo but not the desk" {
+    let base = am_show()
+    let edited = ok(base, am_cues(.Rename { list: 6, name: "Act 1" })).show
+    edited = ok(edited, am_strip(base, am_high_pass())).show
+    let open = ld_undo(edited)
+    let shut = ok(open, .SetEditLock { scope: .Project, locked: true }).show
+    for command in am_edits(base) { assert ld_issue(shut, command) == "conflict lock project_locked" }
+    assert ld_issue(shut, .Undo { expected_edit: .None }) == "conflict lock project_locked"
+    assert ld_issue(shut, .Redo { expected_edit: .None }) == "conflict lock project_locked"
+    let take = am_desk(.Take { source: OverlayDeskSource { input: input3(), generation: shut.inputs[2].generation }, cut: true })
+    for command in [take, am_list(.Select { item: 9 })] {
+        let out = ok(shut, command)
+        assert am_class(out) == .Some(.LiveOperation) && out.show.history == shut.history
+    }
+}
+
+test "authoring mount: an input's padlock holds its own edits, also in undo and redo" {
+    let base = am_show()
+    let rows: Vec<(EngineCommand, freemix.types.InputId)> = [
+        (am_strip(base, am_high_pass()), input1()),
+        (am_list(.Rename { item: 4, title: .Some("Intro") }), input5()),
+    ]
+    for row in rows {
+        let lock = EngineCommand.SetEditLock { scope: .Input(row.1), locked: true }
+        let free = EngineCommand.SetEditLock { scope: .Input(row.1), locked: false }
+        assert ld_issue(ok(base, lock).show, row.0) == "conflict input input_locked"
+        let edited = ok(base, row.0).show
+        let held = ok(edited, lock).show
+        assert ld_issue(held, .Undo { expected_edit: .None }) == "conflict input input_locked"
+        let undone = ld_undo(ok(held, free).show)
+        assert am_same(undone, base)
+        assert ld_issue(ok(undone, lock).show, .Redo { expected_edit: .None }) == "conflict input input_locked"
+    }
+}
+
+test "authoring mount: the padlock of a shown input holds its overlay's settings, also in undo" {
+    let show = ShowState.demo()
+    let look = EngineCommand.ConfigureOverlayAppearance { channel: 1, position: .TopRight, border: .ThinWhite }
+    show = ok(show, look).show
+    let source = OverlayDeskSource { input: input3(), generation: show.inputs[2].generation }
+    show = ok(show, am_desk(.Take { source, cut: true })).show
+    show = ok(show, .SetEditLock { scope: .Input(input3()), locked: true }).show
+    let slow = EngineCommand.ConfigureOverlayTransition { channel: 1, transition: .Zoom, duration_frames: 9 }
+    assert ld_issue(show, look) == "conflict input input_locked" && ld_issue(show, slow) == "conflict input input_locked"
+    assert ld_issue(show, .Undo { expected_edit: .None }) == "conflict input input_locked"
+    // Another channel is free, and this one is again once it is off.
+    assert am_accepted(show, .ConfigureOverlayTransition { channel: 2, transition: .Zoom, duration_frames: 9 })
+    let off = ok(show, am_desk(.Off { cut: true })).show
+    assert ld_undo(off).switcher.overlays[0].position == .FullFrame
+}
+
+priv fn am_accepted(show: ShowState, command: EngineCommand) -> bool { step(show, command).accepted() }
+
+test "authoring mount: the overlay desk is live and tells of queue edits once" {
+    let base = ld_undo(ok(ShowState.demo(), .RenameInput { input: input4(), name: "Wide" }).show)
+    let seen = base.history.clone()
+    let source = OverlayDeskSource { input: input3(), generation: base.inputs[2].generation }
+    let first = ok(base, am_desk(.Enqueue { source, at: .None }))
+    assert first.events == [EngineEvent.Switcher(.OverlayQueued { channel: 1, source: input3(), depth: 1 })]
+    let other = OverlayDeskSource { input: input4(), generation: base.inputs[3].generation }
+    let both = ok(first.show, am_desk(.Enqueue { source: other, at: .Some(0) })).show
+    assert both.switcher.overlays[0].queue == [input4(), input3()]
+    let told = [EngineEvent.OverlayQueueChanged { channel: 1 }].to_vec()
+    let place = OverlayDeskPlace { at: 0, input: input4() }
+    let moved = ok(both, am_desk(.Move { place, to: 1 }))
+    assert moved.events == told && moved.show.switcher.overlays[0].queue == [input3(), input4()]
+    assert ok(both, am_desk(.Move { place, to: 0 })).events.is_empty()
+    let left = ok(both, am_desk(.Dequeue { place }))
+    assert left.events == told && left.show.switcher.overlays[0].queue == [input3()]
+    let clear = ok(left.show, am_desk(.ClearQueue))
+    assert clear.events == told && ok(clear.show, am_desk(.ClearQueue)).events.is_empty()
+    assert am_class(clear) == .Some(.LiveOperation) && clear.show.history == seen
+    assert ld_issue(clear.show, am_desk(.Next { input: input3() })) == "conflict queue overlay_queue_empty"
+}
+
+test "authoring mount: a movie becomes a list and goes back, and selecting is no undo step" {
+    let show = ok(ShowState.demo(), .AddInput { input: input5(), name: "Movie", source: .Media { asset_uri: "asset://m.mp4" } }).show
+    let before = show.inputs[4].generation
+    let made = ok(show, am_list(.Create { list: le_list() })).show
+    assert made.media_lists.len() == 1 && made.media_lists[0].list == le_list() && made.inputs[4].generation != before
+    let selected = ok(made, am_list(.Select { item: 9 })).show
+    assert selected.media_lists[0].list.active == 9 && selected.history == made.history
+    let movie = ld_undo(selected)
+    assert movie.media_lists.is_empty() && movie.inputs[4].source == .Media { asset_uri: "asset://m.mp4" }
+    let again = ld_redo(movie)
+    assert again.media_lists[0].list == le_list()
+    // Every reader prepared for an earlier row is disowned.
+    assert again.inputs[4].generation != movie.inputs[4].generation && movie.inputs[4].generation != made.inputs[4].generation
+}
+
+test "authoring mount: a running timer holds the undo of its list until it stops" {
+    let show = ce_show()
+    let edited = ok(show, am_cues(.PutCue { list: 1, cue: cs_cue(9, [.Cut]) })).show
+    let running = ok(edited, .CueControl { list: 1, operation: .Go { cue: .Some(3) }, frame: 10 }).show
+    assert ld_issue(running, .Undo { expected_edit: .None }) == "conflict list cue_running"
+    let stopped = ok(running, .CueControl { list: 1, operation: .Stop, frame: 11 }).show
+    assert ce_saved(ld_undo(stopped)) == ce_saved(show)
+}
+
+test "authoring mount: removing an input forgets the edits that name it and what leaned on them" {
+    let show = am_show()
+    // The cue still takes input 4.
+    assert ld_issue(show, .RemoveInput { input: input4() }) == "conflict input cue_reference"
+    let out = ok(show, am_cues(.Create { list: cs_list(7, [cs_cue(1, [.Cut])]) })).show
+    // Its undo moves cue 2 back, which will be gone for good.
+    out = ok(out, am_cues(.MoveCue { list: 6, cue: 2, index: 0 })).show
+    out = ok(out, am_cues(.RemoveCue { list: 6, cue: 2 })).show
+    out = ok(out, am_cues(.Rename { list: 6, name: "Act 1" })).show
+    out = ok(out, am_strip(show, am_high_pass())).show
+    out = ok(out, am_list(.Rename { item: 4, title: .Some("Intro") })).show
+    let removed = ok(out, .RemoveInput { input: input4() }).show
+    assert removed.history.undo.map { e => e.edit } == [4, 5, 6]
+    let back = ld_undo(ld_undo(ld_undo(removed)))
+    assert back.cues[0].saved is .Some(saved) && saved.name == "List 6" && saved.cues.len() == 1
+    assert back.history.undo.is_empty()
+    // Removing the movie forgets its list only.
+    let without = ok(removed, .RemoveInput { input: input5() }).show
+    assert without.media_lists.is_empty() && without.history.undo.map { e => e.edit } == [4, 5]
+    assert heard_strip_dsp(ld_undo(without).inputs[0]) == heard_strip_dsp(show.inputs[0])
+}
+
+test "authoring mount: a cue's media step holds its input to a media file" {
+    let show = ok(ShowState.demo(), .AddInput { input: input5(), name: "Movie", source: .Media { asset_uri: "asset://m.mp4" } }).show
+    let still = EngineCommand.Catalogue { edit: .Replace { input: input5(), source: .Generator {} } }
+    let list = cs_list(6, [cs_cue(1, [.Media { input: cs_fix(5), operation: .Play }]), cs_cue(2, [.Cut])])
+    let cued = ok(show, am_cues(.Create { list })).show
+    assert ld_issue(cued, still) == "conflict input cue_reference"
+    let _ = ok(cued, .Catalogue { edit: .Replace { input: input5(), source: .Media { asset_uri: "asset://n.mp4" } } })
+    // Without the step it may change, and undo brings both back in order.
+    let plain = ok(cued, am_cues(.RemoveCue { list: 6, cue: 1 })).show
+    let replaced = ok(plain, still).show
+    assert ld_issue(replaced, am_cues(.PutCue { list: 6, cue: cs_cue(3, [.Media { input: cs_fix(5), operation: .Play }]) }))
+        == "invalid_command input not_media"
+    let back = ld_undo(ld_undo(replaced))
+    assert back.inputs[4].source == .Media { asset_uri: "asset://m.mp4" } && ce_saved(back) == ce_saved(cued)
+}
+
+test "authoring mount: the scene of a project output stays" {
+    let project = freemix.model.Project { name: "Loaded",
+        inputs: [freemix.model.Input { id: input1(), name: "A", kind: .Color }, freemix.model.Input { id: input2(), name: "B", kind: .Color }],
+        input_audio_strips: [freemix.model.InputAudioStrip { input: input1() }, freemix.model.InputAudioStrip { input: input2() }] }
+    project.add_starter_outputs()
+    project.scenes.push(freemix.model.Scene { id: ld_scene(2), name: "Inner" })
+    project.outputs[3].video_source = ld_scene(2)
+    assert known_output_scenes(from_project(project)?) == .Some([ld_scene(1), ld_scene(1), ld_scene(1), ld_scene(2)])
+    let show = am_show()
+    show.outputs = [ShowOutput { id: freemix.types.OutputId { value: 4 }, video_source: .Some(ld_scene(2)) }]
+    assert ld_issue(show, am_scene(.Remove { scene: ld_scene(2) })) == "conflict scene output_reference"
+    show.outputs[0].video_source = .Some(ld_scene(1))
+    let removed = ok(show, am_scene(.Remove { scene: ld_scene(2) })).show
+    assert next_scene_id(removed) == ld_scene(3) && ld_undo(removed).scenes == show.scenes
+    show.outputs[0].video_source = .None
+    assert ld_issue(show, am_scene(.Remove { scene: ld_scene(2) })) == "unavailable scene outputs_unknown"
+}
+
+test "authoring mount: each edit schedules the parts that must follow it" {
+    let show = am_show()
+    assert scheduled_domains(am_scene(.Remove { scene: ld_scene(2) })) == [EngineDomain.Switcher]
+    assert scheduled_domains(am_cues(.Remove { list: 6 })) == [EngineDomain.Automation, EngineDomain.Cues]
+    assert scheduled_domains(am_list(.Select { item: 4 })) == [EngineDomain.Playback]
+    assert scheduled_domains(am_strip(show, am_high_pass())) == [EngineDomain.Audio]
+    assert scheduled_domains(am_desk(.ClearQueue)) == [EngineDomain.Switcher, EngineDomain.Titles]
+}

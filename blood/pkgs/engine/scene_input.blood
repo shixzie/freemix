@@ -1,0 +1,48 @@
+namespace freemix.engine
+
+// An input that shows a scene of the same show. A later layer that would make
+// the scene draw itself through it is refused by `source_draws_scene`.
+
+/// Redo asks again, so a step can never bring back an input whose scene is
+/// gone. The input is silent: the scene's own sounds have their own inputs.
+priv fn scene_input_definition(show: ShowState, scene: freemix.types.SceneId) -> Result<SourceDefinition, freemix.command.Rejection> {
+    if scene.value == 0 { return .Err(reject_invalid("source", "invalid_scene_id", "a scene id must be nonzero")) }
+    if show.scene_index(scene).is_none() {
+        return .Err(reject_not_found("source", "unknown_scene", "scene ${scene.value} is not part of this show"))
+    }
+    .Ok(SourceDefinition {
+        source: .Scene { scene }, kind: .Some(.Scene { scene_id: scene, audio_source: .None }),
+        requirements: [], playback: .None,
+    })
+}
+
+/// Nothing should name an input that is not there yet. If the scene does all
+/// the same, directly or through what it shows, the new input would close a
+/// loop. Walks each scene and input once, so a loop already there ends too.
+priv fn check_scene_input_loop(show: ShowState, scene: freemix.types.SceneId, input: freemix.types.InputId)
+    -> Result<(), freemix.command.Rejection> {
+    let work = [freemix.model.SourceRef.Scene { id: scene }].to_vec()
+    let at = 0
+    while at < work.len() {
+        let next = work[at]
+        at += 1
+        match next {
+            .Input { id } => {
+                if id == input {
+                    return .Err(reject_invalid("source", "source_cycle", "input ${input.value} would make scene ${scene.value} draw itself"))
+                }
+                let .Some(i) = show.input_index(id) else { continue }
+                if show.inputs[i].source is .Scene { scene: inner } { visit_source(mut work, .Scene { id: inner }) }
+                if show.inputs[i].saved_kind is .Some(.Alias { target, .. }) { visit_source(mut work, .Input { id: target }) }
+            },
+            .Scene { id } => {
+                let .Some(i) = show.scene_index(id) else { continue }
+                for layer in show.scenes[i].layers {
+                    visit_source(mut work, layer.source)
+                    if layer.key is .Some(key) && key.key_input() is .Some(matte) { visit_source(mut work, .Input { id: matte }) }
+                }
+            },
+        }
+    }
+    .Ok(())
+}

@@ -18,6 +18,9 @@ pub enum InputCommand {
     Color { input: WireInputId, color: Option<InputColorLabel> }
     Pause { input: WireInputId, paused: bool }
     Close { input: WireInputId, closed: bool }
+    /// Hold the picture on screen, or let it run again. Live: it is neither
+    /// saved nor undoable, and a pause of the same input is independent.
+    Freeze { input: WireInputId, frozen: bool }
     Categories { categories: Vec<InputCategoryStatus> }
     Import { items: Vec<WireImportItem> }
     Remove { inputs: Vec<WireInputId> }
@@ -34,11 +37,20 @@ pub fn InputCommand.token(cmd: InputCommand) -> str {
         .Color { .. } => "input_color_set",
         .Pause { .. } => "input_pause_set",
         .Close { .. } => "input_close_set",
+        .Freeze { .. } => "input_freeze_set",
         .Categories { .. } => "input_categories_set",
         .Import { .. } => "input_import_batch",
         .Remove { .. } => "inputs_remove",
     }
 }
+
+/// A live operation needs the transition permission instead of project
+/// editing, and no padlock covers it. Everything else edits the project.
+pub fn InputCommand.is_live(cmd: InputCommand) -> bool { cmd is .Freeze { .. } }
+
+/// Adds an input that shows a scene. Such a command must name its revision,
+/// and only a native Graphics or Admin session may send it.
+pub fn InputCommand.adds_scene(cmd: InputCommand) -> bool { cmd is .Create { source: .Scene { .. }, .. } }
 
 priv fn catalogue_error(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid input catalogue" }
@@ -77,6 +89,7 @@ priv fn source_valid(source: WireInputSource) -> bool {
     match source {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
         .Generator { .. } | .Replay | .ProgramFeed | .PreviewFeed => true,
+        .Scene { scene } => scene.value != 0,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
         .Sequence { config } => config.is_valid(),
         .Slideshow { config } => config.is_valid(),
@@ -112,10 +125,12 @@ pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
         .Rename { input, name } => input.value != 0 && valid_label(name, 128),
         .Duplicate { source, input, name } => source.value != 0 && input.value != 0 && source != input &&
             (name.is_none() || (name is .Some(label) && valid_label(label, 128))),
+        // Scenes may already show this input, so it can never become one.
+        .Replace { source: .Scene { .. }, .. } => fail catalogue_error("source"),
         .Replace { input, source } => input.value != 0 && (source_valid(source) ||
             (source is .Media { uri } && valid_import_path(uri))),
         .Category { input, category } => input.value != 0 && category != .Some(0),
-        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } => input.value != 0,
+        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } | .Freeze { input, .. } => input.value != 0,
         .Categories { categories } => categories_valid(categories),
         // Item validation belongs to the ordered planner. Rejecting one
         // malformed row here would discard the rest of the batch.
@@ -185,10 +200,13 @@ pub struct InputAvailabilityMessage {
     pub revision: u64
     pub frame: u64
     pub issues: Vec<InputIssue>
+    /// Every frozen input that the media side has tried to hold.
+    pub freezes: Vec<InputFreezeStatus> = []
 }
 
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
     if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    validate_freezes(msg.freezes)?
     for i in 0..msg.issues.len() {
         if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
         for j in 0..i {

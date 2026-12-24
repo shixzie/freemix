@@ -1,0 +1,107 @@
+namespace freemix.protocol
+
+priv fn bht_history(undo: u64) -> EditHistoryStatus {
+    EditHistoryStatus { undo_depth: 2, next_undo: .Some(undo), redo_depth: 1, next_redo: .Some(2) }
+}
+
+/// One batch at revision 5.
+priv fn bht_batch(payloads: Vec<EventPayload>, history: Option<EditHistoryStatus>) -> DurableEventBatch {
+    let events: Vec<DurableEvent> = []
+    for payload in payloads {
+        let sequence = events.len().to_u16()
+        events.push(DurableEvent { sequence, event_type: payload.kind(), payload: std.json.encode(payload) })
+    }
+    DurableEventBatch {
+        cursor: ResumeCursor { server: ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" }, revision: 5 },
+        events, edit_history: history,
+    }
+}
+
+/// Every event that has its own copy of the edit status.
+priv fn bht_carriers(history: EditHistoryStatus) -> Vec<EventPayload> {
+    let input = WireInputId { value: 4 }
+    let scene = WireSceneId { value: 5 }
+    [
+        .InputLifecycleChanged { change: .Removed { inputs: [input] }, history },
+        .ShortcutChanged { change: .Removed { shortcut: 3 }, total: 0, history },
+        .SceneLayoutChanged { change: SceneLayoutChange { scene, layer: .None, edit: .None, layout: .None }, history },
+        .TitleChanged { change: TitleChange { input, field_revision: 2, state: .None }, history },
+        .MixerChanged { change: .Stale, history },
+        .MicAutomixChanged { change: MicDeskChange { fingerprint: 9 }, history },
+        .PluginDeskChanged { change: PluginDeskChange { input }, history },
+        .AnimationChanged { owner: .Title { input: 4 }, history },
+        .VirtualSetChanged { change: VirtualDeskChange { scene: 5 }, history },
+        .SceneLifecycleChanged { change: SceneLifecycleRecord { kind: .Removed, scene }, history },
+        .GradeChanged { change: GradeDeskChange { target: .Program }, history },
+        .DspChanged { change: DspDeskChange { input }, history },
+        .TriggerEditChanged { change: TriggerEditChange { input: 4 }, history },
+    ]
+}
+
+priv fn bht_inconsistent(batch: DurableEventBatch) -> bool {
+    (try batch.validate()) is .Err(.InvalidField { field: "edit_history", value: "inconsistent" })
+}
+
+test "batch history: every event with an edit status must agree with the batch" {
+    let history = bht_history(5)
+    let carriers = bht_carriers(history)
+    assert carriers.len() == 13
+    for payload in carriers {
+        assert payload.history() == .Some(history)
+        let batch = bht_batch([payload.clone()], .Some(history))
+        let line = encode_server_line(.DurableEventBatch(batch.clone()))?
+        assert line.contains("\"edit_history\":{\"undo_depth\":2,") && decode_server_line(line)? == .DurableEventBatch(batch.clone())
+        batch.edit_history = .Some(bht_history(4))
+        assert bht_inconsistent(batch) && (try encode_server_line(.DurableEventBatch(batch.clone()))).is_err()
+        // Without a summary the event's own copy is all there is.
+        batch.edit_history = .None
+        batch.validate()?
+    }
+    bht_batch(carriers, .Some(history)).validate()?
+    // One that disagrees is found wherever it stands.
+    for payload in bht_carriers(bht_history(4)) {
+        assert bht_inconsistent(bht_batch([EventPayload.MixerChanged { change: .Stale, history }, payload.clone()], .Some(history)))
+    }
+}
+
+test "batch history: a summary no show can have is refused" {
+    let empty = EditHistoryStatus.empty()
+    let bad: Vec<EditHistoryStatus> = [
+        bht_history(6), bht_history(0), bht_history(2),
+        EditHistoryStatus { undo_depth: 1, next_undo: .None, redo_depth: 0, next_redo: .None },
+        EditHistoryStatus { undo_depth: 0, next_undo: .Some(3), redo_depth: 0, next_redo: .None },
+        EditHistoryStatus { undo_depth: 0, next_undo: .None, redo_depth: 1, next_redo: .None },
+        EditHistoryStatus { undo_depth: MAX_EDIT_HISTORY_DEPTH + 1, next_undo: .Some(3), redo_depth: 0, next_redo: .None }]
+    for history in bad {
+        // Also when no event in the batch has a copy.
+        let batch = bht_batch([.InputRemoved { input: WireInputId { value: 4 } }], .Some(history))
+        assert (try batch.validate()) is .Err(.InvalidField { .. })
+        assert (try decode_server_line("${std.json.encode(WireMessage.Server(.DurableEventBatch(batch.clone())))}\n")).is_err()
+    }
+    bht_batch([.InputRemoved { input: WireInputId { value: 4 } }], .Some(empty)).validate()?
+}
+
+test "batch history: a batch without a summary keeps its shape" {
+    let batch = bht_batch([.MixerChanged { change: .Stale, history: bht_history(5) }], .None)
+    let line = encode_server_line(.DurableEventBatch(batch.clone()))?
+    // The event's own copy is escaped text inside its payload.
+    assert !line.contains(",\"edit_history\":")
+    let .DurableEventBatch(back) = decode_server_line(line)? else { assert false; return }
+    assert back == batch && back.edit_history.is_none()
+    let raw = std.json.encode(batch)
+    assert raw.ends_with("}]}")
+    let empty = "${raw[0..raw.len() - 1]},\"edit_history\":null}"
+    assert std.json.decode<DurableEventBatch>(empty)? == batch
+}
+
+test "batch history: a cue change can bring the only edit status" {
+    let cue: EventPayload = .CueChanged { status: .None, frame: 12 }
+    assert cue.history().is_none()
+    let batch = bht_batch([cue.clone()], .Some(bht_history(5)))
+    let line = encode_server_line(.DurableEventBatch(batch.clone()))?
+    let .DurableEventBatch(back) = decode_server_line(line)? else { assert false; return }
+    assert back == batch && back.edit_history == .Some(bht_history(5))
+    batch.edit_history = .Some(bht_history(6))
+    assert (try batch.validate()).is_err()
+    bht_batch([cue.clone()], .None).validate()?
+}

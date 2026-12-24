@@ -1,0 +1,270 @@
+namespace freemix.protocol
+
+// Editing saved cue lists (RC-017, RC-010). Definitions hold title text and
+// may name hidden fields, so they go only to native Graphics and Admin
+// sessions. Everybody else keeps the public `CueDesk` rows.
+
+/// Largest encoded edit and answer. Both leave room for the envelope.
+pub const MAX_CUE_EDIT_BYTES: u64 = 48 * 1024
+/// Encoded cues in one page. The largest cue alone fits.
+pub const CUE_EDIT_PAGE_BYTES: u64 = 40 * 1024
+pub const MAX_CUE_EDIT_TEXT_BYTES: u64 = 128
+priv const MAX_CUE_EDIT_NUMBER: i64 = 999_999_999_999
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueEditNumber {
+    Set { value: i64 }
+    Add { delta: i64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueEditMedia { Play, Pause, Stop, Restart, Next, Previous, Seek { frame: u64 } }
+
+/// Every step a project can hold. `Script` and `Page` cannot run from a cue:
+/// they are shown and may stay where they are, but cannot be added.
+@derive(Eq, Show, std.Json)
+pub enum CueEditStep {
+    Take { input: WireInputTarget }
+    Cut
+    Fade { input: WireInputTarget, duration_frames: u32 }
+    TitleOn { input: WireInputTarget }
+    TitleOff { input: WireInputTarget }
+    TitleText { input: WireInputTarget, field: u64, text: str }
+    TitleNumber { input: WireInputTarget, field: u64, update: CueEditNumber }
+    Media { input: WireInputTarget, operation: CueEditMedia }
+    Page { input: WireInputTarget, page: u32 }
+    Stream { target: u64, on: bool }
+    Overlay { channel: WireOverlayChannelId, input: WireInputTarget }
+    AudioMute { input: WireInputTarget, muted: bool }
+    AudioGain { input: WireInputTarget, gain_millidb: i64 }
+    Wait { frames: u32 }
+    Delay { millis: u32 }
+    Script { script: u64 }
+    Cue { list: u64, cue: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueEditCue {
+    pub id: u64
+    pub name: str
+    pub auto_follow: bool
+    pub steps: Vec<CueEditStep>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueEditList {
+    pub list: u64
+    pub name: str
+    pub cues: Vec<CueEditCue>
+}
+
+/// Every command must name the revision it was made from. A list too large
+/// for one `Create` or `Replace` is built cue by cue.
+@derive(Eq, Show, std.Json)
+pub enum CueEditCommand {
+    Create { definition: CueEditList, index: Option<u32> }
+    Rename { list: u64, name: str }
+    Replace { definition: CueEditList }
+    AddCue { list: u64, cue: CueEditCue, index: Option<u32> }
+    ReplaceCue { list: u64, cue: CueEditCue }
+    /// `index` is the position afterwards.
+    MoveCue { list: u64, cue: u64, index: u32 }
+    RemoveCue { list: u64, cue: u64 }
+    Remove { list: u64 }
+    /// Every list once, in the new order.
+    Reorder { lists: Vec<u64> }
+}
+
+pub fn CueEditCommand.token(cmd: CueEditCommand) -> str {
+    match cmd {
+        .Create { .. } => "cue_list_create", .Rename { .. } => "cue_list_rename", .Replace { .. } => "cue_list_replace",
+        .AddCue { .. } => "cue_add", .ReplaceCue { .. } => "cue_replace", .MoveCue { .. } => "cue_move",
+        .RemoveCue { .. } => "cue_remove", .Remove { .. } => "cue_list_remove", .Reorder { .. } => "cue_list_reorder",
+    }
+}
+
+/// The edited list; none for a new order.
+pub fn CueEditCommand.list(cmd: CueEditCommand) -> Option<u64> {
+    match cmd {
+        .Create { definition, .. } | .Replace { definition } => .Some(definition.list),
+        .Rename { list, .. } | .AddCue { list, .. } | .ReplaceCue { list, .. } | .MoveCue { list, .. }
+            | .RemoveCue { list, .. } | .Remove { list } => .Some(list),
+        .Reorder { .. } => .None,
+    }
+}
+
+pub fn CueEditCommand.cue(cmd: CueEditCommand) -> Option<u64> {
+    match cmd {
+        .AddCue { cue, .. } | .ReplaceCue { cue, .. } => .Some(cue.id),
+        .MoveCue { cue, .. } | .RemoveCue { cue, .. } => .Some(cue),
+        _ => .None,
+    }
+}
+
+/// Whether this session may read definitions and edit them.
+pub fn cue_edit_allows(role: Role, web: bool) -> bool { !web && role.allows_edit() }
+
+// ------------------------------- validation -------------------------------
+
+// Never repeats what was sent: a step may hold title text.
+priv fn bad_cue_edit(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid cue edit" } }
+
+priv fn cue_edit_number(n: i64) -> bool { n >= -MAX_CUE_EDIT_NUMBER && n <= MAX_CUE_EDIT_NUMBER }
+
+pub fn CueEditStep.target(step: CueEditStep) -> Option<WireInputTarget> {
+    match step {
+        .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. }
+            | .TitleNumber { input, .. } | .Media { input, .. } | .Page { input, .. } | .Overlay { input, .. }
+            | .AudioMute { input, .. } | .AudioGain { input, .. } => .Some(input),
+        _ => .None,
+    }
+}
+
+pub fn CueEditStep.is_valid(step: CueEditStep) -> bool {
+    if step.target() is .Some(.Input(id)) && id.value == 0 { return false }
+    match step {
+        .Fade { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
+        .TitleText { text, .. } => text.len() <= MAX_CUE_EDIT_TEXT_BYTES,
+        .TitleNumber { update, .. } => match update { .Set { value } => cue_edit_number(value), .Add { delta } => cue_edit_number(delta) },
+        .Stream { target, .. } => target != 0,
+        .Overlay { channel, .. } => channel.number >= 1 && channel.number <= 8,
+        .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
+        .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,
+        .Delay { millis } => millis <= MAX_CUE_DELAY_MS,
+        .Script { script } => script != 0,
+        .Cue { list, cue } => list != 0 && cue != 0,
+        _ => true,
+    }
+}
+
+pub fn CueEditCue.validate(cue: CueEditCue) fails { WireError } {
+    if cue.id == 0 { fail bad_cue_edit("cue") }
+    if !valid_label(cue.name, MAX_CUE_NAME_BYTES) { fail bad_cue_edit("name") }
+    if cue.steps.len() > MAX_CUE_ACTIONS {
+        fail WireError.TooManyItems { field: "steps", count: cue.steps.len(), maximum: MAX_CUE_ACTIONS }
+    }
+    for step in cue.steps { if !step.is_valid() { fail bad_cue_edit("steps") } }
+}
+
+priv fn check_cue_edit_cues(cues: Vec<CueEditCue>) fails { WireError } {
+    if cues.len() > MAX_CUES { fail WireError.TooManyItems { field: "cues", count: cues.len(), maximum: MAX_CUES } }
+    for i in 0..cues.len() {
+        cues[i].validate()?
+        for j in 0..i { if cues[j].id == cues[i].id { fail bad_cue_edit("cues") } }
+    }
+}
+
+pub fn CueEditList.validate(list: CueEditList) fails { WireError } {
+    if list.list == 0 { fail bad_cue_edit("list") }
+    if !valid_label(list.name, MAX_CUE_NAME_BYTES) { fail bad_cue_edit("name") }
+    check_cue_edit_cues(list.cues)?
+}
+
+pub fn CueEditCommand.validate(cmd: CueEditCommand) fails { WireError } {
+    if cmd.list() == .Some(0) { fail bad_cue_edit("list") }
+    if cmd.cue() == .Some(0) { fail bad_cue_edit("cue") }
+    match cmd {
+        .Create { definition, index } => {
+            definition.validate()?
+            if index is .Some(at) && at.to_u64() >= MAX_CUE_LISTS { fail bad_cue_edit("index") }
+        },
+        .Replace { definition } => definition.validate()?,
+        .Rename { name, .. } => if !valid_label(name, MAX_CUE_NAME_BYTES) { fail bad_cue_edit("name") },
+        .AddCue { cue, index, .. } => {
+            cue.validate()?
+            if index is .Some(at) && at.to_u64() >= MAX_CUES { fail bad_cue_edit("index") }
+        },
+        .ReplaceCue { cue, .. } => cue.validate()?,
+        .MoveCue { index, .. } => if index.to_u64() >= MAX_CUES { fail bad_cue_edit("index") },
+        .RemoveCue { .. } | .Remove { .. } => {},
+        .Reorder { lists } => {
+            if lists.is_empty() || lists.len() > MAX_CUE_LISTS { fail bad_cue_edit("lists") }
+            for i in 0..lists.len() {
+                if lists[i] == 0 { fail bad_cue_edit("lists") }
+                for j in 0..i { if lists[j] == lists[i] { fail bad_cue_edit("lists") } }
+            }
+        },
+    }
+    let bytes = std.json.encode(cmd).len()
+    if bytes > MAX_CUE_EDIT_BYTES { fail WireError.FieldValueTooLong { field: "cues", bytes, maximum: MAX_CUE_EDIT_BYTES } }
+}
+
+// ------------------------------- definitions -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct CueEditRequest {
+    pub request_id: str
+    pub list: u64
+    /// Position of the first cue wanted. One past the end gives no cues.
+    pub first: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueEditSheet {
+    pub list: u64
+    pub name: str
+    /// Cues in the whole list; `cues` starts at position `first`.
+    pub total: u32
+    pub first: u32
+    pub cues: Vec<CueEditCue>
+    /// Why the list cannot run, as in `CueDeskStatus`. It can be edited.
+    pub unavailable: Option<str>
+    /// The list to stop before this one can be edited.
+    pub busy: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CueEditReply {
+    Sheet { sheet: CueEditSheet }
+    Unknown { list: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueEditMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    /// Edits must name it. Start again when it changes between pages.
+    pub revision: u64
+    pub reply: CueEditReply
+}
+
+pub fn CueEditRequest.validate(req: CueEditRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.list == 0 { fail bad_cue_edit("list") }
+    if req.first.to_u64() > MAX_CUES { fail bad_cue_edit("first") }
+}
+
+pub fn CueEditMessage.next_first(msg: CueEditMessage) -> Option<u32> {
+    if msg.reply is .Sheet { sheet } && !sheet.cues.is_empty() {
+        let next = sheet.first.to_u64() + sheet.cues.len()
+        if next < sheet.total.to_u64() { return .Some(next.to_u32()) }
+    }
+    .None
+}
+
+/// Check again on sending: the role may have changed since.
+pub fn CueEditMessage.safe_for(msg: CueEditMessage, role: Role, web: bool) -> bool {
+    let _ = msg
+    cue_edit_allows(role, web)
+}
+
+pub fn CueEditMessage.validate(msg: CueEditMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Unknown { list } => if list == 0 { fail bad_cue_edit("list") },
+        .Sheet { sheet } => {
+            if sheet.list == 0 || sheet.busy == .Some(0) { fail bad_cue_edit("list") }
+            if !valid_label(sheet.name, MAX_CUE_NAME_BYTES) { fail bad_cue_edit("name") }
+            check_cue_issue(sheet.unavailable)?
+            check_cue_edit_cues(sheet.cues)?
+            let end = sheet.first.to_u64() + sheet.cues.len()
+            if sheet.total.to_u64() > MAX_CUES || sheet.first.to_u64() > MAX_CUES { fail bad_cue_edit("total") }
+            // A page before the end always gets further.
+            if sheet.cues.is_empty() { if sheet.first < sheet.total { fail bad_cue_edit("cues") } } else if end > sheet.total.to_u64() {
+                fail bad_cue_edit("cues")
+            }
+        },
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_CUE_EDIT_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_CUE_EDIT_BYTES } }
+}

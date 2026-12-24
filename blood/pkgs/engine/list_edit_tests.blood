@@ -1,0 +1,230 @@
+namespace freemix.engine
+
+priv fn le_item(id: u32, name: str) -> freemix.model.MediaListItem {
+    freemix.model.MediaListItem { id, asset_uri: "asset://media/${name}.mp4" }
+}
+
+priv fn le_list() -> freemix.model.MediaList {
+    freemix.model.MediaList { items: [le_item(4, "a"), le_item(7, "b"), le_item(9, "c")], active: 7 }
+}
+
+/// Movie 5 as a list with an open reader, off air.
+priv fn le_show() -> ShowState {
+    let show = ok(ShowState.demo(), .AddInput { input: input5(), name: "Movie", source: .Media { asset_uri: "asset://m.mp4" } }).show
+    show.media_lists.push(ShowMediaList { input: input5(), list: le_list(), provider: true })
+    show
+}
+
+priv fn le_apply(show: ShowState, change: MediaListChange) -> Result<(ShowState, Vec<EngineEvent>), freemix.command.Rejection> {
+    let next = show.clone()
+    let events: Vec<EngineEvent> = []
+    apply_media_list_edit(mut next, MediaListEdit { input: input5(), change: change.clone() }, mut events)?
+    .Ok((next, events))
+}
+
+priv fn le_ok(show: ShowState, change: MediaListChange) -> ShowState {
+    match le_apply(show, change) {
+        .Ok(done) => done.0,
+        .Err(why) => { assert why.message == ""; show.clone() },
+    }
+}
+
+priv fn le_file(uri: str) -> MediaListChange { .Replace { item: 4, asset_uri: uri.clone() } }
+
+/// The field code of a refusal, or empty if the edit went through.
+priv fn le_issue(show: ShowState, change: MediaListChange) -> str {
+    match le_apply(show, change) {
+        .Ok(_) => "",
+        .Err(why) => {
+            assert !why.message.contains("asset://") && !why.message.contains("secret")
+            if why.fields.is_empty() { why.message.clone() } else { why.fields[0].code.clone() }
+        },
+    }
+}
+
+priv fn le_ids(show: ShowState) -> Vec<u32> { show.media_lists[0].list.items.map { item => item.id } }
+
+test "list edit: insert, remove, reorder, replace, trim and rename keep the other items and their IDs" {
+    let show = le_show()
+    let more = le_ok(show, .Insert { items: [le_item(10, "d"), le_item(11, "e")], index: .Some(1) })
+    assert le_ids(more) == [4u32, 10, 11, 7, 9] && more.media_lists[0].list.active == 7
+    assert le_ids(le_ok(show, .Insert { items: [le_item(10, "d")] })) == [4u32, 7, 9, 10]
+    assert le_ids(le_ok(show, .Remove { items: [9, 4] })) == [7u32]
+    assert le_ids(le_ok(show, .Reorder { items: [9, 4, 7] })) == [9u32, 4, 7]
+    let other = le_ok(show, .Replace { item: 4, asset_uri: "asset://new.wav", title: .Some("New") }).media_lists[0].list
+    assert other.items[0].id == 4 && other.items[0].asset_uri == "asset://new.wav" && other.items[1] == le_item(7, "b")
+    let cut = le_ok(show, .Trim { item: 9, mark_in: 5, mark_out: .Some(9) })
+    assert cut.media_lists[0].list.items[2].mark_in == 5 && cut.media_lists[0].list.items[2].mark_out == .Some(9)
+    // The marks belonged to the file that is gone.
+    assert le_ok(cut, .Replace { item: 9, asset_uri: "asset://z.mp4" }).media_lists[0].list.items[2].mark_out.is_none()
+    assert le_ok(show, .Rename { item: 7, title: .Some("Intro") }).media_lists[0].list.items[1].title == .Some("Intro")
+}
+
+test "list edit: a refused edit names its reason, never a path, and changes nothing" {
+    let show = le_show()
+    assert le_issue(show, le_file("/Users/secret/a.mp4")) == "unapproved_source"
+    assert le_issue(show, le_file("https://secret/a.mp4")) == "unapproved_source"
+    assert le_issue(show, le_file("file:///secret.mp4")) == "unapproved_source"
+    assert le_issue(show, le_file("asset://../secret.mp4")) == "invalid_source"
+    assert le_issue(show, le_file("asset://secret.png")) == "unsupported_type"
+    assert le_issue(show, le_file("asset://secret.txt")) == "unsupported_type"
+    assert le_issue(show, .Remove { items: [4, 7, 9] }) == "empty_list"
+    assert le_issue(show, .Remove { items: [4, 4] }) == "duplicate_id"
+    assert le_issue(show, .Remove { items: [5] }) == "unknown_item"
+    assert le_issue(show, .Reorder { items: [4, 7] }) == "incomplete_order"
+    assert le_issue(show, .Reorder { items: [4, 7, 7] }) == "duplicate_id"
+    assert le_issue(show, .Insert { items: [le_item(7, "x")] }) == "duplicate_id"
+    assert le_issue(show, .Insert { items: [le_item(10, "x")], index: .Some(4) }) == "out_of_range"
+    assert le_issue(show, .Trim { item: 4, mark_in: 9, mark_out: .Some(9) }) == "invalid_marks"
+    assert le_issue(show, .Rename { item: 4, title: .Some("") }) == "invalid_title"
+    let many: Vec<freemix.model.MediaListItem> = []
+    for i in 0..freemix.model.MAX_MEDIA_LIST_ITEMS { many.push(le_item((100 + i).to_u32(), "x")) }
+    assert le_issue(show, .Insert { items: many }) == "too_many"
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    assert apply_media_list_edit(mut draft, MediaListEdit { input: input5(), change: .Remove { items: [5] } }, mut events).is_err()
+    assert draft == show && events.is_empty()
+}
+
+test "list edit: padlocks stop edits but not the transport, and only the list itself can be edited" {
+    let show = le_show()
+    let i = show.input_index(input5()) ?? 0
+    show.inputs[i].locked = true
+    assert le_apply(show, .Remove { items: [9] }).is_err() && le_apply(show, .Select { item: 9 }).is_ok()
+    show.inputs[i].locked = false
+    show.project_locked = true
+    assert le_apply(show, .Options { options: freemix.model.MediaListOptions {} }).is_err()
+    assert le_apply(show, .Select { item: 9 }).is_ok()
+    show.project_locked = false
+    let events: Vec<EngineEvent> = []
+    let wrong = apply_media_list_edit(mut show, MediaListEdit { input: input1(), change: .Remove { items: [9] } }, mut events)
+    assert wrong is .Err(why) && why.fields[0].code == "not_a_list"
+}
+
+test "list edit: an open reader restarts only when the active clip changes" {
+    let show = le_show()
+    let row = show.input_index(input5()) ?? 0
+    let cue = show.media_lists[0].cue_generation
+    for change in [MediaListChange.Insert { items: [le_item(10, "d")], index: .Some(0) }, .Reorder { items: [9, 7, 4] },
+        .Remove { items: [4] }, .Rename { item: 7, title: .Some("x") }, .Trim { item: 9, mark_in: 3 }] {
+        let next = le_ok(show, change)
+        assert next.media_lists[0].cue_generation == cue && next.inputs[row].generation == show.inputs[row].generation
+    }
+    for change in [MediaListChange.Trim { item: 7, mark_in: 3 }, .Replace { item: 7, asset_uri: "asset://n.mp4" }, .Remove { items: [7] }] {
+        let next = le_ok(show, change)
+        assert next.media_lists[0].cue_generation == cue + 1 && next.media_lists[0].timing.is_none()
+        assert next.inputs[row].generation == show.inputs[row].generation
+    }
+    // The item after it takes over, also around the end.
+    assert le_ok(show, .Remove { items: [7] }).media_lists[0].list.active == 9
+    assert le_ok(show, .Remove { items: [7, 9] }).media_lists[0].list.active == 4
+}
+
+test "list edit: a reader still in preparation is disowned by new clips, not by a new name" {
+    let show = le_show()
+    show.media_lists[0].provider = false
+    let row = show.input_index(input5()) ?? 0
+    let old = show.inputs[row].generation
+    assert le_ok(show, .Rename { item: 7, title: .Some("x") }).inputs[row].generation == old
+    assert le_ok(show, .Options { options: freemix.model.MediaListOptions { loop_list: true } }).inputs[row].generation == old
+    let first = le_ok(show, .Replace { item: 4, asset_uri: "asset://n.mp4" })
+    assert first.inputs[row].generation != old
+    let second = le_ok(first, .Replace { item: 4, asset_uri: "asset://media/a.mp4" })
+    // Back to the old file, but the old answer must still not be taken.
+    assert second.inputs[row].generation != old && second.inputs[row].generation != first.inputs[row].generation
+}
+
+test "list edit: the item on air is safe, also behind an alias, and the rest can be edited" {
+    let show = ok(le_show(), .AddInput { input: input6(), name: "Alias", source: .Bars }).show
+    let alias = show.input_index(input6()) ?? 0
+    show.inputs[alias].saved_kind = .Some(.Alias { target: input5() })
+    for on_air in [input5(), input6()] {
+        let live = show.clone()
+        live.switcher.mixes[0].program = .Input(on_air)
+        assert media_list_on_air(live, input5())
+        assert le_issue(live, .Remove { items: [7] }) == "item_on_air"
+        assert le_issue(live, .Trim { item: 7, mark_in: 2 }) == "item_on_air"
+        assert le_issue(live, .Replace { item: 7, asset_uri: "asset://n.mp4" }) == "item_on_air"
+        let next = le_ok(live, .Remove { items: [4] })
+        assert next.media_lists[0].list.active == 7 && next.inputs[alias] == live.inputs[alias]
+        assert next.media_lists[0].input == input5()
+    }
+}
+
+test "list edit: select cues live, and undo gives back definitions but not the place" {
+    let show = le_show()
+    let select = MediaListEdit { input: input5(), change: .Select { item: 9 } }
+    assert select.is_live() && media_list_inverse(show, select).is_none()
+    let cued = le_ok(show, select.change)
+    assert cued.media_lists[0].list.active == 9 && cued.media_lists[0].cue_generation == show.media_lists[0].cue_generation + 1
+    for change in [MediaListChange.Remove { items: [4] }, .Reorder { items: [9, 7, 4] }, .Trim { item: 4, mark_in: 8 },
+        .Insert { items: [le_item(10, "d")], index: .Some(0) }, .Options { options: freemix.model.MediaListOptions { loop_list: true } }] {
+        let edit = MediaListEdit { input: input5(), change: change.clone() }
+        let .Some(back) = media_list_inverse(show, edit) else { assert false; return }
+        let edited = le_ok(show, change)
+        let .Some(again) = media_list_inverse(edited, back) else { assert false; return }
+        let moved = le_ok(edited, .Select { item: 9 })
+        let undone = le_ok(moved, back.change)
+        assert undone.media_lists[0].list.items == show.media_lists[0].list.items
+        assert undone.media_lists[0].list.options == show.media_lists[0].list.options
+        assert undone.media_lists[0].list.active == 9
+        let redone = le_ok(undone, again.change)
+        assert redone.media_lists[0].list.items == edited.media_lists[0].list.items
+    }
+}
+
+test "list edit: an edit that changes nothing has no events" {
+    let show = le_show()
+    let .Ok(done) = le_apply(show, .Reorder { items: [4, 7, 9] }) else { assert false; return }
+    assert done.0 == show && done.1.is_empty()
+    let .Ok(real) = le_apply(show, .Remove { items: [7] }) else { assert false; return }
+    assert real.1.len() == 2 && real.1[0] is .MediaListItemChanged { item: 9, .. } && real.1[1] is .InputLifecycleChanged { .. }
+}
+
+test "list edit: a movie becomes a list and undo makes it that movie again" {
+    let show = movie()
+    let row = show.input_index(input5()) ?? 0
+    let create = MediaListEdit { input: input5(), change: .Create { list: le_list() } }
+    let .Some(back) = media_list_inverse(show, create) else { assert false; return }
+    let made = le_ok(show, create.change)
+    assert made.media_lists.len() == 1 && made.media_index(input5()).is_none()
+    assert made.inputs[row].generation != show.inputs[row].generation && made.inputs[row].source == show.inputs[row].source
+    assert le_issue(made, create.change) == "already_a_list"
+    let .Some(again) = media_list_inverse(made, back) else { assert false; return }
+    let undone = le_ok(made, back.change)
+    assert undone.media_lists.is_empty() && undone.inputs[row].source == show.inputs[row].source
+    assert undone.inputs[row].generation != made.inputs[row].generation
+    assert le_ok(undone, again.change).media_lists[0].list == made.media_lists[0].list
+    let live = show.clone()
+    live.switcher.mixes[0].program = .Input(input5())
+    assert le_issue(live, create.change) == "input_in_use"
+    let events: Vec<EngineEvent> = []
+    let bars = apply_media_list_edit(mut live, MediaListEdit { input: input1(), change: create.change.clone() }, mut events)
+    assert bars is .Err(why) && why.fields[0].code == "not_media"
+    let stung = ok(show, .ConfigureStinger { slot: 1, descriptor: so_slot(5) }).show
+    assert le_issue(stung, create.change) == "stinger_reference"
+}
+
+test "list edit: new IDs follow the highest one and fall back to gaps at the limit" {
+    assert free_list_items(le_list(), 2) == [10u32, 11]
+    assert free_list_items(freemix.model.MediaList {}, 2) == [1u32, 2]
+    let full = le_list()
+    full.items.push(le_item(freemix.model.MAX_MEDIA_LIST_ITEM_ID, "z"))
+    assert free_list_items(full, 5) == [1u32, 2, 3, 5, 6]
+}
+
+test "list edit: a playlist import stays inside the project and comes in whole or not at all" {
+    let list = le_list()
+    let .Ok(rows) = list_items_from_m3u(list, "#EXTM3U\n#EXTINF:12,Opening\n./one.mp4\ntwo.wav\n", "shows/today") else { assert false; return }
+    assert rows.len() == 2 && rows[0].id == 10 && rows[0].title == .Some("Opening")
+    assert rows[0].asset_uri == "asset://shows/today/one.mp4" && rows[1].asset_uri == "asset://shows/today/two.wav"
+    for bad in ["/secret/x.mp4", "../secret.mp4", "C:\\secret\\x.mp4", "https://secret/x.mp4", "secret.png"] {
+        let .Err(why) = list_items_from_m3u(list, "one.mp4\n${bad}\n", "") else { assert false; return }
+        assert !why.message.contains("secret") && why.message.contains("2")
+    }
+    assert list_items_from_m3u(list, "#EXTM3U\n", "").is_err()
+    let text = media_list_m3u(list, [.Some(12), .None])
+    assert text.contains("media/a.mp4") && !text.contains("asset://")
+    let .Ok(back) = list_items_from_m3u(freemix.model.MediaList {}, text, "") else { assert false; return }
+    assert (back.map { item => item.asset_uri.clone() }) == (list.items.map { item => item.asset_uri.clone() })
+}

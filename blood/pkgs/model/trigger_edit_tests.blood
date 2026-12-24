@@ -1,0 +1,36 @@
+namespace freemix.model
+
+priv fn tem_rule(id: u64, input: u64, shortcut: u64 = 1) -> InputTriggerRule {
+    InputTriggerRule { id, input: freemix.types.InputId { value: input }, event: .TransitionIn, shortcut }
+}
+
+priv fn tem_ids(rows: Vec<InputTriggerRule>) -> Vec<u64> { rows.map { row => row.id } }
+
+test "trigger edit: rows stay grouped by input and one input's edit moves no other" {
+    let rows = canonical_input_triggers([tem_rule(9, 3), tem_rule(4, 1), tem_rule(2, 3), tem_rule(7, 2)])
+    assert tem_ids(rows) == [4, 7, 9, 2]
+    let two = freemix.types.InputId { value: 2 }
+    let next = with_input_triggers(rows, two, [tem_rule(8, 2), tem_rule(7, 2)])?
+    assert tem_ids(next) == [4, 8, 7, 9, 2]
+    assert with_input_triggers(next, two, input_triggers_of(rows, two))? == rows
+    assert tem_ids(without_input_triggers(next, two)) == [4, 9, 2]
+}
+
+test "trigger edit: another input's rule, a used ID and a full project are refused" {
+    let two = freemix.types.InputId { value: 2 }
+    assert (try with_input_triggers([], two, [tem_rule(1, 3)])).is_err()
+    assert (try with_input_triggers([tem_rule(1, 1)], two, [tem_rule(1, 2)])).is_err()
+    let full: Vec<InputTriggerRule> = []
+    for id in 1..=MAX_INPUT_TRIGGERS { full.push(tem_rule(id, 1)) }
+    assert (try with_input_triggers(full, two, [])).is_ok()
+    assert (try with_input_triggers(full, two, [tem_rule(100, 2)])).is_err()
+}
+
+test "trigger edit: a saved rule names an input and a shortcut of its project" {
+    let inputs: Vec<freemix.types.InputId> = [freemix.types.InputId { value: 2 }]
+    assert (try validate_saved_input_triggers([tem_rule(1, 2, 5)], inputs, [5])).is_ok()
+    assert (try validate_saved_input_triggers([tem_rule(1, 3, 5)], inputs, [5])).is_err()
+    assert (try validate_saved_input_triggers([tem_rule(1, 2, 6)], inputs, [5])).is_err()
+    assert input_trigger_naming_shortcut([tem_rule(4, 2, 5)], 5) == .Some(4)
+    assert input_trigger_naming_shortcut([tem_rule(4, 2, 5)], 6).is_none()
+}

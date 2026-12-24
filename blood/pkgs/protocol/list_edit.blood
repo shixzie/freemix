@@ -1,0 +1,322 @@
+namespace freemix.protocol
+
+// Editing media lists over the wire (IN-006). Asset addresses go only to those
+// who may edit: native Graphics and Admin sessions. A native Operator reads
+// titles and times, and selects items. Browsers get nothing here.
+
+/// Largest encoded edit and answer. Both leave room for the envelope.
+pub const MAX_LIST_EDIT_BYTES: u64 = 48 * 1024
+/// Encoded rows in one page.
+pub const LIST_EDIT_PAGE_BYTES: u64 = 16 * 1024
+pub const MAX_LIST_EDIT_TEXT_BYTES: u64 = 32 * 1024
+pub const MAX_LIST_EDIT_SEARCH_BYTES: u64 = 128
+pub const MAX_LIST_EDIT_NAME_BYTES: u64 = 256
+priv const MAX_LIST_EDIT_URI_BYTES: u64 = 1024
+
+/// A file to add. The server picks the ID.
+@derive(Eq, Show, std.Json)
+pub struct ListEditItem {
+    pub uri: str
+    pub title: Option<str> = .None
+    /// Marks count frames of the file, sound-only files frames of the show.
+    pub mark_in: u64 = 0
+    pub mark_out: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListEditOperation {
+    /// Turns a movie input into a list of these files.
+    Create { items: Vec<ListEditItem>, options: MediaListOptionsSpec }
+    /// At the end without an `index`.
+    Insert { items: Vec<ListEditItem>, index: Option<u32> }
+    /// Adds what an M3U playlist names. `folder` is where the playlist's
+    /// relative paths start within the project's assets; empty is the top.
+    ImportM3u { text: str, folder: str, index: Option<u32> }
+    Remove { items: Vec<u32> }
+    /// Every item once, in the new order.
+    Reorder { items: Vec<u32> }
+    /// Another file under the same ID, without marks.
+    Replace { item: u32, uri: str, title: Option<str> }
+    Trim { item: u32, mark_in: u64, mark_out: Option<u64> }
+    Rename { item: u32, title: Option<str> }
+    Options { options: MediaListOptionsSpec }
+    /// Cues an item. Live, and without an undo step.
+    Select { item: u32 }
+}
+
+/// Must name the revision it was made from.
+@derive(Eq, Show, std.Json)
+pub struct ListEditCommand {
+    pub input: u64
+    pub operation: ListEditOperation
+}
+
+pub fn ListEditOperation.is_live(op: ListEditOperation) -> bool { op is .Select { .. } }
+
+pub fn ListEditCommand.token(cmd: ListEditCommand) -> str {
+    match cmd.operation {
+        .Create { .. } => "media_list_create", .Insert { .. } => "media_list_insert", .ImportM3u { .. } => "media_list_import",
+        .Remove { .. } => "media_list_remove", .Reorder { .. } => "media_list_reorder", .Replace { .. } => "media_list_replace",
+        .Trim { .. } => "media_list_trim", .Rename { .. } => "media_list_rename", .Options { .. } => "media_list_options",
+        .Select { .. } => "media_list_select",
+    }
+}
+
+/// Whether this session may read addresses and edit.
+pub fn list_edit_allows(role: Role, web: bool) -> bool { !web && role is .Graphics | .Admin }
+
+pub fn ListEditCommand.allowed(cmd: ListEditCommand, role: Role, web: bool) -> bool {
+    if cmd.operation.is_live() { return !web && role is .Operator | .Admin }
+    list_edit_allows(role, web)
+}
+
+// ------------------------------- validation -------------------------------
+
+// Never repeats what was sent: it may be a path on somebody's disk.
+priv fn bad_list_edit(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid media list edit" } }
+
+priv fn list_edit_id(item: u32) -> bool { item != 0 && item <= MAX_MEDIA_LIST_ITEM_ID }
+
+priv fn check_list_edit_ids(items: Vec<u32>) fails { WireError } {
+    if items.is_empty() || items.len() > MAX_MEDIA_LIST_ITEMS { fail bad_list_edit("items") }
+    for i in 0..items.len() {
+        if !list_edit_id(items[i]) { fail bad_list_edit("items") }
+        for j in 0..i { if items[j] == items[i] { fail bad_list_edit("items") } }
+    }
+}
+
+priv fn check_list_edit_file(uri: str, title: Option<str>) fails { WireError } {
+    if !valid_label(uri, MAX_LIST_EDIT_URI_BYTES) { fail bad_list_edit("uri") }
+    if title is .Some(name) && !valid_label(name, MAX_MEDIA_LIST_TITLE_BYTES) { fail bad_list_edit("title") }
+}
+
+priv fn check_list_edit_marks(mark_in: u64, mark_out: Option<u64>) fails { WireError } {
+    if mark_in > MAX_MEDIA_FRAME { fail bad_list_edit("mark_in") }
+    if mark_out is .Some(out) && (out <= mark_in || out > MAX_MEDIA_FRAME) { fail bad_list_edit("mark_out") }
+}
+
+priv fn check_list_edit_items(items: Vec<ListEditItem>, index: Option<u32>) fails { WireError } {
+    if items.is_empty() { fail bad_list_edit("items") }
+    if items.len() > MAX_MEDIA_LIST_ITEMS { fail WireError.TooManyItems { field: "items", count: items.len(), maximum: MAX_MEDIA_LIST_ITEMS } }
+    if index is .Some(at) && at.to_u64() >= MAX_MEDIA_LIST_ITEMS { fail bad_list_edit("index") }
+    for item in items {
+        check_list_edit_file(item.uri, item.title)?
+        check_list_edit_marks(item.mark_in, item.mark_out)?
+    }
+}
+
+pub fn ListEditCommand.validate(cmd: ListEditCommand) fails { WireError } {
+    if cmd.input == 0 { fail bad_list_edit("input") }
+    match cmd.operation {
+        .Create { items, options } => {
+            check_list_edit_items(items, .None)?
+            if !options.transition.is_valid() { fail bad_list_edit("transition") }
+        },
+        .Insert { items, index } => check_list_edit_items(items, index)?,
+        .ImportM3u { text, folder, index } => {
+            if text.is_empty() || text.len() > MAX_LIST_EDIT_TEXT_BYTES { fail bad_list_edit("text") }
+            if !folder.is_empty() && !valid_label(folder, MAX_LIST_EDIT_URI_BYTES) { fail bad_list_edit("folder") }
+            if index is .Some(at) && at.to_u64() >= MAX_MEDIA_LIST_ITEMS { fail bad_list_edit("index") }
+        },
+        .Remove { items } | .Reorder { items } => check_list_edit_ids(items)?,
+        .Replace { item, uri, title } => {
+            if !list_edit_id(item) { fail bad_list_edit("item") }
+            check_list_edit_file(uri, title)?
+        },
+        .Trim { item, mark_in, mark_out } => {
+            if !list_edit_id(item) { fail bad_list_edit("item") }
+            check_list_edit_marks(mark_in, mark_out)?
+        },
+        .Rename { item, title } => {
+            if !list_edit_id(item) { fail bad_list_edit("item") }
+            if title is .Some(name) && !valid_label(name, MAX_MEDIA_LIST_TITLE_BYTES) { fail bad_list_edit("title") }
+        },
+        .Options { options } => if !options.transition.is_valid() { fail bad_list_edit("transition") },
+        .Select { item } => if !list_edit_id(item) { fail bad_list_edit("item") },
+    }
+    let bytes = std.json.encode(cmd).len()
+    if bytes > MAX_LIST_EDIT_BYTES { fail WireError.FieldValueTooLong { field: "items", bytes, maximum: MAX_LIST_EDIT_BYTES } }
+}
+
+// ------------------------------- reading -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum ListEditPart {
+    /// Every media list of the show.
+    Lists
+    /// The items whose number, title or, for editors, address holds every
+    /// word of `search`.
+    Items { input: u64, search: str }
+    /// The whole list as a playlist. Marks are lost.
+    M3u { input: u64 }
+}
+
+/// `at` is the revision of the first page. If the show has moved on, the
+/// answer is the first page of the newer revision.
+@derive(Eq, Show, std.Json)
+pub struct ListEditRequest {
+    pub request_id: str
+    pub part: ListEditPart
+    pub offset: u32 = 0
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListEditSummary {
+    pub input: u64
+    pub name: str
+    pub items: u32
+    pub locked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListEditRow {
+    pub item: u32
+    /// Position in the saved order, and in the order of this cycle.
+    pub index: u32
+    pub order: u32
+    /// For people: the title, or else what this session may see of the file.
+    pub label: str
+    pub title: Option<str>
+    /// Only for editors.
+    pub uri: Option<str>
+    pub mark_in: u64
+    pub mark_out: Option<u64>
+    /// The whole file, once measured.
+    pub length: Option<MediaListItemLength>
+    /// From mark to mark, once known.
+    pub played_ms: Option<u64>
+}
+
+/// Where the reader is in the active item, from mark to mark.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListEditClock {
+    pub position_ms: u64
+    pub duration_ms: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListEditSheet {
+    pub input: u64
+    pub name: str
+    /// Items in the whole list, and those that match the search.
+    pub total: u32
+    pub matches: u32
+    /// `rows` starts at this match.
+    pub offset: u32
+    pub rows: Vec<ListEditRow>
+    pub options: MediaListOptionsSpec
+    pub active: u32
+    pub cycle: u64
+    pub playing: bool
+    pub ended: bool
+    /// A reader is open and follows the transport.
+    pub ready: bool
+    pub on_air: bool
+    pub locked: bool
+    pub clock: Option<ListEditClock>
+    /// The playing time of every item in the list whose time is known.
+    pub known_ms: u64
+    pub unknown: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListEditReply {
+    Lists { offset: u32, total: u32, lists: Vec<ListEditSummary> }
+    Items { sheet: ListEditSheet }
+    M3u { input: u64, text: str }
+    /// The input does not exist or is not a list.
+    NoList { input: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListEditMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: ListEditReply
+}
+
+pub fn ListEditPart.allowed(part: ListEditPart, role: Role, web: bool) -> bool {
+    if part is .M3u { .. } { return list_edit_allows(role, web) }
+    !web && role is .Graphics | .Operator | .Admin
+}
+
+pub fn ListEditRequest.validate(req: ListEditRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.part {
+        .Lists => {},
+        .Items { input, search } => {
+            if input == 0 { fail bad_list_edit("input") }
+            if !search.is_empty() && !valid_label(search, MAX_LIST_EDIT_SEARCH_BYTES) { fail bad_list_edit("search") }
+        },
+        .M3u { input } => if input == 0 || req.offset != 0 { fail bad_list_edit("input") },
+    }
+    if req.offset.to_u64() > MAX_MEDIA_LIST_ITEMS { fail bad_list_edit("offset") }
+    if req.offset != 0 && req.at.is_none() { fail bad_list_edit("at") }
+}
+
+/// Check again on sending: the role may have changed since.
+pub fn ListEditMessage.safe_for(msg: ListEditMessage, role: Role, web: bool) -> bool {
+    if web { return false }
+    match msg.reply {
+        .M3u { .. } => list_edit_allows(role, web),
+        .Items { sheet } => list_edit_allows(role, web) || (role is .Operator && sheet.rows.all { row => row.uri.is_none() }),
+        _ => role is .Graphics | .Operator | .Admin,
+    }
+}
+
+/// The offset of the next page, to ask for with `at` as this revision.
+pub fn ListEditMessage.next_offset(msg: ListEditMessage) -> Option<u32> {
+    let (offset, count, total) = match msg.reply {
+        .Lists { offset, total, lists } => (offset.to_u64(), lists.len(), total.to_u64()),
+        .Items { sheet } => (sheet.offset.to_u64(), sheet.rows.len(), sheet.matches.to_u64()),
+        _ => (0u64, 0u64, 0u64),
+    }
+    if count > 0 && offset + count < total { .Some((offset + count).to_u32()) } else { .None }
+}
+
+// A page that brings nothing before the end would be asked for forever.
+priv fn check_list_edit_page(offset: u32, count: u64, total: u32) fails { WireError } {
+    if total.to_u64() > MAX_MEDIA_LIST_ITEMS || offset > total || count > (total - offset).to_u64() || (count == 0 && offset != total) {
+        fail bad_list_edit("offset")
+    }
+}
+
+priv fn check_list_edit_sheet(sheet: ListEditSheet) fails { WireError } {
+    if sheet.input == 0 { fail bad_list_edit("input") }
+    if !valid_label(sheet.name, MAX_LIST_EDIT_NAME_BYTES) { fail bad_list_edit("name") }
+    check_list_edit_page(sheet.offset, sheet.rows.len(), sheet.matches)?
+    if sheet.total == 0 || sheet.total.to_u64() > MAX_MEDIA_LIST_ITEMS || sheet.matches > sheet.total || sheet.unknown > sheet.total {
+        fail bad_list_edit("total")
+    }
+    if !list_edit_id(sheet.active) { fail bad_list_edit("active") }
+    if !sheet.options.transition.is_valid() { fail bad_list_edit("transition") }
+    for i in 0..sheet.rows.len() {
+        let row = sheet.rows[i]
+        if !list_edit_id(row.item) || row.index >= sheet.total || row.order >= sheet.total { fail bad_list_edit("rows") }
+        if !valid_label(row.label, MAX_LIST_EDIT_URI_BYTES) { fail bad_list_edit("label") }
+        if row.uri is .Some(uri) { check_list_edit_file(uri, row.title)? } else { check_list_edit_file("-", row.title)? }
+        check_list_edit_marks(row.mark_in, row.mark_out)?
+        if row.length is .Some(length) && (!length.is_valid() || length.rate.num == 0 || length.rate.den == 0) { fail bad_list_edit("length") }
+        if i > 0 && sheet.rows[i - 1].index >= row.index { fail bad_list_edit("rows") }
+        for j in 0..i { if sheet.rows[j].item == row.item { fail bad_list_edit("rows") } }
+    }
+}
+
+pub fn ListEditMessage.validate(msg: ListEditMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Lists { offset, total, lists } => {
+            check_list_edit_page(offset, lists.len(), total)?
+            for row in lists {
+                if row.input == 0 || row.items == 0 || !valid_label(row.name, MAX_LIST_EDIT_NAME_BYTES) { fail bad_list_edit("lists") }
+            }
+        },
+        .Items { sheet } => check_list_edit_sheet(sheet)?,
+        .M3u { input, text } => if input == 0 || text.is_empty() { fail bad_list_edit("text") },
+        .NoList { input } => if input == 0 { fail bad_list_edit("input") },
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_LIST_EDIT_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_LIST_EDIT_BYTES } }
+}

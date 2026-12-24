@@ -54,6 +54,9 @@ pub struct InputCopy {
 @derive(Eq, Show)
 pub enum CatalogueEdit {
     Create { input: freemix.types.InputId, name: str, source: freemix.model.InputSourceSpec }
+    /// A new input that shows a scene of this show. An existing input never
+    /// becomes one: `Replace` takes no scene.
+    CreateScene { input: freemix.types.InputId, name: str, scene: freemix.types.SceneId }
     Duplicate { source: freemix.types.InputId, input: freemix.types.InputId, name: Option<str> }
     Replace { input: freemix.types.InputId, source: freemix.model.InputSourceSpec }
     Import { items: Vec<ImportItem> }
@@ -75,7 +78,7 @@ fn CatalogueEdit.edits_existing(edit: CatalogueEdit, id: freemix.types.InputId) 
 fn CatalogueEdit.names_input(edit: CatalogueEdit, id: freemix.types.InputId) -> bool {
     if edit.edits_existing(id) { return true }
     match edit {
-        .Create { input, .. } | .Duplicate { input, .. } => input == id,
+        .Create { input, .. } | .CreateScene { input, .. } | .Duplicate { input, .. } => input == id,
         .RestoreCopy { copy, .. } => copy.row.id == id,
         .Import { items } => items.any { item => item.input == id },
         _ => false,
@@ -143,6 +146,9 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     }
     if definition.playback.is_none() && (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {
         return .Err(reject_conflict("input", "playlist_reference", "a media-follow entry requires a movie"))
+    }
+    if !definition_plays_media(definition) && cue_playing_media(show, input) is .Some(list) {
+        return .Err(reject_conflict("input", "cue_reference", "cue list ${list} plays this input, which needs a media file"))
     }
     drop_transport(mut show, input, mut events)
     show.input_generation = show.input_generation.wrapping_add(1)
@@ -251,6 +257,14 @@ priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Ve
     match edit {
         .Create { input, name, source } => {
             let definition = checked_source(show, source)?
+            add_input_impl(mut show, input, name, definition.source, mut ignored)?
+            let i = show.inputs.len() - 1
+            set_definition(mut show.inputs[i], definition)
+            events.push(.CatalogueChanged { operation: .Create, inputs: [input], refused: [] })
+        },
+        .CreateScene { input, name, scene } => {
+            let definition = scene_input_definition(show, scene)?
+            check_scene_input_loop(show, scene, input)?
             add_input_impl(mut show, input, name, definition.source, mut ignored)?
             let i = show.inputs.len() - 1
             set_definition(mut show.inputs[i], definition)

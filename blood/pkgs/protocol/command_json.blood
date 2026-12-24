@@ -1,9 +1,9 @@
 namespace freemix.protocol
 
 // Blood 0.0.19 cannot lower the generated reader for the entire command
-// vocabulary in one function. Use two smaller derived readers with disjoint
+// vocabulary in one function. Use three smaller derived readers with disjoint
 // tags. The groups are private: neither the wire nor a persisted command
-// fingerprint gains an extra wrapper. Both readers start at the same depth.
+// fingerprint gains an extra wrapper. All readers start at the same depth.
 @derive(std.Json)
 priv enum LiveCommandJson {
     SelectPreview { input: WireInputId }
@@ -56,6 +56,47 @@ priv enum DeskCommandJson {
     ClearDisplayOutput { slot: DisplayOutputSlot }
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
+}
+
+@derive(std.Json)
+priv enum AuthorCommandJson {
+    SceneLifecycle { request: SceneLifecycleRequest }
+    Grade { operation: GradeDeskCommand }
+    Dsp { operation: DspDeskCommand }
+    TriggerEdit { operation: TriggerEditCommand }
+    CueEdit { operation: CueEditCommand }
+    ListEdit { operation: ListEditCommand }
+    TitleDesign { operation: TitleDesignCommand }
+    OverlayDesk { operation: OverlayDeskCommand }
+}
+
+priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
+    match move value {
+        .SceneLifecycle { request } => .SceneLifecycle { request },
+        .Grade { operation } => .Grade { operation },
+        .Dsp { operation } => .Dsp { operation },
+        .TriggerEdit { operation } => .TriggerEdit { operation },
+        .CueEdit { operation } => .CueEdit { operation },
+        .ListEdit { operation } => .ListEdit { operation },
+        .TitleDesign { operation } => .TitleDesign { operation },
+        .OverlayDesk { operation } => .OverlayDesk { operation },
+    }
+}
+
+/// `value` belongs to neither of the other groups.
+priv fn encode_author(value: CommandPayload, mut out: [u8], mut at: u64) {
+    let author: AuthorCommandJson = match value {
+        .SceneLifecycle { request } => .SceneLifecycle { request: request.clone() },
+        .Grade { operation } => .Grade { operation: operation.clone() },
+        .Dsp { operation } => .Dsp { operation: operation.clone() },
+        .TriggerEdit { operation } => .TriggerEdit { operation: operation.clone() },
+        .CueEdit { operation } => .CueEdit { operation: operation.clone() },
+        .ListEdit { operation } => .ListEdit { operation: operation.clone() },
+        .TitleDesign { operation } => .TitleDesign { operation: operation.clone() },
+        .OverlayDesk { operation } => .OverlayDesk { operation },
+        _ => { assert false; return },
+    }
+    std.Json.to_json<AuthorCommandJson>(author, mut out, mut at)
 }
 
 priv fn live_command(move value: LiveCommandJson) -> CommandPayload {
@@ -165,7 +206,10 @@ impl std.Json for CommandPayload {
                     .ClearDisplayOutput { slot } => .ClearDisplayOutput { slot },
                     .Undo { expected_edit } => .Undo { expected_edit },
                     .Redo { expected_edit } => .Redo { expected_edit },
-                    _ => { assert false; return },
+                    _ => {
+                        encode_author(value, mut out, mut at)
+                        return
+                    },
                 }
                 std.Json.to_json<DeskCommandJson>(desk, mut out, mut at)
                 return
@@ -186,7 +230,15 @@ impl std.Json for CommandPayload {
                 at = start
                 match (try std.Json.from_json_at<DeskCommandJson>(bytes, mut at, depth)) {
                     .Ok(value) => desk_command(move value),
-                    .Err(second) => if first.at > second.at { fail first } else { fail second },
+                    .Err(second) => {
+                        at = start
+                        match (try std.Json.from_json_at<AuthorCommandJson>(bytes, mut at, depth)) {
+                            .Ok(value) => author_command(move value),
+                            // The group that knew the tag got furthest.
+                            .Err(third) => if first.at > second.at && first.at > third.at { fail first }
+                                else if second.at > third.at { fail second } else { fail third },
+                        }
+                    },
                 }
             },
         }

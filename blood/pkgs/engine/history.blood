@@ -14,6 +14,7 @@ namespace freemix.engine
 // ---------------------------------------------------------------------------
 
 pub fn command_class(command: EngineCommand) -> EngineCommandClass {
+    if scene_lifecycle_of(command).is_some() { return .ProjectEdit }
     match command {
         .Undo { .. } | .Redo { .. } => .History,
         .SetEditLock { .. } => .EditLock,
@@ -42,6 +43,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetTitleAnimation { .. }
         | .Grade { .. }
         | .AddTitle { .. }
+        | .CreateDesignedTitle { .. }
+        | .PutTitleDesign { .. }
         | .SetPlaylist { .. }
         | .AddStream { .. }
         | .RemoveStream { .. }
@@ -61,7 +64,12 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetShortcut { .. }
         | .RemoveShortcut { .. }
         | .SetScript { .. }
-        | .RemoveScript { .. } => .ProjectEdit,
+        | .RemoveScript { .. }
+        | .EditCues { .. }
+        | .SetInputTriggers { .. }
+        | .StripDsp { .. } => .ProjectEdit,
+        .EditMediaList { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
+        .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
         _ => .LiveOperation,
     }
@@ -70,6 +78,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
 /// Commands that name a removed input must be forgotten when it is removed.
 /// Not `SetMicAutomix`: it names many, and `without_microphone` rewrites it.
 pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
+    if scene_lifecycle_of(command) is .Some(edit) { return edit.names_input(input) }
     match command {
         .AddInput { input: id, .. }
         | .RemoveInput { input: id }
@@ -80,6 +89,10 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .SetInputChannelMap { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => edit.names_input(input),
         .SetInputPlugins { edit } => edit.input == input,
+        .StripDsp { edit } => edit.input == input,
+        .SetInputTriggers { edit } => edit.input == input,
+        .EditMediaList { edit } => edit.input == input,
+        .EditCues { edit } => cue_edit_names_input(edit, input),
         .Catalogue { edit } => edit.names_input(input),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
         .EditSceneLayer { edit } => match edit.change {
@@ -88,7 +101,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
             _ => false,
         },
         .SetShortcut { shortcut } => shortcut_names_input(shortcut, input),
-        .AddTitle { input: id, .. } => id == input,
+        .AddTitle { input: id, .. } | .CreateDesignedTitle { input: id, .. } | .PutTitleDesign { input: id, .. } => id == input,
         .SetMultiview { definition: .Some(d), .. } => d.uses_input(input),
         .SetSecondaryMix { config: .Some(c), .. } => mix_names(c, input),
         .ConfigureStinger { descriptor, .. } => descriptor.media_input == input,
@@ -188,7 +201,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             let .Some(i) = show.input_index(input) else { return .None }
             .Some(.Catalogue { edit: .Restore { input, definition: source_definition(show.inputs[i]) } })
         }
-        .AddTitle { input, .. } => .Some(EngineCommand.RemoveInput { input }),
+        .AddTitle { input, .. } | .CreateDesignedTitle { input, .. } => .Some(EngineCommand.RemoveInput { input }),
+        .PutTitleDesign { input, .. } => title_put_inverse(show, input),
         .SetInputLifecycle { edit } => match edit {
             .SetCategory { input, .. } => match show.input_by_id(input) {
                 .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
@@ -235,6 +249,11 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             .Some(.SetAuxBus { aux, change: .Name { name: old.name.clone() } })
         }
         .SetInputPlugins { edit } => .Some(.SetInputPlugins { edit: plugin_chain_inverse(show, edit)? }),
+        .SetInputTriggers { edit } => .Some(.SetInputTriggers { edit: input_triggers_inverse(show.input_triggers, edit) }),
+        .StripDsp { edit } => .Some(.StripDsp { edit: strip_dsp_inverse(show, edit)? }),
+        .EditMediaList { edit } => .Some(.EditMediaList { edit: media_list_inverse(show, edit)? }),
+        .OverlayDesk { edit } => .Some(.OverlayDesk { edit: overlay_inclusion_inverse(show, edit)? }),
+        .EditCues { edit } => .Some(.EditCues { edit: cue_edit_inverse(show, edit)? }),
         .SetMicAutomix { .. } => .Some(.SetMicAutomix { config: mic_automix_inverse(show.mic_automix) }),
         .SetLiveLan { .. } => .Some(.SetLiveLan { config: show.live_lan.clone() }),
         .SetSecondaryMix { number, .. } => .Some(.SetSecondaryMix { number, config: configured_mix(show, number) }),

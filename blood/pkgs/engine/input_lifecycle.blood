@@ -185,6 +185,8 @@ priv fn change_closed(mut show: ShowState, input: freemix.types.InputId, closed:
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[index].generation = show.input_generation
     show.inputs[index].lifecycle = next
+    // Reopening starts a new acquisition without a latched picture.
+    show.inputs[index].frozen = false
     show.inputs[index].held_at = if paused { show.current_frame } else { 0 }
     events.push(.InputLifecycleChanged { input, paused, closed })
     .Ok(())

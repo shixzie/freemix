@@ -1,0 +1,177 @@
+namespace freemix.engine
+
+// The shared command and the saved `design` field come with integration, so
+// these keep the design's record beside the show, as the row will.
+
+priv fn tde_preset(preset: freemix.titles.TitlePreset) -> freemix.titles.TitleDesign {
+    let .Ok(design) = (try preset.design(freemix.titles.TemplateId.new(6), "Designed", 1920, 1080)) else {
+        assert false
+        return freemix.titles.TitleDesign.new(score_template())
+    }
+    design
+}
+
+priv fn tde_create(mut show: ShowState, design: freemix.titles.TitleDesign) -> freemix.model.SavedTitleDesign fails { freemix.model.ModelError } {
+    let events: Vec<EngineEvent> = []
+    let .Ok(record) = create_designed_title(mut show, input6(), "Lower", design, mut events) else {
+        assert false
+        return save_title_design(design)?
+    }
+    assert events.contains(EngineEvent.TitleAdded { input: input6() })
+    record
+}
+
+priv fn tde_saved(show: ShowState) -> freemix.model.TitleInput {
+    let .Some(row) = show.input_by_id(input6()) else { return freemix.model.TitleInput {} }
+    let .Some(.Title { title }) = row.saved_kind else { return freemix.model.TitleInput {} }
+    title.clone()
+}
+
+priv fn tde_title(show: ShowState) -> ShowTitle {
+    let i = show.title_index(input6()) ?? 0
+    show.titles[i].clone()
+}
+
+priv fn tde_field(id: u64) -> freemix.titles.FieldId { freemix.titles.FieldId.new(id) }
+
+/// Puts `design`, and returns the new record and what undoes it.
+priv fn tde_put(mut show: ShowState, current: freemix.model.SavedTitleDesign, put: TitleDesignPut, restoring: bool)
+    -> Option<(freemix.model.SavedTitleDesign, TitleDesignPut)> {
+    let inverse = title_design_inverse(current, tde_saved(show))?
+    let events: Vec<EngineEvent> = []
+    let .Ok(.Some(record)) = apply_title_design(mut show, input6(), current, put, restoring, mut events) else { return .None }
+    assert events.len() == 1 && events[0] is .TitleFieldsUpdated { .. }
+    .Some((record, inverse))
+}
+
+priv fn tde_reopens(show: ShowState, record: freemix.model.SavedTitleDesign) -> bool {
+    let live = tde_title(show)
+    let .Some(opened) = open_designed_title(input6(), live.runtime.scene.id.value, record, tde_saved(show)) else { return false }
+    opened.runtime.scene == live.runtime.scene && opened.template_animation == live.template_animation
+}
+
+test "title author: every preset survives the project record" {
+    for preset in freemix.titles.TITLE_PRESETS {
+        let design = tde_preset(preset)
+        let record = save_title_design(design)?
+        let back = std.json.decode<freemix.model.SavedTitleDesign>(std.json.encode(record))?
+        assert live_title_design(back) == .Some(design.clone())
+        assert save_title_design(design)? == back
+    }
+}
+
+test "title author: every kind of element and style survives the project record" {
+    let design = tde_preset(.LowerThird)
+    let style = freemix.titles.TextStyle.new("House", 40, freemix.titles.COLOR_RED)
+    style.background = .Some(freemix.titles.COLOR_BLUE)
+    style.outline = .Some(freemix.titles.TextOutline { color: freemix.titles.COLOR_BLACK, width_px: 3 })
+    style.shadow = .Some(freemix.titles.TextShadow { color: freemix.titles.COLOR_GREEN, offset_x_px: -4, offset_y_px: 5 })
+    let box = freemix.titles.Bounds.new(-5, 6, 70, 80)
+    let logo = design.next_field()
+    design.template.fields.push(freemix.titles.FieldDefinition.new(logo, "Logo", .Image("asset://logo.png")))
+    design.template.fields[0].exposed = false
+    let extra: Vec<freemix.titles.Element> = [
+        freemix.titles.Element.new_text_runs(freemix.titles.ElementId.new(20), "Runs", box,
+            [freemix.titles.TextRun.styled("A", "House", .Black, 12, freemix.titles.COLOR_RED), freemix.titles.TextRun.plain("b")], style),
+        freemix.titles.Element.new_image(freemix.titles.ElementId.new(21), "Logo", box, logo, freemix.titles.COLOR_RED),
+        freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(22), "Show clock", box,
+            freemix.titles.ProductionClockSpec.new("Main", .CountDown, 9_000), style),
+        freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(23), "Crawl", box, freemix.titles.TickerSpec {
+            field: tde_field(1), direction: .Right, pixels_per_second: 90, gap_px: 7, starts_at_ms: 3 }, style),
+        freemix.titles.Element.new_shape(freemix.titles.ElementId.new(24), "Oval", box, freemix.titles.ShapeStyle {
+            kind: .Ellipse, fill: freemix.titles.COLOR_RED, stroke: freemix.titles.COLOR_BLUE, stroke_width_px: 2, corner_radius_px: 9 }),
+    ]
+    for element in extra { design.template.elements.push(element.clone()) }
+    design.fonts = [freemix.titles.DesignFont { family: "House", weight: .Black, asset_uri: "asset://house.ttf" }]
+    let record = save_title_design(design)?
+    assert live_title_design(record) == .Some(design)
+    record.elements[0].id.value = 0
+    assert live_title_design(record).is_none()
+}
+
+test "title author: a created title is saved without a file and reopens with its edits" {
+    let show = ShowState.demo()
+    let record = tde_create(mut show, tde_preset(.LowerThird))?
+    assert tde_saved(show).template_uri.is_empty() && tde_reopens(show, record)
+    show = ok(show, .SetTitleField { input: input6(), field: tde_field(1), value: .Text("Ana") }).show
+    assert tde_saved(show).fields.len() == 1 && tde_reopens(show, record)
+    let again = ShowState.demo()
+    let events: Vec<EngineEvent> = []
+    assert create_designed_title(mut again, input2(), "Lower", tde_preset(.Blank), mut events).is_err()
+    assert again == ShowState.demo() && events.is_empty()
+}
+
+test "title author: an edit keeps live values and playhead, and undo brings back what it dropped" {
+    let show = ShowState.demo()
+    let design = tde_preset(.LowerThird)
+    let record = tde_create(mut show, design)?
+    show = ok(show, .SetTitleField { input: input6(), field: tde_field(1), value: .Text("Ana") }).show
+    show = ok(show, .SetTitleField { input: input6(), field: tde_field(2), value: .Text("Chair") }).show
+    show = ok(show, .TitleTake { input: input6(), channel: 1 }).show
+    show.titles[0].runtime.advance(100)
+    let before = tde_title(show)
+    // Drop the role line and its field, rename the default of a field nobody edited.
+    let next = design.edited([
+        .Title { edit: .RemoveElement { id: freemix.titles.ElementId.new(4) } }, .Title { edit: .RemoveField { id: tde_field(2) } },
+        .PutField { field: freemix.titles.FieldDefinition.new(tde_field(3), "Accent", .Color(freemix.titles.COLOR_RED)) },
+    ])?
+    let .Some((record2, undo)) = tde_put(mut show, record, TitleDesignPut { design: next }, false) else { assert false; return }
+    let after = tde_title(show)
+    assert after.runtime.playback.scene_time_ms == before.runtime.playback.scene_time_ms && after.on_air_channel == .Some(1)
+    assert after.runtime.scene.value(tde_field(1)) == .Some(freemix.titles.FieldValue.Text("Ana"))
+    assert after.runtime.scene.value(tde_field(2)).is_none()
+    assert after.runtime.scene.value(tde_field(3)) == .Some(freemix.titles.FieldValue.Color(freemix.titles.COLOR_RED))
+    // Cached frames are keyed by the revision, so it has to move on.
+    assert after.runtime.scene.revision() == before.runtime.scene.revision() + 1 && tde_reopens(show, record2)
+    // A value typed after the edit stays; the dropped one comes back.
+    show = ok(show, .SetTitleField { input: input6(), field: tde_field(1), value: .Text("Bo") }).show
+    let .Some((record3, redo)) = tde_put(mut show, record2, undo, true) else { assert false; return }
+    assert record3 == record && tde_title(show).runtime.scene.elements == before.runtime.scene.elements
+    assert tde_title(show).runtime.scene.value(tde_field(1)) == .Some(freemix.titles.FieldValue.Text("Bo"))
+    assert tde_title(show).runtime.scene.value(tde_field(2)) == .Some(freemix.titles.FieldValue.Text("Chair"))
+    assert tde_reopens(show, record3)
+    let .Some((record4, _)) = tde_put(mut show, record3, redo, true) else { assert false; return }
+    assert record4 == record2 && tde_reopens(show, record4)
+}
+
+test "title author: the title's own motion loses only tracks of removed elements and undo restores them" {
+    let show = ShowState.demo()
+    let design = tde_preset(.LowerThird)
+    let record = tde_create(mut show, design)?
+    let own = freemix.titles.TitleAnimation { in_duration_ms: 900, out_duration_ms: 100, stagger_ms: 0, tracks: [
+        freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(1), 0, 255, 900, .Linear),
+        freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(4), 0, 255, 900, .Linear)] }
+    show = ok(show, .SetTitleAnimation { input: input6(), animation: .Some(own.clone()) }).show
+    let next = design.edited([.Title { edit: .RemoveElement { id: freemix.titles.ElementId.new(4) } }])?
+    let .Some((record2, undo)) = tde_put(mut show, record, TitleDesignPut { design: next.clone() }, false) else { assert false; return }
+    let cut = tde_title(show)
+    assert cut.runtime.scene.animation.tracks.len() == 1 && cut.runtime.playback.in_duration_ms == 900
+    assert cut.template_animation == .Some(next.template.animation.clone()) && tde_reopens(show, record2)
+    let .Some((record3, _)) = tde_put(mut show, record2, undo, true) else { assert false; return }
+    assert tde_title(show).runtime.scene.animation == own && tde_reopens(show, record3)
+}
+
+test "title author: refused and repeated designs leave the show alone" {
+    let show = ShowState.demo()
+    let design = tde_preset(.Headline)
+    let record = tde_create(mut show, design)?
+    let before = show.clone()
+    let events: Vec<EngineEvent> = []
+    let same = TitleDesignPut { design: design.clone() }
+    assert apply_title_design(mut show, input6(), record, same, false, mut events) == .Ok(.None)
+    let broken = design.clone()
+    broken.template.width = 0
+    assert apply_title_design(mut show, input6(), record, TitleDesignPut { design: broken }, false, mut events).is_err()
+    let next = TitleDesignPut { design: design.edited([.Rename { name: "Other" }])? }
+    assert apply_title_design(mut show, input1(), record, next, false, mut events).is_err()
+    assert show == before && events.is_empty()
+    let row = show.input_index(input6()) ?? 0
+    show.inputs[row].locked = true
+    assert apply_title_design(mut show, input6(), record, next, true, mut events) == .Err(reject_input_locked(input6()))
+    show.inputs[row].locked = false
+    // Closed: an edit waits for the title, undo changes what it opens as.
+    show.titles = []
+    assert apply_title_design(mut show, input6(), record, next, false, mut events).is_err()
+    let .Ok(.Some(closed)) = apply_title_design(mut show, input6(), record, next, true, mut events) else { assert false; return }
+    assert show.titles.is_empty() && open_designed_title(input6(), 6, closed, tde_saved(show)).is_some()
+}

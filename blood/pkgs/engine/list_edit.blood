@@ -1,0 +1,320 @@
+namespace freemix.engine
+
+// Authoring media lists (IN-006). An edit lands whole or not at all. Items keep
+// their IDs, and the input keeps its own, so aliases, cues and shortcuts still
+// point at the same thing afterwards.
+//
+// What an open reader has to do depends on what changed:
+// - names and options: nothing, or plan another next item;
+// - items other than the active one: take over their clips and play on;
+// - the active item: start again at `cue_generation`. Refused on air.
+// Without a running reader, one may be in preparation from the old items. New
+// items then give the input a new generation, which disowns that reader.
+
+@derive(Eq, Show, std.Json)
+pub enum MediaListChange {
+    /// Turns a movie into a list. The input's own file is only in it if named.
+    Create { list: freemix.model.MediaList }
+    /// The caller picks unused IDs, so that redo brings back the same ones.
+    Insert { items: Vec<freemix.model.MediaListItem>, index: Option<u64> = .None }
+    Remove { items: Vec<u32> }
+    /// Every item once, in the new order.
+    Reorder { items: Vec<u32> }
+    /// Another file for the item. Its marks belonged to the old one.
+    Replace { item: u32, asset_uri: str, title: Option<str> = .None }
+    Trim { item: u32, mark_in: u64, mark_out: Option<u64> = .None }
+    Rename { item: u32, title: Option<str> }
+    Options { options: freemix.model.MediaListOptions }
+    /// Cues an item, like Next. A live operation without an undo step.
+    Select { item: u32 }
+    /// History only: what the list held, but not where it was playing.
+    Restore { items: Vec<freemix.model.MediaListItem>, options: freemix.model.MediaListOptions }
+    /// History only: takes a `Create` back.
+    Dissolve
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaListEdit {
+    pub input: freemix.types.InputId
+    pub change: MediaListChange
+}
+
+pub fn MediaListEdit.is_live(edit: MediaListEdit) -> bool { edit.change is .Select { .. } }
+
+/// The same stretch of the same file, whatever it is called.
+pub fn same_list_clip(a: freemix.model.MediaListItem, b: freemix.model.MediaListItem) -> bool {
+    a.mark_in == b.mark_in && a.mark_out == b.mark_out && a.asset_uri == b.asset_uri
+}
+
+/// Whether both hold the same clips under the same IDs in the same order.
+pub fn same_list_clips(a: [freemix.model.MediaListItem], b: [freemix.model.MediaListItem]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || !same_list_clip(a[i], b[i]) { return false } }
+    true
+}
+
+/// On air directly, through an alias, a scene or a waiting overlay.
+pub fn media_list_on_air(show: ShowState, input: freemix.types.InputId) -> bool { input_on_air(show, input) }
+
+priv fn list_item_index(items: [freemix.model.MediaListItem], id: u32) -> Option<u64> {
+    for i in 0..items.len() { if items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// `count` IDs that `list` does not use: after its highest one if they fit.
+pub fn free_list_items(list: freemix.model.MediaList, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let id = list.next_item_id()
+    if id.to_u64() + count > freemix.model.MAX_MEDIA_LIST_ITEM_ID.to_u64() + 1 { id = 1 }
+    while out.len() < count && id <= freemix.model.MAX_MEDIA_LIST_ITEM_ID {
+        if list_item_index(list.items, id).is_none() { out.push(id) }
+        id += 1
+    }
+    out
+}
+
+// ------------------------------- validation -------------------------------
+
+/// Only files inside the project may be named. Refusals never repeat a path.
+pub fn list_source_problem(uri: str) -> Option<freemix.command.Rejection> {
+    if !uri.starts_with("asset://") {
+        return .Some(reject_unavailable("uri", "unapproved_source", "import the file into the project first"))
+    }
+    if !freemix.model.validate_asset_uri(uri, 1024) {
+        return .Some(reject_invalid("uri", "invalid_source", "the asset address is invalid"))
+    }
+    if !freemix.model.is_media_file_name(uri) || freemix.model.is_image_file_name(uri) {
+        return .Some(reject_invalid("uri", "unsupported_type", "a media list plays audio and video files"))
+    }
+    .None
+}
+
+priv fn check_list_items(items: [freemix.model.MediaListItem]) -> Result<(), freemix.command.Rejection> {
+    for item in items {
+        if list_source_problem(item.asset_uri) is .Some(why) { return .Err(why) }
+        if item.title is .Some(title) && !freemix.model.media_list_title_is_valid(title) {
+            return .Err(reject_invalid("title", "invalid_title", "a title needs 1 to 128 bytes without control characters"))
+        }
+        let ends = if item.mark_out is .Some(out) { out > item.mark_in && out <= 4_294_967_295 } else { true }
+        if !ends || item.mark_in > 4_294_967_295 {
+            return .Err(reject_invalid("mark_out", "invalid_marks", "the out mark must come after the in mark"))
+        }
+    }
+    if (try freemix.model.validate_media_list_items(items)) is .Err(why) {
+        return .Err(match why {
+            .EmptyName { .. } => reject_invalid("items", "empty_list", "a media list needs at least one item"),
+            .DuplicateId { id, .. } => reject_conflict("item", "duplicate_id", "item ${id} is in the list twice"),
+            .TooMany { maximum, .. } =>
+                rejection_with(.ResourceExhausted, "items", "too_many", "a media list holds at most ${maximum} items"),
+            _ => rejection_with(.ResourceExhausted, "items", "list_too_large", "the IDs, titles and addresses exceed what a media list can hold"),
+        })
+    }
+    .Ok(())
+}
+
+priv fn unknown_list_item(item: u32) -> freemix.command.Rejection {
+    reject_not_found("item", "unknown_item", "the media list has no item ${item}")
+}
+
+priv fn require_list_item(list: freemix.model.MediaList, item: u32) -> Result<u64, freemix.command.Rejection> {
+    if list_item_index(list.items, item) is .Some(i) { return .Ok(i) }
+    .Err(unknown_list_item(item))
+}
+
+// ------------------------------- the edit -------------------------------
+
+/// `items` in the order of `ids`, which must name each one once.
+priv fn list_reordered(items: Vec<freemix.model.MediaListItem>, ids: Vec<u32>)
+    -> Result<Vec<freemix.model.MediaListItem>, freemix.command.Rejection> {
+    let out: Vec<freemix.model.MediaListItem> = []
+    for id in ids {
+        let .Some(i) = list_item_index(items, id) else { return .Err(unknown_list_item(id)) }
+        if list_item_index(out, id).is_some() {
+            return .Err(reject_invalid("items", "duplicate_id", "item ${id} is named twice"))
+        }
+        out.push(items[i].clone())
+    }
+    if out.len() != items.len() { return .Err(reject_invalid("items", "incomplete_order", "the order must name every item")) }
+    .Ok(move out)
+}
+
+/// When the active item is gone, the one that would have played after it.
+priv fn list_successor(old: freemix.model.MediaList, items: [freemix.model.MediaListItem]) -> u32 {
+    let order = old.play_order()
+    let from = old.position() ?? 0
+    for step in 0..order.len() {
+        let id = order[(from + step) % order.len()]
+        if list_item_index(items, id).is_some() { return id }
+    }
+    items[0].id
+}
+
+/// The list after an edit of its contents. Pure; `Create` and `Dissolve`
+/// change whether there is a list and are not handled here.
+pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
+    -> Result<freemix.model.MediaList, freemix.command.Rejection> {
+    let next = old.clone()
+    match change {
+        .Insert { items, index } => {
+            if items.is_empty() { return .Err(reject_invalid("items", "empty_edit", "name at least one file to add")) }
+            let at = index ?? old.items.len()
+            if at > old.items.len() { return .Err(reject_invalid("index", "out_of_range", "the position is outside the list")) }
+            next.items = old.items.view_of()[0..at].to_vec()
+            for item in items { next.items.push(item.clone()) }
+            for i in at..old.items.len() { next.items.push(old.items[i].clone()) }
+        },
+        .Remove { items } => {
+            if items.is_empty() { return .Err(reject_invalid("items", "empty_edit", "name at least one item to remove")) }
+            for id in items {
+                let _ = require_list_item(old, id)?
+                let .Some(i) = list_item_index(next.items, id) else {
+                    return .Err(reject_invalid("items", "duplicate_id", "item ${id} is named twice"))
+                }
+                let _ = next.items.try_remove(i)
+            }
+        },
+        .Reorder { items } => next.items = list_reordered(old.items, items)?,
+        .Replace { item, asset_uri, title } => {
+            let i = require_list_item(old, item)?
+            next.items[i] = freemix.model.MediaListItem { id: item, asset_uri: asset_uri.clone(), title: title.clone() }
+        },
+        .Trim { item, mark_in, mark_out } => {
+            let i = require_list_item(old, item)?
+            next.items[i].mark_in = mark_in
+            next.items[i].mark_out = mark_out
+        },
+        .Rename { item, title } => {
+            let i = require_list_item(old, item)?
+            next.items[i].title = title.clone()
+        },
+        .Options { options } => next.options = options,
+        .Select { item } => {
+            let _ = require_list_item(old, item)?
+            next.active = item
+        },
+        .Restore { items, options } => {
+            next.items = items.clone()
+            next.options = options
+        },
+        .Create { .. } | .Dissolve => return .Err(reject_invalid("change", "not_a_list_edit", "this changes the input, not its list")),
+    }
+    check_list_items(next.items)?
+    if !next.options.transition.is_valid() {
+        return .Err(reject_invalid("transition", "out_of_range", "a transition lasts 1 to ${freemix.model.MAX_MEDIA_LIST_TRANSITION_FRAMES} frames"))
+    }
+    if list_item_index(next.items, next.active).is_none() { next.active = list_successor(old, next.items) }
+    .Ok(move next)
+}
+
+/// Disowns whatever is being prepared or played for the input.
+priv fn renew_list_input(mut show: ShowState, row: u64) {
+    show.input_generation = show.input_generation.wrapping_add(1)
+    show.inputs[row].generation = show.input_generation
+    show.inputs[row].held_at = if show.inputs[row].lifecycle.paused { show.current_frame } else { 0 }
+}
+
+priv fn list_on_air_refusal() -> freemix.command.Rejection {
+    reject_conflict("item", "item_on_air", "this would interrupt the item on air; play another item or take the input off air first")
+}
+
+priv fn create_media_list(mut show: ShowState, row: u64, list: freemix.model.MediaList, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let input = show.inputs[row].id
+    if !(show.inputs[row].source is .Media { .. }) || !(show.inputs[row].saved_kind is .None | .Some(.Media { .. })) {
+        return .Err(reject_invalid("input", "not_media", "only a movie input can become a media list"))
+    }
+    if show.media_list_index(input).is_some() { return .Err(reject_conflict("input", "already_a_list", "the input is a media list already")) }
+    if show.media_lists.len() >= freemix.model.MAX_MEDIA_LISTS {
+        return .Err(rejection_with(.ResourceExhausted, "input", "too_many", "a project holds at most ${freemix.model.MAX_MEDIA_LISTS} media lists"))
+    }
+    check_list_items(list.items)?
+    if (try list.validate()).is_err() { return .Err(reject_invalid("options", "invalid_list", "the media list's options or active item are invalid")) }
+    if (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {
+        return .Err(reject_conflict("input", "playlist_reference", "a media-follow entry requires a movie"))
+    }
+    for slot in show.switcher.stingers {
+        if slot.descriptor is .Some(d) && stinger_reaches(show, d.media_input, input) {
+            return .Err(reject_conflict("input", "stinger_reference", "a Stinger plays this movie"))
+        }
+    }
+    // Last: a Stinger or a followed entry may count as on air too.
+    if input_on_air(show, input) {
+        return .Err(reject_conflict("input", "input_in_use", "take the movie off air before making it a list"))
+    }
+    drop_transport(mut show, input, mut events)
+    show.media_lists.push(ShowMediaList { input, list: list.clone() })
+    renew_list_input(mut show, row)
+    events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+priv fn dissolve_media_list(mut show: ShowState, row: u64, index: u64, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let input = show.inputs[row].id
+    if input_on_air(show, input) {
+        return .Err(reject_conflict("input", "input_in_use", "take the media list off air first"))
+    }
+    let _ = show.media_lists.try_remove(index)
+    renew_list_input(mut show, row)
+    events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
+    .Ok(())
+}
+
+/// Applies one edit to the reducer's draft. An edit that changes nothing has
+/// no events, so the reducer can leave the redo entries alone.
+pub fn apply_media_list_edit(mut show: ShowState, edit: MediaListEdit, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let row = require_input_index(show, edit.input)?
+    if !edit.is_live() {
+        if show.project_locked { return .Err(reject_project_locked()) }
+        if show.inputs[row].locked { return .Err(reject_input_locked(edit.input)) }
+    }
+    if edit.change is .Create { list } { return create_media_list(mut show, row, list, mut events) }
+    let .Some(index) = show.media_list_index(edit.input) else {
+        return .Err(reject_invalid("input", "not_a_list", "input ${edit.input.value} is not a media list"))
+    }
+    if edit.change is .Dissolve { return dissolve_media_list(mut show, row, index, mut events) }
+    let old = show.media_lists[index].list.clone()
+    let next = edited_media_list(old, edit.change)?
+    if edit.change is .Select { .. } {
+        // Selecting the active item starts it over, as a manual cue should.
+        start_list_item(mut show.media_lists[index], next)
+        events.push(.MediaListItemChanged { input: edit.input, item: next.active })
+        return .Ok(())
+    }
+    if next == old { return .Ok(()) }
+    let restarts = next.active != old.active
+    if old.active_item() is .Some(a) && next.active_item() is .Some(b) && !same_list_clip(a, b) { restarts = true }
+    if restarts {
+        if input_on_air(show, edit.input) { return .Err(list_on_air_refusal()) }
+        start_list_item(mut show.media_lists[index], next)
+    } else {
+        show.media_lists[index].list = next.clone()
+    }
+    if !show.media_lists[index].provider && !same_list_clips(old.items, next.items) { renew_list_input(mut show, row) }
+    if next.active != old.active { events.push(.MediaListItemChanged { input: edit.input, item: next.active }) }
+    events.push(.InputLifecycleChanged {
+        input: edit.input, paused: show.inputs[row].lifecycle.paused, closed: show.inputs[row].lifecycle.closed,
+    })
+    .Ok(())
+}
+
+priv fn start_list_item(mut slot: ShowMediaList, next: freemix.model.MediaList) {
+    slot.list = next.clone()
+    slot.ended = false
+    slot.timing = .None
+    slot.cue_generation = slot.cue_generation.wrapping_add(1)
+}
+
+// ------------------------------- history -------------------------------
+
+/// What takes `edit` back. Call it on the show before the edit. It gives back
+/// definitions, not the place the list was playing at.
+pub fn media_list_inverse(show: ShowState, edit: MediaListEdit) -> Option<MediaListEdit> {
+    if edit.is_live() { return .None }
+    let input = edit.input
+    if edit.change is .Create { .. } { return .Some(MediaListEdit { input, change: .Dissolve }) }
+    let list = show.media_lists[show.media_list_index(input)?].list.clone()
+    if edit.change is .Dissolve { return .Some(MediaListEdit { input, change: .Create { list } }) }
+    .Some(MediaListEdit { input, change: .Restore { items: list.items.clone(), options: list.options } })
+}

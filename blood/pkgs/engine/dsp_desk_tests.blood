@@ -1,0 +1,119 @@
+namespace freemix.engine
+
+/// Input 1 has a saved rack with a compressor and tuned EQ.
+priv fn dspd_show() -> ShowState {
+    let show = ShowState.demo()
+    let strip = freemix.model.InputAudioStrip { input: show.inputs[0].id, label: "Vocal" }
+    strip.plugins.slots.push(freemix.model.PluginSlot { plugin: "a" })
+    strip.dsp.compressor.enabled = true
+    strip.dsp.compressor.ratio_milli = 4_000
+    strip.dsp.eq.bands[2].gain_millidb = -2_000
+    strip.dsp.delay = freemix.model.StripDelay { enabled: true, delay_us: 300 }
+    show.inputs[0].saved_strip = .Some(strip)
+    show.inputs[0].locked = false
+    show.project_locked = false
+    show
+}
+
+priv fn dspd_edit(show: ShowState, change: StripDspChange) -> StripDspEdit {
+    StripDspEdit { input: show.inputs[0].id, generation: show.inputs[0].generation, change: change.clone() }
+}
+
+priv fn dspd_issue(show: ShowState, edit: StripDspEdit) -> str {
+    match check_strip_dsp(show, edit) {
+        .Ok(_) => "",
+        .Err(why) => if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() },
+    }
+}
+
+priv fn dspd_changes() -> Vec<StripDspChange> {
+    let whole = freemix.model.StripDsp {}
+    whole.invert_polarity = true
+    [
+        .Bypass { bypass: true }, .Delay { delay: freemix.model.StripDelay { enabled: true, delay_us: 9_000 } },
+        .Polarity { inverted: true }, .HighPass { high_pass: freemix.model.StripHighPass { enabled: true, frequency_hz: 150 } },
+        .EqSwitch { enabled: true },
+        .EqBand { at: 4, band: freemix.model.StripEqBand { kind: .HighShelf, frequency_hz: 8_000, gain_millidb: 3_000, q_milli: 700 } },
+        .Gate { gate: freemix.model.StripGate { enabled: true, hold_us: 1 } },
+        .Expander { expander: freemix.model.StripExpander { enabled: true, ratio_milli: 5_000 } },
+        .Compressor { compressor: freemix.model.StripCompressor { enabled: false, makeup_millidb: 1_000 } },
+        .Limiter { limiter: freemix.model.StripLimiter { enabled: true, release_us: 90_000 } },
+        .Rack { dsp: whole },
+    ]
+}
+
+test "dsp desk: every stage is saved, taken back and made again exactly" {
+    let show = dspd_show()
+    let before = show.inputs[0].saved_strip.clone()
+    for change in dspd_changes() {
+        let edit = dspd_edit(show, change)
+        let .Some(back) = strip_dsp_inverse(show, edit) else { assert false; return }
+        assert apply_strip_dsp(mut show, edit) is .Ok(changed) && changed
+        let after = show.inputs[0].saved_strip.clone()
+        assert after != before && after is .Some(s) && s.label == "Vocal" && s.plugins.slots.len() == 1
+        // The same again is no change, so it makes no event and no undo step.
+        assert apply_strip_dsp(mut show, edit) is .Ok(again) && !again
+        show.inputs[0].generation += 1
+        assert replay_strip_dsp(mut show, back) is .Ok(undone) && undone && show.inputs[0].saved_strip == before
+        assert replay_strip_dsp(mut show, edit) is .Ok(redone) && redone && show.inputs[0].saved_strip == after
+        assert replay_strip_dsp(mut show, back) is .Ok(last) && last
+    }
+}
+
+test "dsp desk: an edit keeps what is heard and saves the live switches with it" {
+    let show = dspd_show()
+    // Live: the compressor and the delay are off and a high-pass is on.
+    show.inputs[0].strip.dsp.high_pass_enabled = true
+    show.inputs[0].strip.dsp.high_pass_hz = 200
+    let heard = heard_strip_dsp(show.inputs[0])
+    assert !heard.compressor.enabled && heard.compressor.ratio_milli == 4_000 && heard.high_pass.frequency_hz == 200
+    assert !heard.delay.enabled && heard.delay.delay_us == 300
+    let edit = dspd_edit(show, .EqSwitch { enabled: true })
+    let .Some(back) = strip_dsp_inverse(show, edit) else { assert false; return }
+    let live = show.inputs[0].strip.dsp
+    assert apply_strip_dsp(mut show, dspd_edit(show, .EqSwitch { enabled: false })) is .Ok(same) && !same
+    assert show.inputs[0].strip.dsp == live
+    assert apply_strip_dsp(mut show, edit) is .Ok(changed) && changed
+    assert show.inputs[0].strip.dsp == EngineStripDsp.default() && saved_mixer_state(show).is_none()
+    let want = heard.clone()
+    want.eq.enabled = true
+    assert show.inputs[0].saved_strip is .Some(s) && s.dsp == want && heard_strip_dsp(show.inputs[0]) == want
+    // Undo leaves a later live switch of another stage alone.
+    show.inputs[0].strip.dsp = EngineStripDsp { eq_enabled: true, limiter_enabled: true, ..live }
+    assert replay_strip_dsp(mut show, back) is .Ok(undone) && undone
+    want.eq.enabled = false
+    want.limiter.enabled = true
+    assert heard_strip_dsp(show.inputs[0]) == want
+}
+
+test "dsp desk: guards, padlocks and limits refuse without a change" {
+    let show = dspd_show()
+    let on: StripDspChange = .Bypass { bypass: true }
+    let stale = dspd_edit(show, on)
+    stale.generation += 1
+    assert dspd_issue(show, stale) == "input_changed"
+    let missing = dspd_edit(show, on)
+    missing.input = freemix.types.InputId { value: 999 }
+    assert dspd_issue(show, missing) == "unknown_input"
+    assert replay_strip_dsp(mut show, missing) is .Ok(a) && !a
+    let bad: Vec<StripDspChange> = [
+        .Delay { delay: freemix.model.StripDelay { delay_us: 500_001 } }, .EqBand { at: 5, band: freemix.model.StripEqBand {} },
+        .EqBand { at: 1, band: freemix.model.StripEqBand { frequency_hz: 20 } }, .Gate { gate: freemix.model.StripGate { attack_us: 0 } },
+        .Compressor { compressor: freemix.model.StripCompressor { threshold_millidb: 1 } },
+        .Limiter { limiter: freemix.model.StripLimiter { release_us: 0 } },
+        .Rack { dsp: freemix.model.StripDsp { eq: freemix.model.StripEq { bands: [] } } },
+    ]
+    for change in bad { assert dspd_issue(show, dspd_edit(show, change)) == "out_of_range" }
+    let edit = dspd_edit(show, on)
+    show.inputs[0].locked = true
+    assert dspd_issue(show, edit) == "input_locked" && replay_strip_dsp(mut show, edit).is_err()
+    show.inputs[0].locked = false
+    show.project_locked = true
+    assert dspd_issue(show, edit) == "project_locked" && replay_strip_dsp(mut show, edit).is_err()
+    show.project_locked = false
+    assert show == dspd_show()
+    // A live value that no rack can hold gives way to a whole rack.
+    show.inputs[0].strip.dsp.high_pass_hz = 9_000
+    assert dspd_issue(show, edit) == "live_dsp_unsupported"
+    assert dspd_issue(show, dspd_edit(show, .Rack { dsp: freemix.model.StripDsp {} })) == ""
+}

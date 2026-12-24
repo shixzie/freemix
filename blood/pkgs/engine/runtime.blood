@@ -60,18 +60,21 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         .SetInputAudioStrip { .. } | .SetInputChannelMap { .. } | .SetInputPlugins { .. } | .SetStripGain { .. } | .SetStripBalance { .. }
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
-        | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .SetBusGain { .. }
+        | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .SetBusGain { .. }
         | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
-        .AddTitle { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
+        .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
         .SetPlaylist { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
-        | .MediaControl { .. } | .SetMediaPlayback { .. } => [EngineDomain.Playback].to_vec(),
+        | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
         .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
         .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
         .EditProductionClock { .. } | .ControlClock { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
-        .SetCueList { .. } | .CueControl { .. } | .SetShortcut { .. }
+        .SetInputTriggers { .. } => [EngineDomain.Automation].to_vec(),
+        // Taking a title plays it in.
+        .OverlayDesk { .. } => [EngineDomain.Switcher, EngineDomain.Titles].to_vec(),
+        .SetCueList { .. } | .EditCues { .. } | .CueControl { .. } | .SetShortcut { .. }
         | .RemoveShortcut { .. } | .FireShortcut { .. } => [EngineDomain.Automation, EngineDomain.Cues].to_vec(),
         .SetScript { .. } | .RemoveScript { .. } | .RunScript { .. }
         | .RunScriptActions { .. } | .StopScript { .. } => [EngineDomain.Script].to_vec(),

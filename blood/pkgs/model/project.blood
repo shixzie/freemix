@@ -162,6 +162,8 @@ pub struct Project {
     pub audio_buses: Vec<AudioBus> = []
     pub outputs: Vec<Output> = []
     pub logical_outputs: Vec<LogicalOutputConfig> = []
+    /// Main's non-default channel settings. A new session always starts off air.
+    @std.Json(omit_empty: true) pub overlay_channels: Vec<OverlayChannelSettings> = []
     pub secondary_mixes: Vec<SecondaryMixConfig> = []
     pub stream_targets: Vec<StreamTarget> = []
     pub main_mix: Option<MainMix> = Option.None
@@ -179,6 +181,8 @@ pub struct Project {
     /// Runs that stood at a `wait`. They come back held and grant nothing.
     @std.Json(omit_empty: true) pub script_resume: Vec<ScriptResume> = []
     pub shortcuts: Vec<Shortcut> = []
+    /// Rules that fire a shortcut on an event of an input. Loading arms none.
+    @std.Json(omit_empty: true) pub input_triggers: Vec<InputTriggerRule> = []
     pub media_lists: Vec<MediaListEntry> = []
     pub title_timelines: Vec<TitleTimelineEntry> = []
     pub grading: ProjectGrading = default_grading()

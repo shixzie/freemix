@@ -1,0 +1,172 @@
+namespace freemix.protocol
+
+// Colour grades over the wire (SW-019, SW-007): commands. A grade belongs to
+// the program, an input or a scene layer, either as its own values or by the
+// id of a library grade. Every command names the revision that it was planned
+// against. A saved grade holds no LUT, so LUTs can be listed and not applied.
+
+pub const MAX_GRADE_DESK_GRADES: u64 = 256
+pub const MAX_GRADE_DESK_NAME_BYTES: u64 = 128
+/// What the picture path can draw. A show file may hold more, up to the
+/// `SAVED` limits, but a picture with such a grade fails.
+pub const MAX_GRADE_DESK_EXPOSURE: i32 = 4_000
+pub const MAX_GRADE_DESK_CONTRAST: u32 = 2_000
+pub const MAX_GRADE_DESK_SATURATION: u32 = 3_000
+pub const MIN_GRADE_DESK_KELVIN: u32 = 2_000
+pub const MAX_GRADE_DESK_KELVIN: u32 = 12_000
+pub const MAX_GRADE_DESK_TINT: i32 = 1_000
+pub const MAX_GRADE_DESK_SAVED_EXPOSURE: i32 = 10_000
+pub const MAX_GRADE_DESK_SAVED_GAIN: u32 = 4_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradeDeskTarget {
+    Program
+    Input { input: u64 }
+    Layer { scene: u64, layer: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeDeskValues {
+    /// Thousandths of a stop.
+    pub exposure: i32
+    /// Thousandths; 1000 leaves the picture alone.
+    pub contrast: u32
+    /// Thousandths; 1000 leaves the picture alone and 0 is black and white.
+    pub saturation: u32
+    /// Kelvin; 6500 is neutral.
+    pub temperature: u32
+    /// Thousandths; 0 is neutral.
+    pub tint: i32
+}
+
+/// The looks that come with the program.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradeDeskPreset { Neutral, Warm, Cool, Punchy, Faded, BlackWhite }
+
+pub const GRADE_DESK_PRESETS: [GradeDeskPreset; 6] = [.Neutral, .Warm, .Cool, .Punchy, .Faded, .BlackWhite]
+
+@derive(Eq, Show, std.Json)
+pub enum GradeDeskOperation {
+    /// Gives the target values of its own.
+    Set { target: GradeDeskTarget, values: GradeDeskValues }
+    /// Copies a look's values to the target.
+    Preset { target: GradeDeskTarget, preset: GradeDeskPreset }
+    /// Ties the target to a library grade, whose later edits it follows.
+    Use { target: GradeDeskTarget, grade: u64 }
+    /// Takes the grade off the target.
+    Clear { target: GradeDeskTarget }
+    /// The show picks the id.
+    LibraryAdd { name: str, values: GradeDeskValues }
+    /// `None` keeps what is there. Changes every target tied to the grade.
+    LibraryEdit { grade: u64, name: Option<str>, values: Option<GradeDeskValues> }
+    /// Never a grade that is in use.
+    LibraryRemove { grade: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GradeDeskCommand { pub operation: GradeDeskOperation }
+
+/// What a durable event says. Every session gets it, so it holds no name and
+/// no value. A library change says `Program`, and undo repeats the target of
+/// what it undoes, so whoever may read the desk reads all of it again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeDeskChange { pub target: GradeDeskTarget }
+
+priv fn bad_grade_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid grade" }
+}
+
+pub fn GradeDeskPreset.token(preset: GradeDeskPreset) -> str {
+    match preset {
+        .Neutral => "neutral",
+        .Warm => "warm",
+        .Cool => "cool",
+        .Punchy => "punchy",
+        .Faded => "faded",
+        .BlackWhite => "bw",
+    }
+}
+
+pub fn GradeDeskCommand.token(command: GradeDeskCommand) -> str {
+    match command.operation {
+        .Set { .. } => "grade_set",
+        .Preset { .. } => "grade_preset",
+        .Use { .. } => "grade_use",
+        .Clear { .. } => "grade_clear",
+        .LibraryAdd { .. } => "grade_library_add",
+        .LibraryEdit { .. } => "grade_library_edit",
+        .LibraryRemove { .. } => "grade_library_remove",
+    }
+}
+
+/// Whether a session may read the desk and use it. Never a browser.
+pub fn grade_desk_allowed(role: Role, web: bool) -> bool { !web && role is .Graphics | .Operator | .Admin }
+
+pub fn GradeDeskValues.neutral() -> GradeDeskValues {
+    GradeDeskValues { exposure: 0, contrast: 1_000, saturation: 1_000, temperature: 6_500, tint: 0 }
+}
+
+/// Whether a picture can be drawn with it.
+pub fn GradeDeskValues.drawable(v: GradeDeskValues) -> bool {
+    v.exposure >= -MAX_GRADE_DESK_EXPOSURE && v.exposure <= MAX_GRADE_DESK_EXPOSURE &&
+        v.contrast <= MAX_GRADE_DESK_CONTRAST && v.saturation <= MAX_GRADE_DESK_SATURATION &&
+        v.temperature >= MIN_GRADE_DESK_KELVIN && v.temperature <= MAX_GRADE_DESK_KELVIN &&
+        v.tint >= -MAX_GRADE_DESK_TINT && v.tint <= MAX_GRADE_DESK_TINT
+}
+
+/// For values to save.
+pub fn GradeDeskValues.validate(v: GradeDeskValues) fails { WireError } {
+    if v.exposure < -MAX_GRADE_DESK_EXPOSURE || v.exposure > MAX_GRADE_DESK_EXPOSURE { fail bad_grade_desk("exposure") }
+    if v.contrast > MAX_GRADE_DESK_CONTRAST { fail bad_grade_desk("contrast") }
+    if v.saturation > MAX_GRADE_DESK_SATURATION { fail bad_grade_desk("saturation") }
+    if v.temperature < MIN_GRADE_DESK_KELVIN || v.temperature > MAX_GRADE_DESK_KELVIN { fail bad_grade_desk("temperature") }
+    if v.tint < -MAX_GRADE_DESK_TINT || v.tint > MAX_GRADE_DESK_TINT { fail bad_grade_desk("tint") }
+}
+
+/// For values read from a show, which may not be drawable.
+priv fn check_saved_grade_desk(v: GradeDeskValues) fails { WireError } {
+    let reach = MAX_GRADE_DESK_SAVED_EXPOSURE
+    if v.exposure < -reach || v.exposure > reach { fail bad_grade_desk("exposure") }
+    if v.contrast > MAX_GRADE_DESK_SAVED_GAIN || v.saturation > MAX_GRADE_DESK_SAVED_GAIN { fail bad_grade_desk("values") }
+    if v.temperature < MIN_GRADE_DESK_KELVIN || v.temperature > MAX_GRADE_DESK_KELVIN { fail bad_grade_desk("temperature") }
+    if v.tint < -MAX_GRADE_DESK_TINT || v.tint > MAX_GRADE_DESK_TINT { fail bad_grade_desk("tint") }
+}
+
+pub fn GradeDeskTarget.validate(target: GradeDeskTarget) fails { WireError } {
+    match target {
+        .Program => {},
+        .Input { input } => if input == 0 { fail bad_grade_desk("target") },
+        .Layer { scene, layer } => if scene == 0 || layer == 0 { fail bad_grade_desk("target") },
+    }
+}
+
+priv fn check_grade_desk_name(name: str) fails { WireError } {
+    if !valid_label(name, MAX_GRADE_DESK_NAME_BYTES) || name.trim() != name { fail bad_grade_desk("name") }
+}
+
+pub fn GradeDeskCommand.validate(command: GradeDeskCommand) fails { WireError } {
+    match command.operation {
+        .Set { target, values } => {
+            target.validate()?
+            values.validate()?
+        },
+        .Preset { target, .. } | .Clear { target } => target.validate()?,
+        .Use { target, grade } => {
+            target.validate()?
+            if grade == 0 { fail bad_grade_desk("grade") }
+        },
+        .LibraryAdd { name, values } => {
+            check_grade_desk_name(name)?
+            values.validate()?
+        },
+        .LibraryEdit { grade, name, values } => {
+            if grade == 0 { fail bad_grade_desk("grade") }
+            if name.is_none() && values.is_none() { fail bad_grade_desk("change") }
+            if name is .Some(text) { check_grade_desk_name(text)? }
+            if values is .Some(v) { v.validate()? }
+        },
+        .LibraryRemove { grade } => if grade == 0 { fail bad_grade_desk("grade") },
+    }
+}
+
+pub fn GradeDeskChange.validate(change: GradeDeskChange) fails { WireError } { change.target.validate()? }

@@ -1,0 +1,539 @@
+namespace freemix.engine
+
+// `ld_show`: scene 1 "Main" has layers 1 to 3 and is shown by Input 2, which
+// is on Preview. Scene 2 "Inner" has one layer and nothing shows it.
+
+priv fn sl_no_outputs() -> Option<Vec<freemix.types.SceneId>> { .Some([]) }
+
+priv fn sl_do(mut show: ShowState, edit: SceneLifecycleEdit) -> SceneLifecycleCommit {
+    let result = commit_scene_lifecycle(mut show, edit, sl_no_outputs())
+    assert result is .Ok(.Some(_))
+    let .Ok(.Some(done)) = result else {
+        return SceneLifecycleCommit { change: .Removed { scene: ld_scene(0) }, forward: edit.clone(), inverse: edit.clone() }
+    }
+    done.clone()
+}
+
+priv fn sl_replay(mut show: ShowState, edit: SceneLifecycleEdit) {
+    assert replay_scene_lifecycle(mut show, edit, sl_no_outputs()) is .Ok(.Some(_))
+}
+
+/// A refusal's code, field and issue, or "" when accepted. A refused edit
+/// must not have changed the show.
+priv fn sl_issue_with(show: ShowState, edit: SceneLifecycleEdit, outputs: Option<Vec<freemix.types.SceneId>>) -> str {
+    let draft = show.clone()
+    let result = commit_scene_lifecycle(mut draft, edit, outputs)
+    let .Err(why) = result else { return "" }
+    assert draft == show
+    "${why.code.as_str()} ${why.fields[0].field} ${why.fields[0].code}"
+}
+
+priv fn sl_issue(show: ShowState, edit: SceneLifecycleEdit) -> str { sl_issue_with(show, edit, sl_no_outputs()) }
+
+priv fn sl_replay_issue(show: ShowState, edit: SceneLifecycleEdit) -> str {
+    let draft = show.clone()
+    let result = replay_scene_lifecycle(mut draft, edit, sl_no_outputs())
+    let .Err(why) = result else { return "" }
+    assert draft == show
+    "${why.code.as_str()} ${why.fields[0].field} ${why.fields[0].code}"
+}
+
+priv fn sl_remove(scene: u64) -> SceneLifecycleEdit { .Remove { scene: ld_scene(scene) } }
+
+priv fn sl_grade(scene: u64, layer: u64) -> freemix.model.LayerGradeAssignment {
+    freemix.model.LayerGradeAssignment {
+        target: freemix.model.SceneLayerRef { scene: ld_scene(scene), layer: ld_id(layer) },
+        source: .Inline { values: freemix.model.GradeValues {} },
+    }
+}
+
+/// Scene 1 with a virtual set, keyframes, two grades and its own flatten mode.
+priv fn sl_rich() -> ShowState {
+    let show = ld_show()
+    show.virtual_sets = [ve_set()]
+    show.scenes[0].background = freemix.model.Rgba8 { red: 10, green: 20, blue: 30, alpha: 255 }
+    show.scenes[0].animation.tracks = [freemix.model.LayerAnimationTrack {
+        layer: ld_id(2), property: "opacity",
+        keyframes: [freemix.model.AnimationKeyframe { frame: 0, value: 0 }, freemix.model.AnimationKeyframe { frame: 25, value: 255 }],
+    }]
+    show.grading.layers = [sl_grade(1, 1), sl_grade(2, 1), sl_grade(1, 3)]
+    show.scene_flatten = [
+        freemix.model.SceneFlattenEntry { scene: ld_scene(1), mode: .Precompose },
+        freemix.model.SceneFlattenEntry { scene: ld_scene(2), mode: .Auto },
+    ]
+    move show
+}
+
+test "scene lifecycle: a new scene is empty, opaque black and takes the first free name" {
+    let show = ld_show()
+    let first = sl_do(mut show, .Create { scene: ld_scene(3), name: .None })
+    assert first.change == .Created { scene: ld_scene(3), name: "Scene" }
+    assert show.scenes.len() == 3
+    assert show.scenes[2] == freemix.model.Scene { id: ld_scene(3), name: "Scene", layers: [],
+        background: freemix.model.Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }, animation: freemix.model.SceneAnimation {} }
+    let second = sl_do(mut show, .Create { scene: ld_scene(4), name: .None })
+    assert second.change == .Created { scene: ld_scene(4), name: "Scene 2" }
+    let named = sl_do(mut show, .Create { scene: ld_scene(5), name: .Some("Lower third") })
+    assert named.change == .Created { scene: ld_scene(5), name: "Lower third" } && named.change.scene() == ld_scene(5)
+    // The ordinary layer commands work on it at once.
+    let filled = ok(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(5), layer: ld_id(1),
+        change: .Add { index: 0, layer: ld_layer(1, .Input { id: input1() }) } } }).show
+    assert filled.scenes[4].layers.len() == 1 && show.scenes[4].layers.is_empty()
+}
+
+test "scene lifecycle: every edit undoes and redoes exactly" {
+    let show = sl_rich()
+    let edits: Vec<SceneLifecycleEdit> = [
+        .Create { scene: ld_scene(9), name: .None },
+        .Rename { scene: ld_scene(1), name: "Studio" },
+        .Duplicate { source: ld_scene(1), scene: ld_scene(5), name: .None },
+        .Rename { scene: ld_scene(5), name: "Backup" },
+        sl_remove(9),
+        .Duplicate { source: ld_scene(5), scene: ld_scene(4), name: .Some("Third") },
+    ]
+    let states = [show.clone()].to_vec()
+    let done: Vec<SceneLifecycleCommit> = []
+    for edit in edits {
+        done.push(sl_do(mut show, edit))
+        states.push(show.clone())
+    }
+    assert show.scenes.map { s => s.name.clone() } == ["Studio", "Inner", "Backup", "Third"]
+    for back in 0..edits.len() {
+        let i = edits.len() - 1 - back
+        sl_replay(mut show, done[i].inverse)
+        assert show == states[i]
+    }
+    for i in 0..edits.len() {
+        sl_replay(mut show, done[i].forward)
+        assert show == states[i + 1]
+    }
+}
+
+test "scene lifecycle: a removed scene returns to its own place with its flatten mode" {
+    let show = ld_show()
+    show.scenes.push(freemix.model.Scene { id: ld_scene(3), name: "Last" })
+    show.scene_flatten = [
+        freemix.model.SceneFlattenEntry { scene: ld_scene(1), mode: .Precompose },
+        freemix.model.SceneFlattenEntry { scene: ld_scene(2), mode: .Precompose },
+        freemix.model.SceneFlattenEntry { scene: ld_scene(3), mode: .Precompose },
+    ]
+    let before = show.clone()
+    let done = sl_do(mut show, sl_remove(2))
+    assert done.change == .Removed { scene: ld_scene(2) } && done.forward == sl_remove(2)
+    assert show.scenes.map { s => s.id.value } == [1, 3] && show.scene_flatten.map { r => r.scene.value } == [1, 3]
+    assert show.inputs == before.inputs && show.input_generation == before.input_generation
+    sl_replay(mut show, done.inverse)
+    assert show == before
+}
+
+test "scene lifecycle: a duplicate copies the whole design and shares nothing" {
+    let show = sl_rich()
+    let source = show.clone()
+    let done = sl_do(mut show, .Duplicate { source: ld_scene(1), scene: ld_scene(7), name: .None })
+    assert done.change == .Duplicated { source: ld_scene(1), scene: ld_scene(7), name: "Main 2" }
+    let copy = show.scenes[2].clone()
+    assert copy.layers == source.scenes[0].layers && copy.animation == source.scenes[0].animation
+    assert copy.background == source.scenes[0].background && copy.id == ld_scene(7)
+    assert show.scenes[0] == source.scenes[0] && show.scenes[1] == source.scenes[1]
+    assert show.scene_flatten.len() == 3 &&
+        show.scene_flatten[2] == freemix.model.SceneFlattenEntry { scene: ld_scene(7), mode: .Precompose }
+    let set = ve_set()
+    set.scene = ld_scene(7)
+    assert show.virtual_sets == [ve_set(), set]
+    assert show.grading.layers == [sl_grade(1, 1), sl_grade(2, 1), sl_grade(1, 3), sl_grade(7, 1), sl_grade(7, 3)]
+    // Nothing shows the copy, and an edit of it stays there.
+    assert show.scene_input(ld_scene(7)) is .None
+    let moved = ok(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(7), layer: ld_id(1), change: ld_at(40) } }).show
+    assert moved.scenes[0] == source.scenes[0] && moved.scenes[2].layers[0].geometry.translation_x == 40
+}
+
+test "scene lifecycle: redo brings back the copy that was made, not a new one" {
+    let show = sl_rich()
+    let done = sl_do(mut show, .Duplicate { source: ld_scene(1), scene: ld_scene(7), name: .None })
+    let made = show.clone()
+    sl_replay(mut show, done.inverse)
+    // Recalling a camera is live and no undo step.
+    show = ok(show, ve_recall(2, true)).show
+    assert show.virtual_sets[0].camera == 2
+    sl_replay(mut show, done.forward)
+    assert show.scenes == made.scenes && show.virtual_sets[1] == made.virtual_sets[1] && show.virtual_sets[1].camera == 1
+}
+
+test "scene lifecycle: a running camera move belongs to the source and never to its copy" {
+    let show = ok(sl_rich(), ve_recall(2)).show
+    assert show.virtual_cameras.len() == 1
+    let done = sl_do(mut show, .Duplicate { source: ld_scene(1), scene: ld_scene(7), name: .None })
+    assert show.virtual_cameras.len() == 1 && show.virtual_cameras[0].scene == ld_scene(1)
+    assert show.virtual_sets[1].camera == 2
+    let running = ok(show, .RecallSetCamera { scene: ld_scene(7), preset: 1, cut: false }).show
+    assert running.virtual_cameras.len() == 2
+    sl_replay(mut running, done.inverse)
+    assert running.virtual_cameras.len() == 1 && running.virtual_cameras[0].scene == ld_scene(1)
+    assert running.virtual_sets.len() == 1 && running.grading.layers.len() == 3
+}
+
+test "scene lifecycle: names are checked like the project checks them" {
+    let show = ld_show()
+    let long = ""
+    for _ in 0..80 { long.push("a") }
+    let _ = sl_do(mut show, .Rename { scene: ld_scene(2), name: long.clone() })
+    long.push("a")
+    let base = ld_show()
+    let bad: Vec<(str, str)> = [
+        ("", "invalid_command name blank_name"), (" \t", "invalid_command name blank_name"),
+        ("a\nb", "invalid_command name invalid_name"), (long.clone(), "invalid_command name name_too_long"),
+        ("mAIN", "conflict name duplicate_name"),
+    ]
+    for row in bad {
+        assert sl_issue(base, .Rename { scene: ld_scene(2), name: row.0.clone() }) == row.1
+        assert sl_issue(base, .Create { scene: ld_scene(3), name: .Some(row.0.clone()) }) == row.1
+        assert sl_issue(base, .Duplicate { source: ld_scene(2), scene: ld_scene(3), name: .Some(row.0.clone()) }) == row.1
+    }
+    // Only its case changes, so the name is its own.
+    let cased = base.clone()
+    assert sl_do(mut cased, .Rename { scene: ld_scene(1), name: "MAIN" }).change == .Renamed { scene: ld_scene(1), name: "MAIN" }
+    assert sl_issue(base, .Rename { scene: ld_scene(8), name: "New" }) == "not_found scene unknown_scene"
+    let same = base.clone()
+    assert commit_scene_lifecycle(mut same, .Rename { scene: ld_scene(1), name: "Main" }, sl_no_outputs()) is .Ok(.None)
+    assert same == base
+}
+
+test "scene lifecycle: undo returns to a loaded name that could not be typed" {
+    let show = ld_show()
+    let long = "x\t"
+    for _ in 0..100 { long.push("a") }
+    show.scenes[1].name = long
+    let before = show.clone()
+    let renamed = sl_do(mut show, .Rename { scene: ld_scene(2), name: "Short" })
+    sl_replay(mut show, renamed.inverse)
+    assert show == before
+    let removed = sl_do(mut show, sl_remove(2))
+    sl_replay(mut show, removed.inverse)
+    assert show == before
+    // A copy of it gets a name that fits.
+    let copy = sl_do(mut show, .Duplicate { source: ld_scene(2), scene: ld_scene(3), name: .None })
+    let .Duplicated { name, .. } = copy.change else { assert false; return }
+    assert name.len() == 80 && name.starts_with("x a")
+}
+
+test "scene lifecycle: free names count up, ignore case and are cut between characters" {
+    let show = ld_show()
+    assert free_scene_name(show, "Scene") == "Scene" && free_scene_name(show, "main") == "main 2"
+    show.scenes.push(freemix.model.Scene { id: ld_scene(3), name: "MAIN 2" })
+    assert free_scene_name(show, "Main") == "Main 3"
+    assert free_scene_name(show, " ") == "Scene" && free_scene_name(show, "a\nb") == "a b"
+    let wide = ""
+    for _ in 0..30 { wide.push("入") }
+    // 26 whole characters of three bytes fit 80 bytes, and also 78.
+    let plain = free_scene_name(show, wide)
+    assert plain.len() == 78
+    show.scenes.push(freemix.model.Scene { id: ld_scene(4), name: plain.clone() })
+    let next = free_scene_name(show, wide)
+    assert next.len() == 80 && next.starts_with(plain) && next.ends_with(" 2")
+}
+
+test "scene lifecycle: ids are new, also against scenes that undo can bring back" {
+    assert free_scene_id([]) == ld_scene(1) && free_scene_id([ld_scene(1), ld_scene(9), ld_scene(4)]) == ld_scene(10)
+    assert free_scene_id([ld_scene(MAX_ALLOCATED_SCENE_ID - 1)]) == ld_scene(MAX_ALLOCATED_SCENE_ID)
+    assert free_scene_id([ld_scene(MAX_ALLOCATED_SCENE_ID), ld_scene(1), ld_scene(3)]) == ld_scene(2)
+    assert free_scene_id([ld_scene(18_446_744_073_709_551_615)]) == ld_scene(1)
+    let show = ld_show()
+    assert next_scene_id(show) == ld_scene(3)
+    let edited = ok(show, .SetSceneFlatten { scene: ld_scene(2), mode: .Precompose }).show
+    edited.scenes[1].id = ld_scene(1)
+    // Only history still names scene 2.
+    assert next_scene_id(edited) == ld_scene(3)
+    let bundle = scene_bundle(show, 1)
+    bundle.scene.layers.push(ld_layer(2, .Scene { id: ld_scene(6) }))
+    assert lifecycle_scenes(.Restore { bundle }) == [ld_scene(2), ld_scene(6)]
+    assert sl_issue(show, .Create { scene: ld_scene(0), name: .None }) == "invalid_command scene invalid_scene_id"
+    assert sl_issue(show, .Create { scene: ld_scene(2), name: .None }) == "conflict scene duplicate_scene"
+    assert sl_issue(show, .Duplicate { source: ld_scene(1), scene: ld_scene(1), name: .None }) == "conflict scene duplicate_scene"
+    assert sl_issue(show, .Duplicate { source: ld_scene(8), scene: ld_scene(9), name: .None }) == "not_found scene unknown_scene"
+}
+
+test "scene lifecycle: a scene that anything still shows stays, and the refusal says what holds it" {
+    let base = ld_show()
+    assert sl_issue(base, sl_remove(2)) == ""
+    assert sl_issue(base, sl_remove(8)) == "not_found scene unknown_scene"
+    // Input 2 shows scene 1 on Preview only.
+    assert sl_issue(base, sl_remove(1)) == "conflict scene input_reference"
+    let shown = base.clone()
+    shown.inputs[3].source = .Scene { scene: ld_scene(2) }
+    assert sl_issue(shown, sl_remove(2)) == "conflict scene input_reference"
+    shown.inputs[3].lifecycle.closed = true
+    assert sl_issue(shown, sl_remove(2)) == "conflict scene input_reference"
+    let saved = base.clone()
+    saved.inputs[3].saved_kind = .Some(.Scene { scene_id: ld_scene(2) })
+    assert sl_issue(saved, sl_remove(2)) == "conflict scene input_reference"
+    let air = base.clone()
+    air.inputs[0].source = .Scene { scene: ld_scene(2) }
+    assert sl_issue(air, sl_remove(2)) == "conflict scene scene_on_air"
+}
+
+test "scene lifecycle: aliases, nested layers and key inputs hold a scene, also while disabled" {
+    let alias = ld_show()
+    alias.inputs[2].source = .Scene { scene: ld_scene(2) }
+    alias.inputs[0].saved_kind = .Some(.Alias { target: input3() })
+    // Program plays Input 1, an alias of the input that shows the scene.
+    alias.scenes[0].layers = []
+    alias.scenes[1].layers = []
+    assert sl_issue(alias, sl_remove(2)) == "conflict scene scene_on_air"
+    alias.inputs[0].saved_kind = .None
+    alias.inputs[3].saved_kind = .Some(.Alias { target: input3() })
+    assert sl_issue(alias, sl_remove(2)) == "conflict scene input_reference"
+
+    let nested = ld_show()
+    nested.scenes[0].layers[1].source = .Scene { id: ld_scene(2) }
+    assert sl_issue(nested, sl_remove(2)) == "conflict scene layer_reference"
+    nested.inputs[0].source = .Scene { scene: ld_scene(1) }
+    assert sl_issue(nested, sl_remove(2)) == "conflict scene scene_on_air"
+    nested.scenes[0].layers[1].enabled = false
+    assert sl_issue(nested, sl_remove(2)) == "conflict scene layer_reference"
+
+    let keyed = ld_show()
+    keyed.scenes[1].layers = []
+    keyed.inputs[3].source = .Scene { scene: ld_scene(2) }
+    keyed.scenes[0].layers[0].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: input4() }))
+    keyed.scenes[0].layers[0].source = .Input { id: input3() }
+    keyed.scenes[0].layers[2].source = .Input { id: input3() }
+    assert sl_issue(keyed, sl_remove(2)) == "conflict scene input_reference"
+    keyed.inputs[0].source = .Scene { scene: ld_scene(1) }
+    assert sl_issue(keyed, sl_remove(2)) == "conflict scene scene_on_air"
+}
+
+test "scene lifecycle: cues and shortcuts hold a scene through the inputs they name" {
+    let show = ld_show()
+    show.inputs[3].source = .Scene { scene: ld_scene(2) }
+    let cued = show.clone()
+    cued.cues = restore_cue_sheets(cued, [cs_list(6, [cs_cue(1, [.Take { input: cs_fix(4) }])])], [])
+    assert sl_issue(cued, sl_remove(2)) == "conflict scene cue_reference"
+    let through = show.clone()
+    through.inputs[2].saved_kind = .Some(.Alias { target: input4() })
+    through.cues = restore_cue_sheets(through, [cs_list(6, [cs_cue(1, [.AudioMute { input: cs_fix(3) }])])], [])
+    assert sl_issue(through, sl_remove(2)) == "conflict scene cue_reference"
+    let keys = show.clone()
+    keys.shortcuts = [freemix.model.Shortcut { id: 5, enabled: false, action: .Actions { actions: [.Take { input: cs_fix(4) }] } }]
+    assert sl_issue(keys, sl_remove(2)) == "conflict scene shortcut_reference"
+    // A cue of another input holds nothing.
+    let other = ld_show()
+    other.cues = restore_cue_sheets(other, [cs_list(6, [cs_cue(1, [.Take { input: cs_fix(4) }])])], [])
+    assert sl_issue(other, sl_remove(2)) == ""
+}
+
+test "scene lifecycle: a scene of a project output stays, and unknown outputs refuse" {
+    let show = ld_show()
+    assert known_output_scenes(show) == .Some([])
+    assert sl_issue_with(show, sl_remove(2), .Some([ld_scene(1), ld_scene(2)])) == "conflict scene output_reference"
+    assert sl_issue_with(show, sl_remove(2), .Some([ld_scene(1)])) == ""
+    show.outputs = [ShowOutput { id: freemix.types.OutputId { value: 4 } }]
+    assert known_output_scenes(show) is .None
+    assert sl_issue_with(show, sl_remove(2), known_output_scenes(show)) == "unavailable scene outputs_unknown"
+    // Creating and taking it back needs no such answer.
+    let made = show.clone()
+    let result = commit_scene_lifecycle(mut made, .Create { scene: ld_scene(3), name: .None }, .None)
+    let .Ok(.Some(done)) = result else { assert false; return }
+    assert replay_scene_lifecycle(mut made, done.inverse, .None) is .Ok(.Some(_))
+    assert made == show
+}
+
+test "scene lifecycle: a virtual set, keyframes and layer grades must be cleared before a removal" {
+    let set = ld_show()
+    set.virtual_sets = [freemix.model.VirtualSet.for_scene(ld_scene(2))]
+    assert sl_issue(set, sl_remove(2)) == "conflict scene scene_has_virtual_set"
+    let moving = ld_show()
+    moving.scenes[1].animation.tracks = [freemix.model.LayerAnimationTrack { layer: ld_id(1), property: "x",
+        keyframes: [freemix.model.AnimationKeyframe { frame: 3, value: 1 }] }]
+    assert sl_issue(moving, sl_remove(2)) == "conflict scene scene_animated"
+    let graded = ld_show()
+    graded.grading.layers = [sl_grade(2, 1)]
+    assert sl_issue(graded, sl_remove(2)) == "conflict scene scene_graded"
+    // The design of another scene is no obstacle.
+    let other = ld_show()
+    other.virtual_sets = [ve_set()]
+    other.grading.layers = [sl_grade(1, 1)]
+    let before = other.clone()
+    let done = sl_do(mut other, sl_remove(2))
+    assert other.virtual_sets == before.virtual_sets && other.grading == before.grading
+    sl_replay(mut other, done.inverse)
+    assert other == before
+}
+
+test "scene lifecycle: padlocks refuse operators, undo and redo alike" {
+    let show = ld_show()
+    show.inputs[1].locked = true
+    let touching: Vec<SceneLifecycleEdit> = [.Rename { scene: ld_scene(1), name: "New" }, sl_remove(1),
+        .Duplicate { source: ld_scene(1), scene: ld_scene(3), name: .None }]
+    for edit in touching {
+        assert sl_issue(show, edit) == "conflict input input_locked" && sl_replay_issue(show, edit) == "conflict input input_locked"
+    }
+    let apart: Vec<SceneLifecycleEdit> = [.Rename { scene: ld_scene(2), name: "New" }, sl_remove(2),
+        .Create { scene: ld_scene(3), name: .None }, .Duplicate { source: ld_scene(2), scene: ld_scene(3), name: .None }]
+    for edit in apart { assert sl_issue(show, edit) == "" }
+    show.inputs[1].locked = false
+    show.project_locked = true
+    for edit in touching { assert sl_issue(show, edit) == "conflict lock project_locked" }
+    for edit in apart {
+        assert sl_issue(show, edit) == "conflict lock project_locked" && sl_replay_issue(show, edit) == "conflict lock project_locked"
+    }
+}
+
+test "scene lifecycle: only history restores, and never a scene whose sources are gone" {
+    let full = ld_show()
+    let bundle = scene_bundle(full, 1)
+    let show = full.clone()
+    let _ = sl_do(mut show, sl_remove(2))
+    assert sl_issue(show, .Restore { bundle: bundle.clone() }) == "invalid_command scene history_only"
+    assert sl_replay_issue(show, .Restore { bundle: bundle.clone() }) == ""
+    assert sl_replay_issue(full, .Restore { bundle: bundle.clone() }) == "conflict scene duplicate_scene"
+    let named = bundle.clone()
+    named.scene.name = "main"
+    assert sl_replay_issue(show, .Restore { bundle: named }) == "conflict name duplicate_name"
+    let lost = bundle.clone()
+    lost.scene.layers[0].source = .Input { id: input5() }
+    assert sl_replay_issue(show, .Restore { bundle: lost }) == "not_found scene unknown_input"
+    let keyed = bundle.clone()
+    keyed.scene.layers[0].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: input6() }))
+    assert sl_replay_issue(show, .Restore { bundle: keyed }) == "not_found scene unknown_input"
+    let itself = bundle.clone()
+    itself.scene.layers[0].source = .Scene { id: ld_scene(2) }
+    assert sl_replay_issue(show, .Restore { bundle: itself }) == "not_found scene unknown_scene"
+    let twice = bundle.clone()
+    twice.scene.layers.push(twice.scene.layers[0].clone())
+    assert sl_replay_issue(show, .Restore { bundle: twice }) == "invalid_command scene invalid_scene"
+    let moving = bundle.clone()
+    moving.scene.animation.tracks = [freemix.model.LayerAnimationTrack { layer: ld_id(9) }]
+    assert sl_replay_issue(show, .Restore { bundle: moving }) == "invalid_command scene invalid_scene"
+    let graded = bundle.clone()
+    graded.grades = [sl_grade(2, 9)]
+    assert sl_replay_issue(show, .Restore { bundle: graded.clone() }) == "invalid_command scene invalid_scene"
+    graded.grades = [freemix.model.LayerGradeAssignment {
+        target: freemix.model.SceneLayerRef { scene: ld_scene(2), layer: ld_id(1) }, source: .Library { id: 12 } }]
+    assert sl_replay_issue(show, .Restore { bundle: graded }) == "not_found scene unknown_grade"
+    let set = bundle.clone()
+    set.set = .Some(ve_set())
+    assert sl_replay_issue(show, .Restore { bundle: set }) == "invalid_command scene invalid_scene"
+}
+
+test "scene lifecycle: limits refuse new scenes but never strand undo" {
+    let show = ld_show()
+    for i in 3..=256u64 { show.scenes.push(freemix.model.Scene { id: ld_scene(i), name: "S${i}" }) }
+    assert show.scenes.len() == 256
+    assert sl_issue(show, .Create { scene: ld_scene(300), name: .None }) == "resource_exhausted scene too_many_scenes"
+    assert sl_issue(show, .Duplicate { source: ld_scene(2), scene: ld_scene(300), name: .None })
+        == "resource_exhausted scene too_many_scenes"
+    show.scenes.push(freemix.model.Scene { id: ld_scene(257), name: "S257" })
+    let before = show.clone()
+    let done = sl_do(mut show, sl_remove(2))
+    assert show.scenes.len() == 256
+    sl_replay(mut show, done.inverse)
+    assert show == before
+
+    let sets = ld_show()
+    for i in 3..=16u64 { sets.scenes.push(freemix.model.Scene { id: ld_scene(i), name: "S${i}" }) }
+    for i in 1..=16u64 { sets.virtual_sets.push(freemix.model.VirtualSet.for_scene(ld_scene(i))) }
+    assert sl_issue(sets, .Duplicate { source: ld_scene(3), scene: ld_scene(20), name: .None })
+        == "resource_exhausted scene virtual_set_limit"
+    let _ = sets.virtual_sets.try_remove(15)
+    assert sl_issue(sets, .Duplicate { source: ld_scene(3), scene: ld_scene(20), name: .None }) == ""
+    assert sl_issue(sets, .Duplicate { source: ld_scene(16), scene: ld_scene(20), name: .None }) == ""
+
+    let graded = ld_show()
+    for _ in 0..255u64 { graded.grading.layers.push(sl_grade(1, 1)) }
+    graded.grading.layers.push(sl_grade(2, 1))
+    assert sl_issue(graded, .Duplicate { source: ld_scene(2), scene: ld_scene(3), name: .None })
+        == "resource_exhausted scene layer_grade_limit"
+    let _ = graded.grading.layers.try_remove(0)
+    assert sl_issue(graded, .Duplicate { source: ld_scene(2), scene: ld_scene(3), name: .None }) == ""
+}
+
+priv fn sl_entry(edit: u64, forward: EngineCommand, inverse: EngineCommand) -> HistoryEntry {
+    HistoryEntry { edit, command_id: "edit-${edit}", forward: forward.clone(), inverse: inverse.clone() }
+}
+
+test "scene lifecycle: forgetting an input also forgets what needed its scene" {
+    let gone = input4()
+    let full = ld_show()
+    let bundle = scene_bundle(full, 1)
+    bundle.scene.id = ld_scene(5)
+    let empty = bundle.clone()
+    empty.scene.layers = []
+    bundle.scene.layers = [ld_layer(1, .Input { id: gone })]
+    let nested = ld_add(.Scene { id: ld_scene(5) })
+    let apart = EngineCommand.SetSceneFlatten { scene: ld_scene(2), mode: .Precompose }
+    let traces: Vec<HistoryTrace> = [
+        lifecycle_trace(.Restore { bundle: empty }, sl_remove(5), gone),
+        lifecycle_trace(.Rename { scene: ld_scene(5), name: "B" }, .Rename { scene: ld_scene(5), name: "A" }, gone),
+        history_trace(sl_entry(3, .SetSceneFlatten { scene: ld_scene(5), mode: .Precompose },
+            .SetSceneFlatten { scene: ld_scene(5), mode: .Auto }), gone),
+        history_trace(sl_entry(4, nested, ld_edit(9, .Remove)), gone),
+        history_trace(sl_entry(5, ld_edit(1, ld_at(5)), ld_edit(1, ld_at(0))), gone),
+        history_trace(sl_entry(6, ld_edit(9, .Remove), nested), gone),
+        history_trace(sl_entry(7, ld_edit(1, ld_at(6)), ld_edit(1, ld_at(5))), gone),
+        history_trace(sl_entry(8, apart, apart), gone),
+        lifecycle_trace(sl_remove(5), .Restore { bundle: bundle.clone() }, gone),
+        history_trace(sl_entry(10, ld_edit(1, ld_at(7)), ld_edit(1, ld_at(6))), gone),
+    ]
+    assert traces[8].names_input && !traces[0].names_input && !traces[3].names_input
+    assert kept_history(traces) == [6, 7, 9]
+    // Without the removed scene in between, every entry can still run.
+    let _ = traces.try_remove(8)
+    assert kept_history(traces) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert (SceneLifecycleEdit.Restore { bundle: bundle.clone() }).names_input(gone)
+    assert !(SceneLifecycleEdit.Restore { bundle }).names_input(input3()) && !sl_remove(5).names_input(gone)
+}
+
+test "scene lifecycle: the layer history still forgets a removed input as before" {
+    let show = ld_show()
+    let out = ok(show, .RenameInput { input: input3(), name: "Wide" }).show
+    out = ok(out, ld_add(.Input { id: input4() })).show
+    out = ok(out, ld_edit(9, ld_at(6))).show
+    out = ok(out, ld_edit(9, .Remove)).show
+    out = ok(out, .SetSceneFlatten { scene: ld_scene(1), mode: .Precompose }).show
+    out = ok(out, ld_edit(2, .ZOrder { z_order: 4 })).show
+    let removed = ok(out, .RemoveInput { input: input4() }).show
+    assert removed.history.undo.map { e => e.edit } == [1, 5, 6]
+    let back = ld_undo(ld_undo(ld_undo(removed)))
+    assert back.scenes == show.scenes && back.inputs[2].name == "Camera 3"
+}
+
+test "scene lifecycle: any run of edits undoes to the start and never repeats an id or a name" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let show = sl_rich()
+        let states: Vec<ShowState> = []
+        let inverses: Vec<SceneLifecycleEdit> = []
+        for _ in 0..16 {
+            let scene = ld_scene(t.uint_span(1, 7))
+            let fresh = if t.uint_span(0, 4) == 0 { ld_scene(t.uint_span(0, 7)) } else { next_scene_id(show) }
+            let name: Option<str> = if t.uint_span(0, 1) == 0 { .None } else { .Some("Name ${t.uint_span(0, 3)}") }
+            let edit: SceneLifecycleEdit = match t.uint_span(0, 3) {
+                0 => .Create { scene: fresh, name },
+                1 => .Rename { scene, name: name ?? "main" },
+                2 => .Duplicate { source: scene, scene: fresh, name },
+                _ => .Remove { scene },
+            }
+            let before = show.clone()
+            match commit_scene_lifecycle(mut show, edit, sl_no_outputs()) {
+                .Ok(.Some(done)) => {
+                    states.push(before)
+                    inverses.push(done.inverse.clone())
+                },
+                _ => { assert show == before },
+            }
+            for i in 0..show.scenes.len() {
+                for j in 0..i {
+                    assert show.scenes[i].id != show.scenes[j].id
+                    assert freemix.model.ascii_lowercase(show.scenes[i].name) != freemix.model.ascii_lowercase(show.scenes[j].name)
+                }
+            }
+        }
+        while !inverses.is_empty() {
+            let last = inverses.len() - 1
+            let inverse = inverses[last].clone()
+            sl_replay(mut show, inverse)
+            assert show == states[last]
+            inverses.truncate(last)
+            states.truncate(last)
+        }
+    }
+}

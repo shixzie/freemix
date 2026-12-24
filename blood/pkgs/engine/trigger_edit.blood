@@ -1,0 +1,154 @@
+namespace freemix.engine
+
+// Editing the trigger rules a project saves (IN-027). An edit replaces all
+// rules of one input or changes nothing. It only plans: nothing here arms a
+// rule, and no event of an edit is one that a rule can match.
+
+@derive(Eq, Show)
+pub struct InputTriggerEdit {
+    pub input: freemix.types.InputId
+    /// Opening of the input it was made for. Undo and redo do not look at it.
+    pub generation: u64
+    /// Every rule the input has afterwards, in the order they run.
+    pub rules: Vec<freemix.model.InputTriggerRule>
+}
+
+priv fn reject_trigger_shape(why: freemix.model.ModelError) -> freemix.command.Rejection {
+    match why {
+        .TooMany { maximum, .. } => rejection_with(.ResourceExhausted, "rules", "too_many", "a project holds at most ${maximum} trigger rules"),
+        .DuplicateId { id, .. } => reject_conflict("rule", "id_in_use", "trigger rule ${id} already exists"),
+        .InvalidId { .. } => reject_invalid("rule", "invalid_id", "rule, input and shortcut IDs must be nonzero"),
+        _ => reject_invalid("rule", "invalid_trigger", "a trigger rule has a value that is out of range"),
+    }
+}
+
+priv fn reject_trigger_issue(why: InputTriggerLaunchIssue) -> freemix.command.Rejection {
+    match why {
+        .UnknownInput { .. } => reject_not_found("input", "unknown_input", "the input is not part of this show"),
+        .UnknownShortcut { rule } => reject_not_found("shortcut", "unknown_shortcut", "the shortcut of rule ${rule} does not exist"),
+        .WrongInput { rule } => reject_invalid("event", "wrong_input", "the event of rule ${rule} cannot come from this input"),
+        .WrongClock { rule } => reject_invalid("clock", "wrong_clock", "the clock of rule ${rule} is not a timer"),
+        .InvalidConfig => reject_invalid("rule", "invalid_trigger", "a trigger rule has a value that is out of range"),
+    }
+}
+
+/// Why `rule` could not be armed on this show, by the rules of a launch.
+pub fn input_trigger_issue(show: ShowState, rule: freemix.model.InputTriggerRule) -> Option<InputTriggerLaunchIssue> {
+    match InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules: [rule.clone()] }, show) {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why),
+    }
+}
+
+/// The saved rows after an edit, or `None` for one that says what is already
+/// so. Both padlocks hold it. A rule the input already had may stay as it is,
+/// so one bad rule does not block the repair of another.
+pub fn plan_input_triggers(show: ShowState, rows: Vec<freemix.model.InputTriggerRule>, edit: InputTriggerEdit)
+    -> Result<Option<Vec<freemix.model.InputTriggerRule>>, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(at) = show.input_index(edit.input) else { return .Err(reject_unknown_input(edit.input)) }
+    if show.inputs[at].locked { return .Err(reject_input_locked(edit.input)) }
+    if show.inputs[at].generation != edit.generation {
+        return .Err(reject_conflict("generation", "input_changed", "the input was replaced or reopened; read its triggers again"))
+    }
+    let next = match (try freemix.model.with_input_triggers(rows, edit.input, edit.rules)) {
+        .Ok(made) => move made,
+        .Err(why) => return .Err(reject_trigger_shape(why)),
+    }
+    let before = freemix.model.input_triggers_of(rows, edit.input)
+    for rule in edit.rules {
+        if before.contains(rule) { continue }
+        if input_trigger_issue(show, rule) is .Some(why) { return .Err(reject_trigger_issue(why)) }
+    }
+    if next == rows { return .Ok(.None) }
+    .Ok(.Some(move next))
+}
+
+/// Undo and redo. The input may have been reopened since. A step whose input
+/// or shortcut is gone changes nothing: a refusal would block older steps.
+pub fn replay_input_triggers(show: ShowState, rows: Vec<freemix.model.InputTriggerRule>, edit: InputTriggerEdit)
+    -> Result<Option<Vec<freemix.model.InputTriggerRule>>, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(at) = show.input_index(edit.input) else { return .Ok(.None) }
+    if show.inputs[at].locked { return .Err(reject_input_locked(edit.input)) }
+    for rule in edit.rules { if show.shortcut_index(rule.shortcut).is_none() { return .Ok(.None) } }
+    let .Ok(next) = (try freemix.model.with_input_triggers(rows, edit.input, edit.rules)) else { return .Ok(.None) }
+    if next == rows { return .Ok(.None) }
+    .Ok(.Some(move next))
+}
+
+/// The edit that takes `edit` back, from the rows before it.
+pub fn input_triggers_inverse(rows: Vec<freemix.model.InputTriggerRule>, edit: InputTriggerEdit) -> InputTriggerEdit {
+    InputTriggerEdit { input: edit.input, generation: edit.generation, rules: freemix.model.input_triggers_of(rows, edit.input) }
+}
+
+/// Before a shortcut is removed. Undo cannot reach this: a rule that names a
+/// shortcut is always the younger edit.
+pub fn check_trigger_shortcut(rows: Vec<freemix.model.InputTriggerRule>, shortcut: u64) -> Result<(), freemix.command.Rejection> {
+    if freemix.model.input_trigger_naming_shortcut(rows, shortcut) is .Some(rule) {
+        return .Err(reject_conflict("shortcut", "trigger_reference", "shortcut ${shortcut} is used by trigger rule ${rule}"))
+    }
+    .Ok(())
+}
+
+// ------------------------------- what a rule leads to -------------------------------
+
+/// All that firing a shortcut can run, as it was when somebody armed a rule
+/// for it. It may hold title text and script source, so it stays inside the
+/// authority and cannot be shown or encoded.
+@derive(Eq)
+pub struct InputTriggerReach {
+    priv enabled: bool
+    priv action: freemix.model.ShortcutAction
+    priv saved: Vec<freemix.model.CueList>
+    priv stacks: Vec<(u64, Vec<freemix.automation.StackCue>)>
+    priv scripts: Vec<ShowScript>
+}
+
+/// `None` for a shortcut that does not exist. One that leads to a cue or a
+/// script takes every list and script with it, because each can lead to more.
+pub fn input_trigger_reach(show: ShowState, shortcut: u64) -> Option<InputTriggerReach> {
+    let row = show.shortcuts[show.shortcut_index(shortcut)?].clone()
+    let out = InputTriggerReach { enabled: row.enabled, action: row.action.clone(), saved: [], stacks: [], scripts: [] }
+    let further = match row.action {
+        .Actions { actions } => actions.any { action => action is .Cue { .. } | .Script { .. } },
+        .Cue { .. } | .Script { .. } => true,
+    }
+    if further {
+        out.scripts = show.scripts.clone()
+        for list in show.cues {
+            // Run state and standby are not part of it.
+            if list.saved is .Some(saved) { out.saved.push(saved.clone()) } else { out.stacks.push((list.list, list.stack.cues.clone())) }
+        }
+    }
+    .Some(move out)
+}
+
+// ------------------------------- the running watch -------------------------------
+
+/// Arms exactly `rules`, in this order. A rule that stays keeps its binding.
+/// What the watch had seen for one that goes is dropped with it. Only a watch
+/// that was off takes the show as its starting point: a running one may still
+/// have a clip or timer to compare on the next tick.
+pub fn InputTriggerWatch.replace_rules(mut watch: InputTriggerWatch, rules: Vec<freemix.model.InputTriggerRule>, show: ShowState) {
+    let fresh = watch.rules.is_empty()
+    let bound: Vec<bool> = []
+    let kept: Vec<u64> = []
+    for rule in rules {
+        let was: Option<bool> = .None
+        for i in 0..watch.rules.len() { if watch.rules[i] == rule { was = .Some(watch.bound[i]) } }
+        if was.is_some() { kept.push(rule.id) }
+        bound.push(was ?? true)
+    }
+    watch.signals.retain { signal => match signal {
+        .Hit { rule, .. } | .Ended { rule } => kept.contains(rule),
+        .Reset => true,
+    } }
+    watch.rules = rules.clone()
+    watch.bound = move bound
+    if fresh {
+        // Nothing to compare with, so this only takes the starting point.
+        watch.clips.clear()
+        watch.observe(show, [], show.current_frame)
+    }
+}

@@ -1,0 +1,67 @@
+namespace freemix.protocol
+
+// Creating, renaming, duplicating and removing scenes (IN-020, SW-006). One
+// request is one project edit and one undo step. It must name the revision
+// that it was planned against.
+
+pub const MAX_SCENE_NAME_BYTES: u64 = 80
+
+/// The server picks new ids and announces them. Without a name it also picks
+/// one: "Scene", or the source's name with a number.
+@derive(Eq, Show, std.Json)
+pub enum SceneLifecycleRequest {
+    Create { name: Option<str> = .None }
+    Rename { scene: WireSceneId, name: str }
+    Duplicate { scene: WireSceneId, name: Option<str> = .None }
+    Remove { scene: WireSceneId }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SceneLifecycleKind { Created, Renamed, Duplicated, Removed, Restored }
+
+/// What one accepted edit, or its undo or redo, did. `source` is set only for
+/// a duplicate, `name` for all but a removal. Clients drop what they hold of
+/// a removed scene and read the scene index again.
+@derive(Eq, Show, std.Json)
+pub struct SceneLifecycleRecord {
+    pub kind: SceneLifecycleKind
+    pub scene: WireSceneId
+    pub name: Option<str> = .None
+    pub source: Option<WireSceneId> = .None
+}
+
+pub fn SceneLifecycleRequest.token(request: SceneLifecycleRequest) -> str {
+    match request {
+        .Create { .. } => "scene_create",
+        .Rename { .. } => "scene_rename",
+        .Duplicate { .. } => "scene_duplicate",
+        .Remove { .. } => "scene_remove",
+    }
+}
+
+// Never repeats what was sent: a scene name may be private.
+priv fn bad_scene_lifecycle(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid scene edit" } }
+
+priv fn check_scene_lifecycle_name(name: str) fails { WireError } {
+    if !valid_label(name, MAX_SCENE_NAME_BYTES) { fail bad_scene_lifecycle("name") }
+}
+
+pub fn SceneLifecycleRequest.validate(request: SceneLifecycleRequest) fails { WireError } {
+    match request {
+        .Rename { scene, .. } | .Duplicate { scene, .. } | .Remove { scene } => if scene.value == 0 { fail bad_scene_lifecycle("scene") },
+        .Create { .. } => {},
+    }
+    match request {
+        .Create { name } | .Duplicate { name, .. } => if name is .Some(text) { check_scene_lifecycle_name(text)? },
+        .Rename { name, .. } => check_scene_lifecycle_name(name)?,
+        .Remove { .. } => {},
+    }
+}
+
+pub fn SceneLifecycleRecord.validate(record: SceneLifecycleRecord) fails { WireError } {
+    if record.scene.value == 0 { fail bad_scene_lifecycle("scene") }
+    if (record.kind is .Removed) == record.name.is_some() { fail bad_scene_lifecycle("name") }
+    if record.name is .Some(name) { check_scene_lifecycle_name(name)? }
+    if (record.kind is .Duplicated) != record.source.is_some() { fail bad_scene_lifecycle("source") }
+    if record.source is .Some(source) && (source.value == 0 || source == record.scene) { fail bad_scene_lifecycle("source") }
+}

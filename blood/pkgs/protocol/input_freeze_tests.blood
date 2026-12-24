@@ -1,0 +1,24 @@
+namespace freemix.protocol
+
+test "input freeze: both directions round-trip with a 64-bit ID and only a freeze is live" {
+    let wide = WireInputId { value: 0xffffffffffffffff }
+    for op in [InputCommand.Freeze { input: wide, frozen: true }, .Freeze { input: id1(), frozen: false }] {
+        let msg = ClientMessage.Command(media_command(.Inputs { operation: op.clone() }))
+        assert decode_client_line(encode_client_line(msg)?)? == msg
+        assert op.token() == "input_freeze_set" && op.is_live() && !op.requests_import()
+    }
+    for op in [InputCommand.Pause { input: id1(), paused: true }, .Close { input: id1(), closed: true },
+        .Rename { input: id1(), name: "A" }, .Remove { inputs: [id1()] }] {
+        assert !op.is_live()
+    }
+}
+
+test "input freeze: input zero is refused before sending and on arrival" {
+    for frozen in [true, false] {
+        let msg = ClientMessage.Command(media_command(.Inputs {
+            operation: .Freeze { input: WireInputId { value: 0 }, frozen },
+        }))
+        assert (try encode_client_line(msg)).is_err()
+        assert (try decode_client_line("${std.json.encode(WireMessage.Client(msg))}\n")).is_err()
+    }
+}

@@ -1,0 +1,369 @@
+namespace freemix.engine
+
+// Titles designed in the show. The project holds the design itself, next to
+// the title's field values and its own motion, and the title is rebuilt from
+// those three alone. An edit replaces the whole design in one undo step. It
+// keeps every live field value the new design still has a place for.
+
+// ------------------------------- records -------------------------------
+
+priv fn saved_design_color(c: freemix.titles.Color) -> freemix.model.SavedDesignColor {
+    freemix.model.SavedDesignColor { red: c.r, green: c.g, blue: c.b, alpha: c.a }
+}
+
+priv fn live_design_color(c: freemix.model.SavedDesignColor) -> freemix.titles.Color {
+    freemix.titles.Color.new(c.red, c.green, c.blue, c.alpha)
+}
+
+priv fn saved_design_weight(w: freemix.titles.FontWeight) -> freemix.model.SavedDesignWeight {
+    match w { .Light => .Light, .Regular => .Regular, .Medium => .Medium, .Bold => .Bold, .Black => .Black }
+}
+
+priv fn live_design_weight(w: freemix.model.SavedDesignWeight) -> freemix.titles.FontWeight {
+    match w { .Light => .Light, .Regular => .Regular, .Medium => .Medium, .Bold => .Bold, .Black => .Black }
+}
+
+priv fn saved_design_format(f: freemix.titles.ClockFormat) -> freemix.model.SavedDesignClockFormat {
+    match f {
+        .MinutesSeconds => .MinutesSeconds,
+        .MinutesSecondsTenths => .MinutesSecondsTenths,
+        .MinutesSecondsCompact => .MinutesSecondsCompact,
+    }
+}
+
+priv fn live_design_format(f: freemix.model.SavedDesignClockFormat) -> freemix.titles.ClockFormat {
+    match f {
+        .MinutesSeconds => .MinutesSeconds,
+        .MinutesSecondsTenths => .MinutesSecondsTenths,
+        .MinutesSecondsCompact => .MinutesSecondsCompact,
+    }
+}
+
+priv fn design_field(id: freemix.titles.FieldId) -> freemix.model.TitleFieldId { freemix.model.TitleFieldId { value: id.value } }
+
+priv fn saved_design_style(s: freemix.titles.TextStyle) -> freemix.model.SavedDesignStyle {
+    let background: Option<freemix.model.SavedDesignColor> = .None
+    if s.background is .Some(c) { background = .Some(saved_design_color(c)) }
+    let outline: Option<freemix.model.SavedDesignOutline> = .None
+    if s.outline is .Some(o) { outline = .Some(freemix.model.SavedDesignOutline { color: saved_design_color(o.color), width_px: o.width_px }) }
+    let shadow: Option<freemix.model.SavedDesignShadow> = .None
+    if s.shadow is .Some(d) {
+        shadow = .Some(freemix.model.SavedDesignShadow { color: saved_design_color(d.color), x_px: d.offset_x_px, y_px: d.offset_y_px })
+    }
+    freemix.model.SavedDesignStyle {
+        family: s.font_family.clone(), weight: saved_design_weight(s.weight), size_px: s.size_px, color: saved_design_color(s.color),
+        letter_spacing_px: s.letter_spacing_px, line_height_px: s.line_height_px,
+        horizontal: match s.alignment.horizontal { .Start => .Start, .Center => .Center, .End => .End },
+        vertical: match s.alignment.vertical { .Start => .Start, .Center => .Center, .End => .End },
+        background, outline, shadow, auto_fit_min_px: s.auto_fit_min_px, width_permille: s.char_width_factor_permille,
+        max_lines: s.max_lines, ellipsis: s.ellipsis.clone(),
+    }
+}
+
+priv fn live_design_style(s: freemix.model.SavedDesignStyle) -> freemix.titles.TextStyle {
+    let background: Option<freemix.titles.Color> = .None
+    if s.background is .Some(c) { background = .Some(live_design_color(c)) }
+    let outline: Option<freemix.titles.TextOutline> = .None
+    if s.outline is .Some(o) { outline = .Some(freemix.titles.TextOutline { color: live_design_color(o.color), width_px: o.width_px }) }
+    let shadow: Option<freemix.titles.TextShadow> = .None
+    if s.shadow is .Some(d) {
+        shadow = .Some(freemix.titles.TextShadow { color: live_design_color(d.color), offset_x_px: d.x_px, offset_y_px: d.y_px })
+    }
+    freemix.titles.TextStyle {
+        font_family: s.family.clone(), weight: live_design_weight(s.weight), size_px: s.size_px, color: live_design_color(s.color),
+        letter_spacing_px: s.letter_spacing_px, line_height_px: s.line_height_px,
+        alignment: freemix.titles.Alignment {
+            horizontal: match s.horizontal { .Start => .Start, .Center => .Center, .End => .End },
+            vertical: match s.vertical { .Start => .Start, .Center => .Center, .End => .End },
+        },
+        background, outline, shadow, auto_fit_min_px: s.auto_fit_min_px, char_width_factor_permille: s.width_permille,
+        max_lines: s.max_lines, ellipsis: s.ellipsis.clone(),
+    }
+}
+
+priv fn saved_design_kind(kind: freemix.titles.ElementKind) -> freemix.model.SavedDesignKind {
+    match kind {
+        .Text { field, runs } => {
+            let source: Option<freemix.model.TitleFieldId> = .None
+            if field is .Some(id) { source = .Some(design_field(id)) }
+            .Text { field: source, runs: runs.map { r => freemix.model.SavedDesignRun {
+                text: r.text.clone(), family: r.font_family.clone(), weight: saved_design_weight(r.weight), size_px: r.size_px,
+                color: saved_design_color(r.color), letter_spacing_px: r.letter_spacing_px, line_height_px: r.line_height_px } } }
+        },
+        .Image { field, fit, placeholder_color } => .Image {
+            field: design_field(field), placeholder: saved_design_color(placeholder_color),
+            fit: match fit { .Stretch => .Stretch, .Contain => .Contain, .Cover => .Cover, .None => .None },
+        },
+        .Shape { shape } => .Shape {
+            shape: match shape.kind { .Rectangle => .Rectangle, .Ellipse => .Ellipse }, fill: saved_design_color(shape.fill),
+            stroke: saved_design_color(shape.stroke), stroke_px: shape.stroke_width_px, radius_px: shape.corner_radius_px,
+        },
+        .Clock { spec } => .Clock { production: .None, down: spec.direction == .CountDown, start_value_ms: spec.start_value_ms,
+            starts_at_ms: spec.starts_at_ms, format: saved_design_format(spec.format) },
+        .ProductionClock { spec } => .Clock { production: .Some(spec.clock.clone()), down: spec.direction == .CountDown,
+            start_value_ms: spec.start_value_ms, starts_at_ms: spec.starts_at_ms, format: saved_design_format(spec.format) },
+        .Ticker { spec } => .Ticker { field: design_field(spec.field), right: spec.direction == .Right,
+            speed: spec.pixels_per_second, gap_px: spec.gap_px, starts_at_ms: spec.starts_at_ms },
+    }
+}
+
+priv fn live_design_kind(kind: freemix.model.SavedDesignKind) -> freemix.titles.ElementKind {
+    match kind {
+        .Text { field, runs } => {
+            let source: Option<freemix.titles.FieldId> = .None
+            if field is .Some(id) { source = .Some(freemix.titles.FieldId.new(id.value)) }
+            .Text { field: source, runs: runs.map { r => freemix.titles.TextRun {
+                text: r.text.clone(), font_family: r.family.clone(), weight: live_design_weight(r.weight), size_px: r.size_px,
+                color: live_design_color(r.color), letter_spacing_px: r.letter_spacing_px, line_height_px: r.line_height_px } } }
+        },
+        .Image { field, fit, placeholder } => .Image {
+            field: freemix.titles.FieldId.new(field.value), placeholder_color: live_design_color(placeholder),
+            fit: match fit { .Stretch => .Stretch, .Contain => .Contain, .Cover => .Cover, .None => .None },
+        },
+        .Shape { shape, fill, stroke, stroke_px, radius_px } => .Shape { shape: freemix.titles.ShapeStyle {
+            kind: match shape { .Rectangle => .Rectangle, .Ellipse => .Ellipse }, fill: live_design_color(fill),
+            stroke: live_design_color(stroke), stroke_width_px: stroke_px, corner_radius_px: radius_px,
+        } },
+        .Clock { production, down, start_value_ms, starts_at_ms, format } => {
+            let direction: freemix.titles.ClockDirection = if down { .CountDown } else { .CountUp }
+            match production {
+                .Some(clock) => .ProductionClock { spec: freemix.titles.ProductionClockSpec { clock: clock.clone(), direction,
+                    start_value_ms, starts_at_ms, format: live_design_format(format) } },
+                .None => .Clock { spec: freemix.titles.ClockSpec { direction, start_value_ms, starts_at_ms,
+                    format: live_design_format(format) } },
+            }
+        },
+        .Ticker { field, right, speed, gap_px, starts_at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
+            field: freemix.titles.FieldId.new(field.value), direction: if right { .Right } else { .Left },
+            pixels_per_second: speed, gap_px, starts_at_ms } },
+    }
+}
+
+priv fn saved_design_element(e: freemix.titles.Element) -> freemix.model.SavedDesignElement {
+    let color: Option<freemix.model.TitleFieldId> = .None
+    if e.color_field is .Some(id) { color = .Some(design_field(id)) }
+    freemix.model.SavedDesignElement {
+        id: freemix.model.SavedTitleElement { value: e.id.value }, name: e.name.clone(), x: e.bounds.x, y: e.bounds.y,
+        width: e.bounds.width, height: e.bounds.height, z_index: e.z_index, visible: e.visible, opacity: e.opacity,
+        style: saved_design_style(e.style), color_field: color, kind: saved_design_kind(e.kind),
+    }
+}
+
+priv fn live_design_element(e: freemix.model.SavedDesignElement) -> freemix.titles.Element {
+    let color: Option<freemix.titles.FieldId> = .None
+    if e.color_field is .Some(id) { color = .Some(freemix.titles.FieldId.new(id.value)) }
+    freemix.titles.Element {
+        id: freemix.titles.ElementId.new(e.id.value), name: e.name.clone(),
+        bounds: freemix.titles.Bounds.new(e.x, e.y, e.width, e.height), z_index: e.z_index, visible: e.visible,
+        opacity: e.opacity, style: live_design_style(e.style), color_field: color, kind: live_design_kind(e.kind),
+    }
+}
+
+/// The project's record of a design. Fails when a saved project could not
+/// hold it.
+pub fn save_title_design(design: freemix.titles.TitleDesign)
+    -> freemix.model.SavedTitleDesign fails { freemix.model.ModelError } {
+    let t = design.template
+    let groups: Vec<freemix.model.SavedDesignGroup> = []
+    for g in design.groups {
+        let parent: Option<u64> = .None
+        if g.parent is .Some(id) { parent = .Some(id.value) }
+        groups.push(freemix.model.SavedDesignGroup { id: g.id.value, name: g.name.clone(), parent,
+            elements: g.elements.map { e => freemix.model.SavedTitleElement { value: e.value } }, visible: g.visible, opacity: g.opacity })
+    }
+    let out = freemix.model.SavedTitleDesign {
+        id: t.id.value, name: t.name.clone(), width: t.width, height: t.height, background: saved_design_color(t.background),
+        fields: t.fields.map { f => freemix.model.SavedDesignField { id: design_field(f.id), name: f.name.clone(),
+            value: saved_title_value(f.default), exposed: f.exposed } },
+        elements: t.elements.map { e => saved_design_element(e) },
+        animation: save_title_animation(t.animation)?,
+        fonts: design.fonts.map { f => freemix.model.SavedDesignFont { family: f.family.clone(),
+            weight: saved_design_weight(f.weight), asset_uri: f.asset_uri.clone() } },
+        groups,
+    }
+    out.validate()?
+    move out
+}
+
+/// The inverse of saving. `None` for a record that is not a valid design.
+pub fn live_title_design(saved: freemix.model.SavedTitleDesign) -> Option<freemix.titles.TitleDesign> {
+    if (try saved.validate()).is_err() { return .None }
+    let groups: Vec<freemix.titles.DesignGroup> = []
+    for g in saved.groups {
+        let parent: Option<freemix.titles.DesignGroupId> = .None
+        if g.parent is .Some(id) { parent = .Some(freemix.titles.DesignGroupId.new(id)) }
+        groups.push(freemix.titles.DesignGroup { id: freemix.titles.DesignGroupId.new(g.id), name: g.name.clone(), parent,
+            elements: g.elements.map { e => freemix.titles.ElementId.new(e.value) }, visible: g.visible, opacity: g.opacity })
+    }
+    let out = freemix.titles.TitleDesign {
+        template: freemix.titles.TitleTemplate {
+            id: freemix.titles.TemplateId.new(saved.id), name: saved.name.clone(), width: saved.width, height: saved.height,
+            background: live_design_color(saved.background),
+            fields: saved.fields.map { f => freemix.titles.FieldDefinition { id: freemix.titles.FieldId.new(f.id.value),
+                name: f.name.clone(), default: live_design_value(f.value), exposed: f.exposed } },
+            elements: saved.elements.map { e => live_design_element(e) },
+            animation: live_title_animation(saved.animation),
+        },
+        fonts: saved.fonts.map { f => freemix.titles.DesignFont { family: f.family.clone(),
+            weight: live_design_weight(f.weight), asset_uri: f.asset_uri.clone() } },
+        groups,
+    }
+    if !out.issues().is_empty() { return .None }
+    .Some(move out)
+}
+
+priv fn live_design_value(value: freemix.model.TitleFieldValue) -> freemix.titles.FieldValue {
+    match value {
+        .Text { text } => .Text(text.clone()),
+        .Number { value: n } => .Number(n),
+        .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
+        .Image { asset_uri } => .Image(asset_uri.clone()),
+    }
+}
+
+// ------------------------------- opening -------------------------------
+
+/// The title a project's records describe, at rest, without reading a file.
+/// Pictures and fonts still have to be supplied: see `SavedTitleDesign.assets`
+/// and the live image fields. `None` when the records do not fit together.
+pub fn open_designed_title(input: freemix.types.InputId, instance: u64, design: freemix.model.SavedTitleDesign,
+    saved: freemix.model.TitleInput) -> Option<ShowTitle> {
+    let own = live_title_design(design)?
+    let .Ok(template) = (try own.compile()) else { return .None }
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(instance))) else { return .None }
+    runtime.scene.fields = restore_title_fields(runtime.scene.fields, saved)?
+    let title = ShowTitle { input, runtime, template_id: template.id.value, on_air_channel: .None }
+    if !restore_title_animation(mut title, saved) { return .None }
+    .Some(move title)
+}
+
+// ------------------------------- editing -------------------------------
+
+/// One whole design to put in place of a title's present one.
+@derive(Eq, Show)
+pub struct TitleDesignPut {
+    pub design: freemix.titles.TitleDesign
+    /// Set by undo alone: the field values and own motion that the edit
+    /// being undone may have dropped.
+    pub back: Option<TitleDesignBack> = .None
+}
+
+@derive(Eq, Show)
+pub struct TitleDesignBack {
+    pub fields: Vec<freemix.model.TitleFieldEntry>
+    pub animation: Option<freemix.model.SavedTitleAnimation>
+}
+
+priv fn reject_design() -> freemix.command.Rejection {
+    reject_invalid("design", "invalid_design", "the title design is invalid or too large")
+}
+
+/// The fields of `next` with the live values that still fit. A value nobody
+/// edited follows the new default. The revision always moves on: frames that
+/// were drawn before are told apart by it.
+priv fn carried_fields(live: freemix.titles.TitleFieldSet, next: freemix.titles.TitleFieldSet, back: [freemix.model.TitleFieldEntry])
+    -> Option<freemix.titles.TitleFieldSet> {
+    if live.revision == freemix.titles.U64_MAX { return .None }
+    let out = next.clone()
+    out.revision = live.revision + 1
+    for i in 0..out.definitions.len() {
+        let id = out.definitions[i].id
+        let kind = out.definitions[i].field_type()
+        if live.field_index(id) is .Some(old) && live.definitions[old].field_type() == kind {
+            if live.field_revisions[old] == 0 && live.values[old] == live.definitions[old].default { continue }
+            out.values[i] = live.values[old].clone()
+            out.field_revisions[i] = live.field_revisions[old]
+            continue
+        }
+        for entry in back {
+            let value = live_design_value(entry.value)
+            if entry.id.value == id.value && value.field_type() == kind {
+                out.values[i] = value
+                out.field_revisions[i] = out.revision
+            }
+        }
+    }
+    if out.content_bytes() > freemix.titles.MAX_TITLE_CONTENT_BYTES { return .None }
+    .Some(move out)
+}
+
+/// The motion without the tracks of elements that are gone.
+priv fn carried_animation(own: Option<freemix.model.SavedTitleAnimation>, design: freemix.model.SavedTitleDesign)
+    -> Option<freemix.model.SavedTitleAnimation> {
+    let .Some(animation) = own else { return .None }
+    let out = animation.clone()
+    out.tracks = animation.tracks.filter { t => design.elements.any { e => e.id == t.element } }
+    .Some(move out)
+}
+
+/// What undoes a put: the present design, with every saved value and the
+/// title's own motion. Take it before the put.
+pub fn title_design_inverse(current: freemix.model.SavedTitleDesign, saved: freemix.model.TitleInput) -> Option<TitleDesignPut> {
+    .Some(TitleDesignPut { design: live_title_design(current)?,
+        back: .Some(TitleDesignBack { fields: saved.fields.clone(), animation: saved.animation.clone() }) })
+}
+
+/// Puts a design into input `input`, whose record now is `current`. Returns
+/// the record to save with the row, or `None` and no change when it is the
+/// same. A title on air keeps its playhead. A closed title changes only what
+/// is saved, and only in undo and redo (`restoring`).
+///
+/// The row's `TitleInput` is updated here except for the design itself.
+pub fn apply_title_design(mut show: ShowState, input: freemix.types.InputId, current: freemix.model.SavedTitleDesign,
+    put: TitleDesignPut, restoring: bool, mut events: Vec<EngineEvent>)
+    -> Result<Option<freemix.model.SavedTitleDesign>, freemix.command.Rejection> {
+    let row = require_input_index(show, input)?
+    let .Some(.Title { title: held }) = show.inputs[row].saved_kind else {
+        return .Err(reject_not_found("input", "unknown_title", "input ${input.value} is not a title"))
+    }
+    let base = held.clone()
+    if show.inputs[row].locked { return .Err(reject_input_locked(input)) }
+    let .Ok(record) = (try save_title_design(put.design)) else { return .Err(reject_design()) }
+    let .Ok(template) = (try put.design.compile()) else { return .Err(reject_design()) }
+    if record == current { return .Ok(.None) }
+    let at = show.title_index(input)
+    if at.is_none() && !restoring {
+        return .Err(reject_unavailable("input", "title_not_loaded", "title ${input.value} is not loaded"))
+    }
+    let before = if at is .Some(i) { show.titles[i].clone() } else {
+        // Closed: work on what it would open as.
+        let .Some(opened) = open_designed_title(input, input.value, current, base) else { return .Err(reject_design()) }
+        opened
+    }
+    let .Ok(scene) = (try template.instantiate(before.runtime.scene.id)) else { return .Err(reject_design()) }
+    let back: Vec<freemix.model.TitleFieldEntry> = []
+    let motion = base.animation.clone()
+    if put.back is .Some(old) {
+        back = old.fields.clone()
+        motion = old.animation.clone()
+    }
+    let .Some(fields) = carried_fields(before.runtime.scene.fields, scene.fields, back) else {
+        return .Err(reject_invalid("design", "content_too_large", "the title would hold too much text"))
+    }
+    scene.fields = fields
+    let next = before.clone()
+    next.runtime.scene = scene
+    next.template_id = template.id.value
+    next.template_animation = .None
+    base.animation = carried_animation(motion, record)
+    if !restore_title_animation(mut next, base) { return .Err(reject_design()) }
+    let .Ok(saved) = (try save_title(base, next)) else { return .Err(reject_design()) }
+    let revision = saved.field_revision
+    show.inputs[row].saved_kind = .Some(.Title { title: saved })
+    if at is .Some(i) { show.titles[i] = next }
+    events.push(.TitleFieldsUpdated { input, revision })
+    .Ok(.Some(move record))
+}
+
+/// Adds a title input that plays `design`. Returns the record to save with
+/// the new row, whose `TitleInput` names no template file.
+pub fn create_designed_title(mut show: ShowState, input: freemix.types.InputId, name: str,
+    design: freemix.titles.TitleDesign, mut events: Vec<EngineEvent>)
+    -> Result<freemix.model.SavedTitleDesign, freemix.command.Rejection> {
+    let .Ok(record) = (try save_title_design(design)) else { return .Err(reject_design()) }
+    let .Ok(template) = (try design.compile()) else { return .Err(reject_design()) }
+    add_title_impl(mut show, input, name, template, mut events)?
+    let row = require_input_index(show, input)?
+    show.inputs[row].saved_kind = .Some(.Title { title: freemix.model.TitleInput {} })
+    .Ok(record)
+}

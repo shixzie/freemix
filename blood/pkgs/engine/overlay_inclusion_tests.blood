@@ -1,0 +1,129 @@
+namespace freemix.engine
+
+priv fn oin_out(n: u64) -> freemix.types.OutputId { freemix.types.OutputId { value: n } }
+
+/// The demo show with outputs 1 to 4.
+priv fn oin_show() -> ShowState {
+    let show = ShowState.demo()
+    for n in 1..=4u64 { show.outputs.push(ShowOutput { id: oin_out(n), name: "Output ${n}" }) }
+    show
+}
+
+priv fn oin_edit(channel: u8, output: u64, included: bool) -> OverlayDeskEdit {
+    OverlayDeskEdit { channel, change: .Output { output: oin_out(output), included } }
+}
+
+/// "ok" or the issue. A refusal changes nothing.
+priv fn oin_do(mut show: ShowState, edit: OverlayDeskEdit, mut events: Vec<EngineEvent>) -> str {
+    odk_do(mut show, edit.channel, edit.change, mut events)
+}
+
+priv fn oin_quiet(mut show: ShowState, edit: OverlayDeskEdit) -> str {
+    let events: Vec<EngineEvent> = []
+    oin_do(mut show, edit, mut events)
+}
+
+test "overlay inclusion: one output of one channel changes, and saying it twice tells nothing" {
+    let show = oin_show()
+    let events: Vec<EngineEvent> = []
+    for n in 1..=8u8 {
+        let before = show.switcher.overlays.clone()
+        assert oin_do(mut show, oin_edit(n, 3, true), mut events) == "ok"
+        assert events == [EngineEvent.Switcher(.OverlayOutputInclusionChanged { channel: n, output: oin_out(3), included: true })]
+        for i in 0..8u64 { assert (show.switcher.overlays[i] == before[i]) == (i + 1 != n.to_u64()) }
+        events.clear()
+        let after = show.clone()
+        assert oin_do(mut show, oin_edit(n, 3, true), mut events) == "ok" && events.is_empty() && show == after
+    }
+    assert oin_quiet(mut show, oin_edit(2, 1, true)) == "ok"
+    assert show.switcher.overlays[1].included_outputs == [oin_out(1), oin_out(3)]
+    assert oin_quiet(mut show, oin_edit(2, 3, false)) == "ok"
+    assert show.switcher.overlays[1].included_outputs == [oin_out(1)]
+}
+
+test "overlay inclusion: the inverse gives back the same show, and live edits have none" (seed: u64, mut t: std.Tape) {
+    let show = oin_show()
+    for _ in 0..60 {
+        let edit = oin_edit(t.uint_span(1, 8).to_u8(), t.uint_span(1, 4), t.uint_span(0, 1) == 1)
+        let before = show.clone()
+        let .Some(back) = overlay_inclusion_inverse(show, edit) else { assert false; return }
+        assert !edit.is_live() && !back.is_live() && oin_quiet(mut show, edit) == "ok"
+        let edited = show.clone()
+        assert oin_quiet(mut show, back) == "ok" && show == before
+        assert oin_quiet(mut show, edit) == "ok" && show == edited
+    }
+    for change in [OverlayDeskChange.ClearQueue, .Off { cut: true }, .Take { source: odk_source(2), cut: false }] {
+        let edit = OverlayDeskEdit { channel: 1, change }
+        assert edit.is_live() && overlay_inclusion_inverse(show, edit).is_none()
+    }
+    assert overlay_inclusion_inverse(show, oin_edit(9, 1, true)).is_none()
+}
+
+test "overlay inclusion: unknown outputs, wrong channels and padlocks refuse it" {
+    let show = oin_show()
+    for output in [0u64, 5] {
+        for included in [true, false] { assert oin_quiet(mut show, oin_edit(1, output, included)) == "unknown_output" }
+    }
+    for channel in [0u8, 9] { assert oin_quiet(mut show, oin_edit(channel, 1, true)) == "invalid_channel" }
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(2), cut: true }) == "ok"
+    show.inputs[1].locked = true
+    assert oin_quiet(mut show, oin_edit(1, 1, true)) == "input_locked"
+    // Only the channel that shows the input is held.
+    assert oin_quiet(mut show, oin_edit(2, 1, true)) == "ok"
+    show.inputs[1].locked = false
+    show.project_locked = true
+    assert oin_quiet(mut show, oin_edit(2, 1, false)) == "project_locked"
+    // The padlock leaves playing alone.
+    assert odk_quiet(mut show, 1, .Off { cut: true }) == "ok"
+}
+
+test "overlay inclusion: playing the channel keeps its outputs" {
+    let show = oin_show()
+    assert oin_quiet(mut show, oin_edit(1, 2, true)) == "ok"
+    assert odk_quiet(mut show, 1, .Take { source: odk_source(2), cut: false }) == "ok"
+    assert odk_quiet(mut show, 1, .Enqueue { source: odk_source(3), at: .None }) == "ok"
+    assert odk_quiet(mut show, 1, .Next { input: input3() }) == "ok"
+    assert odk_quiet(mut show, 1, .Off { cut: true }) == "ok"
+    assert show.switcher.overlays[0].included_outputs == [oin_out(2)]
+}
+
+priv fn oin_step(show: ShowState, edit: OverlayDeskEdit) -> ShowState { ok(show, .OverlayDesk { edit }).show }
+
+test "overlay inclusion: the reducer undoes and redoes an assignment, and live edits leave no history" {
+    let start = oin_show()
+    let one = oin_step(start, oin_edit(3, 4, true))
+    let two = oin_step(one, oin_edit(3, 2, true))
+    assert two.history.undo.len() == 2 && two.switcher.overlays[2].included_outputs == [oin_out(2), oin_out(4)]
+    let back = ld_undo(two)
+    assert back.switcher == one.switcher && back.history.redo.len() == 1
+    let first = ld_undo(back)
+    assert first.switcher == start.switcher && first.history.undo.is_empty() && first.history.redo.len() == 2
+    assert ld_redo(ld_redo(first)).switcher == two.switcher
+    // Saying what is already so is no edit, so what was undone can still come back.
+    let same = ok(back, .OverlayDesk { edit: oin_edit(3, 4, true) })
+    assert same.events.is_empty() && same.show.history == back.history && ld_redo(same.show).switcher == two.switcher
+    // Playing the channel is live: no undo step, and undo leaves it on air.
+    let live = oin_step(two, OverlayDeskEdit { channel: 3, change: .Take { source: odk_source(2), cut: true } })
+    assert live.history.undo.len() == 2
+    let on = ld_undo(live).switcher.overlays[2]
+    assert on.active && on.included_outputs == [oin_out(4)]
+    assert am_class(step(two, .OverlayDesk { edit: oin_edit(3, 2, false) })) == .Some(.ProjectEdit)
+}
+
+test "overlay inclusion: a padlock holds an assignment also in undo and redo" {
+    let show = oin_step(oin_show(), oin_edit(1, 2, true))
+    show = oin_step(show, OverlayDeskEdit { channel: 1, change: .Take { source: odk_source(2), cut: true } })
+    let undone = ld_undo(show)
+    let commands: Vec<(ShowState, EngineCommand)> = [(show.clone(), .Undo { expected_edit: .None }), (undone, .Redo { expected_edit: .None }),
+        (show, .OverlayDesk { edit: oin_edit(1, 2, false) })]
+    for row in commands {
+        let held = row.0.clone()
+        held.inputs[1].locked = true
+        let out = step(held, row.1)
+        assert out.rejection.is_some() && out.show.switcher == held.switcher && out.show.history == held.history
+        let whole = row.0.clone()
+        whole.project_locked = true
+        let refused = step(whole, row.1)
+        assert refused.rejection.is_some() && refused.show.switcher == whole.switcher
+    }
+}

@@ -1,0 +1,423 @@
+namespace freemix.protocol
+
+// Designing a title (GX-001, GX-002). A native editor reads the design of one
+// title input in pages of one revision and sends back edits that are applied
+// together or not at all. The command names the revision it was made at.
+// Motion is edited through the animation desk, which shares the element ids.
+
+pub const MAX_DESIGN_ELEMENTS: u64 = 256
+pub const MAX_DESIGN_GROUPS: u64 = 64
+pub const MAX_DESIGN_FONTS: u64 = 32
+pub const MAX_DESIGN_RUNS: u64 = 64
+pub const MAX_DESIGN_EDITS: u64 = 64
+pub const MAX_DESIGN_NAME_BYTES: u64 = 128
+pub const MAX_DESIGN_SIDE: u32 = 8_192
+/// Largest encoded page or edit command. Any one record fits.
+pub const MAX_DESIGN_PAGE_BYTES: u64 = 48 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDesignColor { pub red: u8, pub green: u8, pub blue: u8, pub alpha: u8 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireDesignAlign { Start, Center, End }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireDesignWeight { Light, Regular, Medium, Bold, Black }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDesignOutline { pub color: WireDesignColor, pub width: u32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDesignShadow { pub color: WireDesignColor, pub x: i32, pub y: i32 }
+
+/// Sizes are pixels of the title's canvas.
+@derive(Eq, Show, std.Json)
+pub struct WireDesignStyle {
+    pub family: str
+    pub weight: WireDesignWeight
+    pub size: u32
+    pub color: WireDesignColor
+    pub spacing: i32
+    /// Zero for the font's own.
+    pub line_height: u32
+    pub horizontal: WireDesignAlign
+    pub vertical: WireDesignAlign
+    pub background: Option<WireDesignColor> = .None
+    pub outline: Option<WireDesignOutline> = .None
+    pub shadow: Option<WireDesignShadow> = .None
+    /// Smallest size the text may shrink to; zero keeps `size`.
+    pub fit_min: u32
+    pub width_permille: u32
+    pub max_lines: u32
+    pub ellipsis: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireDesignRun {
+    pub text: str
+    pub family: str
+    pub weight: WireDesignWeight
+    pub size: u32
+    pub color: WireDesignColor
+    pub spacing: i32
+    pub line_height: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireDesignFit { Stretch, Contain, Cover, None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireDesignShape { Rectangle, Ellipse }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireDesignClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
+
+@derive(Eq, Show, std.Json)
+pub enum WireDesignKind {
+    /// The value of `field`, or else `runs`.
+    Text { field: Option<u64>, runs: Vec<WireDesignRun> }
+    Image { field: u64, fit: WireDesignFit, placeholder: WireDesignColor }
+    Shape { shape: WireDesignShape, fill: WireDesignColor, stroke: WireDesignColor, stroke_width: u32, radius: u32 }
+    /// Title time, or the named production clock.
+    Clock { production: Option<str>, down: bool, start_ms: u64, at_ms: u64, format: WireDesignClockFormat }
+    Ticker { field: u64, right: bool, speed: u32, gap: u32, at_ms: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireDesignElement {
+    pub id: u64
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    /// Higher lies on top.
+    pub z: i32
+    pub visible: bool
+    pub opacity: u8
+    pub style: WireDesignStyle
+    /// A color field that replaces the text color or shape fill.
+    pub color_field: Option<u64> = .None
+    pub kind: WireDesignKind
+}
+
+/// `value` is the default. Live values belong to the title desk.
+@derive(Eq, Show, std.Json)
+pub struct WireDesignField {
+    pub id: u64
+    pub name: str
+    pub exposed: bool
+    pub value: WireTitleValue
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireDesignFont { pub family: str, pub weight: WireDesignWeight, pub asset: str }
+
+@derive(Eq, Show, std.Json)
+pub struct WireDesignGroup {
+    pub id: u64
+    pub name: str
+    pub parent: Option<u64> = .None
+    pub elements: Vec<u64>
+    pub visible: bool
+    pub opacity: u8
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireTitlePreset { Blank, LowerThird, Headline, NewsTicker, ScoreBug, Countdown }
+
+@derive(Eq, Show, std.Json)
+pub enum WireDesignEdit {
+    Rename { name: str }
+    Canvas { width: u32, height: u32, background: WireDesignColor }
+    Fonts { fonts: Vec<WireDesignFont> }
+    /// The puts replace the record of that number or add it.
+    PutElement { element: WireDesignElement }
+    RemoveElement { id: u64 }
+    CopyElement { id: u64, new_id: u64 }
+    PutField { field: WireDesignField }
+    RemoveField { id: u64 }
+    /// Elements it names leave the groups they were in.
+    PutGroup { group: WireDesignGroup }
+    RemoveGroup { id: u64, with_contents: bool }
+    MoveGroup { id: u64, dx: i32, dy: i32 }
+    FitGroup { id: u64, x: i32, y: i32, width: u32, height: u32 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TitleDesignCommand {
+    /// Adds title input `input`. `logo` is a project asset, for presets that
+    /// have a place for one.
+    Create { input: WireInputId, name: str, preset: WireTitlePreset, width: u32, height: u32, logo: Option<str> }
+    Edit { input: WireInputId, edits: Vec<WireDesignEdit> }
+}
+
+pub fn TitleDesignCommand.token(cmd: TitleDesignCommand) -> str {
+    match cmd { .Create { .. } => "title_design_create", .Edit { .. } => "title_design_edit" }
+}
+
+pub fn TitleDesignCommand.input(cmd: TitleDesignCommand) -> WireInputId {
+    match cmd { .Create { input, .. } | .Edit { input, .. } => input }
+}
+
+priv fn bad_design(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid title design" } }
+
+priv fn check_design_size(field: str, bytes: u64) fails { WireError } {
+    if bytes > MAX_DESIGN_PAGE_BYTES {
+        fail WireError.FieldValueTooLong { field: field.clone(), bytes, maximum: MAX_DESIGN_PAGE_BYTES }
+    }
+}
+
+priv fn check_design_count(field: str, count: u64, maximum: u64) fails { WireError } {
+    if count > maximum { fail WireError.TooManyItems { field: field.clone(), count, maximum } }
+}
+
+/// Only what keeps a record readable. The titles package judges the design.
+priv fn WireDesignElement.check(element: WireDesignElement) fails { WireError } {
+    if element.id == 0 || element.width == 0 || element.height == 0 || element.color_field == .Some(0) ||
+        !valid_label(element.name, MAX_DESIGN_NAME_BYTES) { fail bad_design("elements") }
+    match element.kind {
+        .Text { field, runs } => {
+            check_design_count("runs", runs.len(), MAX_DESIGN_RUNS)?
+            if field == .Some(0) { fail bad_design("elements") }
+        },
+        .Image { field, .. } | .Ticker { field, .. } => if field == 0 { fail bad_design("elements") },
+        .Clock { production: .Some(name), .. } => if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("elements") },
+        .Clock { .. } | .Shape { .. } => {},
+    }
+}
+
+priv fn WireDesignField.check(field: WireDesignField) fails { WireError } {
+    if field.id == 0 || !valid_label(field.name, MAX_DESIGN_NAME_BYTES) { fail bad_design("fields") }
+    let _ = check_title_value(field.value, false)?
+}
+
+priv fn WireDesignGroup.check(group: WireDesignGroup) fails { WireError } {
+    if group.id == 0 || group.parent == .Some(group.id) || group.parent == .Some(0) ||
+        !valid_label(group.name, MAX_DESIGN_NAME_BYTES) { fail bad_design("groups") }
+    check_design_count("groups", group.elements.len(), MAX_DESIGN_ELEMENTS)?
+    for id in group.elements { if id == 0 { fail bad_design("groups") } }
+}
+
+priv fn check_design_fonts(fonts: [WireDesignFont]) fails { WireError } {
+    check_design_count("fonts", fonts.len(), MAX_DESIGN_FONTS)?
+    for font in fonts {
+        if !valid_label(font.family, MAX_DESIGN_NAME_BYTES) || !valid_title_asset(font.asset) { fail bad_design("fonts") }
+    }
+}
+
+priv fn check_design_canvas(width: u32, height: u32) fails { WireError } {
+    if width == 0 || height == 0 || width > MAX_DESIGN_SIDE || height > MAX_DESIGN_SIDE { fail bad_design("canvas") }
+}
+
+pub fn TitleDesignCommand.validate(cmd: TitleDesignCommand) fails { WireError } {
+    if cmd.input().value == 0 { fail bad_design("input") }
+    match cmd {
+        .Create { name, width, height, logo, .. } => {
+            if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("name") }
+            check_design_canvas(width, height)?
+            if logo is .Some(uri) && !valid_title_asset(uri) { fail bad_design("logo") }
+        },
+        .Edit { edits, .. } => {
+            if edits.is_empty() { fail bad_design("edits") }
+            check_design_count("edits", edits.len(), MAX_DESIGN_EDITS)?
+            for edit in edits {
+                match edit {
+                    .Rename { name } => if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("name") },
+                    .Canvas { width, height, .. } => check_design_canvas(width, height)?,
+                    .Fonts { fonts } => check_design_fonts(fonts)?,
+                    .PutElement { element } => element.check()?,
+                    .PutField { field } => field.check()?,
+                    .PutGroup { group } => group.check()?,
+                    .CopyElement { id, new_id } => if id == 0 || new_id == 0 || id == new_id { fail bad_design("elements") },
+                    .RemoveElement { id } | .RemoveField { id } | .RemoveGroup { id, .. } | .MoveGroup { id, .. } =>
+                        if id == 0 { fail bad_design("edits") },
+                    .FitGroup { id, width, height, .. } => if id == 0 || width == 0 || height == 0 { fail bad_design("groups") },
+                }
+            }
+        },
+    }
+    check_design_size("edits", std.json.encode(cmd).len())?
+}
+
+// ------------------------------- reading -------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleDesignPart { Overview, Elements, Fields, Groups }
+
+/// `at` is the revision of the overview. If the show has moved on, the answer
+/// is the overview of the newer revision and the client starts over.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleDesignQuery {
+    pub input: WireInputId
+    pub part: TitleDesignPart
+    pub offset: u32
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDesignRequest {
+    pub request_id: str
+    pub query: TitleDesignQuery
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDesignOverview {
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub background: WireDesignColor
+    pub fonts: Vec<WireDesignFont>
+    pub elements: u32
+    pub fields: u32
+    pub groups: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TitleDesignReply {
+    Overview { overview: TitleDesignOverview }
+    Elements { offset: u32, rows: Vec<WireDesignElement> }
+    Fields { offset: u32, rows: Vec<WireDesignField> }
+    Groups { offset: u32, rows: Vec<WireDesignGroup> }
+    UnknownTitle
+    /// The title plays a template file, which has no editable design here.
+    NotDesigned
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDesignMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub input: WireInputId
+    pub revision: u64
+    pub reply: TitleDesignReply
+}
+
+pub fn TitleDesignRequest.validate(req: TitleDesignRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query.input.value == 0 { fail bad_design("input") }
+    if req.query.offset.to_u64() > MAX_DESIGN_ELEMENTS { fail bad_design("offset") }
+    if req.query.part == .Overview && req.query.offset != 0 { fail bad_design("offset") }
+    if req.query.part != .Overview && req.query.at.is_none() { fail bad_design("at") }
+}
+
+pub fn TitleDesignMessage.validate(msg: TitleDesignMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.input.value == 0 { fail bad_design("input") }
+    match msg.reply {
+        .Overview { overview: o } => {
+            if !valid_label(o.name, MAX_DESIGN_NAME_BYTES) { fail bad_design("name") }
+            check_design_canvas(o.width, o.height)?
+            check_design_fonts(o.fonts)?
+            check_design_count("elements", o.elements.to_u64(), MAX_DESIGN_ELEMENTS)?
+            check_design_count("fields", o.fields.to_u64(), MAX_TITLE_FIELDS)?
+            check_design_count("groups", o.groups.to_u64(), MAX_DESIGN_GROUPS)?
+        },
+        .Elements { rows, .. } => {
+            check_design_count("elements", rows.len(), MAX_DESIGN_ELEMENTS)?
+            for row in rows { row.check()? }
+        },
+        .Fields { rows, .. } => {
+            check_design_count("fields", rows.len(), MAX_TITLE_FIELDS)?
+            for row in rows { row.check()? }
+        },
+        .Groups { rows, .. } => {
+            check_design_count("groups", rows.len(), MAX_DESIGN_GROUPS)?
+            for row in rows { row.check()? }
+        },
+        .UnknownTitle | .NotDesigned => {},
+    }
+}
+
+/// One open designer's copy of a title design, put together from pages. Only
+/// a complete sheet may be edited.
+@derive(Eq, Show)
+pub struct TitleDesignSheet {
+    pub server: ServerIdentity
+    pub input: WireInputId
+    pub revision: u64 = 0
+    pub overview: Option<TitleDesignOverview> = .None
+    pub elements: Vec<WireDesignElement> = []
+    pub fields: Vec<WireDesignField> = []
+    pub groups: Vec<WireDesignGroup> = []
+    /// The title has no design to edit.
+    pub refused: bool = false
+}
+
+pub fn TitleDesignSheet.new(server: ServerIdentity, input: WireInputId) -> TitleDesignSheet {
+    TitleDesignSheet { server: server.clone(), input }
+}
+
+/// The page still missing; `None` once the sheet is complete or refused.
+pub fn TitleDesignSheet.next(sheet: TitleDesignSheet) -> Option<TitleDesignQuery> {
+    if sheet.refused { return .None }
+    let query = TitleDesignQuery { input: sheet.input, part: .Overview, offset: 0 }
+    let .Some(o) = sheet.overview else { return .Some(query) }
+    query.at = .Some(sheet.revision)
+    if sheet.fields.len() < o.fields.to_u64() {
+        query.part = .Fields
+        query.offset = sheet.fields.len().to_u32()
+    } else if sheet.elements.len() < o.elements.to_u64() {
+        query.part = .Elements
+        query.offset = sheet.elements.len().to_u32()
+    } else if sheet.groups.len() < o.groups.to_u64() {
+        query.part = .Groups
+        query.offset = sheet.groups.len().to_u32()
+    } else { return .None }
+    .Some(query)
+}
+
+pub fn TitleDesignSheet.is_complete(sheet: TitleDesignSheet) -> bool { !sheet.refused && sheet.next().is_none() }
+
+/// Forgets the design after a change to the show that may concern it.
+pub fn TitleDesignSheet.invalidate(mut sheet: TitleDesignSheet, revision: u64) {
+    if revision <= sheet.revision && sheet.overview.is_some() { return }
+    sheet = TitleDesignSheet { revision, ..TitleDesignSheet.new(sheet.server, sheet.input) }
+}
+
+/// Whether a page of `count` rows at `offset` is the next one of `have`.
+priv fn next_design_page(have: u64, total: u32, offset: u32, count: u64) -> bool fails { WireError } {
+    if offset.to_u64() != have { return false }
+    if have + count > total.to_u64() || (count == 0 && have < total.to_u64()) { fail bad_design("offset") }
+    count > 0
+}
+
+/// Adds an answer. Late, repeated and foreign answers change nothing; one of
+/// a newer revision starts the sheet over.
+pub fn TitleDesignSheet.install(mut sheet: TitleDesignSheet, msg: TitleDesignMessage) -> bool fails { WireError } {
+    if msg.server != sheet.server || msg.input != sheet.input || msg.revision < sheet.revision { return false }
+    msg.validate()?
+    let fresh = TitleDesignSheet { revision: msg.revision, ..TitleDesignSheet.new(sheet.server, sheet.input) }
+    match msg.reply {
+        .UnknownTitle | .NotDesigned => {
+            fresh.refused = true
+            sheet = fresh
+            return true
+        },
+        .Overview { overview } => {
+            if sheet.overview.is_some() && sheet.revision == msg.revision { return false }
+            fresh.overview = .Some(overview.clone())
+            sheet = fresh
+            return true
+        },
+        _ => {},
+    }
+    let .Some(o) = sheet.overview.clone() else { return false }
+    if msg.revision != sheet.revision { return false }
+    match msg.reply {
+        .Elements { offset, rows } => {
+            if !next_design_page(sheet.elements.len(), o.elements, offset, rows.len())? { return false }
+            for row in rows { sheet.elements.push(row.clone()) }
+        },
+        .Fields { offset, rows } => {
+            if !next_design_page(sheet.fields.len(), o.fields, offset, rows.len())? { return false }
+            for row in rows { sheet.fields.push(row.clone()) }
+        },
+        .Groups { offset, rows } => {
+            if !next_design_page(sheet.groups.len(), o.groups, offset, rows.len())? { return false }
+            for row in rows { sheet.groups.push(row.clone()) }
+        },
+        _ => return false,
+    }
+    true
+}

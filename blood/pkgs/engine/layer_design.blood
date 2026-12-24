@@ -229,6 +229,7 @@ priv fn replace_layer(mut show: ShowState, scene: freemix.types.SceneId, layer: 
 /// Whether a project edit changes what `scene` draws. Every Scene input
 /// showing the scene then answers with its own padlock.
 priv fn command_edits_scene(show: ShowState, command: EngineCommand, scene: freemix.types.SceneId) -> bool {
+    if scene_lifecycle_of(command) is .Some(edit) { return edit.edits_scene(scene) }
     match command {
         .EditSceneLayer { edit } => edit.scene == scene,
         .AddSceneLayer { scene: id, .. } | .UpdateSceneLayer { scene: id, .. }
@@ -354,9 +355,28 @@ priv fn replay_history(mut show: ShowState, command: EngineCommand, mut events: 
             check_locked_inputs(show, command.clone())?
             apply_title_animation(mut show, input, animation, true, mut events)?
         },
+        .PutTitleDesign { input, put } => {
+            check_locked_inputs(show, command.clone())?
+            mount_title_design(mut show, input, put, true, mut events)?
+        },
         .SetMicAutomix { config } => replay_microphones(mut show, config, mut events)?,
         .SetInputPlugins { edit } => {
             if replay_plugin_chain(mut show, edit)? { events.push(.InputPluginsChanged { input: edit.input }) }
+        },
+        .SceneLifecycle { edit } => {
+            let outputs = known_output_scenes(show)
+            let done = replay_scene_lifecycle(mut show, edit, outputs)?
+            if done is .Some(change) { events.push(.SceneLifecycleChanged { change: change.clone() }) }
+        },
+        .SetInputTriggers { edit } => {
+            let planned = replay_input_triggers(show, show.input_triggers, edit)?
+            if planned is .Some(rows) {
+                show.input_triggers = rows.clone()
+                events.push(.InputTriggersChanged { input: edit.input })
+            }
+        },
+        .StripDsp { edit } => {
+            if replay_strip_dsp(mut show, edit)? { announce_strip_dsp(edit.input, mut events) }
         },
         _ => { let _ = reduce_command(mut show, command, mut events, false)? },
     }
@@ -386,29 +406,12 @@ priv fn reshapes_layers(command: EngineCommand) -> bool {
     }
 }
 
-/// Drops entries naming a removed input. When that drops a layer's add or
-/// remove, older edits of the scene no longer line up with it: keeping them
-/// would leave an undo step that can only be refused, blocking all below it.
+/// Drops entries naming a removed input, and those that cannot run without
+/// them (see `kept_history`).
 priv fn without_input(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
-    let stale: Vec<freemix.types.SceneId> = []
-    let newest: Vec<u64> = []
-    let at = entries.len()
-    while at > 0 {
-        at -= 1
-        let entry = entries[at].clone()
-        let scene = layer_history_scene(entry.forward)
-        if command_names_input(entry.forward, input) || command_names_input(entry.inverse, input) {
-            if scene is .Some(id) && reshapes_layers(entry.forward) && !stale.contains(id) { stale.push(id) }
-            continue
-        }
-        if scene is .Some(id) && stale.contains(id) { continue }
-        newest.push(at)
-    }
+    let traces: Vec<HistoryTrace> = []
+    for entry in entries { traces.push(history_trace(entry, input)) }
     let kept: Vec<HistoryEntry> = []
-    let left = newest.len()
-    while left > 0 {
-        left -= 1
-        kept.push(entries[newest[left]].clone())
-    }
+    for at in kept_history(traces) { kept.push(entries[at].clone()) }
     move kept
 }

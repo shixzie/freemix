@@ -1,0 +1,73 @@
+namespace freemix.protocol
+
+priv fn tdp_server() -> ServerIdentity { ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" } }
+priv fn tdp_input() -> WireInputId { WireInputId { value: 3 } }
+priv fn tdp_white() -> WireDesignColor { WireDesignColor { red: 255, green: 255, blue: 255, alpha: 255 } }
+
+priv fn tdp_element(id: u64) -> WireDesignElement {
+    WireDesignElement { id, name: "Box ${id}", x: 0, y: 0, width: 10, height: 10, z: 0, visible: true, opacity: 255,
+        style: WireDesignStyle { family: "Sans", weight: .Regular, size: 20, color: tdp_white(), spacing: 0, line_height: 0,
+            horizontal: .Start, vertical: .Start, fit_min: 0, width_permille: 1_000, max_lines: 0, ellipsis: "" },
+        kind: .Shape { shape: .Rectangle, fill: tdp_white(), stroke: tdp_white(), stroke_width: 0, radius: 0 } }
+}
+
+priv fn tdp_message(revision: u64, reply: TitleDesignReply) -> TitleDesignMessage {
+    TitleDesignMessage { request_id: "q1", server: tdp_server(), input: tdp_input(), revision, reply: reply.clone() }
+}
+
+priv fn tdp_overview(elements: u32) -> TitleDesignReply {
+    .Overview { overview: TitleDesignOverview { name: "Lower", width: 100, height: 50, background: tdp_white(), fonts: [],
+        elements, fields: 0, groups: 0 } }
+}
+
+priv fn tdp_ok(edits: Vec<WireDesignEdit>) -> bool {
+    (try TitleDesignCommand.Edit { input: tdp_input(), edits: edits.clone() }.validate()).is_ok()
+}
+
+test "title author: design commands decode to themselves and are bounded" {
+    let edits: Vec<WireDesignEdit> = [.Rename { name: "New" }, .PutElement { element: tdp_element(1) }, .RemoveGroup { id: 1, with_contents: true },
+        .PutField { field: WireDesignField { id: 1, name: "Name", exposed: true, value: .Text { text: "Ana" } } },
+        .PutGroup { group: WireDesignGroup { id: 1, name: "All", elements: [1], visible: true, opacity: 9 } },
+        .Fonts { fonts: [WireDesignFont { family: "House", weight: .Bold, asset: "asset://house.ttf" }] }]
+    let command = TitleDesignCommand.Edit { input: tdp_input(), edits }
+    command.validate()?
+    assert std.json.decode<TitleDesignCommand>(std.json.encode(command))? == command
+    let none: Vec<WireDesignEdit> = []
+    assert !tdp_ok(none) && !tdp_ok([.RemoveElement { id: 0 }]) && !tdp_ok([.CopyElement { id: 1, new_id: 1 }])
+    assert !tdp_ok([.Canvas { width: 8_193, height: 10, background: tdp_white() }]) && !tdp_ok([.Rename { name: "a\nb" }])
+    assert !tdp_ok([.PutField { field: WireDesignField { id: 1, name: "Logo", exposed: true, value: .Image { asset: .Some("/tmp/a.png") } } }])
+    assert !tdp_ok([.Fonts { fonts: [WireDesignFont { family: "House", weight: .Bold, asset: "file:///a.ttf" }] }])
+    assert !tdp_ok([.PutGroup { group: WireDesignGroup { id: 1, name: "All", parent: .Some(1), elements: [], visible: true, opacity: 9 } }])
+    let many: Vec<WireDesignEdit> = []
+    for _ in 0..65u64 { many.push(.RemoveElement { id: 1 }) }
+    assert !tdp_ok(many)
+    let create = TitleDesignCommand.Create { input: tdp_input(), name: "Lower", preset: .LowerThird, width: 1920, height: 1080,
+        logo: .Some("https://example.com/a.png") }
+    assert (try create.validate()).is_err() && create.token() == "title_design_create"
+}
+
+test "title author: a sheet joins pages of one revision only" {
+    let sheet = TitleDesignSheet.new(tdp_server(), tdp_input())
+    let .Some(first) = sheet.next() else { assert false; return }
+    assert first.part == .Overview && first.at.is_none()
+    assert !sheet.install(tdp_message(4, .Elements { offset: 0, rows: [tdp_element(1)] }))?
+    assert sheet.install(tdp_message(4, tdp_overview(3)))? && !sheet.is_complete()
+    assert sheet.install(tdp_message(4, .Elements { offset: 0, rows: [tdp_element(1), tdp_element(2)] }))?
+    // Repeated, skipped, older and foreign pages change nothing.
+    assert !sheet.install(tdp_message(4, .Elements { offset: 0, rows: [tdp_element(1)] }))?
+    assert !sheet.install(tdp_message(4, .Elements { offset: 3, rows: [tdp_element(9)] }))?
+    assert !sheet.install(tdp_message(3, tdp_overview(1)))? && !sheet.install(tdp_message(5, .Elements { offset: 2, rows: [tdp_element(3)] }))?
+    let foreign = tdp_message(9, tdp_overview(0))
+    foreign.input.value = 8
+    assert !sheet.install(foreign)?
+    let .Some(query) = sheet.next() else { assert false; return }
+    assert query.part == .Elements && query.offset == 2 && query.at == .Some(4)
+    // An empty page before the end would be asked for forever.
+    assert (try sheet.install(tdp_message(4, .Elements { offset: 2, rows: [] }))).is_err()
+    assert (try sheet.install(tdp_message(4, .Elements { offset: 2, rows: [tdp_element(3), tdp_element(4)] }))).is_err()
+    assert sheet.install(tdp_message(4, .Elements { offset: 2, rows: [tdp_element(3)] }))? && sheet.is_complete()
+    assert sheet.install(tdp_message(6, tdp_overview(1)))? && sheet.elements.is_empty() && sheet.revision == 6
+    sheet.invalidate(7)
+    assert sheet.overview.is_none() && sheet.next().is_some()
+    assert sheet.install(tdp_message(8, .NotDesigned))? && sheet.next().is_none() && !sheet.is_complete()
+}

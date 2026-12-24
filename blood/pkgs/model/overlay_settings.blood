@@ -1,0 +1,81 @@
+namespace freemix.model
+
+// How the eight overlay channels of Main look and move, and which outputs
+// carry them when an output's overlay policy is `Routed` (SW-005). What a
+// channel shows and what waits in its queue belong to the running show and
+// are never saved, so every channel is off after a load.
+//
+// Only channels that differ from a fresh one are saved. These records mirror
+// the switcher package, which this one cannot depend on.
+
+pub const MAX_SAVED_OVERLAY_DURATION_FRAMES: u32 = 3_600
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedOverlayTransition {
+    Cut
+    Fade
+    Wipe
+    VerticalWipe
+    Slide
+    VerticalSlide
+    Zoom
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedOverlayPosition { FullFrame, TopLeft, TopRight, BottomLeft, BottomRight }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedOverlayBorder { None, ThinWhite, ThickWhite }
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayChannelSettings {
+    pub channel: OverlayChannel
+    pub transition: SavedOverlayTransition = SavedOverlayTransition.Cut
+    pub duration_frames: u32 = 1
+    pub position: SavedOverlayPosition = SavedOverlayPosition.FullFrame
+    pub border: SavedOverlayBorder = SavedOverlayBorder.None
+    @std.Json(omit_empty: true) pub included_outputs: Vec<freemix.types.OutputId> = []
+}
+
+/// Whether the row says no more than having no row does.
+pub fn OverlayChannelSettings.is_default(row: OverlayChannelSettings) -> bool {
+    row.transition == .Cut && row.duration_frames == 1 && row.position == .FullFrame
+        && row.border == .None && row.included_outputs.is_empty()
+}
+
+/// Channels must ascend, and every output must be one of `outputs`, once. A
+/// row that is all defaults is harmless: the next save drops it.
+pub fn validate_overlay_channels(rows: [OverlayChannelSettings], outputs: [freemix.types.OutputId]) -> () fails { ModelError } {
+    if rows.len() > MAX_OVERLAY_CHANNELS {
+        fail ModelError.TooMany { what: "overlay_channels", count: rows.len(), maximum: MAX_OVERLAY_CHANNELS }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if i > 0 && rows[i - 1].channel == row.channel {
+            fail ModelError.DuplicateId { what: "overlay_channels.channel", id: row.channel }
+        }
+        if i > 0 && rows[i - 1].channel > row.channel {
+            fail ModelError.OutOfRange { field: "overlay_channels.channel" }
+        }
+        if row.duration_frames == 0 || row.duration_frames > MAX_SAVED_OVERLAY_DURATION_FRAMES {
+            fail ModelError.OutOfRange { field: "overlay_channels.duration_frames" }
+        }
+        for j in 0..row.included_outputs.len() {
+            let id = row.included_outputs[j]
+            let known = false
+            for output in outputs { if output == id { known = true } }
+            if !known { fail ModelError.UnknownOutput { id: id.value } }
+            for k in 0..j {
+                if row.included_outputs[k] == id {
+                    fail ModelError.DuplicateReference { what: "overlay_channels.included_outputs" }
+                }
+            }
+        }
+    }
+}

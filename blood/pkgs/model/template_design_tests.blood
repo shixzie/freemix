@@ -1,0 +1,80 @@
+namespace freemix.model
+
+priv fn tdm_white() -> SavedDesignColor { SavedDesignColor { red: 255, green: 255, blue: 255 } }
+
+priv fn tdm_style() -> SavedDesignStyle {
+    SavedDesignStyle { family: "Sans", weight: .Regular, size_px: 32, color: tdm_white(), letter_spacing_px: 0, line_height_px: 0,
+        horizontal: .Start, vertical: .Center, auto_fit_min_px: 0, width_permille: 1_000, max_lines: 1, ellipsis: "" }
+}
+
+priv fn tdm_element(id: u64, kind: SavedDesignKind) -> SavedDesignElement {
+    SavedDesignElement { id: SavedTitleElement { value: id }, name: "Element ${id}", x: 0, y: 0, width: 100, height: 40, z_index: 0,
+        visible: true, opacity: 255, style: tdm_style(), kind: kind.clone() }
+}
+
+priv fn tdm_design() -> SavedTitleDesign {
+    SavedTitleDesign {
+        id: 1, name: "Lower", width: 640, height: 360, background: tdm_white(),
+        fields: [SavedDesignField { id: TitleFieldId { value: 1 }, name: "Name", value: .Text { text: "Ana" } },
+            SavedDesignField { id: TitleFieldId { value: 2 }, name: "Logo", value: .Image { asset_uri: "asset://logo.png" } }],
+        elements: [tdm_element(1, .Text { field: .Some(TitleFieldId { value: 1 }), runs: [] }),
+            tdm_element(2, .Image { field: TitleFieldId { value: 2 }, fit: .Contain, placeholder: tdm_white() }),
+            tdm_element(3, .Clock { production: .Some("Main"), down: true, start_value_ms: 5, starts_at_ms: 0, format: .MinutesSeconds })],
+        animation: SavedTitleAnimation { in_duration_ms: 0, out_duration_ms: 0, stagger_ms: 0, tracks: [] },
+        fonts: [SavedDesignFont { family: "House", weight: .Bold, asset_uri: "asset://house.ttf" }],
+        groups: [SavedDesignGroup { id: 1, name: "All", elements: [SavedTitleElement { value: 1 }] }],
+    }
+}
+
+priv fn tdm_ok(design: SavedTitleDesign) -> bool { (try design.validate()).is_ok() }
+
+test "title author: a saved design keeps every value through its text" {
+    let design = tdm_design()
+    design.validate()?
+    let text = std.json.encode(design)
+    let back = std.json.decode<SavedTitleDesign>(text)?
+    assert back == design && std.json.encode(back) == text
+    assert design.assets() == ["asset://logo.png", "asset://house.ttf"].to_vec()
+}
+
+test "title author: a saved design refuses what a title could not play" {
+    let bad: Vec<SavedTitleDesign> = []
+    for i in 0..14u64 {
+        let d = tdm_design()
+        match i {
+            0 => d.id = 0,
+            1 => d.name = " ",
+            2 => d.width = 8_193,
+            3 => d.fields[1].id.value = 1,
+            4 => d.elements[1].id.value = 1,
+            5 => d.fields[1].value = .Image { asset_uri: "/home/me/logo.png" },
+            6 => d.fields[1].value = .Number { value: 1 },
+            7 => d.elements[0].kind = .Text { field: .None, runs: [] },
+            8 => d.elements[0].color_field = .Some(TitleFieldId { value: 1 }),
+            9 => d.elements[0].style.size_px = 0,
+            10 => d.groups[0].parent = .Some(1),
+            11 => d.groups[0].elements.push(SavedTitleElement { value: 9 }),
+            12 => d.fonts.push(d.fonts[0].clone()),
+            _ => d.elements[0].kind = .Shape { shape: .Rectangle, fill: tdm_white(), stroke: tdm_white(), stroke_px: 0, radius_px: 21 },
+        }
+        bad.push(d)
+    }
+    for d in bad { assert !tdm_ok(d) }
+    assert tdm_ok(tdm_design())
+}
+
+test "title author: a title has a template file or a design whose fields and motion fit" {
+    let none: Vec<TitleFieldEntry> = []
+    assert (try check_title_design("asset://lower.fmtitle", .None, none, .None)).is_ok()
+    assert (try check_title_design("", .None, none, .None)).is_err()
+    assert (try check_title_design("", .Some(tdm_design()), none, .None)).is_ok()
+    assert (try check_title_design("asset://lower.fmtitle", .Some(tdm_design()), none, .None)).is_err()
+    let entry = TitleFieldEntry { id: TitleFieldId { value: 1 }, value: .Text { text: "Bo" }, revision: 1 }
+    assert (try check_title_design("", .Some(tdm_design()), [entry], .None)).is_ok()
+    let wrong = TitleFieldEntry { id: TitleFieldId { value: 1 }, value: .Number { value: 1 }, revision: 1 }
+    assert (try check_title_design("", .Some(tdm_design()), [wrong], .None)).is_err()
+    let moves = SavedTitleAnimation { in_duration_ms: 1, out_duration_ms: 1, stagger_ms: 0, tracks: [
+        SavedTitleTrack { element: SavedTitleElement { value: 9 }, property: .Scale,
+            keyframes: [SavedTitleKeyframe { time_ms: 0, value: 1, easing: .Linear }] }] }
+    assert (try check_title_design("", .Some(tdm_design()), none, .Some(moves))).is_err()
+}

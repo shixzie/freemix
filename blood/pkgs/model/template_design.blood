@@ -1,0 +1,345 @@
+namespace freemix.model
+
+// A title design as a project holds it. The project keeps the design itself,
+// so a title made here needs no template file to reopen. These records mirror
+// the titles package, which this one cannot depend on. Field defaults reuse
+// the saved field values and motion reuses `SavedTitleAnimation`.
+
+pub const MAX_SAVED_DESIGN_ELEMENTS: u64 = 256
+pub const MAX_SAVED_DESIGN_GROUPS: u64 = 64
+pub const MAX_SAVED_DESIGN_GROUP_DEPTH: u64 = 8
+pub const MAX_SAVED_DESIGN_FONTS: u64 = 32
+pub const MAX_SAVED_DESIGN_RUNS: u64 = 64
+pub const MAX_SAVED_DESIGN_NAME_BYTES: u64 = 128
+pub const MAX_SAVED_DESIGN_SIDE: u32 = 8_192
+pub const MAX_SAVED_DESIGN_BYTES: u64 = 256 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedDesignColor {
+    pub red: u8
+    pub green: u8
+    pub blue: u8
+    pub alpha: u8 = 255
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedDesignAlign { Start, Center, End }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedDesignWeight { Light, Regular, Medium, Bold, Black }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedDesignOutline { pub color: SavedDesignColor, pub width_px: u32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedDesignShadow { pub color: SavedDesignColor, pub x_px: i32, pub y_px: i32 }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignStyle {
+    pub family: str
+    pub weight: SavedDesignWeight
+    pub size_px: u32
+    pub color: SavedDesignColor
+    pub letter_spacing_px: i32
+    pub line_height_px: u32
+    pub horizontal: SavedDesignAlign
+    pub vertical: SavedDesignAlign
+    @std.Json(omit_empty: true) pub background: Option<SavedDesignColor> = .None
+    @std.Json(omit_empty: true) pub outline: Option<SavedDesignOutline> = .None
+    @std.Json(omit_empty: true) pub shadow: Option<SavedDesignShadow> = .None
+    pub auto_fit_min_px: u32
+    pub width_permille: u64
+    pub max_lines: u32
+    pub ellipsis: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignRun {
+    pub text: str
+    pub family: str
+    pub weight: SavedDesignWeight
+    pub size_px: u32
+    pub color: SavedDesignColor
+    pub letter_spacing_px: i32
+    pub line_height_px: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedDesignFit { Stretch, Contain, Cover, None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedDesignShape { Rectangle, Ellipse }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedDesignClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
+
+@derive(Eq, Show, std.Json)
+pub enum SavedDesignKind {
+    Text { field: Option<TitleFieldId>, runs: Vec<SavedDesignRun> }
+    Image { field: TitleFieldId, fit: SavedDesignFit, placeholder: SavedDesignColor }
+    Shape { shape: SavedDesignShape, fill: SavedDesignColor, stroke: SavedDesignColor, stroke_px: u32, radius_px: u32 }
+    /// Runs on title time, or on the named production clock.
+    Clock { production: Option<str>, down: bool, start_value_ms: u64, starts_at_ms: u64, format: SavedDesignClockFormat }
+    Ticker { field: TitleFieldId, right: bool, speed: u32, gap_px: u32, starts_at_ms: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignElement {
+    pub id: SavedTitleElement
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub z_index: i32
+    pub visible: bool
+    pub opacity: u8
+    pub style: SavedDesignStyle
+    @std.Json(omit_empty: true) pub color_field: Option<TitleFieldId> = .None
+    pub kind: SavedDesignKind
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignField {
+    pub id: TitleFieldId
+    pub name: str
+    pub value: TitleFieldValue
+    pub exposed: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignFont {
+    pub family: str
+    pub weight: SavedDesignWeight
+    pub asset_uri: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignGroup {
+    pub id: u64
+    pub name: str
+    @std.Json(omit_empty: true) pub parent: Option<u64> = .None
+    pub elements: Vec<SavedTitleElement>
+    pub visible: bool = true
+    pub opacity: u8 = 255
+}
+
+/// One title input's own design. While it is there the input has no template
+/// file: `TitleInput.template_uri` is empty.
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleDesign {
+    pub id: u64
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub background: SavedDesignColor
+    pub fields: Vec<SavedDesignField>
+    pub elements: Vec<SavedDesignElement>
+    pub animation: SavedTitleAnimation
+    pub fonts: Vec<SavedDesignFont> = []
+    pub groups: Vec<SavedDesignGroup> = []
+}
+
+priv fn design_count(what: str, count: u64, maximum: u64) fails { ModelError } {
+    if count > maximum { fail ModelError.TooMany { what: what.clone(), count, maximum } }
+}
+
+priv fn design_name(what: str, name: str) fails { ModelError } {
+    if name.trim().is_empty() { fail ModelError.EmptyName { what: what.clone() } }
+    if name.len() > MAX_SAVED_DESIGN_NAME_BYTES {
+        fail ModelError.NameTooLong { what: what.clone(), bytes: name.len(), maximum: MAX_SAVED_DESIGN_NAME_BYTES }
+    }
+    for c in name.chars() { if c < 32 || c == 127 { fail ModelError.Invalid { field: what.clone(), detail: "control character" } } }
+}
+
+priv fn design_range(good: bool, field: str) fails { ModelError } {
+    if !good { fail ModelError.OutOfRange { field: field.clone() } }
+}
+
+/// The field's default must be one of the kinds the element can show.
+priv fn design_source(design: SavedTitleDesign, id: TitleFieldId, picture: bool, color: bool) fails { ModelError } {
+    for field in design.fields {
+        if field.id != id { continue }
+        let good = match field.value {
+            .Text { .. } | .Number { .. } => !picture && !color,
+            .Image { .. } => picture,
+            .Color { .. } => color,
+        }
+        if !good { fail ModelError.TypeMismatch { field: "design.elements.field" } }
+        return
+    }
+    fail ModelError.Invalid { field: "design.elements.field", detail: "unknown field ${id.value}" }
+}
+
+priv fn design_type(family: str, size_px: u32, spacing: i32, line: u32) fails { ModelError } {
+    if family.trim().is_empty() { fail ModelError.EmptyName { what: "design.font" } }
+    design_range(size_px >= 1 && size_px <= 512 && spacing >= -512 && spacing <= 512 && line <= 2_048, "design.font")?
+}
+
+priv fn check_design_element(design: SavedTitleDesign, element: SavedDesignElement) fails { ModelError } {
+    design_name("design.elements.name", element.name)?
+    let most: i32 = 32_768
+    design_range(element.width >= 1 && element.width <= 32_768 && element.height >= 1 && element.height <= 32_768 &&
+        element.x >= -most && element.x <= most && element.y >= -most && element.y <= most, "design.elements.bounds")?
+    let style = element.style
+    design_type(style.family, style.size_px, style.letter_spacing_px, style.line_height_px)?
+    design_range(style.width_permille >= 1 && style.width_permille <= 4_000 && style.auto_fit_min_px <= style.size_px,
+        "design.elements.style")?
+    if style.outline is .Some(o) { design_range(o.width_px >= 1 && o.width_px <= 8, "design.elements.outline")? }
+    if style.shadow is .Some(s) {
+        design_range(s.x_px >= -512 && s.x_px <= 512 && s.y_px >= -512 && s.y_px <= 512, "design.elements.shadow")?
+    }
+    if element.color_field is .Some(id) { design_source(design, id, false, true)? }
+    match element.kind {
+        .Text { field, runs } => {
+            if field is .Some(id) { design_source(design, id, false, false)? }
+            else if runs.is_empty() { fail ModelError.TooFew { what: "design.elements.runs", got: 0, required: 1 } }
+            design_count("design.elements.runs", runs.len(), MAX_SAVED_DESIGN_RUNS)?
+            let chars: u64 = 0
+            for run in runs {
+                design_type(run.family, run.size_px, run.letter_spacing_px, run.line_height_px)?
+                for _ in run.text.chars() { chars += 1 }
+            }
+            design_range(chars <= MAX_TITLE_TEXT_CHARS, "design.elements.runs")?
+        },
+        .Image { field, .. } => design_source(design, field, true, false)?,
+        .Shape { shape, stroke_px, radius_px, .. } => {
+            design_range(stroke_px <= std.num.max(element.width, element.height), "design.elements.stroke")?
+            design_range(shape == .Ellipse || radius_px <= std.num.min(element.width, element.height) / 2, "design.elements.radius")?
+        },
+        .Clock { production, start_value_ms, .. } => {
+            if production is .Some(name) { design_name("design.elements.clock", name)? }
+            design_range(start_value_ms <= 360_000_000, "design.elements.clock")?
+        },
+        .Ticker { field, speed, gap_px, .. } => {
+            design_source(design, field, false, false)?
+            design_range(speed >= 1 && speed <= 100_000 && gap_px <= 4_096, "design.elements.ticker")?
+        },
+    }
+}
+
+priv fn check_design_groups(design: SavedTitleDesign) fails { ModelError } {
+    let members: Map<u64, bool> = Map.new()
+    for group in design.groups {
+        design_name("design.groups.name", group.name)?
+        for element in group.elements {
+            if members.contains(element.value) { fail ModelError.DuplicateReference { what: "design.groups.elements" } }
+            members.insert(element.value, true)
+            if !(design.elements.any { e => e.id == element }) {
+                fail ModelError.Invalid { field: "design.groups.elements", detail: "unknown element ${element.value}" }
+            }
+        }
+        // A circle never ends, so it is found as too much depth.
+        let depth: u64 = 1
+        let at = group.parent
+        while at is .Some(parent) {
+            depth += 1
+            if depth > MAX_SAVED_DESIGN_GROUP_DEPTH { fail ModelError.Cycle { what: "design.groups.parent" } }
+            let next: Option<Option<u64>> = .None
+            for other in design.groups { if other.id == parent { next = .Some(other.parent) } }
+            let .Some(up) = next else { fail ModelError.Invalid { field: "design.groups.parent", detail: "unknown group ${parent}" } }
+            at = up
+        }
+    }
+}
+
+priv fn design_ids(what: str, ids: Vec<u64>) fails { ModelError } {
+    let seen: Map<u64, bool> = Map.new()
+    for id in ids {
+        if id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if seen.contains(id) { fail ModelError.DuplicateId { what: what.clone(), id } }
+        seen.insert(id, true)
+    }
+}
+
+/// Everything a load or a save requires. What passes here, the titles package
+/// accepts too.
+pub fn SavedTitleDesign.validate(design: SavedTitleDesign) fails { ModelError } {
+    design_count("design.elements", design.elements.len(), MAX_SAVED_DESIGN_ELEMENTS)?
+    design_count("design.fields", design.fields.len(), MAX_TITLE_FIELDS)?
+    design_count("design.groups", design.groups.len(), MAX_SAVED_DESIGN_GROUPS)?
+    design_count("design.fonts", design.fonts.len(), MAX_SAVED_DESIGN_FONTS)?
+    if design.id == 0 { fail ModelError.InvalidId { value: 0 } }
+    design_name("design.name", design.name)?
+    design_range(design.width >= 1 && design.width <= MAX_SAVED_DESIGN_SIDE && design.height >= 1 &&
+        design.height <= MAX_SAVED_DESIGN_SIDE, "design.canvas")?
+    design_ids("design.fields", design.fields.map { f => f.id.value })?
+    design_ids("design.elements", design.elements.map { e => e.id.value })?
+    design_ids("design.groups", design.groups.map { g => g.id })?
+    let content: u64 = 0
+    for field in design.fields {
+        design_name("design.fields.name", field.name)?
+        content += field.value.content_bytes()
+        match field.value {
+            .Text { text } => {
+                let chars: u64 = 0
+                for _ in text.chars() { chars += 1 }
+                design_range(chars <= MAX_TITLE_TEXT_CHARS, "design.fields.value")?
+            },
+            .Image { asset_uri } => design_range(validate_asset_uri(asset_uri, 2_048), "design.fields.asset_uri")?,
+            .Number { .. } | .Color { .. } => {},
+        }
+    }
+    design_range(content <= 12_288, "design.fields")?
+    for i in 0..design.fonts.len() {
+        let font = design.fonts[i]
+        design_name("design.fonts.family", font.family)?
+        design_range(validate_asset_uri(font.asset_uri, 2_048), "design.fonts.asset_uri")?
+        for j in 0..i {
+            if design.fonts[j].family == font.family && design.fonts[j].weight == font.weight {
+                fail ModelError.DuplicateReference { what: "design.fonts" }
+            }
+        }
+    }
+    for element in design.elements { check_design_element(design, element)? }
+    check_design_groups(design)?
+    design.animation.validate()?
+    for track in design.animation.tracks {
+        if !(design.elements.any { e => e.id == track.element }) {
+            fail ModelError.Invalid { field: "design.animation", detail: "unknown element ${track.element.value}" }
+        }
+    }
+    let bytes = std.json.encode(design).len()
+    design_count("design.bytes", bytes, MAX_SAVED_DESIGN_BYTES)?
+}
+
+/// A title input has either a template file or its own design. A field or a
+/// motion override must fit the design, or the title would not open.
+pub fn check_title_design(template_uri: str, design: Option<SavedTitleDesign>, fields: [TitleFieldEntry],
+    animation: Option<SavedTitleAnimation>) fails { ModelError } {
+    let .Some(own) = design else {
+        if template_uri.trim().is_empty() { fail ModelError.EmptyName { what: "kind.title.template_uri" } }
+        return
+    }
+    if !template_uri.is_empty() { fail ModelError.Invalid { field: "kind.title.template_uri", detail: "a designed title has no template file" } }
+    own.validate()?
+    for entry in fields {
+        let found = false
+        for field in own.fields {
+            if field.id != entry.id { continue }
+            found = match (field.value, entry.value) {
+                (.Text { .. }, .Text { .. }) | (.Number { .. }, .Number { .. }) | (.Color { .. }, .Color { .. })
+                | (.Image { .. }, .Image { .. }) => true,
+                _ => false,
+            }
+        }
+        if !found { fail ModelError.TypeMismatch { field: "kind.title.fields" } }
+    }
+    if animation is .Some(moves) {
+        for track in moves.tracks {
+            if !(own.elements.any { e => e.id == track.element }) {
+                fail ModelError.Invalid { field: "kind.title.animation", detail: "unknown element ${track.element.value}" }
+            }
+        }
+    }
+}
+
+/// Every asset the design names, each once, for bundle checks and export.
+pub fn SavedTitleDesign.assets(design: SavedTitleDesign) -> Vec<str> {
+    let out: Vec<str> = []
+    for field in design.fields {
+        if field.value is .Image { asset_uri } && !out.contains(asset_uri) { out.push(asset_uri.clone()) }
+    }
+    for font in design.fonts { if !out.contains(font.asset_uri) { out.push(font.asset_uri.clone()) } }
+    out
+}

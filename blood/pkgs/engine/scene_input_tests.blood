@@ -1,0 +1,87 @@
+namespace freemix.engine
+
+priv fn si_issue(show: ShowState, scene: u64) -> str {
+    let .Err(why) = scene_input_definition(show, ld_scene(scene)) else { return "" }
+    "${why.fields[0].field} ${why.fields[0].code}"
+}
+
+test "scene input: the source and the saved kind name the same scene" {
+    let .Ok(definition) = scene_input_definition(ld_show(), ld_scene(2)) else { assert false; return }
+    assert definition.source == .Scene { scene: ld_scene(2) }
+    assert definition.kind == .Some(.Scene { scene_id: ld_scene(2), audio_source: .None })
+    assert definition.requirements.is_empty() && definition.playback.is_none() && definition.channel_map.is_none()
+}
+
+priv fn si_add(scene: u64) -> EngineCommand {
+    .Catalogue { edit: .CreateScene { input: input5(), name: "Inner view", scene: ld_scene(scene) } }
+}
+
+priv fn si_code(out: StepOutcome) -> str {
+    let .Some(why) = out.rejection else { return "" }
+    if why.fields.is_empty() { why.message.clone() } else { "${why.fields[0].field} ${why.fields[0].code}" }
+}
+
+test "scene input: adding one is one step that undo takes away and redo brings back" {
+    let show = ld_show()
+    let made = ok(show, si_add(2))
+    assert made.events == [EngineEvent.CatalogueChanged { operation: .Create, inputs: [input5()], refused: [] }].to_vec()
+    let row = made.show.inputs[4]
+    assert row.id == input5() && row.name == "Inner view" && row.source == .Scene { scene: ld_scene(2) }
+    assert row.saved_kind == .Some(.Scene { scene_id: ld_scene(2), audio_source: .None }) && !row.frozen
+    assert made.show.history.undo.len() == 1 && made.show.scenes == show.scenes
+    let undone = ok(made.show, .Undo { expected_edit: .None }).show
+    assert undone.inputs == show.inputs && undone.switcher.inputs == show.switcher.inputs
+    let redone = ok(undone, .Redo { expected_edit: .None }).show
+    assert redone.inputs[4].source == row.source && redone.inputs[4].saved_kind == row.saved_kind
+    assert redone.inputs[4].generation > row.generation
+}
+
+test "scene input: a refused one leaves the show alone" {
+    let show = ld_show()
+    let gone = refused(show, si_add(9))
+    assert si_code(gone) == "source unknown_scene" && gone.show == show
+    assert si_code(refused(show, si_add(0))) == "source invalid_scene_id"
+    let taken = refused(show, .Catalogue { edit: .CreateScene { input: input4(), name: "Other", scene: ld_scene(2) } })
+    assert si_code(taken) == "input duplicate_input"
+    show.project_locked = true
+    let _ = refused(show, si_add(2))
+}
+
+test "scene input: no loop, neither by adding the input nor by a later layer" {
+    let show = ld_show()
+    // A scene that names an input before it is there, directly or through another scene.
+    let odd = show.clone()
+    odd.scenes[1].layers.push(ld_layer(8, .Input { id: input5() }))
+    assert si_code(refused(odd, si_add(2))) == "source source_cycle"
+    odd.scenes[0].layers.push(ld_layer(9, .Scene { id: ld_scene(2) }))
+    assert si_code(refused(odd, si_add(1))) == "source source_cycle"
+    // Afterwards the scene cannot take the input that shows it, but another scene can.
+    let made = ok(show, si_add(2)).show
+    let layer = freemix.model.SceneLayerChange.Add { index: 0, layer: ld_layer(9, .Input { id: input5() }) }
+    let inside = refused(made, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(9), change: layer } })
+    assert si_code(inside) == "spec source_cycle"
+    let _ = ok(made, ld_add(.Input { id: input5() }))
+}
+
+test "scene input: a scene in use cannot be removed, and its input cannot become another source" {
+    let made = ok(ld_show(), si_add(2)).show
+    let _ = refused(made, .SceneLifecycle { edit: .Remove { scene: ld_scene(2) } })
+    let swap = refused(made, .Catalogue { edit: .Replace { input: input5(), source: .Generator {} } })
+    assert si_code(swap) == "source not_replaceable"
+    let .Ok(definition) = scene_input_definition(made, ld_scene(2)) else { assert false; return }
+    // Not even history turns an ordinary input into a scene.
+    let events: Vec<EngineEvent> = []
+    let draft = made.clone()
+    assert replace_definition(mut draft, input4(), definition, mut events).is_err() && events.is_empty() && draft == made
+}
+
+test "scene input: history that adds one names the input" {
+    let edit = CatalogueEdit.CreateScene { input: input5(), name: "A", scene: ld_scene(2) }
+    assert edit.names_input(input5()) && !edit.names_input(input4()) && !edit.edits_existing(input5())
+}
+
+test "scene input: a scene that is not in the show is refused" {
+    assert si_issue(ld_show(), 2) == ""
+    assert si_issue(ld_show(), 0) == "source invalid_scene_id"
+    assert si_issue(ld_show(), 9) == "source unknown_scene"
+}

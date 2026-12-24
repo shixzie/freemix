@@ -1,0 +1,518 @@
+namespace freemix.engine
+
+// Editing the project's cue lists (RC-017, RC-010). An edit lands whole or
+// not at all, changes only `ShowState.cues`, and never fires or arms
+// anything. A list stays closed to edits while a timer can still reach it:
+// that timer was started with the rights its steps needed at that time.
+
+@derive(Eq, Show, std.Json)
+pub enum CueListChange {
+    /// `disabled` names cues of `list` that come back disabled. Only an
+    /// inverse fills it, here and below.
+    Create { list: freemix.model.CueList, index: Option<u64> = .None, disabled: Vec<u64> = [] }
+    /// Allowed while the list runs.
+    Rename { list: u64, name: str }
+    /// The whole definition. Cues that stay keep their enabled flag.
+    Replace { list: freemix.model.CueList, disabled: Vec<u64> = [] }
+    /// Replaces the cue with this ID where it stands, or adds it at `index`
+    /// (the end without one).
+    PutCue { list: u64, cue: freemix.model.Cue, index: Option<u64> = .None, disabled: bool = false }
+    /// `index` is the cue's position afterwards.
+    MoveCue { list: u64, cue: u64, index: u64 }
+    RemoveCue { list: u64, cue: u64 }
+    Remove { list: u64 }
+    /// Every list once, in the new order. Allowed while lists run.
+    Reorder { lists: Vec<u64> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueListEdit {
+    pub change: CueListChange
+    /// Set only by `cue_edit_inverse`. What the project held before may come
+    /// back even if it could not run; a peer's edit must never set this.
+    pub restoring: bool = false
+}
+
+/// The rows after an edit, and the lists whose definition or availability
+/// changed, each once.
+@derive(Eq, Show)
+pub struct CueEditPlan {
+    pub cues: Vec<ShowCueList>
+    pub changed: Vec<u64>
+}
+
+// ------------------------------- protection -------------------------------
+
+/// Lists that the steps of `row` fire directly.
+priv fn cue_row_fires(row: ShowCueList) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if row.saved is .Some(saved) {
+        for cue in saved.cues { for action in cue.actions { if action is .Cue { list, .. } { out.push(list) } } }
+        return out
+    }
+    // The stack's cue verb always means list 1.
+    for cue in row.stack.cues { for item in cue.steps { if item is .Action(.CueGo { .. }) { out.push(1) } } }
+    out
+}
+
+/// The list whose running or held timer can still reach `list`, if any. Stop
+/// it before editing. A list that cannot run has no such timer.
+pub fn cue_edit_busy(show: ShowState, list: u64) -> Option<u64> {
+    for row in show.cues {
+        if row.unavailable.is_some() { continue }
+        if row.state.pending.is_none() && row.state.armed.is_none() && row.held.is_none() { continue }
+        let open: Vec<u64> = [row.list]
+        let at: u64 = 0
+        while at < open.len() {
+            if open[at] == list { return .Some(row.list) }
+            if show.cue_list_index(open[at]) is .Some(i) {
+                for next in cue_row_fires(show.cues[i]) { if !open.contains(next) { open.push(next) } }
+            }
+            at += 1
+        }
+    }
+    .None
+}
+
+priv fn cue_in_use(field: str, message: str) -> freemix.command.Rejection { reject_conflict(field, "cue_reference", message) }
+
+/// What still fires a cue in `gone`, or uses the list when `whole`.
+priv fn cue_still_used(lists: Vec<freemix.model.CueList>, shortcuts: Vec<freemix.model.Shortcut>, list: u64, gone: Vec<u64>,
+    whole: bool) -> Option<freemix.command.Rejection> {
+    let field = if whole { "list" } else { "cue" }
+    for other in lists {
+        for cue in other.cues {
+            for action in cue.actions {
+                if action is .Cue { list: to, cue: fired } && to == list && (whole || gone.contains(fired)) {
+                    return .Some(cue_in_use(field, "cue ${fired} of list ${list} is fired by cue ${cue.id} of list ${other.id}"))
+                }
+            }
+        }
+    }
+    for shortcut in shortcuts {
+        let used = match shortcut.action {
+            .Actions { actions } => actions.any { action =>
+                action is .Cue { list: to, cue: fired } && to == list && (whole || gone.contains(fired))
+            },
+            .Cue { list: to, operation: .Go { cue: .Some(fired) } } => to == list && (whole || gone.contains(fired)),
+            .Cue { list: to, .. } => whole && to == list,
+            .Script { .. } => false,
+        }
+        if used { return .Some(cue_in_use(field, "shortcut ${shortcut.id} uses this ${field}")) }
+    }
+    .None
+}
+
+// ------------------------------- validation -------------------------------
+
+priv fn cue_edit_shape(why: freemix.model.ModelError) -> freemix.command.Rejection {
+    match why {
+        .TooMany { maximum, .. } => rejection_with(.ResourceExhausted, "cue", "too_many", "at most ${maximum} fit here"),
+        .DuplicateId { id, .. } => reject_invalid("cue", "duplicate_id", "cue ${id} is in the list twice"),
+        .EmptyName { .. } => reject_invalid("name", "invalid_name", "a name needs 1 to 64 bytes without control characters"),
+        .InvalidId { .. } => reject_invalid("id", "invalid_id", "list and cue IDs must be nonzero"),
+        .OutOfRange { .. } => reject_invalid("steps", "out_of_range", "a step's value is out of range"),
+        _ => reject_invalid("list", "invalid_list", "the cue list is invalid"),
+    }
+}
+
+priv fn cue_edit_title(row: ShowInput) -> bool {
+    match row.saved_kind { .Some(.Title { .. }) => true, .Some(_) => false, .None => row.source is .Title }
+}
+
+priv fn cue_edit_media(row: ShowInput) -> bool {
+    match row.saved_kind { .Some(.Media { .. }) => true, .Some(_) => false, .None => row.source is .Media { .. } }
+}
+
+priv fn cue_step_input(show: ShowState, action: freemix.model.CueAction) -> Option<freemix.command.Rejection> {
+    let .Some(input) = action.input() else { return .None }
+    let .Some(at) = show.input_index(input) else { return .Some(reject_unknown_input(input)) }
+    // The project would not open again with such a step.
+    if action.is_title() && !cue_edit_title(show.inputs[at]) {
+        return .Some(reject_invalid("input", "not_a_title", "input ${input.value} is not a title"))
+    }
+    if action.is_media() && !cue_edit_media(show.inputs[at]) {
+        return .Some(reject_invalid("input", "not_media", "input ${input.value} is not a media file"))
+    }
+    let field: Option<u64> = match action {
+        .TitleText { field, .. } | .TitleNumber { field, .. } => .Some(field),
+        _ => .None,
+    }
+    if field is .Some(id) && show.title_index(input) is .Some(i) &&
+        show.titles[i].runtime.scene.fields.field_index(freemix.titles.FieldId.new(id)).is_none() {
+        return .Some(reject_not_found("field", "unknown_field", "title has no such field"))
+    }
+    .None
+}
+
+/// Why `cue` may not be saved with this new step.
+priv fn cue_new_step(show: ShowState, lists: Vec<freemix.model.CueList>, cue: u64, at: u64, action: freemix.model.CueAction)
+    -> Option<freemix.command.Rejection> {
+    if cue_step_input(show, action) is .Some(why) { return .Some(why) }
+    let .Some(why) = cue_action_problem(show, lists, cue, at, action) else { return .None }
+    .Some(match why {
+        // Neither runs from a cue yet, and one such step would stop the whole
+        // list. So no edit can hand a script to whoever fires the cue.
+        .Script { .. } => reject_unavailable("steps", "script_unsupported", "a cue cannot run a script"),
+        .Page { .. } => reject_unavailable("steps", "page_unsupported", "a cue cannot turn pages"),
+        .MissingStream { target, .. } => reject_not_found("target", "unknown_stream", "stream target ${target} does not exist"),
+        .MissingCue { list, target, .. } => reject_not_found("cue", "missing_cue", "cue ${target} of list ${list} does not exist"),
+        _ => reject_invalid("steps", why.token(), "step ${at + 1} of cue ${cue} cannot run"),
+    })
+}
+
+/// Checks what the edit adds to `list`. A step its cue already had may stay
+/// as it is, so a list that cannot run can be repaired one cue at a time.
+priv fn cue_edit_steps(show: ShowState, lists: Vec<freemix.model.CueList>, old: Option<freemix.model.CueList>,
+    list: freemix.model.CueList, restoring: bool) -> Result<(), freemix.command.Rejection> {
+    for cue in list.cues {
+        let before: Vec<freemix.model.CueAction> = []
+        if old is .Some(was) && was.cue(cue.id) is .Some(same) { before = same.actions.clone() }
+        for i in 0..cue.actions.len() {
+            let action = cue.actions[i]
+            if before.contains(action) { continue }
+            if restoring {
+                if action.input() is .Some(input) && !show.has_input(input) { return .Err(reject_unknown_input(input)) }
+                continue
+            }
+            if cue_new_step(show, lists, cue.id, i, action) is .Some(why) { return .Err(why) }
+        }
+    }
+    .Ok(())
+}
+
+/// List and cue of every cue that leads back to itself or to such a cue.
+priv fn cue_looping(lists: Vec<freemix.model.CueList>, cursors: Vec<freemix.model.CueCursor>) -> Vec<(u64, u64)> {
+    let graph = cue_graph(lists, cursors)
+    let out: Vec<(u64, u64)> = []
+    let node: u64 = 0
+    for list in lists {
+        for cue in list.cues {
+            if cue_graph_loops(mut graph, node) { out.push((list.id, cue.id)) }
+            node += 1
+        }
+    }
+    out
+}
+
+// ------------------------------- run state -------------------------------
+
+priv fn cue_disabled_ids(row: ShowCueList) -> Vec<u64> {
+    // An unavailable list turns every cue off in its stack.
+    if row.unavailable.is_some() { return if row.held is .Some(held) { held.disabled.clone() } else { [] } }
+    let out: Vec<u64> = []
+    for cue in row.stack.cues { if !cue.enabled { out.push(cue.id) } }
+    out
+}
+
+priv fn cue_kept_cursor(row: ShowCueList, frame: u64) -> Option<freemix.model.CueCursor> {
+    if row.unavailable.is_some() { row.held.clone() } else { .Some(cue_row_cursor(row, frame)) }
+}
+
+priv fn cue_first_on(list: freemix.model.CueList, from: u64, disabled: Vec<u64>) -> Option<u64> {
+    for i in from..list.cues.len() { if !disabled.contains(list.cues[i].id) { return .Some(list.cues[i].id) } }
+    .None
+}
+
+/// Where the edited list stands. It has no timers: a list with one that could
+/// run is refused before this, and one of a list that could not is dropped.
+priv fn cue_edited_cursor(row: Option<ShowCueList>, old: Option<freemix.model.CueList>, list: freemix.model.CueList,
+    added: Vec<u64>, frame: u64) -> Option<freemix.model.CueCursor> {
+    let out = freemix.model.CueCursor { list: list.id, frame }
+    let was: Option<freemix.model.CueCursor> = .None
+    let kept_off: Vec<u64> = []
+    if row is .Some(r) {
+        was = cue_kept_cursor(r, frame)
+        kept_off = cue_disabled_ids(r)
+    }
+    for cue in list.cues {
+        let stays = old is .Some(o) && o.position(cue.id).is_some()
+        if (if stays { kept_off.contains(cue.id) } else { added.contains(cue.id) }) { out.disabled.push(cue.id) }
+    }
+    out.disabled.sort()
+    let first = cue_first_on(list, 0, out.disabled)
+    out.standby = first
+    if was is .Some(w) && old is .Some(o) {
+        // A list that has not run yet still starts at its first cue.
+        let fresh = w.live.is_none() && w.played.is_empty() && w.standby == cue_first_on(o, 0, kept_off)
+        if !fresh {
+            out.standby = .None
+            // The cue on standby, or else the next one after it that is left.
+            if w.standby is .Some(standby) && o.position(standby) is .Some(from) {
+                for i in from..o.cues.len() {
+                    let id = o.cues[i].id
+                    if list.position(id).is_some() && !out.disabled.contains(id) {
+                        out.standby = .Some(id)
+                        break
+                    }
+                }
+            }
+        }
+        if w.live is .Some(live) && list.position(live).is_some() {
+            out.live = .Some(live)
+            out.targets = w.targets
+        }
+        for cue in w.played { if list.position(cue).is_some() && !out.played.contains(cue) { out.played.push(cue) } }
+        out.played.sort()
+        if w.fault is .Some(fault) && list.cue(fault.cue).is_some() && list.cue(fault.cue) == o.cue(fault.cue) { out.fault = .Some(fault) }
+    }
+    if out == (freemix.model.CueCursor { list: list.id, frame, standby: first }) { .None } else { .Some(out) }
+}
+
+// ------------------------------- the edit -------------------------------
+
+priv fn unknown_cue_list(list: u64) -> freemix.command.Rejection {
+    reject_not_found("list", "unknown_cue_list", "cue list ${list} does not exist")
+}
+
+priv fn unknown_list_cue(cue: u64) -> freemix.command.Rejection {
+    reject_not_found("cue", "unknown_cue", "cue ${cue} does not exist")
+}
+
+priv fn cue_bad_index() -> freemix.command.Rejection {
+    reject_invalid("index", "out_of_range", "the position is outside the list")
+}
+
+/// `cues` with `cue` added at `index`.
+priv fn cue_placed(cues: Vec<freemix.model.Cue>, cue: freemix.model.Cue, index: u64) -> Vec<freemix.model.Cue> {
+    let out: Vec<freemix.model.Cue> = []
+    for i in 0..cues.len() {
+        if i == index { out.push(cue.clone()) }
+        out.push(cues[i].clone())
+    }
+    if index >= cues.len() { out.push(cue.clone()) }
+    out
+}
+
+/// The row and the project's own definition of a list to edit.
+priv fn cue_editable(show: ShowState, list: u64) -> Result<(u64, freemix.model.CueList), freemix.command.Rejection> {
+    let .Some(at) = show.cue_list_index(list) else { return .Err(unknown_cue_list(list)) }
+    let .Some(saved) = show.cues[at].saved.clone() else {
+        return .Err(reject_conflict("list", "unsaved_list", "cue list ${list} is not one of the project's lists"))
+    }
+    .Ok((at, saved))
+}
+
+priv fn cue_reordered(show: ShowState, lists: Vec<u64>) -> Result<CueEditPlan, freemix.command.Rejection> {
+    let cues: Vec<ShowCueList> = []
+    let changed: Vec<u64> = []
+    for i in 0..lists.len() {
+        let .Some(at) = show.cue_list_index(lists[i]) else { return .Err(unknown_cue_list(lists[i])) }
+        for j in 0..i { if lists[j] == lists[i] { return .Err(reject_invalid("lists", "duplicate_id", "cue list ${lists[i]} is named twice")) } }
+        cues.push(show.cues[at].clone())
+        if at != i { changed.push(lists[i]) }
+    }
+    if cues.len() != show.cues.len() { return .Err(reject_invalid("lists", "incomplete_order", "the order must name every cue list")) }
+    .Ok(CueEditPlan { cues, changed })
+}
+
+/// Plans one edit without changing `show`. A run position survives as far as
+/// its cues do; undo gives back definitions, not positions.
+pub fn plan_cue_edit(show: ShowState, edit: CueListEdit) -> Result<CueEditPlan, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let list: u64 = 0
+    let place: Option<u64> = .None
+    let old: Option<freemix.model.CueList> = .None
+    let next: Option<freemix.model.CueList> = .None
+    let added: Vec<u64> = []
+    match edit.change {
+        .Reorder { lists } => return cue_reordered(show, lists),
+        .Create { list: made, index, disabled } => {
+            list = made.id
+            if show.cue_list_index(list).is_some() {
+                return .Err(reject_conflict("list", "id_in_use", "cue list ${list} already exists"))
+            }
+            if show.cues.len() >= freemix.model.MAX_CUE_LISTS {
+                return .Err(rejection_with(.ResourceExhausted, "list", "too_many", "a project holds at most ${freemix.model.MAX_CUE_LISTS} cue lists"))
+            }
+            place = .Some(index ?? show.cues.len())
+            if (place ?? 0) > show.cues.len() { return .Err(cue_bad_index()) }
+            next = .Some(made.clone())
+            added = disabled.clone()
+        },
+        .Rename { list: id, name } => {
+            list = id
+            let (at, saved) = cue_editable(show, list)?
+            if !freemix.model.cue_name_is_valid(name) { return .Err(cue_edit_shape(.EmptyName { what: "cue_lists.name" })) }
+            if saved.name == name { return .Ok(CueEditPlan { cues: show.cues.clone(), changed: [] }) }
+            saved.name = name.clone()
+            // No step changes, so timers may go on.
+            if show.cues[at].unavailable.is_none() {
+                let cues = show.cues.clone()
+                cues[at].saved = .Some(saved)
+                return .Ok(CueEditPlan { cues, changed: [list] })
+            }
+            old = show.cues[at].saved.clone()
+            next = .Some(saved)
+        },
+        .Replace { list: made, disabled } => {
+            list = made.id
+            let (_, saved) = cue_editable(show, list)?
+            old = .Some(saved)
+            next = .Some(made.clone())
+            added = disabled.clone()
+        },
+        .PutCue { list: id, cue, index, disabled } => {
+            list = id
+            let (_, saved) = cue_editable(show, list)?
+            old = .Some(saved.clone())
+            if saved.position(cue.id) is .Some(at) { saved.cues[at] = cue.clone() } else {
+                let at = index ?? saved.cues.len()
+                if at > saved.cues.len() { return .Err(cue_bad_index()) }
+                saved.cues = cue_placed(saved.cues, cue, at)
+                if disabled { added.push(cue.id) }
+            }
+            next = .Some(saved)
+        },
+        .MoveCue { list: id, cue, index } => {
+            list = id
+            let (_, saved) = cue_editable(show, list)?
+            old = .Some(saved.clone())
+            let .Some(moved) = saved.cue(cue) else { return .Err(unknown_list_cue(cue)) }
+            if index >= saved.cues.len() { return .Err(cue_bad_index()) }
+            saved.cues = cue_placed(saved.cues.filter { c => c.id != cue }, moved, index)
+            next = .Some(saved)
+        },
+        .RemoveCue { list: id, cue } => {
+            list = id
+            let (_, saved) = cue_editable(show, list)?
+            old = .Some(saved.clone())
+            if saved.position(cue).is_none() { return .Err(unknown_list_cue(cue)) }
+            saved.cues = saved.cues.filter { c => c.id != cue }
+            next = .Some(saved)
+        },
+        .Remove { list: id } => {
+            list = id
+            let (_, saved) = cue_editable(show, list)?
+            old = .Some(saved)
+        },
+    }
+    if next is .Some(made) {
+        if (try freemix.model.validate_cue_lists([made.clone()])) is .Err(why) { return .Err(cue_edit_shape(why)) }
+        if next == old { return .Ok(CueEditPlan { cues: show.cues.clone(), changed: [] }) }
+    }
+    if cue_edit_busy(show, list) is .Some(runs) {
+        return .Err(reject_conflict("list", "cue_running", "a timer of cue list ${runs} can still reach this list; stop it first"))
+    }
+    cue_edit_rebuilt(show, edit.restoring, list, place, old, next, added)
+}
+
+/// Checks the edited list against every other list and builds the rows.
+priv fn cue_edit_rebuilt(show: ShowState, restoring: bool, list: u64, place: Option<u64>, old: Option<freemix.model.CueList>,
+    next: Option<freemix.model.CueList>, added: Vec<u64>) -> Result<CueEditPlan, freemix.command.Rejection> {
+    let frame = show.current_frame
+    let lists_before: Vec<freemix.model.CueList> = []
+    let cursors_before: Vec<freemix.model.CueCursor> = []
+    let lists: Vec<freemix.model.CueList> = []
+    let cursors: Vec<freemix.model.CueCursor> = []
+    let edited: Option<ShowCueList> = .None
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        let cursor = cue_kept_cursor(row, frame)
+        lists_before.push(saved.clone())
+        if cursor is .Some(c) { cursors_before.push(c.clone()) }
+        if row.list == list {
+            edited = .Some(row.clone())
+            if next is .Some(made) { lists.push(made.clone()) }
+        } else {
+            lists.push(saved)
+            if cursor is .Some(c) { cursors.push(c.clone()) }
+        }
+    }
+    if next is .Some(made) {
+        if old.is_none() { lists.push(made.clone()) }
+        if cue_edited_cursor(edited, old, made, added, frame) is .Some(cursor) { cursors.push(cursor.clone()) }
+    }
+    if old is .Some(was) {
+        let gone: Vec<u64> = []
+        for cue in was.cues {
+            let stays = next is .Some(made) && made.position(cue.id).is_some()
+            if !stays { gone.push(cue.id) }
+        }
+        if (next.is_none() || !gone.is_empty()) && cue_still_used(lists, show.shortcuts, list, gone, next.is_none()) is .Some(why) {
+            return .Err(why)
+        }
+    }
+    if next is .Some(made) { cue_edit_steps(show, lists, old, made, restoring)? }
+    if !restoring {
+        let before = cue_looping(lists_before, cursors_before)
+        for at in cue_looping(lists, cursors) {
+            if !before.contains(at) {
+                return .Err(reject_conflict("steps", "cue_loop", "cue ${at.1} of list ${at.0} would lead back to itself"))
+            }
+        }
+    }
+    let built = restore_cue_sheets(show, lists, cursors)
+    let out = CueEditPlan { cues: [], changed: [list] }
+    for i in 0..show.cues.len() {
+        if place == .Some(i) { for row in built { if row.list == list { out.cues.push(row.clone()) } } }
+        let kept = show.cues[i].clone()
+        for row in built {
+            if row.list != kept.list { continue }
+            // Other lists keep their timers and position. Only one that this
+            // edit made able or unable to run is built again.
+            let same = row.unavailable == kept.unavailable || (kept.unavailable.is_none() && row.unavailable == .Some(.InvalidCursor))
+            if row.list != list && same { continue }
+            let fault = kept.fault_issue.clone()
+            kept = row.clone()
+            if kept.state.fault.is_some() { kept.fault_issue = fault }
+            if row.list != list { out.changed.push(row.list) }
+        }
+        if kept.list != list || next.is_some() { out.cues.push(kept) }
+    }
+    if place == .Some(show.cues.len()) { for row in built { if row.list == list { out.cues.push(row.clone()) } } }
+    .Ok(out)
+}
+
+/// Applies one edit to the reducer's draft. An edit that changes nothing has
+/// no events, so the reducer can leave the redo entries alone.
+pub fn apply_cue_edit(mut show: ShowState, edit: CueListEdit, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let plan = plan_cue_edit(show, edit)?
+    if plan.changed.is_empty() { return .Ok(()) }
+    show.cues = plan.cues.clone()
+    for list in plan.changed { events.push(.CueListSet { list }) }
+    .Ok(())
+}
+
+// ------------------------------- history -------------------------------
+
+priv fn cue_put_back(change: CueListChange) -> Option<CueListEdit> { .Some(CueListEdit { change: change.clone(), restoring: true }) }
+
+/// What takes `edit` back. Call it on the show before the edit.
+pub fn cue_edit_inverse(show: ShowState, edit: CueListEdit) -> Option<CueListEdit> {
+    if edit.change is .Reorder { .. } { return cue_put_back(.Reorder { lists: show.cues.map { row => row.list } }) }
+    if edit.change is .Create { list, .. } { return cue_put_back(.Remove { list: list.id }) }
+    let id = match edit.change {
+        .Create { list, .. } | .Replace { list, .. } => list.id,
+        .Rename { list, .. } | .PutCue { list, .. } | .MoveCue { list, .. } | .RemoveCue { list, .. } | .Remove { list } => list,
+        .Reorder { .. } => 0,
+    }
+    let at = show.cue_list_index(id)?
+    let old = show.cues[at].saved.clone()?
+    let disabled = cue_disabled_ids(show.cues[at])
+    match edit.change {
+        .Create { .. } | .Reorder { .. } => .None,
+        .Rename { .. } => cue_put_back(.Rename { list: id, name: old.name.clone() }),
+        .Replace { .. } => cue_put_back(.Replace { list: old, disabled }),
+        .Remove { .. } => cue_put_back(.Create { list: old, index: .Some(at), disabled }),
+        .PutCue { cue, .. } => match old.cue(cue.id) {
+            .Some(was) => cue_put_back(.PutCue { list: id, cue: was }),
+            .None => cue_put_back(.RemoveCue { list: id, cue: cue.id }),
+        },
+        .MoveCue { cue, .. } => cue_put_back(.MoveCue { list: id, cue, index: old.position(cue)? }),
+        .RemoveCue { cue, .. } => cue_put_back(.PutCue {
+            list: id, cue: old.cue(cue)?, index: .Some(old.position(cue)?), disabled: disabled.contains(cue),
+        }),
+    }
+}
+
+/// Whether a step the edit writes names `input` outright. Such an entry
+/// cannot be replayed once the input is gone.
+pub fn cue_edit_names_input(edit: CueListEdit, input: freemix.types.InputId) -> bool {
+    let cues: Vec<freemix.model.Cue> = match edit.change {
+        .Create { list, .. } | .Replace { list, .. } => list.cues.clone(),
+        .PutCue { cue, .. } => [cue.clone()],
+        _ => [],
+    }
+    cues.any { cue => cue.actions.any { action => action.input() == .Some(input) } }
+}

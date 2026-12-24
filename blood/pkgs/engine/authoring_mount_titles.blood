@@ -1,0 +1,104 @@
+namespace freemix.engine
+
+// Titles whose design the project holds, as the reducer and its history see
+// them. The design itself is checked and applied in `template_design.blood`.
+
+/// The design saved with `input`. `None` for a title that plays a template
+/// file and for every other input. Also answers for a closed title.
+pub fn saved_title_design(show: ShowState, input: freemix.types.InputId) -> Option<freemix.model.SavedTitleDesign> {
+    let .Some(row) = show.input_by_id(input) else { return .None }
+    let .Some(.Title { title }) = row.saved_kind else { return .None }
+    title.design.clone()
+}
+
+/// Puts the record beside the field values and motion the row already has.
+priv fn hold_title_design(mut show: ShowState, input: freemix.types.InputId, design: freemix.model.SavedTitleDesign) {
+    let .Some(i) = show.input_index(input) else { return }
+    let .Some(.Title { title }) = show.inputs[i].saved_kind else { return }
+    let kept = title.clone()
+    kept.design = .Some(design.clone())
+    show.inputs[i].saved_kind = .Some(.Title { title: move kept })
+}
+
+/// One design edit with its events; none when the design is there already.
+priv fn mount_title_design(mut show: ShowState, input: freemix.types.InputId, put: TitleDesignPut, restoring: bool,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let row = require_input_index(show, input)?
+    if !(show.inputs[row].source is .Title) {
+        return .Err(reject_not_found("input", "unknown_title", "input ${input.value} is not a title"))
+    }
+    let .Some(current) = saved_title_design(show, input) else {
+        return .Err(reject_conflict("input", "not_designed", "the title plays a template file, not its own design"))
+    }
+    if !restoring && cue_losing_field(show, input, current, put.design) is .Some((list, field)) {
+        return .Err(reject_conflict("design", "cue_reference", "cue list ${list} uses field ${field} of this title"))
+    }
+    let motion = show.title_animation(input)
+    let done = apply_title_design(mut show, input, current, put, restoring, mut events)?
+    let .Some(record) = done else { return .Ok(()) }
+    hold_title_design(mut show, input, record)
+    // Keyframe desks list the elements and the design's own motion.
+    if record.animation != current.animation || !same_design_elements(record, current) || show.title_animation(input) != motion {
+        events.push(.TitleAnimationChanged { input })
+    }
+    .Ok(())
+}
+
+priv fn same_design_elements(a: freemix.model.SavedTitleDesign, b: freemix.model.SavedTitleDesign) -> bool {
+    if a.elements.len() != b.elements.len() { return false }
+    for i in 0..a.elements.len() {
+        if a.elements[i].id != b.elements[i].id || a.elements[i].name != b.elements[i].name { return false }
+    }
+    true
+}
+
+/// A saved cue step that writes a field which `next` drops or gives another
+/// type: its list and the field. Such a step would stop its whole list.
+priv fn cue_losing_field(show: ShowState, input: freemix.types.InputId, current: freemix.model.SavedTitleDesign,
+    next: freemix.titles.TitleDesign) -> Option<(u64, u64)> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions {
+                if action.input() != .Some(input) { continue }
+                let id: u64 = match action {
+                    .TitleText { field, .. } | .TitleNumber { field, .. } => field,
+                    _ => continue,
+                }
+                for old in current.fields {
+                    if old.id.value != id { continue }
+                    let kind = live_design_value(old.value).field_type()
+                    if !(next.template.fields.any { f => f.id.value == id && f.field_type() == kind }) { return .Some((row.list, id)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// What puts the present design back, with every live value and the motion.
+priv fn title_put_inverse(show: ShowState, input: freemix.types.InputId) -> Option<EngineCommand> {
+    let .Some(row) = show.input_by_id(input) else { return .None }
+    let .Some(.Title { title }) = row.saved_kind else { return .None }
+    let .Some(design) = title.design.clone() else { return .None }
+    let .Some(put) = title_design_inverse(design, title) else { return .None }
+    .Some(.PutTitleDesign { input, put })
+}
+
+/// Field values are live and may change between an undo and its redo. So each
+/// of them takes the way back from the show it is about to leave.
+priv fn title_put_again(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
+    let .PutTitleDesign { input, .. } = command else { return .None }
+    title_put_inverse(show, input)
+}
+
+/// The project file has one limit for everything in it.
+priv fn check_design_total(show: ShowState, command: EngineCommand) -> Result<(), freemix.command.Rejection> {
+    if !(command is .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .Catalogue { edit: .Duplicate { .. } }) { return .Ok(()) }
+    let bytes: u64 = 0
+    for row in show.inputs { if row.saved_kind is .Some(kind) { bytes += kind.design_bytes() } }
+    if bytes > freemix.model.MAX_PROJECT_DESIGN_BYTES {
+        return .Err(rejection_with(.ResourceExhausted, "design", "designs_too_large", "the project's title designs would be too large together"))
+    }
+    .Ok(())
+}

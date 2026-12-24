@@ -1,0 +1,335 @@
+namespace freemix.protocol
+
+// The whole processing rack of a strip (AU-005), for native clients with the
+// audio permission. `MixerDspChange` plays the stage switches live; these
+// commands edit what the project saves, with undo. Each one replaces one part
+// of the rack, so two operators on different parts do not undo each other.
+
+/// Low shelf, three peaks and high shelf, unless a band was given another kind.
+pub const DSP_DESK_BANDS: u64 = 5
+/// Parts that `DspDeskRack.part` tells apart: nine stages and five bands.
+pub const DSP_DESK_PARTS: u64 = 14
+/// The mixer cannot compute a peak at 20 Hz.
+pub const MIN_DSP_DESK_BAND_HZ: u32 = 21
+pub const MAX_DSP_DESK_BAND_HZ: u32 = 20_000
+pub const MAX_DSP_DESK_BAND_MILLIDB: i32 = 24_000
+pub const MIN_DSP_DESK_Q_MILLI: u32 = 100
+pub const MAX_DSP_DESK_Q_MILLI: u32 = 10_000
+pub const MIN_DSP_DESK_RATIO_MILLI: u32 = 1_000
+pub const MAX_DSP_DESK_RATIO_MILLI: u32 = 20_000
+/// Attack and release times; a hold may be zero.
+pub const MIN_DSP_DESK_TIME_US: u32 = 100
+pub const MAX_DSP_DESK_TIME_US: u32 = 1_000_000
+/// Release of the gate and the expander.
+pub const MAX_DSP_DESK_GATE_RELEASE_US: u32 = 5_000_000
+pub const MAX_DSP_DESK_RANGE_MILLIDB: u32 = 80_000
+pub const MIN_DSP_DESK_COMPRESSOR_MILLIDB: i32 = -60_000
+/// Knee and make-up gain of the compressor.
+pub const MAX_DSP_DESK_KNEE_MILLIDB: u32 = 24_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DspDeskBandKind { LowShelf, Peak, HighShelf }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskBand {
+    pub enabled: bool
+    pub kind: DspDeskBandKind
+    pub frequency_hz: u32
+    pub gain_millidb: i32
+    pub q_milli: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskGate {
+    pub enabled: bool
+    pub threshold_millidb: i32
+    pub range_millidb: u32
+    pub attack_us: u32
+    pub hold_us: u32
+    pub release_us: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskExpander {
+    pub enabled: bool
+    pub threshold_millidb: i32
+    pub ratio_milli: u32
+    pub attack_us: u32
+    pub release_us: u32
+    pub range_millidb: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskCompressor {
+    pub enabled: bool
+    pub threshold_millidb: i32
+    pub ratio_milli: u32
+    pub attack_us: u32
+    pub release_us: u32
+    pub knee_millidb: u32
+    pub makeup_millidb: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskLimiter {
+    pub enabled: bool
+    pub ceiling_millidb: i32
+    pub release_us: u32
+}
+
+/// In the order the sound passes: delay, polarity, high-pass, EQ, gate,
+/// expander, compressor, limiter. `bypass` skips all of them.
+@derive(Eq, Show, std.Json)
+pub struct DspDeskRack {
+    pub bypass: bool
+    pub delay_enabled: bool
+    pub delay_us: u32
+    pub invert_polarity: bool
+    pub high_pass_enabled: bool
+    pub high_pass_hz: u32
+    pub eq_enabled: bool
+    /// Always five.
+    pub bands: Vec<DspDeskBand>
+    pub gate: DspDeskGate
+    pub expander: DspDeskExpander
+    pub compressor: DspDeskCompressor
+    pub limiter: DspDeskLimiter
+}
+
+@derive(Eq, Show, std.Json)
+pub enum DspDeskOperation {
+    Bypass { bypass: bool }
+    Delay { enabled: bool, delay_us: u32 }
+    Polarity { inverted: bool }
+    HighPass { enabled: bool, frequency_hz: u32 }
+    /// The switch of the whole EQ. Every band has its own as well.
+    Eq { enabled: bool }
+    /// `band` counts from zero.
+    Band { band: u32, settings: DspDeskBand }
+    Gate { settings: DspDeskGate }
+    Expander { settings: DspDeskExpander }
+    Compressor { settings: DspDeskCompressor }
+    Limiter { settings: DspDeskLimiter }
+    /// Everything at once, as one undo step: a paste or a reset.
+    Rack { rack: DspDeskRack }
+}
+
+/// A project edit, which the padlocks refuse and undo takes back.
+@derive(Eq, Show, std.Json)
+pub struct DspDeskCommand {
+    pub input: WireInputId
+    pub generation: u64
+    /// Of the rack that was read. It also changes with the live switches.
+    pub fingerprint: u32
+    pub operation: DspDeskOperation
+}
+
+/// The durable event. It reaches every role, so it says only whose rack
+/// changed; those with the permission read it again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskChange { pub input: WireInputId }
+
+priv fn bad_dsp_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid processing value" }
+}
+
+priv fn dsp_level(field: str, value: i32, low: i32, high: i32) fails { WireError } {
+    if value < low || value > high { fail bad_dsp_desk(field) }
+}
+
+priv fn dsp_amount(field: str, value: u32, low: u32, high: u32) fails { WireError } {
+    if value < low || value > high { fail bad_dsp_desk(field) }
+}
+
+/// Audio, Operator and Admin, and never from a browser.
+pub fn dsp_desk_allowed(role: Role, web: bool) -> bool { !web && role.allows_audio() }
+
+pub fn DspDeskCommand.token(command: DspDeskCommand) -> str {
+    match command.operation {
+        .Bypass { .. } => "dsp_bypass", .Delay { .. } => "dsp_delay", .Polarity { .. } => "dsp_polarity",
+        .HighPass { .. } => "dsp_high_pass", .Eq { .. } => "dsp_eq", .Band { .. } => "dsp_eq_band",
+        .Gate { .. } => "dsp_gate", .Expander { .. } => "dsp_expander", .Compressor { .. } => "dsp_compressor",
+        .Limiter { .. } => "dsp_limiter", .Rack { .. } => "dsp_rack",
+    }
+}
+
+/// A new strip's rack: everything off and flat.
+pub fn DspDeskRack.neutral() -> DspDeskRack {
+    let bands: Vec<DspDeskBand> = [
+        DspDeskBand { enabled: true, kind: .LowShelf, frequency_hz: 100, gain_millidb: 0, q_milli: 707 },
+        DspDeskBand { enabled: true, kind: .Peak, frequency_hz: 250, gain_millidb: 0, q_milli: 1_000 },
+        DspDeskBand { enabled: true, kind: .Peak, frequency_hz: 1_000, gain_millidb: 0, q_milli: 1_000 },
+        DspDeskBand { enabled: true, kind: .Peak, frequency_hz: 4_000, gain_millidb: 0, q_milli: 1_000 },
+        DspDeskBand { enabled: true, kind: .HighShelf, frequency_hz: 10_000, gain_millidb: 0, q_milli: 707 },
+    ]
+    DspDeskRack {
+        bypass: false, delay_enabled: false, delay_us: 0, invert_polarity: false, high_pass_enabled: false, high_pass_hz: 80,
+        eq_enabled: false, bands,
+        gate: DspDeskGate {
+            enabled: false, threshold_millidb: -50_000, range_millidb: 40_000, attack_us: 1_000, hold_us: 50_000, release_us: 200_000,
+        },
+        expander: DspDeskExpander {
+            enabled: false, threshold_millidb: -50_000, ratio_milli: 2_000, attack_us: 5_000, release_us: 100_000, range_millidb: 40_000,
+        },
+        compressor: DspDeskCompressor {
+            enabled: false, threshold_millidb: -18_000, ratio_milli: 3_000, attack_us: 10_000, release_us: 150_000,
+            knee_millidb: 6_000, makeup_millidb: 0,
+        },
+        limiter: DspDeskLimiter { enabled: false, ceiling_millidb: -1_000, release_us: 50_000 },
+    }
+}
+
+/// The operation that sets part `at` of a rack to what it is here. `None` for
+/// a part there is not.
+pub fn DspDeskRack.part(rack: DspDeskRack, at: u64) -> Option<DspDeskOperation> {
+    match at {
+        0 => .Some(.Bypass { bypass: rack.bypass }),
+        1 => .Some(.Delay { enabled: rack.delay_enabled, delay_us: rack.delay_us }),
+        2 => .Some(.Polarity { inverted: rack.invert_polarity }),
+        3 => .Some(.HighPass { enabled: rack.high_pass_enabled, frequency_hz: rack.high_pass_hz }),
+        4 => .Some(.Eq { enabled: rack.eq_enabled }),
+        5 => .Some(.Gate { settings: rack.gate }),
+        6 => .Some(.Expander { settings: rack.expander }),
+        7 => .Some(.Compressor { settings: rack.compressor }),
+        8 => .Some(.Limiter { settings: rack.limiter }),
+        _ => {
+            let band = at - 9
+            if band >= rack.bands.len() { return .None }
+            .Some(.Band { band: band.to_u32(), settings: rack.bands[band] })
+        },
+    }
+}
+
+/// The rack after an operation. A band there is not changes nothing.
+pub fn DspDeskRack.with(rack: DspDeskRack, operation: DspDeskOperation) -> DspDeskRack {
+    let out = rack.clone()
+    match operation {
+        .Bypass { bypass } => out.bypass = bypass,
+        .Delay { enabled, delay_us } => {
+            out.delay_enabled = enabled
+            out.delay_us = delay_us
+        },
+        .Polarity { inverted } => out.invert_polarity = inverted,
+        .HighPass { enabled, frequency_hz } => {
+            out.high_pass_enabled = enabled
+            out.high_pass_hz = frequency_hz
+        },
+        .Eq { enabled } => out.eq_enabled = enabled,
+        .Band { band, settings } => if band.to_u64() < out.bands.len() { out.bands[band.to_u64()] = settings },
+        .Gate { settings } => out.gate = settings,
+        .Expander { settings } => out.expander = settings,
+        .Compressor { settings } => out.compressor = settings,
+        .Limiter { settings } => out.limiter = settings,
+        .Rack { rack: whole } => return whole.clone(),
+    }
+    move out
+}
+
+/// For values to save: what the mixer can play, also while a stage is off.
+pub fn DspDeskOperation.validate(operation: DspDeskOperation) fails { WireError } {
+    match operation {
+        .Bypass { .. } | .Polarity { .. } | .Eq { .. } => {},
+        .Delay { delay_us, .. } => dsp_amount("delay_us", delay_us, 0, MAX_MIXER_DSP_DELAY_US)?,
+        .HighPass { frequency_hz, .. } => dsp_amount("high_pass_hz", frequency_hz, MIN_MIXER_HIGH_PASS_HZ, MAX_MIXER_HIGH_PASS_HZ)?,
+        .Band { band, settings: b } => {
+            if band.to_u64() >= DSP_DESK_BANDS { fail bad_dsp_desk("band") }
+            dsp_amount("frequency_hz", b.frequency_hz, MIN_DSP_DESK_BAND_HZ, MAX_DSP_DESK_BAND_HZ)?
+            dsp_level("gain_millidb", b.gain_millidb, -MAX_DSP_DESK_BAND_MILLIDB, MAX_DSP_DESK_BAND_MILLIDB)?
+            dsp_amount("q_milli", b.q_milli, MIN_DSP_DESK_Q_MILLI, MAX_DSP_DESK_Q_MILLI)?
+        },
+        .Gate { settings: g } => {
+            dsp_level("threshold_millidb", g.threshold_millidb, MIN_MIXER_GATE_MILLIDB, 0)?
+            dsp_amount("range_millidb", g.range_millidb, 0, MAX_DSP_DESK_RANGE_MILLIDB)?
+            dsp_amount("attack_us", g.attack_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_TIME_US)?
+            dsp_amount("hold_us", g.hold_us, 0, MAX_DSP_DESK_TIME_US)?
+            dsp_amount("release_us", g.release_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_GATE_RELEASE_US)?
+        },
+        .Expander { settings: e } => {
+            dsp_level("threshold_millidb", e.threshold_millidb, MIN_MIXER_GATE_MILLIDB, 0)?
+            dsp_amount("ratio_milli", e.ratio_milli, MIN_DSP_DESK_RATIO_MILLI, MAX_DSP_DESK_RATIO_MILLI)?
+            dsp_amount("attack_us", e.attack_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_TIME_US)?
+            dsp_amount("release_us", e.release_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_GATE_RELEASE_US)?
+            dsp_amount("range_millidb", e.range_millidb, 0, MAX_DSP_DESK_RANGE_MILLIDB)?
+        },
+        .Compressor { settings: c } => {
+            dsp_level("threshold_millidb", c.threshold_millidb, MIN_DSP_DESK_COMPRESSOR_MILLIDB, 0)?
+            dsp_amount("ratio_milli", c.ratio_milli, MIN_DSP_DESK_RATIO_MILLI, MAX_DSP_DESK_RATIO_MILLI)?
+            dsp_amount("attack_us", c.attack_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_TIME_US)?
+            dsp_amount("release_us", c.release_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_TIME_US)?
+            dsp_amount("knee_millidb", c.knee_millidb, 0, MAX_DSP_DESK_KNEE_MILLIDB)?
+            dsp_amount("makeup_millidb", c.makeup_millidb, 0, MAX_DSP_DESK_KNEE_MILLIDB)?
+        },
+        .Limiter { settings: l } => {
+            dsp_level("ceiling_millidb", l.ceiling_millidb, MIN_MIXER_CEILING_MILLIDB, 0)?
+            dsp_amount("release_us", l.release_us, MIN_DSP_DESK_TIME_US, MAX_DSP_DESK_TIME_US)?
+        },
+        .Rack { rack } => rack.validate()?,
+    }
+}
+
+/// For a rack to save. One read from a show can be outside these limits.
+pub fn DspDeskRack.validate(rack: DspDeskRack) fails { WireError } {
+    if rack.bands.len() != DSP_DESK_BANDS { fail bad_dsp_desk("bands") }
+    for at in 0..DSP_DESK_PARTS {
+        if rack.part(at) is .Some(operation) { operation.validate()? }
+    }
+}
+
+pub fn DspDeskCommand.validate(command: DspDeskCommand) fails { WireError } {
+    if command.input.value == 0 { fail bad_dsp_desk("input") }
+    command.operation.validate()?
+}
+
+pub fn DspDeskChange.validate(change: DspDeskChange) fails { WireError } {
+    if change.input.value == 0 { fail bad_dsp_desk("input") }
+}
+
+// ------------------------------- readback -------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DspDeskQuery {
+    pub input: WireInputId
+}
+
+/// Asks for one strip. `MixerQuery.Strips` has the switches of all of them.
+@derive(Eq, Show, std.Json)
+pub struct DspDeskRequest {
+    pub request_id: str
+    pub query: DspDeskQuery
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DspDeskState {
+    pub input: WireInputId
+    /// For people. It can differ from the saved name.
+    pub name: str
+    pub generation: u64
+    pub fingerprint: u32
+    /// A padlock of the input or the project holds every edit.
+    pub locked: bool
+    /// Switches were changed live and differ from the saved rack. The next
+    /// edit saves them with it.
+    pub switched_live: bool
+    /// What the strip plays with, live switches included.
+    pub rack: DspDeskRack
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DspDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub state: DspDeskState
+}
+
+pub fn DspDeskRequest.validate(req: DspDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query.input.value == 0 { fail bad_dsp_desk("input") }
+}
+
+pub fn DspDeskMessage.validate(msg: DspDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.state.input.value == 0 { fail bad_dsp_desk("input") }
+    if !valid_label(msg.state.name, MAX_MIXER_LABEL_BYTES) { fail bad_dsp_desk("name") }
+    if msg.state.rack.bands.len() != DSP_DESK_BANDS { fail bad_dsp_desk("bands") }
+}

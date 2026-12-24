@@ -1,0 +1,221 @@
+namespace freemix.engine
+
+// Designed titles through `step`: the real undo and redo, padlocks, cues and
+// the project. What a design may hold is tested beside the designer.
+
+priv fn amt_create() -> EngineCommand { .CreateDesignedTitle { input: input6(), name: "Lower", design: tde_preset(.LowerThird) } }
+
+priv fn amt_put(design: freemix.titles.TitleDesign) -> EngineCommand {
+    .PutTitleDesign { input: input6(), put: TitleDesignPut { design: design.clone() } }
+}
+
+/// Without the role's line and its field, and with a new field 9.
+priv fn amt_next() -> freemix.titles.TitleDesign fails { freemix.titles.DesignError } {
+    tde_preset(.LowerThird).edited([
+        .Title { edit: .RemoveElement { id: freemix.titles.ElementId.new(4) } }, .Title { edit: .RemoveField { id: tde_field(2) } },
+        .PutField { field: freemix.titles.FieldDefinition.new(tde_field(9), "Note", .Text("None")) },
+    ])?
+}
+
+priv fn amt_type(field: u64, text: str) -> EngineCommand {
+    .SetTitleField { input: input6(), field: tde_field(field), value: .Text(text.clone()) }
+}
+
+priv fn amt_text(show: ShowState, field: u64) -> str {
+    if tde_title(show).runtime.scene.value(tde_field(field)) is .Some(.Text(text)) { text.clone() } else { "" }
+}
+
+/// The row holds the design and all that it takes to open the same title.
+priv fn amt_reopens(show: ShowState) -> bool {
+    let .Some(design) = saved_title_design(show, input6()) else { return false }
+    tde_reopens(show, design)
+}
+
+test "authoring title: creating one is an undo step and redo brings the same design back" {
+    let show = ShowState.demo()
+    let out = ok(show, amt_create())
+    assert am_class(out) == .Some(.ProjectEdit) && out.events.contains(EngineEvent.TitleAdded { input: input6() })
+    assert saved_title_design(out.show, input6()) == .Some(save_title_design(tde_preset(.LowerThird))?) && amt_reopens(out.show)
+    assert saved_title_design(out.show, input1()).is_none()
+    let back = ld_undo(out.show)
+    assert back.inputs == show.inputs && back.titles.is_empty()
+    let again = ld_redo(back)
+    assert saved_title_design(again, input6()) == saved_title_design(out.show, input6()) && amt_reopens(again)
+    assert ld_issue(again, amt_create()) == "conflict input duplicate_input"
+    let broken = tde_preset(.Blank)
+    broken.template.width = 0
+    assert ld_issue(show, .CreateDesignedTitle { input: input6(), name: "Lower", design: broken.clone() }) == "invalid_command design invalid_design"
+    assert scheduled_domains(amt_create()) == [EngineDomain.Titles] && scheduled_domains(amt_put(broken)) == [EngineDomain.Titles]
+}
+
+test "authoring title: an edit on the air keeps the playhead, and undo and redo keep what was typed" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    for command in [amt_type(1, "Ana"), amt_type(2, "Chair"), EngineCommand.TitleTake { input: input6(), channel: 1 }] {
+        show = ok(show, command).show
+    }
+    show.titles[0].runtime.advance(100)
+    let first = saved_title_design(show, input6())
+    let time = tde_title(show).runtime.playback.scene_time_ms
+    let out = ok(show, amt_put(amt_next()?))
+    assert out.events == [EngineEvent.TitleFieldsUpdated { input: input6(), revision: tde_title(out.show).runtime.scene.revision() },
+        EngineEvent.TitleAnimationChanged { input: input6() }]
+    show = out.show.clone()
+    assert show.history.undo.len() == 2 && amt_reopens(show)
+    assert amt_text(show, 1) == "Ana" && amt_text(show, 2) == "" && amt_text(show, 9) == "None"
+    // Live typing is no undo step, also between an undo and its redo.
+    show = ld_undo(ok(show, amt_type(9, "Late")).show)
+    assert saved_title_design(show, input6()) == first && amt_text(show, 2) == "Chair" && amt_reopens(show)
+    show = ld_redo(ok(show, amt_type(2, "Boss")).show)
+    assert amt_text(show, 9) == "Late" && amt_text(show, 2) == "" && amt_reopens(show)
+    show = ld_undo(show)
+    assert amt_text(show, 2) == "Boss" && amt_text(show, 1) == "Ana" && amt_reopens(show)
+    assert tde_title(show).on_air_channel == .Some(1) && tde_title(show).runtime.playback.scene_time_ms == time
+    // A new name moves nothing.
+    let named = ok(show, amt_put(tde_preset(.LowerThird).edited([.Rename { name: "Other" }])?))
+    assert named.events.len() == 1 && named.events[0] is .TitleFieldsUpdated { .. }
+}
+
+test "authoring title: the title's own motion and design edits undo in turn" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    let own = freemix.titles.TitleAnimation { in_duration_ms: 900, out_duration_ms: 100, stagger_ms: 0, tracks: [
+        freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(1), 0, 255, 900, .Linear),
+        freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(4), 0, 255, 900, .Linear)] }
+    let moved = ok(show, .SetTitleAnimation { input: input6(), animation: .Some(own.clone()) }).show
+    let cut = ok(moved, amt_put(amt_next()?)).show
+    assert cut.title_animation(input6()) is .Some(left) && left.tracks.len() == 1 && amt_reopens(cut)
+    let plain = ok(cut, .SetTitleAnimation { input: input6(), animation: .None }).show
+    let back = ld_undo(ld_undo(plain))
+    assert back.title_animation(input6()) == .Some(own) && amt_reopens(back)
+    assert ld_undo(back).title_animation(input6()).is_none()
+    let last = ld_redo(ld_redo(ld_redo(ld_undo(back))))
+    assert last.title_animation(input6()).is_none() && saved_title_design(last, input6()) == saved_title_design(plain, input6())
+    assert amt_reopens(last)
+}
+
+test "authoring title: idle, foreign and internal edits leave the show alone" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    let next = amt_next()?
+    let undone = ld_undo(ok(show, amt_put(next)).show)
+    let idle = ok(undone, amt_put(tde_preset(.LowerThird)))
+    assert idle.events.is_empty() && idle.show.history == undone.history && undone.history.redo.len() == 1
+    let sent = TitleDesignPut { design: next.clone(), back: .Some(TitleDesignBack { fields: [], animation: .None }) }
+    assert ld_issue(show, .PutTitleDesign { input: input6(), put: sent }) == "invalid_command edit history_only"
+    assert ld_issue(show, .PutTitleDesign { input: input1(), put: TitleDesignPut { design: next.clone() } }) == "not_found input unknown_title"
+    let plain = ok(show, .AddTitle { input: input5(), name: "File", template: score_template() }).show
+    assert ld_issue(plain, .PutTitleDesign { input: input5(), put: TitleDesignPut { design: next.clone() } }) == "conflict input not_designed"
+}
+
+test "authoring title: padlocks hold edits and their undo, and a closed title only undoes" {
+    let made = ok(ShowState.demo(), amt_create()).show
+    let first = saved_title_design(made, input6())
+    let show = ok(made, amt_put(amt_next()?)).show
+    let held = ok(show, .SetEditLock { scope: .Input(input6()), locked: true }).show
+    assert ld_issue(held, amt_put(tde_preset(.Blank))) == "conflict input input_locked"
+    assert ld_issue(held, .Undo { expected_edit: .None }) == "conflict input input_locked"
+    let shut = ok(show, .SetEditLock { scope: .Project, locked: true }).show
+    assert ld_issue(shut, amt_put(tde_preset(.Blank))) == "conflict lock project_locked"
+    let closed = ok(show, .SetInputLifecycle { edit: .SetClosed { input: input6(), closed: true } }).show
+    assert closed.titles.is_empty() && ld_issue(closed, amt_put(tde_preset(.Blank))) == "unavailable input title_not_loaded"
+    // The host has not opened it again yet.
+    let back = ld_undo(ld_undo(closed))
+    assert back.titles.is_empty() && saved_title_design(back, input6()) == first
+    let .Some(design) = first else { assert false; return }
+    assert open_designed_title(input6(), 6, design, tde_saved(back)).is_some()
+}
+
+test "authoring title: a cue holds the field it writes" {
+    let show = ok(ShowState.demo(), amt_create()).show
+    let list = cs_list(6, [cs_cue(1, [.TitleText { input: cs_fix(6), field: 2, text: "Guest" }]), cs_cue(2, [.Cut])])
+    let cued = ok(show, am_cues(.Create { list })).show
+    assert ld_issue(cued, amt_put(amt_next()?)) == "conflict design cue_reference"
+    let number = tde_preset(.LowerThird).edited([.PutField { field: freemix.titles.FieldDefinition.new(tde_field(2), "Role", .Number(1)) }])?
+    assert ld_issue(cued, amt_put(number)) == "conflict design cue_reference"
+    let _ = ok(cued, amt_put(tde_preset(.LowerThird).edited([.Rename { name: "Other" }])?))
+    let free = ok(cued, am_cues(.RemoveCue { list: 6, cue: 1 })).show
+    let back = ld_undo(ld_undo(ok(free, amt_put(amt_next()?)).show))
+    assert ce_saved(back) == ce_saved(cued) && saved_title_design(back, input6()) == saved_title_design(cued, input6())
+}
+
+test "authoring title: a copy has its own design, and a removed title takes its history along" {
+    let show = ok(ok(ShowState.demo(), .RenameInput { input: input1(), name: "Wide" }).show, amt_create()).show
+    show = ok(show, amt_put(amt_next()?)).show
+    let twin = ok(show, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .None } }).show
+    assert saved_title_design(twin, input5()) == saved_title_design(show, input6())
+    let edited = ok(twin, amt_put(tde_preset(.LowerThird))).show
+    assert saved_title_design(edited, input5()) == saved_title_design(show, input6())
+    for removal in [EngineCommand.RemoveInput { input: input6() }, EngineCommand.Catalogue { edit: .Remove { inputs: [input6()] } }] {
+        let gone = ok(show, removal).show
+        assert gone.history.undo.map { e => e.edit } == [1] && gone.titles.is_empty() && saved_title_design(gone, input6()).is_none()
+    }
+}
+
+priv fn amt_project(kinds: Vec<freemix.model.InputKind>) -> freemix.model.Project {
+    let project = freemix.model.Project { name: "Loaded" }
+    for i in 0..kinds.len() {
+        let id = freemix.types.InputId { value: i + 1 }
+        project.inputs.push(freemix.model.Input { id, name: "Input ${i + 1}", kind: kinds[i].clone() })
+        project.input_audio_strips.push(freemix.model.InputAudioStrip { input: id })
+    }
+    move project
+}
+
+test "authoring title: a project keeps design, values and motion, and a misfit does not load" {
+    let show = ok(ok(ShowState.demo(), amt_create()).show, amt_type(1, "Ana")).show
+    let own = freemix.titles.TitleAnimation { in_duration_ms: 300, out_duration_ms: 0, stagger_ms: 0, tracks: [
+        freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(3), 0, 255, 300, .Linear)] }
+    show = ok(show, .SetTitleAnimation { input: input6(), animation: .Some(own) }).show
+    let good = tde_saved(show)
+    let project = amt_project([.Title { title: good.clone() }, .Color])
+    let read = std.json.decode<freemix.model.Project>(std.json.encode(project))?
+    let loaded = from_project(read)?
+    assert saved_title_design(loaded, input1()) == saved_title_design(show, input6())
+    assert loaded.inputs[0].saved_kind == .Some(.Title { title: good.clone() })
+    let .Some(design) = saved_title_design(loaded, input1()) else { assert false; return }
+    let live = tde_title(show)
+    let .Some(opened) = open_designed_title(input1(), live.runtime.scene.id.value, design, good) else { assert false; return }
+    assert opened.runtime.scene == live.runtime.scene && opened.template_animation == live.template_animation
+    // A file title is written as before.
+    let filed = freemix.model.TitleInput { template_uri: "asset://lower.fmtitle" }
+    assert !std.json.encode(filed).contains("design") && can_load(amt_project([.Title { title: filed }, .Color]))
+    let both = good.clone()
+    both.template_uri = "asset://lower.fmtitle"
+    let typed = good.clone()
+    typed.fields[0].value = .Number { value: 1 }
+    let lost = good.clone()
+    lost.fields[0].id.value = 77
+    let still = good.clone()
+    if still.animation is .Some(moves) {
+        let wrong = moves.clone()
+        wrong.tracks[0].element.value = 77
+        still.animation = .Some(wrong)
+    }
+    let flat = good.clone()
+    design.width = 0
+    flat.design = .Some(design.clone())
+    for title in [both, typed, lost, still, flat, freemix.model.TitleInput {}] {
+        assert !can_load(amt_project([.Title { title: title.clone() }, .Color]))
+    }
+}
+
+test "authoring title: all designs of a project share one limit" {
+    let design = save_title_design(tde_preset(.LowerThird))?
+    let text = ""
+    for _ in 0..4_000u64 { text.push("x") }
+    let filler = design.elements[2].clone()
+    filler.kind = .Text { field: .None, runs: [freemix.model.SavedDesignRun { text, family: "Sans", weight: .Regular, size_px: 20,
+        color: design.background, letter_spacing_px: 0, line_height_px: 0 }] }
+    for i in 0..50u64 {
+        filler.id.value = 100 + i
+        design.elements.push(filler.clone())
+    }
+    let kind: freemix.model.InputKind = .Title { title: freemix.model.TitleInput { design: .Some(design) } }
+    let most = freemix.model.MAX_PROJECT_DESIGN_BYTES / kind.design_bytes()
+    let kinds: Vec<freemix.model.InputKind> = []
+    for _ in 0..most { kinds.push(kind.clone()) }
+    let full = from_project(amt_project(kinds))?
+    let copy = freemix.types.InputId { value: 50 }
+    assert ld_issue(full, .Catalogue { edit: .Duplicate { source: input1(), input: copy, name: .None } })
+        == "resource_exhausted design designs_too_large"
+    kinds.push(kind)
+    assert !can_load(amt_project(kinds))
+}
