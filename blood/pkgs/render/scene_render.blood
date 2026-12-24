@@ -120,6 +120,7 @@ pub struct TitleRenderCacheEntry {
     pub clock_readings: str = ""
     pub frame: freemix.types.RawVideo
     pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
+    pub shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
 }
 
 /// One animation that cached frames were drawn with. Its frames share this
@@ -287,7 +288,9 @@ pub fn render_title_cached_with(
     key.animation = known ?? 0
     for entry in cache.entries {
         if known.is_some() && entry.key == key && entry.clock_readings == clock_readings {
-            let frame = freemix.titles.TitleFrame { video: entry.frame.clone(), diagnostics: entry.diagnostics.clone() }
+            let frame = freemix.titles.TitleFrame {
+                video: entry.frame.clone(), diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
+            }
             cache.hits += 1u64
             return (move frame, true)
         }
@@ -298,6 +301,7 @@ pub fn render_title_cached_with(
         if known.is_none() { key.animation = keep_title_animation(mut cache, scene.animation) }
         store_title(mut cache, TitleRenderCacheEntry {
             key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
+            shape_warnings: frame.shape_warnings.clone(),
         })
         drop_unused_title_animations(mut cache)
     }

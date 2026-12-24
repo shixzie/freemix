@@ -42,6 +42,7 @@ pub struct Cache {
     priv assets: freemix.titles.TitleAssets
     priv asset_revision: u64
     priv diagnostics: Vec<freemix.titles.TitleDiagnostic>
+    priv shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     priv grades: freemix.render.CompiledGradeCache
     priv bars: Option<freemix.types.RawVideo>
     priv remaining: u64
@@ -78,6 +79,7 @@ pub fn Cache.swap_rasters(mut c: Cache, mut other: Cache) {
     std.mem.swap(mut c.grades, mut other.grades)
     std.mem.swap(mut c.bars, mut other.bars)
     std.mem.swap(mut c.diagnostics, mut other.diagnostics)
+    std.mem.swap(mut c.shape_warnings, mut other.shape_warnings)
 }
 
 pub fn Cache.replace_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) {
@@ -85,6 +87,7 @@ pub fn Cache.replace_assets(mut c: Cache, move assets: freemix.titles.TitleAsset
     c.assets = move assets
     c.asset_revision = c.asset_revision.wrapping_add(1)
     c.diagnostics.clear()
+    c.shape_warnings.clear()
 }
 
 pub fn Cache.extend_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) fails { freemix.titles.TitleAssetError } {
@@ -92,6 +95,7 @@ pub fn Cache.extend_assets(mut c: Cache, move assets: freemix.titles.TitleAssets
     c.titles.entries.clear()
     c.asset_revision = c.asset_revision.wrapping_add(1)
     c.diagnostics.clear()
+    c.shape_warnings.clear()
 }
 
 /// Retiring a title invalidates even an empty asset set: a future scene
@@ -101,10 +105,25 @@ pub fn Cache.retain_title_assets(mut c: Cache, images: [str], fonts: [freemix.ti
     c.titles.entries.clear()
     c.asset_revision = c.asset_revision.wrapping_add(1)
     c.diagnostics.clear()
+    c.shape_warnings.clear()
 }
 
 pub fn Cache.title_diagnostics(c: Cache) -> [freemix.titles.TitleDiagnostic] from { c } {
     c.diagnostics.view_of()
+}
+
+/// Title text of the last draw that is on screen but may read wrongly. The
+/// characters it names are field text: count them or map them to the kind of
+/// problem, and never send them to a browser.
+pub fn Cache.title_shape_warnings(c: Cache) -> [freemix.titles.TitleShapeWarning] from { c } {
+    c.shape_warnings.view_of()
+}
+
+priv fn keep_shape_warnings(mut kept: Vec<freemix.titles.TitleShapeWarning>, found: [freemix.titles.TitleShapeWarning]) {
+    for w in found {
+        if kept.len() >= 1024 { return }
+        kept.push(w)
+    }
 }
 
 @derive(Copy)
@@ -152,6 +171,7 @@ priv fn begin(
     }
     let c = Canvas { width, height, design, rate, frame, tick: frame }
     cache.diagnostics.clear()
+    cache.shape_warnings.clear()
     // Bound recursive scene expansion, including acyclic graphs with shared
     // subtrees. Count visits, not only depth, to bound retained layer buffers.
     cache.remaining = std.num.min(512u64, 268_435_456u64 / (width * height * 4))
@@ -411,6 +431,7 @@ priv fn title_picture(mut cache: Cache, c: Canvas, scene: freemix.titles.TitleSc
             mut cache.titles, scene, cache.assets, cache.asset_revision, time, phase, c.width, c.height, readings,
         )?
     } catch { e => fail VideoError.Render(e) }
+    keep_shape_warnings(mut cache.shape_warnings, picture.shape_warnings)
     for d in move picture.diagnostics {
         if cache.diagnostics.len() >= 1024 { break }
         cache.diagnostics.push(move d)

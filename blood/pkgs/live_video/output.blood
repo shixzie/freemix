@@ -155,6 +155,7 @@ priv fn output_grid(
     let (pw, ph) = fit_picture(w, h, c.design)
     let out = solid(c, 0, 0, 0, 255)
     let diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
+    let shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     for i in 0..cells.len() {
         let picture = match cells[i] {
             .Output { slot } => {
@@ -167,11 +168,13 @@ priv fn output_grid(
             }
         }
         paint_cell(mut out.data, width, grid.cells[i], picture.data, pw, ph)
+        keep_shape_warnings(mut shape_warnings, cache.shape_warnings)
         for d in cache.diagnostics {
             if diagnostics.len() < 1024 { diagnostics.push(d.clone()) }
         }
     }
     cache.diagnostics = diagnostics
+    cache.shape_warnings = shape_warnings
     stamp(c, mut out)
     move out
 }

@@ -19,7 +19,7 @@ priv layer WireDiscs: DiscFeeds, WireDiscLog {
     fn catalogue(_input: u64) -> Vec<DiscTitleRow> { [DiscTitleRow { title: 1, chapters: 3, wide: true, audio: [], subtitles: [] }] }
     fn health(_input: u64) -> DiscHealth { DiscHealth { state: "playing", title: 1, chapter: 1 } }
     fn revoke(_input: u64) {}
-    fn close() {}
+    fn close() -> bool { true }
 }
 
 priv fn wire_disc_cmd(input: u64, key: str, operation: str) -> freemix.protocol.CommandMessage {

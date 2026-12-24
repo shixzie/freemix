@@ -38,7 +38,7 @@ pub struct SrtTick {
     pub sound: Option<Vec<f32>> = .None
 }
 
-/// The SRT inputs approved for this launch. Only `close` can wait, for a child the system cannot end.
+/// The SRT inputs approved for this launch. No operation waits.
 pub service SrtFeeds {
     fn start(plans: Vec<SrtInputPlan>, now_ms: u64) fails { MediaError }
     fn pump_once(now_ms: u64)
@@ -47,7 +47,8 @@ pub service SrtFeeds {
     /// Ends one input for the rest of the launch.
     fn revoke(input: u64)
     fn health(input: u64, now_ms: u64) -> SrtInputHealth
-    fn close()
+    /// One pass that never waits: ends every input, and says whether all children are gone.
+    fn close() -> bool
 }
 
 pub layer SrtFeeds.Off: SrtFeeds {
@@ -56,7 +57,7 @@ pub layer SrtFeeds.Off: SrtFeeds {
     fn take(_input: u64, _samples: u64) -> Option<SrtTick> { .None }
     fn revoke(_input: u64) {}
     fn health(_input: u64, _now_ms: u64) -> SrtInputHealth { SrtInputHealth {} }
-    fn close() {}
+    fn close() -> bool { true }
 }
 
 priv struct SrtReader {
@@ -360,16 +361,19 @@ priv fn srt_end_all(mut t: SrtTable) needs { freemix.process.Processes } {
     t.readers = []
 }
 
-priv fn srt_finish(mut t: SrtTable) needs { freemix.process.Processes } {
+/// Looks at every child once and kills those still running. True once all are reaped.
+priv fn srt_finish(mut t: SrtTable) -> bool needs { freemix.process.Processes } {
+    reader_reap(mut t.dead)
     srt_end_all(mut t)
-    reader_finish(mut t.dead)
+    t.dead.is_empty()
 }
 
 priv fn srt_shut(state: std.sync.Mutex<SrtTable>) needs { freemix.process.Processes } {
-    state.with { mut t => srt_finish(mut t) }
+    let _ = state.with { mut t => srt_finish(mut t) }
 }
 
-/// Leaving the scope kills every child.
+/// Leaving the scope kills every child without waiting. The process layer below keeps any that
+/// have not ended.
 pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env } {
     let state: std.sync.Mutex<SrtTable> = std.sync.Mutex.new(SrtTable {})
     defer srt_shut(state)
@@ -420,7 +424,7 @@ pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env
             SrtInputHealth {}
         }
     }
-    fn close() { state.with { mut t => srt_finish(mut t) } }
+    fn close() -> bool { state.with { mut t => srt_finish(mut t) } }
 }
 
 // ---------------------------------------------------------------- the desk
@@ -437,7 +441,11 @@ priv struct SrtFeed {
 }
 
 /// One launch's SRT inputs, kept beside the driver's media state.
-pub struct SrtDesk { feeds: Vec<SrtFeed> = [] }
+pub struct SrtDesk {
+    feeds: Vec<SrtFeed> = []
+    /// Shutdown used up its time.
+    overdue: bool = false
+}
 
 /// Checks every input approval against the project, then lets them connect.
 pub fn prepare_srt(
@@ -549,8 +557,20 @@ pub fn describe_srt(desk: SrtDesk) -> Option<SrtReport> {
     .Some(report)
 }
 
-/// Ends every connection. Repeating it is harmless.
-pub fn close_srt(mut desk: SrtDesk) needs { SrtFeeds } {
-    SrtFeeds.close()
+/// Ends every connection, waiting half a second at most for all children together. False when one is
+/// still there. A later call then looks again without waiting, and is true once all are gone.
+pub fn stop_srt(mut desk: SrtDesk) -> bool needs { SrtFeeds, std.sys.Clock } {
     desk.feeds = []
+    if desk.overdue { return SrtFeeds.close() }
+    let patience = reader_patience()
+    while !SrtFeeds.close() {
+        if !reader_rest(mut patience) {
+            desk.overdue = true
+            return false
+        }
+    }
+    true
 }
+
+/// `stop_srt` for callers that cannot report a failure.
+pub fn close_srt(mut desk: SrtDesk) needs { SrtFeeds, std.sys.Clock } { let _ = stop_srt(mut desk) }

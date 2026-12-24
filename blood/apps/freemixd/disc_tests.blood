@@ -333,7 +333,7 @@ test "disc navigation: the menu holds, a button plays the title and only clear p
         assert DiscStage.child(2).gone && !DiscStage.child(3).gone
         DiscFeeds.revoke(3)
         assert DiscFeeds.health(3).state == "off"
-        DiscFeeds.close()
+        assert DiscFeeds.close()
         assert ward_settled(3)
     } }
 }
@@ -359,7 +359,7 @@ test "disc navigation: scrambled video and failing decoders stop for good" {
         DiscFeeds.pump_once(20)
         DiscFeeds.pump_once(10_100)
         assert DiscStage.count() == 3 && DiscFeeds.health(3).fault == .Some("stalled")
-        DiscFeeds.close()
+        assert DiscFeeds.close()
         assert ward_settled(3)
     } }
 }

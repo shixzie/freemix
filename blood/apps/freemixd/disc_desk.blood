@@ -26,6 +26,11 @@ priv const MAX_DISC_ANSWERS: u64 = 64
 pub struct DiscDesk {
     slots: Vec<DiscSlot> = []
     answers: Vec<DiscAnswer> = []
+    /// From a successful start until the close. While set, `DiscFeeds.pump_once` has work, also
+    /// after the last disc was retired.
+    started: bool = false
+    /// Shutdown used up its time.
+    overdue: bool = false
 }
 
 /// Checks every approval against the show, then loads the tables. Starts no child.
@@ -49,6 +54,7 @@ priv fn prepare_discs(launch: DiscLaunch, show: freemix.engine.ShowState, projec
         plans.push(DiscPlan { grant: g.clone(), canvas })
     }
     DiscFeeds.start(plans)?
+    desk.started = true
     move desk
 }
 
@@ -310,7 +316,21 @@ priv fn describe_discs(desk: DiscDesk) -> Vec<DiscReport> {
     }
 }
 
-priv fn close_discs(mut desk: DiscDesk) needs { DiscFeeds } {
+/// Ends every disc, waiting half a second at most for all children together. False when one is
+/// still there. A later call then looks again without waiting, and is true once all are gone.
+priv fn stop_discs(mut desk: DiscDesk) -> bool needs { DiscFeeds, std.sys.Clock } {
     desk.slots = []
-    DiscFeeds.close()
+    desk.started = false
+    if desk.overdue { return DiscFeeds.close() }
+    let patience = reader_patience()
+    while !DiscFeeds.close() {
+        if !reader_rest(mut patience) {
+            desk.overdue = true
+            return false
+        }
+    }
+    true
 }
+
+/// `stop_discs` for callers that cannot report a failure.
+priv fn close_discs(mut desk: DiscDesk) needs { DiscFeeds, std.sys.Clock } { let _ = stop_discs(mut desk) }

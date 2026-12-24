@@ -1,8 +1,8 @@
 namespace freemixd_main
 
 // Ending the decoder children of SRT inputs and discs without waiting for them. Each table keeps
-// the ids of children that were killed but not yet reaped, and looks at each once per pump.
-// `Processes.abort`, which may wait two seconds, is left to `reader_finish` at shutdown.
+// the ids of children that were killed but not yet reaped, and looks at each once per pass.
+// Nothing here calls `Processes.abort`, which may wait two seconds for each child.
 
 /// Children one table may have, running and ending together. At most eight SRT inputs or four
 /// discs are granted, so ending children never take the last place while the system works.
@@ -47,11 +47,24 @@ priv fn reader_reap(mut retiring: Vec<u64>) needs { freemix.process.Processes } 
     }
 }
 
-/// Only for the final shutdown: may wait two seconds for each child the system cannot end.
-priv fn reader_finish(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
-    let i: u64 = 0
-    while i < retiring.len() {
-        if (try freemix.process.Processes.abort(retiring[i])) is .Err(.StillRunning { .. }) { i += 1 }
-        else { let _ = retiring.try_remove(i) }
-    }
+/// The time one table's children share to end at shutdown, and the rest between two passes.
+priv const READER_STOP_NS: u64 = 500_000_000
+priv const READER_REST_NS: u64 = 10_000_000
+
+/// What is left of that time. The count holds where the clock stands still or a sleep returns
+/// early: with the pass before the first rest there are never more than 51.
+@derive(Copy)
+priv struct ReaderPatience { until: u64, rests: u64 = 50 }
+
+priv fn reader_patience() -> ReaderPatience needs { std.sys.Clock } {
+    ReaderPatience { until: std.sys.Clock.now().saturating_add(READER_STOP_NS) }
+}
+
+/// Rests before the next pass, never past the deadline. False once there is no time left.
+priv fn reader_rest(mut p: ReaderPatience) -> bool needs { std.sys.Clock } {
+    let left = p.until.saturating_sub(std.sys.Clock.now())
+    if left == 0 || p.rests == 0 { return false }
+    p.rests -= 1
+    std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(left, READER_REST_NS)))
+    true
 }

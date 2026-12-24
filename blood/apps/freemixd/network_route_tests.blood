@@ -72,7 +72,7 @@ test "network routing: a dedicated input never opens the project URL after revoc
 
 test "network routing: SRT sound and picture reach one mixer tick and close reaps the child" {
     provide { std.sys.MemFs, std.sys.Env.Empty, SrtPipes, WardNotes, CountedReader, freemix.discovery.Responder.Unavailable,
-        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, DetachedInputFeeds } { provide { ReaderWard, SrtFeeds.Live } {
+        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, DetachedInputFeeds } { provide { ReaderWard, WardClock, SrtFeeds.Live } {
         let p = srt_project(.Caller)?
         let config = srt_native(p)
         let show = freemix.engine.from_project(p)?
@@ -108,7 +108,7 @@ test "network routing: SRT sound and picture reach one mixer tick and close reap
         WardBook.stick(false)
         poll_network(mut live, 233)
         assert SrtStage.child(1).gone && SrtStage.count() == 1
-        close_srt(mut live.srt)
+        assert stop_srt(mut live.srt) && WardBook.look().naps.is_empty()
         assert ward_settled(1)
     } }
 }

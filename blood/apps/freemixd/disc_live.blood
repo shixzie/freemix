@@ -69,7 +69,7 @@ pub struct DiscTick {
 
 priv struct DiscPlan { grant: DiscGrant, canvas: freemix.live_source.Canvas }
 
-/// The DVD folders approved for this launch. Only `close` can wait, for a child the system cannot end.
+/// The DVD folders approved for this launch. No operation waits.
 pub service DiscFeeds default DiscFeeds.Off {
     /// Reads and checks the tables of every disc.
     fn start(plans: Vec<DiscPlan>) fails { MediaError }
@@ -83,7 +83,8 @@ pub service DiscFeeds default DiscFeeds.Off {
     fn health(input: u64) -> DiscHealth
     /// Ends one input for the rest of the launch.
     fn revoke(input: u64)
-    fn close()
+    /// One pass that never waits: ends every input, and says whether all children are gone.
+    fn close() -> bool
 }
 
 pub layer DiscFeeds.Off: DiscFeeds {
@@ -94,7 +95,7 @@ pub layer DiscFeeds.Off: DiscFeeds {
     fn catalogue(_input: u64) -> Vec<DiscTitleRow> { [] }
     fn health(_input: u64) -> DiscHealth { DiscHealth {} }
     fn revoke(_input: u64) {}
-    fn close() {}
+    fn close() -> bool { true }
 }
 
 /// One child and what it was given.
@@ -599,16 +600,19 @@ priv fn disc_end_all(mut t: DiscTable) needs { freemix.process.Processes } {
     t.readers = []
 }
 
-priv fn disc_finish(mut t: DiscTable) needs { freemix.process.Processes } {
+/// Looks at every child once and kills those still running. True once all are reaped.
+priv fn disc_finish(mut t: DiscTable) -> bool needs { freemix.process.Processes } {
+    reader_reap(mut t.dead)
     disc_end_all(mut t)
-    reader_finish(mut t.dead)
+    t.dead.is_empty()
 }
 
 priv fn disc_shut(state: std.sync.Mutex<DiscTable>) needs { freemix.process.Processes } {
-    state.with { mut t => disc_finish(mut t) }
+    let _ = state.with { mut t => disc_finish(mut t) }
 }
 
-/// Leaving the scope kills every child.
+/// Leaving the scope kills every child without waiting. The process layer below keeps any that
+/// have not ended.
 pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     let state: std.sync.Mutex<DiscTable> = std.sync.Mutex.new(DiscTable {})
     defer disc_shut(state)
@@ -679,5 +683,5 @@ pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.E
             }
         }
     }
-    fn close() { state.with { mut t => disc_finish(mut t) } }
+    fn close() -> bool { state.with { mut t => disc_finish(mut t) } }
 }

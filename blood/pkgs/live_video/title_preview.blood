@@ -70,6 +70,18 @@ pub enum TitlePreviewWarning {
     MissingGlyph { element: u64 }
 }
 
+/// Text that was drawn but may read wrongly. The character at fault is part of
+/// a field's value, so it is left out.
+@derive(Copy, Eq, Show)
+pub enum TitlePreviewTextWarning {
+    /// The font has no rules for joining or ordering the letters.
+    UnshapedText { element: u64 }
+    /// Some of the font's rules are malformed and were skipped.
+    DamagedFont { element: u64 }
+    /// The text reached the limit on the work of applying rules.
+    TextTooComplex { element: u64 }
+}
+
 /// A checked draft, detached from the show.
 pub struct TitlePreviewJob {
     priv scene: freemix.titles.TitleScene
@@ -92,6 +104,8 @@ pub struct DrawnTitlePreview {
     priv picture: freemix.types.RawVideo
     priv warnings: Vec<TitlePreviewWarning>
     priv warnings_truncated: bool
+    priv text_warnings: Vec<TitlePreviewTextWarning>
+    priv text_warnings_truncated: bool
     priv input: freemix.types.InputId
     priv live_revision: u64
     priv width: u64
@@ -109,6 +123,8 @@ pub struct TitlePreview {
     pub live_revision: u64
     pub warnings: Vec<TitlePreviewWarning>
     pub warnings_truncated: bool
+    pub text_warnings: Vec<TitlePreviewTextWarning>
+    pub text_warnings_truncated: bool
 }
 
 /// `prepare_title_preview_for` an operator who may see every field. Never use
@@ -215,10 +231,29 @@ priv fn draw_title_preview_with(job: TitlePreviewJob, assets: freemix.titles.Tit
         }
         warnings.push(warning)
     }
+    let (text_warnings, text_warnings_truncated) = title_preview_text_warnings(frame.shape_warnings)
     DrawnTitlePreview {
         picture: move frame.video, warnings: move warnings, warnings_truncated: truncated,
+        text_warnings: move text_warnings, text_warnings_truncated,
         input: job.input, live_revision: job.live_revision, width: job.width, height: job.height,
     }
+}
+
+/// One warning for each kind of problem of an element, and whether some did not fit.
+priv fn title_preview_text_warnings(found: [freemix.titles.TitleShapeWarning]) -> (Vec<TitlePreviewTextWarning>, bool) {
+    let out: Vec<TitlePreviewTextWarning> = []
+    for item in found {
+        let element = item.element.value
+        let warning: TitlePreviewTextWarning = match item.issue {
+            .UnshapedScript { .. } => .UnshapedText { element },
+            .DamagedRules => .DamagedFont { element },
+            .TooComplex => .TextTooComplex { element },
+        }
+        if out.contains(warning) { continue }
+        if out.len() >= MAX_TITLE_PREVIEW_WARNINGS { return (move out, true) }
+        out.push(warning)
+    }
+    (move out, false)
 }
 
 /// Fits the picture into the thumbnail without changing its shape. Bars are
@@ -250,6 +285,7 @@ pub fn DrawnTitlePreview.finish(move d: DrawnTitlePreview) -> TitlePreview fails
     TitlePreview {
         png: move png, width: d.width, height: d.height, input: d.input, live_revision: d.live_revision,
         warnings: move d.warnings, warnings_truncated: d.warnings_truncated,
+        text_warnings: move d.text_warnings, text_warnings_truncated: d.text_warnings_truncated,
     }
 }
 

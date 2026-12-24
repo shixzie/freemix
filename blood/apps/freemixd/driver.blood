@@ -35,8 +35,11 @@ pub struct MediaStatus {
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
-    let diagnostics = live.video.title_diagnostics().len()
-    for output in live.output_caches { diagnostics += output.rasters.title_diagnostics().len() }
+    // Publish counts only. A shaping warning can carry private title text.
+    let diagnostics = live.video.title_diagnostics().len() + live.video.title_shape_warnings().len()
+    for output in live.output_caches {
+        diagnostics += output.rasters.title_diagnostics().len() + output.rasters.title_shape_warnings().len()
+    }
     let inputs = live.feeds.map { feed => feed.status.clone() }
     for status in live.inactive_inputs { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
@@ -661,14 +664,14 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             omt_withdraw(mut live.omt)
             close_omt(mut live.omt)
             live.omt_status = .None
-            close_srt(mut live.srt)
+            if !stop_srt(mut live.srt) { ok = false }
             live.srt_started = false
             if !close_rtmp_publish(mut live.publishers) { ok = false }
             live.publishers_started = false
             if !close_browser(mut live.browser) { ok = false }
             if !close_plugins(mut live.plugins) { ok = false }
             close_screen_live(mut live.screens)
-            close_discs(mut live.discs)
+            if !stop_discs(mut live.discs) { ok = false }
             if !close_device_ports(mut live.device_ports) { ok = false }
             if !stop_virtual(mut live.virtual_cameras) { ok = false }
             if !stop_helpers(mut live.cameras) { ok = false }
@@ -683,7 +686,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         service_timed_images(mut live.images)
         service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
         poll_helpers(mut live.cameras)
-        if !live.discs.slots.is_empty() { DiscFeeds.pump_once(std.sys.Clock.now() / 1_000_000) }
+        // The last navigation or removal may still have a decoder to reap.
+        if live.discs.started { DiscFeeds.pump_once(std.sys.Clock.now() / 1_000_000) }
         plugin_poll(mut live.plugins, std.sys.Clock.now() / 1_000_000)
         if !live.screens.tracks.is_empty() { freemix.live_source.ScreenFeeds.poll() }
         if live.browser.host.is_some() { browser_poll(mut live.browser, std.sys.Clock.now() / 1_000_000) }

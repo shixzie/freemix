@@ -350,17 +350,20 @@ priv fn multiview_on(
     let out = solid(c, 0, 0, 0, 255)
     let failures: Vec<MultiviewFailure> = []
     let diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
+    let shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     for cell in plan.cells {
         let drawn = try cell_frame(mut cache, show, project, sources, cell.source, w, h)
         match drawn {
             .Ok(picture) => paint_cell(mut out.data, width, cell.cell, picture.data, w, h)
             .Err(error) => failures.push(MultiviewFailure { source: model_source(cell.source), error })
         }
+        keep_shape_warnings(mut shape_warnings, cache.shape_warnings)
         for d in cache.diagnostics {
             if diagnostics.len() < 1024 { diagnostics.push(d.clone()) }
         }
     }
     cache.diagnostics = diagnostics
+    cache.shape_warnings = shape_warnings
     let state = overlay_state(cache.mixes, c, show, plan, main, clock, audio)
     let labels = wall_label_rasters(cache.assets, plan, state)
     freemix.compositor.draw_multiview_overlays_with(plan, state, labels, mut out.data)

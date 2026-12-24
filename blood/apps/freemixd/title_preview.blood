@@ -193,6 +193,12 @@ priv fn wire_preview(made: freemix.live_video.TitlePreview) -> freemix.protocol.
             .MissingGlyph { element } => .MissingGlyph { element },
         } },
         warnings_truncated: made.warnings_truncated,
+        text_warnings: made.text_warnings.map { w => match w {
+            .UnshapedText { element } => freemix.protocol.WireTitleTextWarning.UnshapedText { element },
+            .DamagedFont { element } => .DamagedFont { element },
+            .TextTooComplex { element } => .TextTooComplex { element },
+        } },
+        text_warnings_truncated: made.text_warnings_truncated,
     }
 }
 
@@ -245,4 +251,19 @@ priv fn title_preview_step() -> bool needs { TitlePreviewQueue } {
 /// Runs until `TitlePreviewQueue.close`, which waits for at most one drawing.
 priv fn title_preview_worker() needs { TitlePreviewQueue } {
     while title_preview_step() {}
+}
+
+test "title warnings: the daemon sends every kind of text warning apart from the older ones" {
+    let made = freemix.live_video.TitlePreview {
+        png: [1], width: 64, height: 32, input: freemix.types.InputId { value: 2 }, live_revision: 3,
+        warnings: [.FontFallback { element: 9 }], warnings_truncated: false,
+        text_warnings: [.UnshapedText { element: 1 }, .DamagedFont { element: 2 }, .TextTooComplex { element: 3 }],
+        text_warnings_truncated: true,
+    }
+    let sent = wire_preview(made)
+    let old = [freemix.protocol.WireTitlePreviewWarning.FontFallback { element: 9 }]
+    let text = [freemix.protocol.WireTitleTextWarning.UnshapedText { element: 1 }, .DamagedFont { element: 2 },
+        .TextTooComplex { element: 3 }]
+    assert sent.warnings == old.to_vec() && !sent.warnings_truncated
+    assert sent.text_warnings == text.to_vec() && sent.text_warnings_truncated
 }

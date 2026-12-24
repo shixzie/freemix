@@ -1,0 +1,148 @@
+namespace freemix.live_video
+
+// A synthetic face and titles in memory only, drawn on the CPU.
+
+/// A face named "Test" with empty outlines for "a" and the Devanagari letter
+/// ka, and no rules for shaping, so that ka is drawn but reported.
+priv fn tw_assets() -> freemix.titles.TitleAssets fails { freemix.titles.TitleAssetError } {
+    let head: Vec<u64> = Vec.filled(27, 0u64)
+    head[25] = 1
+    let hhea: Vec<u64> = Vec.filled(18, 0u64)
+    hhea[2] = 800
+    hhea[3] = 65_336
+    hhea[17] = 1
+    let tables: Vec<(u64, Vec<u64>)> = []
+    tables.push((0x68656164, head))
+    tables.push((0x68686561, hhea))
+    tables.push((0x6D617870, [0u64, 1, 3].to_vec()))
+    tables.push((0x686D7478, [600u64, 0].to_vec()))
+    tables.push((0x6C6F6361, Vec.filled(8, 0u64)))
+    tables.push((0x676C7966, [0u64, 0].to_vec()))
+    tables.push((0x636D6170, [0u64, 1, 3, 10, 0, 12, 12, 0, 0, 40, 0, 0, 0, 2,
+        0, 97, 0, 97, 0, 1, 0, 0x915, 0, 0x915, 0, 2].to_vec()))
+    let out: Vec<u64> = [1u64, 0, tables.len(), 0, 0, 0].to_vec()
+    let at = 12 + tables.len() * 16
+    for table in tables {
+        for word in [table.0 / 65_536, table.0 % 65_536, 0u64, 0, 0, at, 0, table.1.len() * 2] { out.push(word) }
+        at += table.1.len() * 2
+    }
+    for table in tables { for word in table.1 { out.push(word) } }
+    let bytes: Vec<u8> = []
+    for word in out {
+        bytes.push((word / 256).to_u8())
+        bytes.push((word % 256).to_u8())
+    }
+    let assets = freemix.titles.TitleAssets.empty()
+    assets.add_font("Test", .Regular, move bytes)?
+    assets
+}
+
+/// `count` texts, elements 1 and up, all showing the same exposed field.
+priv fn tw_template(text: str, count: u64) -> freemix.titles.TitleTemplate {
+    let caption = freemix.titles.FieldId.new(1)
+    let field = freemix.titles.FieldDefinition.new(caption, "Caption", .Text(text.clone()))
+    field.exposed = true
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Caption", 64, 32,
+        freemix.titles.COLOR_TRANSPARENT)
+    template.fields.push(field)
+    for i in 0..count {
+        template.elements.push(freemix.titles.Element.new_text(freemix.titles.ElementId.new(i + 1), "Text",
+            freemix.titles.Bounds.new(0, 0, 64, 32), caption, freemix.titles.TextStyle.new("Test", 20, freemix.titles.COLOR_WHITE)))
+    }
+    template
+}
+
+priv fn tw_warning(element: u64, issue: freemix.titles.TextShapeIssue) -> freemix.titles.TitleShapeWarning {
+    freemix.titles.TitleShapeWarning { element: freemix.titles.ElementId.new(element), issue }
+}
+
+test "title warnings: a live title warns on fresh and cached frames, follows its rasters and is cleared with them" {
+    let cache = Cache.new()
+    cache.replace_assets(tw_assets()?)
+    let show = tp_show(tw_template("\u{915}", 1))?
+    let project = freemix.model.Project {}
+    let expected = [tw_warning(1, .UnshapedScript { scalar: 0x915 })]
+    for round in 0u64..2 {
+        let _ = render(mut cache, show, project, [], .Program, 64, 32)?
+        assert cache.title_shape_warnings() == expected && cache.title_diagnostics().is_empty()
+        assert cache.title_hits() == round
+    }
+    let other = Cache.new()
+    cache.swap_rasters(mut other)
+    assert cache.title_shape_warnings().is_empty() && other.title_shape_warnings() == expected
+    cache.swap_rasters(mut other)
+    assert cache.title_shape_warnings() == expected && other.title_shape_warnings().is_empty()
+    // A picture without the title says nothing about it.
+    let _ = render(mut cache, show, project, [], .Input(freemix.switcher.input(1)), 64, 32)?
+    assert cache.title_shape_warnings().is_empty()
+    for change in 0..3 {
+        cache.replace_assets(tw_assets()?)
+        let _ = render(mut cache, show, project, [], .Program, 64, 32)?
+        assert cache.title_shape_warnings().len() == 1
+        if change == 0 { cache.replace_assets(tw_assets()?) }
+        else if change == 1 { cache.extend_assets(freemix.titles.TitleAssets.empty())? }
+        else { cache.retain_title_assets([], []) }
+        assert cache.title_shape_warnings().is_empty()
+    }
+}
+
+test "title warnings: grids gather the warnings of every cell, up to the limit" {
+    let cache = Cache.new()
+    cache.replace_assets(tw_assets()?)
+    let show = tp_show(tw_template("\u{915}", 1))?
+    let project = mv_project(mv_plain([freemix.model.MultiviewSource.Program, mv_input(3), mv_input(1), .Mix(1)]))
+    let view = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert view.failures.is_empty() && cache.title_shape_warnings().len() == 3
+    // The cells of an output leave overlays out, so the title is on Preview too.
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(3)))
+    project.outputs.push(freemix.model.Output { id: oid(1) })
+    project.logical_outputs.push(freemix.model.LogicalOutputConfig {
+        slot: 1, output: oid(1), source: grid([.Input { input: freemix.switcher.input(3) }, .Preview]), overlays: .All,
+    })
+    let _ = render_output(mut cache, show, project, [], oid(1), 128, 72)?
+    assert cache.title_shape_warnings().len() == 2 && cache.title_diagnostics().is_empty()
+
+    let kept: Vec<freemix.titles.TitleShapeWarning> = []
+    let many = Vec.filled(1_000, tw_warning(1, .DamagedRules))
+    for _ in 0..2 { keep_shape_warnings(mut kept, many) }
+    assert kept.len() == 1_024
+}
+
+test "title warnings: a preview names the element and the problem but never the character" {
+    let cache = Cache.new()
+    cache.replace_assets(tw_assets()?)
+    let show = tp_show(tw_template("a", 1))?
+    let input = freemix.switcher.input(3)
+    assert tp_preview(cache, show, 0, [], 64, 32)?.text_warnings.is_empty()
+    // The draft's text is judged, not the live one, by every route.
+    let draft = [tp_set(1, .Text("\u{915}"))]
+    let expected = [TitlePreviewTextWarning.UnshapedText { element: 1 }].to_vec()
+    let made = tp_preview(cache, show, 0, draft, 64, 32)?
+    assert made.text_warnings == expected && !made.text_warnings_truncated && made.warnings.is_empty()
+    let job = prepare_title_preview_for(show, .ExposedOnly, input, 0, draft, 64, 32)?
+    let copy = cache.snapshot_title_preview(move job)?.draw()?.finish()?
+    assert copy.text_warnings == expected && copy.png == made.png
+    let shown = "${made.text_warnings[0]}"
+    assert !shown.contains("\u{915}") && !shown.contains("2325") && !shown.contains("scalar")
+    // Asking changed nothing that is live.
+    assert cache.title_shape_warnings().is_empty()
+
+    // A hidden field still refuses the whole picture, warnings and all.
+    show.titles[0].runtime.scene.fields.definitions[0].exposed = false
+    assert (try prepare_title_preview_for(show, .ExposedOnly, input, 0, draft, 64, 32)) is .Err(.HiddenFields)
+}
+
+test "title warnings: a preview lists each problem of an element once and says when some are left out" {
+    let found = [
+        tw_warning(1, .UnshapedScript { scalar: 0x915 }), tw_warning(1, .UnshapedScript { scalar: 0x930 }),
+        tw_warning(1, .DamagedRules), tw_warning(2, .TooComplex), tw_warning(1, .DamagedRules),
+    ]
+    let expected = [TitlePreviewTextWarning.UnshapedText { element: 1 }, .DamagedFont { element: 1 }, .TextTooComplex { element: 2 }]
+    assert title_preview_text_warnings(found) == (expected.to_vec(), false)
+    let cache = Cache.new()
+    cache.replace_assets(tw_assets()?)
+    for count in [32u64, 33] {
+        let made = tp_preview(cache, tp_show(tw_template("\u{915}", count))?, 0, [], 64, 32)?
+        assert made.text_warnings.len() == 32 && made.text_warnings_truncated == (count == 33) && !made.warnings_truncated
+    }
+}

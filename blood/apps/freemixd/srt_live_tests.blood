@@ -198,7 +198,7 @@ test "srt live: secrets reach the child only through its input, and media follow
 }
 
 test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
-    provide { SrtPipes, std.sys.Env.Empty } { provide { SrtFeeds.Live } {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
         let p = srt_project(.Listener)?
         let id = p.inputs[2].id.value
         let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
@@ -220,7 +220,7 @@ test "srt live: a slow show drops the oldest ticks and keeps sound in step" {
             assert picture.data[0] == n.to_u8() && sound[0] == n.to_f32() / 16.0 && sound[3_199] == sound[0]
         }
         assert SrtFeeds.take(id, 1_600) is .None && SrtFeeds.health(id, 0).underruns == 1
-        SrtFeeds.close()
+        assert SrtFeeds.close()
         assert SrtStage.child(1).gone
         SrtStage.missing(true)
         SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?

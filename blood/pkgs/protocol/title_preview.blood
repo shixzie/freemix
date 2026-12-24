@@ -35,6 +35,18 @@ pub enum WireTitlePreviewWarning {
     MissingGlyph { element: u64 }
 }
 
+/// Text that was drawn but may read wrongly. It names the element, never the
+/// character: that is part of a field's value.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireTitleTextWarning {
+    /// The font has no rules for joining or ordering the letters.
+    UnshapedText { element: u64 }
+    /// Some of the font's rules are malformed and were skipped.
+    DamagedFont { element: u64 }
+    /// The text reached the limit on the work of applying rules.
+    TextTooComplex { element: u64 }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct TitlePreviewPart {
     pub request_id: str
@@ -51,6 +63,10 @@ pub struct TitlePreviewPart {
     /// Only in the first part.
     pub warnings: Vec<WireTitlePreviewWarning>
     pub warnings_truncated: bool
+    /// Only in the first part, and sent only when there are any. Kept apart
+    /// from `warnings`, whose readers refuse a variant they do not know.
+    @std.Json(omit_empty: true) pub text_warnings: Vec<WireTitleTextWarning> = []
+    pub text_warnings_truncated: bool = false
     pub data: MonitorBytes
 }
 
@@ -64,6 +80,8 @@ pub struct TitlePreviewPicture {
     pub png: Vec<u8>
     pub warnings: Vec<WireTitlePreviewWarning>
     pub warnings_truncated: bool
+    pub text_warnings: Vec<WireTitleTextWarning> = []
+    pub text_warnings_truncated: bool = false
 }
 
 /// Why there is no picture. Each has one fixed text, so that no refusal can
@@ -140,6 +158,10 @@ priv fn check_preview_warnings(warnings: [WireTitlePreviewWarning], truncated: b
     if warnings.len() > MAX_TITLE_PREVIEW_WARNINGS || (truncated && warnings.is_empty()) { fail bad_preview("warnings") }
 }
 
+priv fn check_text_warnings(warnings: [WireTitleTextWarning], truncated: bool) fails { WireError } {
+    if warnings.len() > MAX_TITLE_PREVIEW_WARNINGS || (truncated && warnings.is_empty()) { fail bad_preview("text_warnings") }
+}
+
 /// The start of a PNG of exactly this size: its signature and header chunk.
 priv fn preview_png_starts(data: [u8], width: u16, height: u16) -> bool {
     let w = width.to_u64()
@@ -163,8 +185,11 @@ pub fn TitlePreviewPart.validate(p: TitlePreviewPart) fails { WireError } {
     if p.data.len() != std.num.min(bytes - start, MAX_TITLE_PREVIEW_PART_BYTES) { fail bad_preview("data") }
     if p.part == 0 {
         check_preview_warnings(p.warnings, p.warnings_truncated)?
+        check_text_warnings(p.text_warnings, p.text_warnings_truncated)?
         if !preview_png_starts(p.data.raw, p.width, p.height) { fail bad_preview("data") }
-    } else if !p.warnings.is_empty() || p.warnings_truncated { fail bad_preview("warnings") }
+    } else if !p.warnings.is_empty() || p.warnings_truncated {
+        fail bad_preview("warnings")
+    } else if !p.text_warnings.is_empty() || p.text_warnings_truncated { fail bad_preview("text_warnings") }
 }
 
 /// Splits a picture into the parts to send, in order.
@@ -180,6 +205,8 @@ pub fn TitlePreviewPicture.parts(p: TitlePreviewPicture, server: ServerIdentity,
             request_id: request_id.clone(), server: server.clone(), input: p.input, live_revision: p.live_revision,
             width: p.width, height: p.height, bytes: bytes.to_u32(), part: i.to_u16(), parts: count.to_u16(),
             warnings: if i == 0 { p.warnings.clone() } else { [] }, warnings_truncated: i == 0 && p.warnings_truncated,
+            text_warnings: if i == 0 { p.text_warnings.clone() } else { [] },
+            text_warnings_truncated: i == 0 && p.text_warnings_truncated,
             data: MonitorBytes { raw: p.png[start..std.num.min(bytes, start + MAX_TITLE_PREVIEW_PART_BYTES)].to_vec() },
         }
         part.validate()?
@@ -202,6 +229,8 @@ pub struct TitlePreviewAssembly {
     priv live_revision: u64 = 0
     priv warnings: Vec<WireTitlePreviewWarning> = []
     priv warnings_truncated: bool = false
+    priv text_warnings: Vec<WireTitleTextWarning> = []
+    priv text_warnings_truncated: bool = false
     priv png: Vec<u8> = []
     priv closed: bool = false
 }
@@ -241,6 +270,8 @@ pub fn TitlePreviewAssembly.add(mut a: TitlePreviewAssembly, part: TitlePreviewP
         a.live_revision = part.live_revision
         a.warnings = part.warnings.clone()
         a.warnings_truncated = part.warnings_truncated
+        a.text_warnings = part.text_warnings.clone()
+        a.text_warnings_truncated = part.text_warnings_truncated
     }
     for b in part.data.raw { a.png.push(b) }
     a.next += 1
@@ -249,5 +280,45 @@ pub fn TitlePreviewAssembly.add(mut a: TitlePreviewAssembly, part: TitlePreviewP
     .Some(TitlePreviewPicture {
         input: a.input, live_revision: a.live_revision, width: a.width, height: a.height,
         png: std.mem.take(mut a.png), warnings: std.mem.take(mut a.warnings), warnings_truncated: a.warnings_truncated,
+        text_warnings: std.mem.take(mut a.text_warnings), text_warnings_truncated: a.text_warnings_truncated,
     })
+}
+
+test "title warnings: text warnings cross the wire bounded, only in the first part, and may be absent" {
+    let picture = pv_picture(MAX_TITLE_PREVIEW_PART_BYTES + 1)
+    picture.warnings.clear()
+    let bare = std.json.encode(picture.parts(pv_server("log"), "p1")?[0])
+    // A sender that knows nothing of them leaves both keys out.
+    assert !bare.contains("\"text_warnings\"")
+    let old = bare.replace("\"text_warnings_truncated\":false,", "")
+    assert !old.contains("text_warnings")
+    assert std.json.decode<TitlePreviewPart>(old)? == std.json.decode<TitlePreviewPart>(bare)?
+
+    for _ in 0..MAX_TITLE_PREVIEW_WARNINGS {
+        picture.warnings.push(.MissingImage { element: std.u64.MAX, field: .Some(std.u64.MAX) })
+        picture.text_warnings.push(.TextTooComplex { element: std.u64.MAX })
+    }
+    picture.text_warnings[0] = .UnshapedText { element: 4 }
+    picture.text_warnings[1] = .DamagedFont { element: 5 }
+    picture.warnings_truncated = true
+    picture.text_warnings_truncated = true
+    let parts = picture.parts(pv_server("log"), "p1")?
+    assert parts.len() == 2 && parts[1].text_warnings.is_empty() && !parts[1].text_warnings_truncated
+    let join = TitlePreviewAssembly.new(pv_request(), pv_server("log"))
+    let line = std.json.encode(parts[0])
+    assert line.len() + 256 < MAX_LINE_BYTES
+    assert join.add(std.json.decode<TitlePreviewPart>(line)?)? == .None
+    assert join.add(parts[1])? == .Some(picture.clone())
+
+    let late = parts[1].clone()
+    late.text_warnings.push(.DamagedFont { element: 5 })
+    assert (try late.validate()).is_err()
+    late = parts[1].clone()
+    late.text_warnings_truncated = true
+    assert (try late.validate()).is_err()
+    let empty = parts[0].clone()
+    empty.text_warnings.clear()
+    assert (try empty.validate()).is_err()
+    picture.text_warnings.push(.DamagedFont { element: 6 })
+    assert (try picture.parts(pv_server("log"), "p1")).is_err()
 }
