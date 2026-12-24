@@ -1,0 +1,253 @@
+namespace freemix.live_video
+
+/// Input 1, on Program, shows scene 1: input 2 (red) over the whole canvas.
+priv fn hf_scene() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    show.inputs[0].source = .Scene { scene: show.scenes[0].id }
+    (show, project)
+}
+
+priv fn hf_shown(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: u64) -> Vec<u8> fails { VideoError } {
+    let f = render(mut cache, show, project, frames, .Input(vid(id)), W, H)?
+    move f.data
+}
+
+priv fn hf_byte(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: u64, i: u64) -> u8 fails { VideoError } {
+    let data = hf_shown(mut cache, show, project, frames, id)?
+    data[i]
+}
+
+/// The pixels of the first hold; none if it is an error.
+priv fn hf_raster(cache: Cache) -> Vec<u8> {
+    match cache.paused[0].image { .Ok(f) => f.data.clone(), .Err(_) => [] }
+}
+
+test "hold freeze: a scene keeps its straight picture through edits at every size until unfreeze" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    show.scenes[0].background.alpha = 0
+    show.scenes[0].layers[0].geometry.width = 32
+    show.scenes[0].layers[0].opacity = 128
+    let before = hf_shown(mut cache, show, project, [], 1)?
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.len() == 1
+    let raster = hf_raster(cache)
+    assert raster.len() == W * H * 4
+    // Half covered, with its full colour: not multiplied by its alpha.
+    assert raster[0] > 190 && raster[3] > 120 && raster[3] < 136
+    assert raster[40 * 4 + 3] == 0
+    show.inputs[1].source = .Color { r: 0, g: 0, b: 90, a: 255 }
+    show.scenes[0].layers[0].geometry.width = 64
+    cache.reconcile_holds(show, project, [])
+    assert hf_shown(mut cache, show, project, [], 1)? == before
+    let small = render(mut cache, show, project, [], .Program, 32, 16)?
+    assert small.data[0] > 90 && small.data[2] < 30 && small.data[20 * 4] == 0
+    // Without the scene nothing could be drawn again.
+    let scenes = show.scenes.clone()
+    show.scenes.clear()
+    show.current_frame += 9
+    cache.reconcile_holds(show, project, [])
+    assert hf_shown(mut cache, show, project, [], 1)? == before
+    // The grade belongs to the input, so it still follows its own edits.
+    show.grading.inputs.push(freemix.model.InputGradeAssignment { input: vid(1),
+        source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } } })
+    let grey = hf_shown(mut cache, show, project, [], 1)?
+    assert grey[0] == grey[1] && grey[0] > 0 && hf_raster(cache) == raster
+    show.grading.inputs.clear()
+    show.scenes = move scenes
+    show.inputs[0].frozen = false
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+    let after = hf_shown(mut cache, show, project, [], 1)?
+    assert after[0] == 0 && after[2] > 30 && after[40 * 4 + 2] > 30
+}
+
+test "hold freeze: a title waits for its template, then keeps its text without drawing it again" {
+    let show = tp_show(tp_template())?
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: W, height: H }
+    let cache = Cache.new()
+    show.inputs[2].frozen = true
+    let titles = show.titles.clone()
+    show.titles.clear()
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+    show.titles = move titles
+    cache.reconcile_holds(show, project, [])
+    let _ = show.titles[0].runtime.update_field(0, tp_field(1), .Color(freemix.titles.COLOR_GREEN))?
+    let renders = cache.titles.renders
+    for _ in 0..3 {
+        show.current_frame += 1
+        cache.reconcile_holds(show, project, [])
+        let held = hf_shown(mut cache, show, project, [], 3)?
+        assert held[0] == 255 && held[1] == 0
+    }
+    assert cache.titles.renders == renders && cache.paused.len() == 1
+    show.inputs[2].frozen = false
+    cache.reconcile_holds(show, project, [])
+    let live = hf_shown(mut cache, show, project, [], 3)?
+    assert live[0] == 0 && live[1] == 255
+}
+
+test "hold freeze: pause and freeze overlap on one picture, aliases run on and a new generation starts again" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    show.inputs[1].source = .Bars
+    add_alias(mut show, 21, alias_kind(1))
+    show.current_frame = 14
+    let before = hf_shown(mut cache, show, project, [], 1)?
+    show.inputs[0].lifecycle.paused = true
+    show.inputs[0].held_at = 14
+    cache.reconcile_holds(show, project, [])
+    show.current_frame = 20
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, [])
+    show.inputs[0].lifecycle.paused = false
+    show.inputs[0].held_at = 0
+    show.current_frame = 29
+    cache.reconcile_holds(show, project, [])
+    assert hf_shown(mut cache, show, project, [], 1)? == before
+    assert hf_shown(mut cache, show, project, [], 21)? != before
+    // The same ID with another source must not show the old picture.
+    show.inputs[0].generation += 1
+    cache.reconcile_holds(show, project, [])
+    let second = hf_shown(mut cache, show, project, [], 1)?
+    assert second != before && cache.paused.len() == 1
+    show.current_frame = 35
+    cache.reconcile_holds(show, project, [])
+    assert hf_shown(mut cache, show, project, [], 1)? == second
+    show.inputs[0].lifecycle.closed = true
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty() && hf_byte(mut cache, show, project, [], 1, 0)? == 0
+}
+
+test "hold freeze: a test pattern stops, while a provider's own slot is left to its host" {
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    show.inputs[1].source = .Bars
+    show.current_frame = 14
+    let before = hf_shown(mut cache, show, project, [], 2)?
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, [])
+    show.current_frame = 29
+    cache.reconcile_holds(show, project, [])
+    assert hf_shown(mut cache, show, project, [], 2)? == before
+    show.inputs[1].frozen = false
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty() && hf_shown(mut cache, show, project, [], 2)? != before
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, [camera(2, 7)])
+    assert cache.paused.is_empty()
+    cache.bind_providers([vid(2)])
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+}
+
+test "hold freeze: beyond the byte limit a frozen scene stays live and a paused one still refuses" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    // One picture of this canvas is larger than all holds may be together.
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 8192, height: 8192 }
+    show.scenes[0].layers[0] = box(0, 0, 8192, 8192)
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.len() == 1 && cache.paused[0].image is .Err(.GraphLimit)
+    assert hf_byte(mut cache, show, project, [], 1, 0)? == 200
+    show.inputs[1].source = .Color { r: 0, g: 0, b: 90, a: 255 }
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.len() == 1 && hf_byte(mut cache, show, project, [], 1, 2)? == 90
+    show.inputs[0].lifecycle.paused = true
+    cache.reconcile_holds(show, project, [])
+    assert (try hf_shown(mut cache, show, project, [], 1)) is .Err(.GraphLimit)
+    show.inputs[0].lifecycle.paused = false
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.len() == 1 && hf_byte(mut cache, show, project, [], 1, 2)? == 90
+}
+
+test "hold freeze: a scene that lacks a source is held from that source's first picture" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.len() == 1 && cache.paused[0].declined
+    assert (try hf_shown(mut cache, show, project, [], 1)) is .Err(.ProviderRequired(2))
+    let frames = [camera(2, 5)].to_vec()
+    cache.reconcile_holds(show, project, frames)
+    frames[0] = camera(2, 9)
+    cache.reconcile_holds(show, project, frames)
+    assert hf_byte(mut cache, show, project, frames, 1, 2)? == 5
+    // A camera that is lost took nothing back.
+    cache.reconcile_holds(show, project, [])
+    assert hf_byte(mut cache, show, project, [], 1, 2)? == 5
+    show.inputs[0].frozen = false
+    cache.reconcile_holds(show, project, frames)
+    assert hf_byte(mut cache, show, project, frames, 1, 2)? == 9
+}
+
+test "hold freeze: a guest's picture leaves frozen and paused scenes with the guest" {
+    for paused in [false, true] {
+        let (show, project) = hf_scene()
+        let cache = Cache.new()
+        show.inputs[0].frozen = !paused
+        show.inputs[0].lifecycle.paused = paused
+        show.inputs[0].held_at = show.current_frame
+        let frames = [camera(2, 7)].to_vec()
+        cache.reconcile_holds(show, project, frames)
+        assert cache.paused[0].loans.len() == 1
+        frames[0] = camera(2, 8)
+        cache.reconcile_holds(show, project, frames)
+        assert hf_byte(mut cache, show, project, frames, 1, 2)? == 7
+        // Another guest in the same slot: only the host can know.
+        cache.revoke_holds(vid(3))
+        assert cache.paused.len() == 1
+        cache.revoke_holds(vid(2))
+        assert cache.paused.is_empty()
+        cache.reconcile_holds(show, project, frames)
+        assert hf_byte(mut cache, show, project, frames, 1, 2)? == 8
+        // Gone altogether: the input's own colour is held from here on.
+        cache.reconcile_holds(show, project, [])
+        assert cache.paused.len() == 1 && cache.paused[0].loans.is_empty()
+        cache.reconcile_holds(show, project, frames)
+        assert hf_byte(mut cache, show, project, frames, 1, 0)? == 200
+    }
+}
+
+test "hold freeze: a loan is found through a nested hold, an alias, a key and a captured bus" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    let frames = [camera(2, 7)].to_vec()
+    add_alias(mut show, 21, alias_kind(2))
+    add_alias(mut show, 30, .MixFeed(.Preview))
+    show.inputs[0].frozen = true
+    show.inputs[at(show, 21)].frozen = true
+    cache.reconcile_holds(show, project, frames)
+    show.current_frame += 1
+    advance_mixes(mut cache, show, project, frames)
+    show.current_frame += 1
+    show.inputs[at(show, 30)].frozen = true
+    cache.reconcile_holds(show, project, frames)
+    assert cache.paused.len() == 3
+    for held in cache.paused { assert held.loans.len() == 1 && held.loans[0].input == vid(2) }
+    // The scene no longer names the guest, but its held picture still does.
+    show.scenes[0].layers.clear()
+    let outer = freemix.engine.ShowInput.initial(vid(40), "Outer", .Scene { scene: freemix.types.SceneId { value: 2 } })
+    outer.frozen = true
+    show.inputs.push(move outer)
+    let inner = box(0, 0, 64, 32)
+    inner.source = .Input { id: vid(1) }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 2 }, layers: [inner] })
+    cache.reconcile_holds(show, project, frames)
+    assert cache.paused.len() == 4 && cache.paused[3].loans.len() == 1
+    let keyed_layer = box(0, 0, 64, 32)
+    keyed_layer.source = .Input { id: vid(3) }
+    keyed_layer.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: vid(2) }))
+    show.scenes[0].layers = [keyed_layer]
+    let direct = show.inputs[0].clone()
+    cache.paused.clear()
+    assert held_loans(cache, show, frames, direct).len() == 1
+    assert held_loans(cache, show, [], direct).is_empty()
+}

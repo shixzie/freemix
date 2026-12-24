@@ -4,6 +4,12 @@ namespace freemix.live_audio
 // the generator phase) of the concrete input at the end of its chain, before
 // that input's delay, processing and fader. Holding either strip leaves the
 // other one running; closing any link silences everything after it.
+//
+// A freeze (SW-016) also belongs to one strip. Unlike a hold, its sound keeps
+// moving through the delay and the processing and is dropped after them, so a
+// resumed strip plays what its live picture shows and never an older sound.
+// It is dropped before every tap: pre-fader sends, PFL, AFL and cues as well.
+// Its solo still counts, so a freeze never brings other strips on air.
 
 @derive(Copy)
 priv struct Tap {

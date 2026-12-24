@@ -243,7 +243,7 @@ priv fn peek_bus(b: BusAudio, show: freemix.engine.ShowState, feed: freemix.mode
 /// with its own capture and history. Meters and solo come from group 0.
 /// Nothing is sent to the Program captures; that is what ends the loop.
 priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip,
-    mut block: [f32], mut scratch: [f32], mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut phones: Vec<Headphones>, mut monitor: [f32],
+    frozen: bool, mut block: [f32], mut scratch: [f32], mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut phones: Vec<Headphones>, mut monitor: [f32],
     mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp) fails { RenderError } {
     let fader = ch.group_gain * linear(strip.gain_millidb)
     let (pl, pr) = freemix.audio.pan_coefficients(strip.pan_bp / 10)
@@ -252,7 +252,8 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
     let r = pr * br * fader
     let selected = strip.soloed || ch.group_solo
     let audible = !solo || selected || !(mode is .InPlace)
-    let muted = strip.muted || ch.group_mute
+    // A frozen feed runs on in every group, so all of them resume together.
+    let muted = frozen || strip.muted || ch.group_mute
     ch.stereo = StereoPeaks {}
     for g in 0..mixes.len() {
         let minus = mixes[g].minus
@@ -261,6 +262,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
         if g == 0 {
             delayed(mut ch.alignment, mut block, mut scratch)?
             process(mut ch.processor, mut block, mut scratch)?
+            if frozen { continue }
             for h in mut phones { cue_headphones(mut h, k, block, l, r) }
             if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
             if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }

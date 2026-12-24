@@ -19,7 +19,7 @@ namespace freemix.live_audio
 // show other pictures than Program and also take the strip unshared.
 //
 // Only microphones that can be heard take a share: not one that is muted,
-// held, closed, faded to silence, or gated off by audio-follow-video. Solo in
+// held, frozen, closed, faded to silence, or gated off by audio-follow-video. Solo in
 // place narrows this for Master alone, which has its own shares, so listening
 // never changes an aux. Program and Preview feed strips are never shared.
 

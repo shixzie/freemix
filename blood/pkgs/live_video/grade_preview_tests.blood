@@ -1,0 +1,99 @@
+namespace freemix.live_video
+
+priv fn gpl_make(mut cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], target: freemix.engine.GradeTarget,
+    draft: freemix.model.GradeValues) -> GradePreview fails { GradePreviewError } {
+    let job = prepare_grade_preview(show, target, draft)?
+    let still = snapshot_grade_preview(mut cache, show, freemix.model.Project {}, sources, move job, 96, 54)?
+    GradePreviewSnapshot.finish(move still)?
+}
+
+/// Whether half `n` of the sheet has the colours of `frame`.
+priv fn gpl_same(made: GradePreview, n: u64, frame: freemix.types.RawVideo) -> bool {
+    let .Ok(sheet) = (try image.decode(made.png, image.Caps {})) else { return false }
+    let count = made.width * made.height
+    if sheet.w.to_u64() != made.width || sheet.h.to_u64() != made.height * 2 || frame.data.len() != count * 4 { return false }
+    for i in 0..count {
+        for k in 0..3 { if sheet.pixels[(n * count + i) * 4 + k] != frame.data[i * 4 + k] { return false } }
+    }
+    true
+}
+
+test "grade preview: both pictures are what the live renderer draws, and the show stays as it was" {
+    let cache = Cache.new()
+    let show = test_show()
+    let id = freemix.switcher.input(2)
+    show.switcher.mixes[0].program = .Input(id)
+    let project = freemix.model.Project {}
+    let draft = freemix.model.GradeValues { exposure_millistops: -700, contrast_milli: 1_200, temperature_kelvin: 5_000 }
+    let old: freemix.model.GradeSource = .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } }
+    show.grading.program = .Some(old)
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: id, source: old }]
+    for target in [freemix.engine.GradeTarget.Program, .Input(id)] {
+        let bus: Bus = if target is .Program { .Program } else { .Input(id) }
+        let saved = show.clone()
+        let first = render(mut cache, show, project, [], .Program, 64, 36)?
+        let reuses = cache.grade_reuses()
+        let made = gpl_make(mut cache, show, [], target, draft)?
+        assert show == saved && cache.grade_reuses() == reuses && made.graded && !made.approximate
+        assert made.width <= 96 && made.height <= 54 && made.scopes.len() == 2 * (128 * 64 + 64 * 64)
+        assert gpl_same(made, 0, render(mut cache, show, project, [], bus, made.width, made.height)?)
+        let next = show.clone()
+        if target is .Program { next.grading.program = .Some(.Inline { values: draft }) } else { next.grading.inputs[0].source = .Inline { values: draft } }
+        assert gpl_same(made, 1, render(mut cache, next, project, [], bus, made.width, made.height)?)
+        assert made.before != made.after
+        assert render(mut cache, show, project, [], .Program, 64, 36)?.data == first.data
+    }
+}
+
+test "grade preview: a layer is shown alone, even while it is off, without its own grade first" {
+    let cache = Cache.new()
+    let show = test_show()
+    let scene = freemix.types.SceneId { value: 50 }
+    let layer = freemix.types.LayerId { value: 4 }
+    show.scenes.push(freemix.model.Scene { id: scene, layers: [freemix.model.Layer { id: layer, enabled: false, source: .Input { id: freemix.switcher.input(2) } }].to_vec() })
+    show.grading.layers = [freemix.model.LayerGradeAssignment { source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } },
+        target: freemix.model.SceneLayerRef { scene, layer } }]
+    let made = gpl_make(mut cache, show, [], .Layer { scene, layer }, freemix.model.GradeValues {})?
+    let sheet = image.decode(made.png, image.Caps {})?
+    let below = made.width * made.height * 4
+    assert sheet.pixels[0] == sheet.pixels[1] && sheet.pixels[0] == sheet.pixels[2]
+    let raw = render(mut cache, show, freemix.model.Project {}, [], .Input(freemix.switcher.input(2)), 64, 36)?
+    assert sheet.pixels[below] == raw.data[0] && sheet.pixels[below + 1] == raw.data[1] && sheet.pixels[below + 2] == raw.data[2]
+}
+
+test "grade preview: missing targets, empty slots, grades and sizes that cannot be drawn are refused" {
+    let cache = Cache.new()
+    let show = test_show()
+    let id = freemix.switcher.input(2)
+    let plain = freemix.model.GradeValues {}
+    assert (try gpl_make(mut cache, show, [], .Input(freemix.switcher.input(99)), plain)) is .Err(.UnknownTarget)
+    assert (try gpl_make(mut cache, show, [], .Layer { scene: freemix.types.SceneId { value: 9 }, layer: freemix.types.LayerId { value: 1 } }, plain)) is .Err(.UnknownTarget)
+    assert (try gpl_make(mut cache, show, [], .Input(id), freemix.model.GradeValues { exposure_millistops: 9_000 })) is .Err(.NotDrawable)
+    show.grading.program = .Some(.Library { id: 77 })
+    assert (try gpl_make(mut cache, show, [], .Program, plain)) is .Err(.NotDrawable)
+    for size in [(0u64, 54u64), (481, 270), (480, 271)] {
+        let job = prepare_grade_preview(show, .Input(id), plain)?
+        assert (try snapshot_grade_preview(mut cache, show, freemix.model.Project {}, [], move job, size.0, size.1)) is .Err(.InvalidSize)
+    }
+    cache.bind_providers([id])
+    assert (try gpl_make(mut cache, show, [], .Input(id), plain)) is .Err(.NotReady)
+    show.inputs[1].lifecycle.closed = true
+    assert (try gpl_make(mut cache, show, [], .Input(id), plain)) is .Err(.NotReady)
+}
+
+test "grade preview: scopes count visible pixels at their BT.709 video codes" {
+    // Black, white, red, and one that is transparent.
+    let pixels: [u8; 16] = [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 9, 9, 9, 0]
+    let out: Vec<u8> = []
+    let v = measure_grade_preview(pixels, 4, 1, freemix.types.BT709_LIMITED, mut out)
+    assert v.low == 16 && v.high == 235 && v.mean == 104 && v.samples == 3 && v.crushed == 333 && v.clipped == 666
+    assert out.len() == 128 * 64 + 64 * 64
+    // Codes 16, 235 and 63, at the first, second and third quarter.
+    assert out[4 * 128] == 255 && out[58 * 128 + 32] == 255 && out[15 * 128 + 64] == 255
+    let lit: u64 = 0
+    for i in 0..128 * 64u64 { if out[i] != 0 { lit += 1 } }
+    assert lit == 3 && out[128 * 64 + 32 * 64 + 32] == 255
+    let empty: Vec<u8> = []
+    let none = measure_grade_preview([9u8, 9, 9, 0], 1, 1, freemix.types.BT709_LIMITED, mut empty)
+    assert none == GradePreviewLevels {} && !(empty.any { b => b != 0 })
+}

@@ -5,6 +5,16 @@ namespace freemix.live_video
 // parent. Output caches share it at every monitor and encoder resolution.
 // An alias, or a target that still feeds one, shares its acquisition with rows
 // that keep moving, so it needs the same treatment for a pause or a freeze.
+// A frozen scene, title or test pattern is drawn here, so it is held here too.
+// The host holds the slot of a frozen provider that nobody else reads.
+
+/// A guest's picture lent to a generator input, and shown in a hold.
+@derive(Copy, Eq)
+priv struct HeldLoan {
+    input: freemix.types.InputId
+    generation: u64
+}
+
 priv struct PausedPicture {
     input: freemix.types.InputId
     generation: u64
@@ -14,6 +24,12 @@ priv struct PausedPicture {
     source_generation: u64
     /// Kept by a freeze, whether or not the row is also paused.
     frozen: bool = false
+    /// A freeze that could not be drawn. The input stays live: unlike a pause,
+    /// an operator's freeze must not turn a working picture into an error.
+    declined: bool = false
+    /// Refused for its size alone, so it can be taken once there is room.
+    over_budget: bool = false
+    loans: Vec<HeldLoan> = []
     image: Result<freemix.types.RawVideo, VideoError>
 }
 
@@ -27,9 +43,106 @@ priv fn same_pause(held: PausedPicture, show: freemix.engine.ShowState, row: fre
         show.inputs[source.row].generation == held.source_generation
 }
 
-// Freezing keeps its present meaning for rows that own their picture.
-priv fn holds_freeze(row: freemix.engine.ShowInput) -> bool {
-    row.frozen && (is_alias(row) || !(row.source is .Scene { .. } | .Title))
+// Only a guest's picture ever fills the slot of a colour or a test pattern.
+// Other kinds that the engine draws as Bars say so in their saved kind.
+priv fn lent_slot(row: freemix.engine.ShowInput) -> bool {
+    if !(row.source is .Color { .. } | .Bars) { return false }
+    match row.saved_kind { .None | .Some(.Color) | .Some(.Simulated { .. }) => true, _ => false }
+}
+
+/// Every loan that `row` can show: through aliases, layers, keys, buses, and
+/// the holds of other rows. A layer posed out of view counts as well.
+priv fn held_loans(cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame],
+    row: freemix.engine.ShowInput) -> Vec<HeldLoan> {
+    let frame = if row.lifecycle.paused { std.num.min(row.held_at, show.current_frame) } else { show.current_frame }
+    let out: Vec<HeldLoan> = []
+    let feeds: Vec<freemix.switcher.MixSource> = [.Input(row.id)]
+    let scenes: Vec<freemix.types.SceneId> = []
+    let at = 0u64
+    let next = 0u64
+    while at < feeds.len() || next < scenes.len() {
+        if at >= feeds.len() {
+            let id = scenes[next]
+            next += 1
+            let .Some(k) = show.scene_index(id) else { continue }
+            for layer in show.scenes[k].layers {
+                if !layer.enabled { continue }
+                match layer.source {
+                    .Input { id: input } => mark_feed(.Input(input), mut feeds),
+                    .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },
+                }
+                if layer.key is .Some(key) && key.key_input() is .Some(matte) { mark_feed(.Input(matte), mut feeds) }
+            }
+            continue
+        }
+        let feed = feeds[at]
+        at += 1
+        match feed {
+            .Mix(number) => {
+                for held in prior_frame(cache.mixes, frame) {
+                    if held.number != number { continue }
+                    for shown in held.tally { mark_feed(shown, mut feeds) }
+                }
+            }
+            .Input(id) => {
+                let .Some(i) = show.input_index(id) else { continue }
+                if show.inputs[i].lifecycle.closed { continue }
+                for held in cache.paused {
+                    if held.input != id { continue }
+                    for loan in held.loans { if !out.contains(loan) { out.push(loan) } }
+                }
+                let loan = HeldLoan { input: id, generation: show.inputs[i].generation }
+                if lent_slot(show.inputs[i]) && (sources.any { f => f.input == id.value }) && !out.contains(loan) { out.push(loan) }
+                if acquired_input(show, id) is .Some(source) { mark_feed(.Input(source), mut feeds) }
+                if show.inputs[i].source is .Scene { scene } && !scenes.contains(scene) { scenes.push(scene) }
+                if bus_feed(show.inputs[i]) is .Some(bus) {
+                    for held in prior_bus(cache.mixes.buses, frame) {
+                        if held.feed != bus { continue }
+                        for shown in held.tally { mark_feed(shown, mut feeds) }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// A guest who left, or took back their permission, has an empty slot. A lost
+/// camera has too, but nobody withdrew that picture, so it is no loan.
+priv fn loans_stand(held: PausedPicture, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame]) -> bool {
+    for loan in held.loans {
+        let .Some(i) = show.input_index(loan.input) else { return false }
+        if show.inputs[i].generation != loan.generation || show.inputs[i].lifecycle.closed { return false }
+        if !(sources.any { f => f.input == loan.input.value }) { return false }
+    }
+    true
+}
+
+/// Whether to try a declined freeze again: for a pause, or once the source it
+/// missed is there. Anything else would draw and fail again on every frame.
+priv fn retries(cache: Cache, held: PausedPicture, show: freemix.engine.ShowState,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput) -> bool {
+    if !held.declined { return false }
+    if row.lifecycle.paused { return true }
+    let .Err(error) = held.image else { return false }
+    match error {
+        .ProviderRequired(n) => {
+            let id = freemix.types.InputId { value: n }
+            cache.providers.contains(id) || show.title_index(id).is_some() || (sources.any { f => f.input == n })
+        }
+        .MissingInput(n) => show.input_index(freemix.types.InputId { value: n }).is_some(),
+        .MissingScene(n) => show.scene_index(freemix.types.SceneId { value: n }).is_some(),
+        _ => false,
+    }
+}
+
+/// Drop every pause and freeze that shows a guest's picture lent to `input`.
+/// The next `reconcile_holds` takes them again from what is there then. An
+/// empty slot has the same effect by itself; call this when the slot can pass
+/// from one guest or permission to another between two calls.
+pub fn Cache.revoke_holds(mut cache: Cache, input: freemix.types.InputId) {
+    mark_lent(mut cache, input)
+    cache.paused.retain { held => !(held.loans.any { loan => loan.input == input }) }
 }
 
 /// The concrete row to photograph for `row`, when it can be held right now. A
@@ -59,8 +172,10 @@ priv fn hold_source(cache: Cache, show: freemix.engine.ShowState, sources: [free
         }
     }
     match row.source {
-        .Scene { .. } => if row.lifecycle.paused { .Some(at) } else { .None },
-        .Title => if row.lifecycle.paused && show.title_index(id).is_some() { .Some(at) } else { .None },
+        .Scene { .. } => .Some(at),
+        .Title => if show.title_index(id).is_some() { .Some(at) } else { .None },
+        // A pause stops the pattern's own clock; a freeze does not.
+        .Bars if !ready && lent_slot(row) && !cache.providers.contains(id) => if row.frozen { .Some(at) } else { .None },
         _ => if ready && has_alias(show, index, false) { .Some(at) } else { .None },
     }
 }
@@ -68,7 +183,7 @@ priv fn hold_source(cache: Cache, show: freemix.engine.ShowState, sources: [free
 priv fn paused_picture(holds: [PausedPicture], show: freemix.engine.ShowState, row: freemix.engine.ShowInput, c: Canvas)
     -> Option<freemix.types.RawVideo> fails { VideoError } {
     for held in holds {
-        if !same_pause(held, show, row) { continue }
+        if held.declined || !same_pause(held, show, row) { continue }
         match held.image {
             .Ok(frame) => return .Some(scaled(c, frame)?),
             .Err(error) => fail error.clone(),
@@ -87,6 +202,7 @@ priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: 
     if bus_feed(row) is .Some(feed) { return bus_picture(cache.mixes.buses, c, feed)? }
     if provided_index(sources, row.id)? is .Some(k) { return scaled(c, sources[k].frame)? }
     if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
+    if row.source is .Bars { return bars(mut cache, c, project, row.id.value)? }
     let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
     live_title_picture(mut cache, c, show, i, show.titles[i].runtime.playback)?
 }
@@ -97,32 +213,58 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
     sources: [freemix.render.SourceFrame]) {
     let i = 0u64
     let left = 134_217_728u64
+    let d = project.settings.video.dims
+    let size = d.width.saturating_mul(d.height).saturating_mul(4)
+    track_freezes(mut cache, show, sources)
     while i < cache.paused.len() {
-        if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show, show.inputs[k]) {
+        if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show, show.inputs[k]) &&
+            loans_stand(cache.paused[i], show, sources) && !retries(cache, cache.paused[i], show, sources, show.inputs[k]) {
             // A pause during a freeze, or the reverse, keeps the same picture
             // when the first of the two is released.
-            if show.inputs[k].lifecycle.paused { cache.paused[i].at = show.inputs[k].held_at }
-            cache.paused[i].frozen = holds_freeze(show.inputs[k])
+            let paused = show.inputs[k].lifecycle.paused
+            if paused { cache.paused[i].at = show.inputs[k].held_at }
+            cache.paused[i].frozen = show.inputs[k].frozen
+            cache.paused[i].declined = !paused && !is_alias(show.inputs[k]) && cache.paused[i].image.is_err()
             if cache.paused[i].image is .Ok(f) { left = left.saturating_sub(f.data.len()) }
             i += 1
-        } else { let _ = cache.paused.try_remove(i) }
+        } else {
+            if cache.paused[i].frozen && !loans_stand(cache.paused[i], show, sources) {
+                let (input, generation) = (cache.paused[i].input, cache.paused[i].generation)
+                mark_revoked(mut cache, input, generation)
+            }
+            let _ = cache.paused.try_remove(i)
+        }
+    }
+    // A freeze that found no room is taken as soon as there is some.
+    let room = left
+    let k = 0u64
+    while k < cache.paused.len() {
+        let running = show.input_index(cache.paused[k].input) is .Some(at) && !show.inputs[at].lifecycle.paused
+        if cache.paused[k].over_budget && running && size <= room {
+            room -= size
+            let _ = cache.paused.try_remove(k)
+        } else { k += 1 }
     }
     for n in 0..show.inputs.len() {
         let row = show.inputs[n]
         if !row.lifecycle.paused && !row.frozen { continue }
         if (cache.paused.any { h => same_pause(h, show, row) }) { continue }
         let .Some(source) = hold_source(cache, show, sources, n) else { continue }
-        let d = project.settings.video.dims
-        let size = d.width.saturating_mul(d.height).saturating_mul(4)
-        let image: Result<freemix.types.RawVideo, VideoError> = if size > left {
+        let over_budget = size > left
+        let image: Result<freemix.types.RawVideo, VideoError> = if over_budget {
             .Err(.GraphLimit)
         } else {
             provide { Raster.Cpu } { try hold_picture(mut cache, show, project, sources, row, source) }
         }
         if is_alias(row) && image is .Err(.ProviderRequired(_)) { continue }
-        if image.is_ok() { left -= size }
+        let loans: Vec<HeldLoan> = []
+        if image.is_ok() {
+            left -= size
+            loans = held_loans(cache, show, sources, row)
+        }
+        let declined = !row.lifecycle.paused && !is_alias(row) && image.is_err()
         cache.paused.push(PausedPicture { input: row.id, at: row.held_at, generation: row.generation,
             source: show.inputs[source].id, source_generation: show.inputs[source].generation,
-            frozen: holds_freeze(row), image: move image })
+            frozen: row.frozen, declined, over_budget, loans: move loans, image: move image })
     }
 }

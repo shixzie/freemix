@@ -51,6 +51,7 @@ pub struct Cache {
     priv mixes: MixPictures = MixPictures {}
     priv stingers: Vec<StingerPictures> = []
     priv paused: Vec<PausedPicture> = []
+    priv freezes: Vec<FreezeTrack> = []
     // Only an explicitly registered live provider can render an empty
     // slot while it prepares or recovers. Unbound inputs still report errors.
     priv providers: Vec<freemix.types.InputId> = []

@@ -9,6 +9,7 @@ namespace freemix.live_audio
 // and fader, but after its alignment delay, so it lines up with the buses.
 // A MUTED MICROPHONE IS THEREFORE RECORDED. Naming a strip in a track is not
 // enough: each needs a `RecordStripGrant` for the very take that is recorded.
+// A frozen strip is recorded as silence, from the same sample as on the buses.
 //
 // Once per tick: `capture` right before the mixer renders (again if the mixer
 // was rebuilt), then `finish` right after it, then read `block`.
@@ -100,6 +101,8 @@ priv struct RecordStrip {
     samples: Vec<f32>
     /// Has sound in this block. A held strip keeps its delay line as it is.
     running: bool = false
+    /// Silent in this block, but its delay line runs on.
+    frozen: bool = false
     lost: bool = false
 }
 
@@ -259,6 +262,7 @@ priv fn settle_strips(mut t: RecordTracks) fails { RecordTrackError } {
         delayed(mut t.strips[i].line, mut t.strips[i].samples[0..n], mut t.scratch[0..n]) catch {
             error => fail RecordTrackError.Render { error }
         }
+        if t.strips[i].frozen { silence(mut t.strips[i].samples[0..n]) }
     }
     t.tick = .Some(RecordTick { settled: true, ..tick })
 }
@@ -274,7 +278,8 @@ priv fn capture_strip(mut s: RecordStrip, a: LiveAudio, show: freemix.engine.Sho
     }
     if show.inputs[row].lifecycle.closed || pin_strip(a, row) != s.pin { s.lost = true }
     if s.lost || !sounding(show, row) { return }
-    let block = a.source_samples(show, s.input, sources)?
+    let block = running_samples(a, show, s.input, sources)?
+    s.frozen = show.inputs[row].frozen
     let frames = show.inputs[row].strip.delay_samples.to_u64()
     let reads = a.channels[row].patch.reads
     // As in the mixer: neither another delay nor another channel pair may

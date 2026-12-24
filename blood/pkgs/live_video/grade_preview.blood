@@ -1,0 +1,290 @@
+namespace freemix.live_video
+
+// A still of a grade target with its saved grade and with a draft (SW-019).
+// The live show is only read. A host holds its locks as long as it must:
+//   prepare_grade_preview       authority lock: resolves both grades
+//   snapshot_grade_preview      authority and media lock: draws one small
+//                               ungraded picture with rasters of its own
+//   GradePreviewSnapshot.finish no lock: grades it twice, measures, encodes
+//
+// The grades run through the tables that live video uses, so in an 8-bit show
+// a graded pixel here is what the same pixel becomes there.
+
+pub const MAX_GRADE_PREVIEW_WIDTH: u64 = 480
+pub const MAX_GRADE_PREVIEW_HEIGHT: u64 = 270
+pub const MAX_GRADE_PREVIEW_PNG_BYTES: u64 = 1_048_576
+pub const GRADE_PREVIEW_COLUMNS: u64 = 128
+pub const GRADE_PREVIEW_LEVELS: u64 = 64
+pub const GRADE_PREVIEW_CHROMA: u64 = 64
+
+/// No variant says anything about the show.
+@derive(Copy, Eq, Show)
+pub enum GradePreviewError {
+    InvalidSize
+    UnknownTarget
+    /// The target has no picture now.
+    NotReady
+    /// One of the grades has values that no picture can be drawn with.
+    NotDrawable
+    TooComplex
+    Render
+    Encode
+}
+
+/// Both grades, detached from the show.
+pub struct GradePreviewJob {
+    priv target: freemix.engine.GradeTarget
+    priv before: Option<freemix.color.Grade>
+    priv after: freemix.color.Grade
+}
+
+/// The ungraded picture with both grades. It borrows nothing.
+pub struct GradePreviewSnapshot {
+    priv job: GradePreviewJob
+    priv picture: freemix.types.RawVideo
+    priv approximate: bool
+}
+
+/// Of all visible pixels. Luma is a code of the picture's own signal.
+@derive(Copy, Eq, Show)
+pub struct GradePreviewLevels {
+    pub low: u8 = 0
+    pub high: u8 = 0
+    pub mean: u8 = 0
+    /// Thousandths without light in any channel.
+    pub crushed: u64 = 0
+    /// Thousandths with a channel at its maximum.
+    pub clipped: u64 = 0
+    pub samples: u64 = 0
+}
+
+pub struct GradePreview {
+    /// Opaque: the saved grade above, the draft below.
+    pub png: Vec<u8>
+    /// Size of each picture.
+    pub width: u64
+    pub height: u64
+    /// Waveform and vectorscope of the first picture, then of the second.
+    pub scopes: Vec<u8>
+    pub graded: bool
+    /// The show is drawn in linear light, which this still is not.
+    pub approximate: bool
+    pub before: GradePreviewLevels
+    pub after: GradePreviewLevels
+}
+
+/// The caller has already authorized the session and checked the draft.
+pub fn prepare_grade_preview(show: freemix.engine.ShowState, target: freemix.engine.GradeTarget, draft: freemix.model.GradeValues)
+    -> GradePreviewJob fails { GradePreviewError } {
+    let saved: Option<freemix.model.GradeSource> = .None
+    match target {
+        .Program => { saved = show.grading.program },
+        .Input(id) => {
+            if show.input_index(id).is_none() { fail GradePreviewError.UnknownTarget }
+            for item in show.grading.inputs { if item.input == id { saved = .Some(item.source) } }
+        },
+        .Layer { scene, layer } => {
+            let .Some(at) = show.scene_index(scene) else { fail GradePreviewError.UnknownTarget }
+            if !(show.scenes[at].layers.any { row => row.id == layer }) { fail GradePreviewError.UnknownTarget }
+            for item in show.grading.layers { if item.target.scene == scene && item.target.layer == layer { saved = .Some(item.source) } }
+        },
+    }
+    let after = resolve_grade(show.grading, .Inline { values: draft }) catch { _ => fail GradePreviewError.NotDrawable }
+    let before: Option<freemix.color.Grade> = .None
+    if saved is .Some(source) {
+        let grade = resolve_grade(show.grading, source) catch { _ => fail GradePreviewError.NotDrawable }
+        before = .Some(move grade)
+    }
+    GradePreviewJob { target, before: move before, after: move after }
+}
+
+/// Draws the target without its own grade, in the show's shape and within
+/// `width` by `height`. `cache` keeps its rasters, compiled grades and warnings.
+pub fn snapshot_grade_preview(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], move job: GradePreviewJob, width: u64, height: u64,
+) -> GradePreviewSnapshot fails { GradePreviewError } {
+    if width == 0 || height == 0 || width > MAX_GRADE_PREVIEW_WIDTH || height > MAX_GRADE_PREVIEW_HEIGHT { fail GradePreviewError.InvalidSize }
+    let d = project.settings.video.dims
+    let .Some(size) = freemix.render.fit_within(d.width, d.height, width, height) else { fail GradePreviewError.InvalidSize }
+    let scratch = Cache.new()
+    cache.swap_rasters(mut scratch)
+    let drawn = try ungraded(mut cache, show, project, sources, job.target, size.0.to_u64(), size.1.to_u64())
+    cache.swap_rasters(mut scratch)
+    let approximate = cache.linear.enabled
+    match move drawn {
+        .Ok(picture) => GradePreviewSnapshot { job: move job, picture: move picture, approximate },
+        .Err(error) => fail grade_preview_error(error),
+    }
+}
+
+priv fn grade_preview_error(error: VideoError) -> GradePreviewError {
+    match error {
+        .ProviderRequired(_) | .MissingInput(_) | .MissingScene(_) | .MissingBus => .NotReady,
+        .GraphLimit => .TooComplex,
+        .InvalidGrade => .NotDrawable,
+        _ => .Render,
+    }
+}
+
+priv fn ungraded(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], target: freemix.engine.GradeTarget, width: u64, height: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Raster.Cpu } { ungraded_target(mut cache, show, project, sources, target, width, height)? }
+}
+
+// The CPU path of `render_on`, up to where it would apply the target's grade.
+priv fn ungraded_target(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], target: freemix.engine.GradeTarget, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    match target {
+        .Program => {
+            let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
+            let base = switched(mut cache, c, show, project, sources, mix, 0)?
+            // Before the fade to black, so a faded program can be graded.
+            keyed(mut cache, c, show, project, sources, mix, .None, move base, 0)?
+        }
+        .Input(id) => ungraded_input(mut cache, c, show, project, sources, id)?
+        .Layer { scene, layer } => ungraded_layer(mut cache, c, show, project, sources, scene, layer)?
+    }
+}
+
+// `source_frame` without its last step. What the input is made of keeps its
+// own grades.
+priv fn ungraded_input(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.InputId,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
+    let row = show.inputs[index]
+    if row.lifecycle.closed { fail VideoError.ProviderRequired(id.value) }
+    let local = c
+    if row.lifecycle.paused { local.frame = std.num.min(row.held_at, c.frame) }
+    let held = paused_picture(cache.paused, show, row, c)?
+    if is_alias(row) {
+        let source = acquisition(show, index)?
+        if source.closed { fail VideoError.ProviderRequired(id.value) }
+        let picture = if held.take() is .Some(frame) { move frame }
+            else { alias_picture(mut cache, local, show, project, sources, row, source.row, 0)? }
+        return alias_look(c, row, move picture)?
+    }
+    if held.take() is .Some(frame) { return move frame }
+    // Live video shows such an empty slot as nothing. Here that would look
+    // like a picture that the grade made black.
+    if cache.providers.contains(id) && provided_index(sources, id)?.is_none() && show.title_index(id).is_none() {
+        fail VideoError.ProviderRequired(id.value)
+    }
+    local.shared = true
+    source_frame(mut cache, local, show, project, sources, id, 0)?
+}
+
+// The layer alone, cropped, keyed and with its effects, as its grade meets it.
+// Where it stands, and whether it is on, does not matter to its colour.
+priv fn ungraded_layer(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, wanted: freemix.types.LayerId,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let .Some(index) = show.scene_index(scene) else { fail VideoError.MissingScene(scene.value) }
+    for n in 0..show.scenes[index].layers.len() {
+        if show.scenes[index].layers[n].id != wanted { continue }
+        let f = match show.scenes[index].layers[n].source {
+            .Input { id } => source_frame(mut cache, c, show, project, sources, id, 1)?
+            .Scene { id } => scene_frame(mut cache, c, show, project, sources, id, 1)?
+        }
+        return prepared_owned(mut cache, c, show, project, sources, show.scenes[index].layers[n], move f, 1)?
+    }
+    fail VideoError.InvalidLayer(wanted.value)
+}
+
+// ---- Without a lock --------------------------------------------------------
+
+/// Grades, measures and encodes the still. The work is bounded by the largest
+/// size: two passes of a table, two of the scopes and one PNG.
+pub fn GradePreviewSnapshot.finish(move s: GradePreviewSnapshot) -> GradePreview fails { GradePreviewError } {
+    let d = s.picture.format.dims
+    let color = s.picture.format.color
+    if d.width == 0 || d.height == 0 || d.width > MAX_GRADE_PREVIEW_WIDTH || d.height > MAX_GRADE_PREVIEW_HEIGHT ||
+        s.picture.data.len() != d.width * d.height * 4 { fail GradePreviewError.InvalidSize }
+    let graded = s.job.before.is_some()
+    let first = s.picture.data.clone()
+    if s.job.before is .Some(grade) { apply_preview_grade(grade, mut first)? }
+    let second = s.picture.data.clone()
+    apply_preview_grade(s.job.after, mut second)?
+    let scopes: Vec<u8> = []
+    let before = measure_grade_preview(first, d.width, d.height, color, mut scopes)
+    let after = measure_grade_preview(second, d.width, d.height, color, mut scopes)
+    let sheet: Vec<u8> = Vec.with_capacity<u8>(d.width * d.height * 8)
+    lay_grade_preview(first, d.width, mut sheet)
+    lay_grade_preview(second, d.width, mut sheet)
+    let flat = image.Image { w: d.width.to_u32(), h: (d.height * 2).to_u32(), pixels: move sheet }
+    let png = image.png_encode(flat) catch { _ => fail GradePreviewError.Encode }
+    if png.len() > MAX_GRADE_PREVIEW_PNG_BYTES { fail GradePreviewError.Encode }
+    GradePreview { png: move png, width: d.width, height: d.height, scopes: move scopes, graded, approximate: s.approximate, before, after }
+}
+
+priv fn apply_preview_grade(grade: freemix.color.Grade, mut pixels: Vec<u8>) fails { GradePreviewError } {
+    let compiled = freemix.color.CompiledGrade.new(grade.clone(), .None) catch { _ => fail GradePreviewError.NotDrawable }
+    if !compiled.is_identity() { compiled.apply_rgba8_in_place(mut pixels) }
+}
+
+// Appends the picture over a checkerboard, which shows where it is transparent.
+priv fn lay_grade_preview(pixels: [u8], width: u64, mut sheet: Vec<u8>) {
+    for i in 0..pixels.len() / 4 {
+        let at = i * 4
+        let alpha = pixels[at + 3].to_u64()
+        let back = title_preview_backdrop(i % width, i / width) * (255 - alpha)
+        for n in 0..3 { sheet.push(((pixels[at + n].to_u64() * alpha + back + 127) / 255).to_u8()) }
+        sheet.push(255)
+    }
+}
+
+/// Appends the waveform and the vectorscope, in the codes that the scopes of
+/// `freemix.color` give each pixel. Those would also count what is transparent.
+priv fn measure_grade_preview(pixels: [u8], width: u64, height: u64, color: freemix.types.ColorMetadata, mut out: Vec<u8>)
+    -> GradePreviewLevels {
+    let wave: Vec<u64> = Vec.filled(GRADE_PREVIEW_COLUMNS * GRADE_PREVIEW_LEVELS, 0u64)
+    let chroma: Vec<u64> = Vec.filled(GRADE_PREVIEW_CHROMA * GRADE_PREVIEW_CHROMA, 0u64)
+    let levels = GradePreviewLevels { low: 255 }
+    let sum: u64 = 0
+    let crushed: u64 = 0
+    let clipped: u64 = 0
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4
+            if pixels[at + 3] == 0 { continue }
+            let r = pixels[at]
+            let g = pixels[at + 1]
+            let b = pixels[at + 2]
+            let luma = freemix.color.scope_luma_code(r, g, b, color)
+            let (u, v) = freemix.color.scope_chroma_codes(r, g, b, color)
+            wave[luma.to_u64() * GRADE_PREVIEW_LEVELS / 256 * GRADE_PREVIEW_COLUMNS + x * GRADE_PREVIEW_COLUMNS / width] += 1
+            chroma[v.to_u64() * GRADE_PREVIEW_CHROMA / 256 * GRADE_PREVIEW_CHROMA + u.to_u64() * GRADE_PREVIEW_CHROMA / 256] += 1
+            if luma < levels.low { levels.low = luma }
+            if luma > levels.high { levels.high = luma }
+            sum += luma.to_u64()
+            if r == 0 && g == 0 && b == 0 { crushed += 1 }
+            if r == 255 || g == 255 || b == 255 { clipped += 1 }
+            levels.samples += 1
+        }
+    }
+    put_grade_preview_density(wave, mut out)
+    put_grade_preview_density(chroma, mut out)
+    if levels.samples == 0 { return GradePreviewLevels {} }
+    levels.mean = (sum / levels.samples).to_u8()
+    levels.crushed = crushed * 1_000 / levels.samples
+    levels.clipped = clipped * 1_000 / levels.samples
+    levels
+}
+
+// The square root keeps a thin trace visible beside a crowded one. Any pixel
+// at all is brighter than an empty bin.
+priv fn put_grade_preview_density(bins: [u64], mut out: Vec<u8>) {
+    let most: u64 = 1
+    for n in bins { most = std.num.max(most, n) }
+    for n in bins {
+        out.push(if n == 0 { 0u8 } else { (48.0 + 207.0 * std.f64.sqrt(n.to_f64() / most.to_f64())).to_u8() })
+    }
+}

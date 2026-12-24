@@ -1,0 +1,177 @@
+namespace freemix.live_audio
+
+// Rising blocks through the real mixer, in memory. A twin that was never
+// frozen shows what a strip must play from its first resumed sample.
+
+/// Block `n` of a rising line, the same on both sides.
+priv fn fz_block(id: u64, n: u64) -> SourceBlock {
+    let samples: Vec<f32> = []
+    for f in 0..4 { for _ in 0..2 { samples.push((n * 4 + f + 1).to_f32() / 128.0) } }
+    SourceBlock { input: iid(id), samples }
+}
+
+priv fn fz_copy(block: Option<[f32]>) -> Vec<f32> {
+    if block is .Some(xs) { xs.to_vec() } else { zeros(0) }
+}
+
+priv fn fz_quiet(xs: [f32]) -> bool {
+    let peaks = stereo_peaks(xs)
+    peaks.left == 0.0 && peaks.right == 0.0
+}
+
+test "freeze audio: every tap of the strip is silent and resumes bit for bit with its delay and filters" {
+    for mode in [freemix.model.AudioSoloMode.Pfl, freemix.model.AudioSoloMode.Afl] {
+        let show = left_show()
+        show.inputs[0].strip.delay_samples = 6
+        show.inputs[0].strip.dsp.delay_us = 125
+        show.inputs[0].strip.dsp.high_pass_enabled = true
+        show.inputs[0].strip.soloed = true
+        show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+        show.inputs[0].strip.aux_sends[1] = freemix.engine.EngineStripSend { enabled: true }
+        let p = routed([(.Input { input: iid(1) }, .FollowVideo)])
+        p.audio_solo_mode = mode
+        let a = LiveAudio.new(p, show)?
+        let twin = LiveAudio.new(p, show)?
+        let h = worn()?
+        let g = worn()?
+        h.cue(show, iid(1))?
+        g.cue(show, iid(1))?
+        for n in 0..14 {
+            let live = show.clone()
+            show.inputs[0].frozen = n >= 4 && n < 9
+            hear(mut h, mut a, show, [fz_block(1, n)])?
+            hear(mut g, mut twin, live, [fz_block(1, n)])?
+            show.inputs[0].frozen = false
+            let mine = [a.master().to_vec(), a.monitor().to_vec(), fz_copy(a.aux(1)), fz_copy(a.aux(2)),
+                fz_copy(a.output(oid(1))), h.block().to_vec()]
+            let want = [twin.master().to_vec(), twin.monitor().to_vec(), fz_copy(twin.aux(1)), fz_copy(twin.aux(2)),
+                fz_copy(twin.output(oid(1))), g.block().to_vec()]
+            for i in 0..6 {
+                assert mine[i].len() == 8 && want[i].len() == 8
+                if n >= 4 && n < 9 { assert fz_quiet(mine[i]) && !fz_quiet(want[i]) }
+                else { assert same_bits(mine[i], want[i]) }
+            }
+            if n >= 4 && n < 9 { assert peak_of(a, 1) == 0.0 }
+        }
+    }
+}
+
+test "freeze audio: a target and its aliases freeze one by one, for replay too" {
+    let show = alias_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let block = [constant(1, 0.25)].to_vec()
+    for frozen in [1u64, 30, 31, 0] {
+        for row in mut show.inputs { row.frozen = row.id.value == frozen }
+        for id in [1u64, 30, 31] {
+            let dry = a.source_samples(show, iid(id), block)?
+            assert dry == if id == frozen { zeros(8) } else { block[0].samples.clone() }
+        }
+        let _ = a.render(show, block)?
+        for id in [1u64, 30, 31] { assert near(peak_of(a, id), if id == frozen { 0.0 } else { 0.25 }) }
+        assert near(a.master()[0], if frozen == 0 { 0.75 } else { 0.5 })
+    }
+}
+
+test "freeze audio: a dry recorded strip goes silent and returns on the same sample as the bus" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 3
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let t = RecordTracks.start([rt_plan("Host", [rt_strip(1, .Left), rt_bus(.Aux { bus: 1 }, .Left)])], rt_grants(show, [1]), a, show)?
+    for n in 0..11 {
+        let sources = [fz_block(1, n)]
+        show.inputs[0].frozen = n >= 3 && n < 7
+        t.capture(a, show, sources)?
+        let _ = a.render(show, sources)?
+        // Nobody recorded this tick; the line must still have moved.
+        if n == 5 { continue }
+        t.finish(a, a.program())?
+        assert t.status(0) is .Some(s) && !s.lost
+        let mine = rt_column(t, 2)
+        assert all_near(mine, rt_column(t, 3))
+        if n >= 3 && n < 7 { assert mine == zeros(4) }
+        else if n > 0 { for f in 0..4 { assert near(mine[f], (n * 4 + f - 2).to_f32() / 128.0) } }
+    }
+}
+
+test "freeze audio: a frozen microphone gives up its share and comes back with its present level" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 4
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    a.set_automix(mics([mic(1, 5), mic(2)]))?
+    run(mut a, show, [constant(1, 0.4), constant(2, 0.2)], 3)?
+    assert a.automix_strip(iid(2)) is .Some(s) && s.ducked
+    show.inputs[0].frozen = true
+    run(mut a, show, [constant(1, 0.4), constant(2, 0.2)], 400)?
+    assert share_of(a, 1) == 0.0 && near(share_of(a, 2), 1.0) && near(a.master()[0], 0.2)
+    assert a.automix_strip(iid(1)) is .Some(rest) && !rest.eligible && rest.level == 0.0
+    assert a.automix_strip(iid(2)) is .Some(free) && !free.ducked
+    assert a.automix_group(1) is .Some(g) && g.eligible == 1 && g.open == 1
+    let _ = a.render(show, [constant(1, 0.3), constant(2, 0.2)])?
+    show.inputs[0].frozen = false
+    let _ = a.render(show, [constant(1, 0.4), constant(2, 0.2)])?
+    // One block late, so the last frozen block and not the one before it.
+    assert a.automix_strip(iid(1)) is .Some(back) && back.eligible && near(back.level, 0.3)
+    assert a.automix_strip(iid(2)) is .Some(held) && held.ducked
+}
+
+test "freeze audio: a frozen Program feed runs on in every mix-minus group and its alias keeps playing" {
+    let show = bus_show()
+    add_row(mut show, 42, alias_of(40))
+    no_returns(mut show)
+    let feed = row_of(show, 40)
+    show.inputs[feed].strip.delay_samples = 4
+    show.inputs[feed].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let p = followed([40, 40, 42])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(2), input: iid(2) }]
+    let a = LiveAudio.new(p, show)?
+    let twin = LiveAudio.new(p, show)?
+    for n in 0..12 {
+        let blocks = [fz_block(1, n), constant(2, 0.125)]
+        let frozen = n >= 5 && n < 8
+        let live = show.clone()
+        show.inputs[feed].frozen = frozen
+        let _ = a.render(show, blocks)?
+        let _ = twin.render(live, blocks)?
+        show.inputs[feed].frozen = false
+        show.current_frame += 1
+        assert same_bits(left(a, 3), left(twin, 3)) && same_bits(a.master(), twin.master())
+        let sent = fz_copy(a.aux(1))
+        if frozen {
+            assert !fz_quiet(left(twin, 1)) && !fz_quiet(left(twin, 2))
+            assert fz_quiet(left(a, 1)) && fz_quiet(left(a, 2)) && fz_quiet(sent) && peak_of(a, 40) == 0.0
+        } else {
+            assert same_bits(left(a, 1), left(twin, 1)) && same_bits(left(a, 2), left(twin, 2))
+            assert same_bits(sent, fz_copy(twin.aux(1)))
+        }
+    }
+}
+
+test "freeze audio: a rebuild keeps the running delay, solo stays, and a pause still holds" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 4
+    show.inputs[0].strip.soloed = true
+    let p = freemix.model.Project {}
+    p.audio_solo_mode = .InPlace
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    show.inputs[0].frozen = true
+    let _ = a.render(show, [constant(1, 0.6), constant(2, 0.25)])?
+    // Input 2 does not come on air because the soloed one was frozen.
+    assert fz_quiet(a.master())
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.75), constant(2, 0.25)])?
+    assert fz_quiet(a.master())
+    show.inputs[0].frozen = false
+    let _ = a.render(show, [constant(1, 0.3), constant(2, 0.25)])?
+    assert near(a.master()[0], 0.75)
+    show.inputs[0].frozen = true
+    show.inputs[0].lifecycle.paused = true
+    let _ = a.render(show, [constant(1, 0.1)])?
+    show.inputs[0].frozen = false
+    let _ = a.render(show, [constant(1, 0.1)])?
+    assert fz_quiet(a.master())
+    show.inputs[0].lifecycle.paused = false
+    let _ = a.render(show, [constant(1, 0.1)])?
+    assert near(a.master()[0], 0.3)
+}

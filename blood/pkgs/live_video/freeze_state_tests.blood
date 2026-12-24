@@ -1,0 +1,124 @@
+namespace freemix.live_video
+
+/// The line of input `id`: None without one, Some(None) while it is held.
+priv fn fst_line(cache: Cache, show: freemix.engine.ShowState, frames: [freemix.render.SourceFrame], id: u64)
+    -> Option<Option<FreezeRefusal>> {
+    for row in cache.freeze_states(show, frames) { if row.input == vid(id) { return .Some(row.refusal) } }
+    .None
+}
+
+test "freeze state: a scene is unreported until it is tried, then held, and unfreezing clears every line" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    cache.reconcile_holds(show, project, [])
+    assert cache.freeze_states(show, []).is_empty()
+    show.inputs[0].frozen = true
+    assert cache.freeze_states(show, []).is_empty()
+    cache.reconcile_holds(show, project, [])
+    assert cache.freeze_states(show, []) == [FreezeReport { input: vid(1), refusal: .None }].to_vec()
+    // A new source under the same ID has not been tried.
+    show.inputs[0].generation += 1
+    assert cache.freeze_states(show, []).is_empty()
+    cache.reconcile_holds(show, project, [])
+    assert fst_line(cache, show, [], 1) == .Some(.None)
+    show.inputs[0].frozen = false
+    assert cache.freeze_states(show, []).is_empty()
+    cache.reconcile_holds(show, project, [])
+    assert cache.freezes.is_empty() && cache.paused.is_empty()
+}
+
+test "freeze state: a freeze over the byte limit is refused, and is taken once another one makes room" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    // Input 3 already holds a picture that leaves less room than one canvas.
+    show.inputs[2].source = .Scene { scene: show.scenes[0].id }
+    show.inputs[2].frozen = true
+    let format = freemix.sim.sim_video_format(W, H, freemix.types.FPS_30)
+    cache.paused.push(PausedPicture { input: vid(3), generation: show.inputs[2].generation, at: 0,
+        source: vid(3), source_generation: show.inputs[2].generation, frozen: true,
+        image: .Ok(freemix.types.RawVideo { data: Vec.filled(134_217_728 - W * H * 4 + 1, 0u8), format, pts_ns: 0, duration_ns: 1 }) })
+    show.inputs[0].frozen = true
+    for _ in 0..2 {
+        cache.reconcile_holds(show, project, [])
+        assert fst_line(cache, show, [], 1) == .Some(.Some(.OverBudget)) && fst_line(cache, show, [], 3) == .Some(.None)
+    }
+    // It still runs, so it is truly not held.
+    show.inputs[1].source = .Color { r: 0, g: 0, b: 90, a: 255 }
+    assert hf_byte(mut cache, show, project, [], 1, 2)? == 90
+    show.inputs[2].frozen = false
+    cache.reconcile_holds(show, project, [])
+    assert fst_line(cache, show, [], 1) == .Some(.None) && fst_line(cache, show, [], 3).is_none()
+    show.inputs[1].source = .Color { r: 0, g: 0, b: 10, a: 255 }
+    cache.reconcile_holds(show, project, [])
+    assert hf_byte(mut cache, show, project, [], 1, 2)? == 90
+}
+
+test "freeze state: a guest who leaves a frozen scene is reported until it is frozen again" {
+    // The host revokes the slot, or the slot is simply empty.
+    for told in [true, false] {
+        let (show, project) = hf_scene()
+        let cache = Cache.new()
+        show.inputs[0].frozen = true
+        let frames = [camera(2, 7)].to_vec()
+        cache.reconcile_holds(show, project, frames)
+        assert fst_line(cache, show, frames, 1) == .Some(.None)
+        if told {
+            cache.revoke_holds(vid(3))
+            assert fst_line(cache, show, frames, 1) == .Some(.None)
+            cache.revoke_holds(vid(2))
+            assert fst_line(cache, show, frames, 1) == .Some(.Some(.Revoked))
+        } else { frames.clear() }
+        // Another picture is held by now, which is not the one that was chosen.
+        for _ in 0..2 {
+            cache.reconcile_holds(show, project, frames)
+            assert cache.paused.len() == 1 && fst_line(cache, show, frames, 1) == .Some(.Some(.Revoked))
+        }
+        show.inputs[0].frozen = false
+        cache.reconcile_holds(show, project, frames)
+        assert cache.freeze_states(show, frames).is_empty()
+        show.inputs[0].frozen = true
+        cache.reconcile_holds(show, project, frames)
+        assert fst_line(cache, show, frames, 1) == .Some(.None)
+    }
+}
+
+test "freeze state: a guest's own input reports a picture that was lent to it, and only that" {
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    let frames = [camera(2, 7)].to_vec()
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, frames)
+    assert cache.paused.is_empty() && fst_line(cache, show, frames, 2) == .Some(.None)
+    cache.revoke_holds(vid(2))
+    assert fst_line(cache, show, [], 2) == .Some(.Some(.Revoked))
+    cache.reconcile_holds(show, project, [])
+    assert fst_line(cache, show, [], 2) == .Some(.Some(.Revoked))
+    // Frozen on its own colour, it never showed the guest who leaves now.
+    show.inputs[1].frozen = false
+    cache.reconcile_holds(show, project, [])
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, [])
+    cache.revoke_holds(vid(2))
+    cache.reconcile_holds(show, project, [])
+    assert fst_line(cache, show, [], 2) == .Some(.None)
+}
+
+test "freeze state: a camera, its alias and a scene without a picture are refused until one arrives" {
+    let (show, project) = hf_scene()
+    let cache = Cache.new()
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    show.inputs[2].source = .Device { stable_key: "other" }
+    add_alias(mut show, 21, alias_kind(2))
+    let ids = [1u64, 2, 3, 21]
+    for id in ids { show.inputs[at(show, id)].frozen = true }
+    cache.reconcile_holds(show, project, [])
+    for id in ids { assert fst_line(cache, show, [], id) == .Some(.Some(.SourceMissing)) }
+    let frames = [camera(2, 5), camera(3, 5)].to_vec()
+    cache.reconcile_holds(show, project, frames)
+    for id in ids { assert fst_line(cache, show, frames, id) == .Some(.None) }
+    // Losing the camera afterwards takes nothing back from a held raster, but
+    // the third camera is only held in the slot.
+    cache.reconcile_holds(show, project, [])
+    for id in [1u64, 2, 21] { assert fst_line(cache, show, [], id) == .Some(.None) }
+    assert fst_line(cache, show, [], 3) == .Some(.Some(.SourceMissing))
+}

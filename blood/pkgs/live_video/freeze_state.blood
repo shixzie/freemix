@@ -1,0 +1,111 @@
+namespace freemix.live_video
+
+// What became of every freeze an operator asked for. The show only records the
+// wish. A generator's picture has to fit the byte limit of `holds`, a source
+// needs a first picture, and a guest may take back the one that is held.
+
+/// Why a frozen input does not show the picture it was frozen on.
+@derive(Copy, Eq, Show)
+pub enum FreezeRefusal {
+    /// All held pictures together may not grow past their byte limit.
+    OverBudget
+    /// There was no picture to hold: no source, or no first picture from it.
+    SourceMissing
+    /// A guest whose picture was held left or took back their permission. The
+    /// input may hold a newer picture by now, but not the one that was chosen.
+    Revoked
+    /// The picture could not be drawn.
+    NotDrawn
+}
+
+@derive(Copy, Eq, Show)
+pub struct FreezeReport {
+    pub input: freemix.types.InputId
+    /// None while the picture is held.
+    pub refusal: Option<FreezeRefusal>
+}
+
+/// One freeze as the last `reconcile_holds` saw it.
+@derive(Copy)
+priv struct FreezeTrack {
+    input: freemix.types.InputId
+    generation: u64
+    /// A guest's picture stands still in the input's own slot.
+    lent: bool = false
+    /// Stays until the input is unfrozen or replaced.
+    revoked: bool = false
+}
+
+/// Follow the show: a new freeze starts without a past, and one that ended is forgotten.
+priv fn track_freezes(mut cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame]) {
+    let next: Vec<FreezeTrack> = []
+    for i in 0..show.inputs.len() {
+        let row = show.inputs[i]
+        if !row.frozen || row.lifecycle.closed { continue }
+        let ready = sources.any { f => f.input == row.id.value }
+        let track = FreezeTrack { input: row.id, generation: row.generation }
+        for old in cache.freezes {
+            if old.input != row.id || old.generation != row.generation { continue }
+            track.revoked = old.revoked || (old.lent && !ready)
+        }
+        track.lent = ready && lent_slot(row) && !has_alias(show, i, false)
+        next.push(track)
+    }
+    cache.freezes = move next
+}
+
+priv fn mark_revoked(mut cache: Cache, input: freemix.types.InputId, generation: u64) {
+    for track in mut cache.freezes {
+        if track.input == input && track.generation == generation { track.revoked = true }
+    }
+}
+
+/// Every freeze that shows a guest's picture lent to `input`.
+priv fn mark_lent(mut cache: Cache, input: freemix.types.InputId) {
+    let hit: Vec<HeldLoan> = []
+    for held in cache.paused {
+        if held.frozen && (held.loans.any { loan => loan.input == input }) {
+            hit.push(HeldLoan { input: held.input, generation: held.generation })
+        }
+    }
+    for row in hit { mark_revoked(mut cache, row.input, row.generation) }
+    for track in mut cache.freezes { if track.input == input && track.lent { track.revoked = true } }
+}
+
+priv fn hold_refusal(held: PausedPicture) -> Option<FreezeRefusal> {
+    if held.over_budget { return .Some(.OverBudget) }
+    match held.image {
+        .Ok(_) => .None,
+        .Err(.ProviderRequired(_) | .MissingInput(_) | .MissingScene(_)) => .Some(.SourceMissing),
+        .Err(_) => .Some(.NotDrawn),
+    }
+}
+
+/// Whether the host's own slot, or a plain colour, keeps a row still that has
+/// no picture in `cache.paused`.
+priv fn slot_holds(cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], index: u64) -> bool {
+    let row = show.inputs[index]
+    if is_alias(row) || bus_feed(row).is_some() { return false }
+    if (sources.any { f => f.input == row.id.value }) { return !has_alias(show, index, false) }
+    row.source is .Color { .. } && !cache.providers.contains(row.id)
+}
+
+/// One line for each frozen input, in show order. An input that was frozen
+/// after the last `reconcile_holds` has none yet: nobody has tried to hold it.
+pub fn Cache.freeze_states(cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame])
+    -> Vec<FreezeReport> {
+    let out: Vec<FreezeReport> = []
+    for track in cache.freezes {
+        let .Some(i) = show.input_index(track.input) else { continue }
+        let row = show.inputs[i]
+        if !row.frozen || row.lifecycle.closed || row.generation != track.generation { continue }
+        let refusal: Option<FreezeRefusal> = if slot_holds(cache, show, sources, i) || track.revoked { .None }
+            else { .Some(.SourceMissing) }
+        for held in cache.paused {
+            if same_pause(held, show, row) { refusal = hold_refusal(held) }
+        }
+        if refusal.is_none() && track.revoked { refusal = .Some(.Revoked) }
+        out.push(FreezeReport { input: track.input, refusal })
+    }
+    move out
+}
