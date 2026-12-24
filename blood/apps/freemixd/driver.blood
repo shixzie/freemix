@@ -637,16 +637,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             }
         }
         sync_virtual(mut live.virtual_cameras, project.settings.video.dims, show.frame_rate, now_ms)
-        if !live.device_ports.outputs.is_empty() {
-            if live.meters.error.is_none() {
-                render_device_ports(mut live.device_ports, mut live.video, show, project, live.frames, live.audio, now_ms)
-            } else {
-                render_device_ports(mut live.device_ports, mut live.video, show, project, live.frames, .None, now_ms)
-            }
-            pump_device_ports(mut live.device_ports, now_ms)
-        }
-        publish_omt(mut live, show, project)
-        encode_outputs(mut live, show, project, now_ms)
+        encode_shared_outputs(mut live, show, project, now_ms)
         update_publications(mut live, now_ms)
         move delivered
     }

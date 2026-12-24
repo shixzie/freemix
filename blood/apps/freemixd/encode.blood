@@ -373,15 +373,29 @@ priv fn output_pump_us(live: MediaState) -> u64 {
     iso_pump_us(live.iso) + key_fill_pump_us(live.key_fill) + rendition_pump_us(live.renditions)
 }
 
-/// Render each distinct route once, then borrow the same pixels for every
-/// matching encoder and display. Free the frame before rendering another route.
+/// The encoders, displays and virtual cameras alone, without physical outputs
+/// or OMT. See `encode_shared_outputs` for all of them.
 priv fn output_tick(
     mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
 ) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
     freemix.process.Processes } {
-    if live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
-        live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() { return }
-    let routes: Vec<PictureRoute> = []
+    let plan = SharedPlan {}
+    provide { SharedTapsOff } { shared_output_tick(mut live, mut plan, show, p, now_ms) }
+}
+
+/// Render each distinct route once, then borrow the same pixels for every
+/// matching output. Free the frame before rendering another route.
+priv fn shared_output_tick(
+    mut live: MediaState, mut plan: SharedPlan, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64,
+) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+    freemix.process.Processes, SharedTaps } {
+    let routes = shared_plan_routes(plan)
+    if routes.is_empty() && live.destinations.is_empty() && live.renditions.runs.is_empty() && !live.presenting && live.key_fill.plan.is_none() &&
+        live.iso.plans.is_empty() && live.virtual_cameras.lanes.is_empty() {
+        // Nobody is left to draw these for.
+        live.output_caches.clear()
+        return
+    }
     let windows: Vec<(freemix.presenter.Route, PictureRoute)> = []
     if live.presenting {
         for window in freemix.presenter.Presenter.routes() {
@@ -414,7 +428,8 @@ priv fn output_tick(
             display_wall(mut live, show, p, wall, windows.view_of())
             continue
         }
-        let result = try render_route(mut live, show, p, route)
+        let drawn = try render_route(mut live, show, p, route)
+        let result = SharedTaps.lend(mut live, mut plan, route, move drawn, show, p, now_ms)
         if result.is_err() { unavailable.push(route) }
         for (window, selected) in windows {
             if selected != route { continue }

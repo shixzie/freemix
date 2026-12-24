@@ -1,0 +1,102 @@
+namespace freemixd_main
+
+// One drawing per route and show frame for everything that can use it:
+// physical outputs, OMT, displays, encoders, ladders and virtual cameras.
+// Whatever needs another size, a key or a graphic keeps its own drawing and
+// rasters. The frame stays on the show's clock; OMT borrows it on its own.
+
+/// What this show frame still owes the consumers outside `output_tick`.
+priv struct SharedPlan {
+    /// Routes the physical outputs wait for, each once.
+    ports: Vec<PictureRoute> = []
+    omt: OmtTurn = OmtTurn {}
+}
+
+/// Physical outputs come first: they have the least time.
+priv fn shared_plan_routes(plan: SharedPlan) -> Vec<PictureRoute> {
+    let routes = plan.ports.clone()
+    for route in plan.omt.routes { if !routes.contains(route) { routes.push(route) } }
+    move routes
+}
+
+/// Lends each drawn route to those consumers and hands it back unchanged.
+priv service SharedTaps {
+    fn lend(mut live: MediaState, mut plan: SharedPlan, route: PictureRoute,
+        move drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>,
+        show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+        -> Result<freemix.types.RawVideo, freemix.live_video.VideoError>
+}
+
+priv layer SharedTapsOff: SharedTaps {
+    fn lend(mut live: MediaState, mut plan: SharedPlan, route: PictureRoute,
+        move drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>,
+        show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+        -> Result<freemix.types.RawVideo, freemix.live_video.VideoError> { move drawn }
+}
+
+priv layer SharedTapsLive: SharedTaps needs { OmtPeers, std.sys.Clock, std.sys.Fs, freemix.process.Processes } {
+    fn lend(mut live: MediaState, mut plan: SharedPlan, route: PictureRoute,
+        move drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>,
+        show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+        -> Result<freemix.types.RawVideo, freemix.live_video.VideoError> {
+        if plan.ports.contains(route) {
+            if live.meters.error.is_none() {
+                offer_shared_ports(mut live.device_ports, route, drawn, live.audio, show, p, now_ms)
+            } else {
+                offer_shared_ports(mut live.device_ports, route, drawn, .None, show, p, now_ms)
+            }
+            plan.ports.retain { r => r != route }
+            // Before any encoder gets its turn, so a frame leaves at once.
+            if plan.ports.is_empty() { pump_device_ports(mut live.device_ports, now_ms) }
+        }
+        if !plan.omt.routes.contains(route) { return move drawn }
+        omt_send_route(mut live.omt, route, move drawn, plan.omt.pts_ns)
+    }
+}
+
+/// Draws the physical outputs that cannot share, and answers with the routes
+/// of those that can. Without any of those the pipes are pumped here.
+priv fn begin_shared_ports(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+    -> Vec<PictureRoute> needs { PictureRenderer, KeyFillPictures, std.sys.Clock, std.sys.Fs, freemix.process.Processes } {
+    let routes: Vec<PictureRoute> = []
+    if live.device_ports.outputs.is_empty() { return move routes }
+    if begin_port_tick(mut live.device_ports, show) {
+        let sent: Vec<bool> = []
+        for i in 0..live.device_ports.outputs.len() {
+            let route = port_route(live.device_ports, i, p)
+            sent.push(route.is_some())
+            if route is .Some(r) && !routes.contains(r) { routes.push(r) }
+        }
+        if live.meters.error.is_none() {
+            draw_device_ports(mut live.device_ports, mut live.video, show, p, live.frames, live.audio, mut sent, now_ms)
+        } else {
+            draw_device_ports(mut live.device_ports, mut live.video, show, p, live.frames, .None, mut sent, now_ms)
+        }
+    }
+    if routes.is_empty() { pump_device_ports(mut live.device_ports, now_ms) }
+    move routes
+}
+
+/// Sends the sound and moves the OMT clock. Nothing happens unless this launch
+/// approved OMT.
+priv fn begin_shared_omt(mut live: MediaState, show: freemix.engine.ShowState) -> OmtTurn needs { OmtPeers } {
+    if live.omt_status.is_none() || live.omt.sends.is_empty() { return OmtTurn {} }
+    let desk = std.mem.replace<OmtDesk>(mut live.omt, OmtDesk {})
+    let turn = omt_begin_send(mut desk, live, show)
+    live.omt = move desk
+    move turn
+}
+
+/// Every output of one show frame, once the mixes have advanced. Stands in for
+/// `render_device_ports` with its pump, `publish_omt` and `encode_outputs`.
+priv fn encode_shared_outputs(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter,
+        DisplayProbe, freemix.process.Processes, std.sys.Clock, std.sys.Fs, OmtPeers } {
+    let plan = SharedPlan {}
+    plan.ports = begin_shared_ports(mut live, show, project, now_ms)
+    plan.omt = begin_shared_omt(mut live, show)
+    sync_renditions(mut live.renditions, show, now_ms)
+    provide { SharedTapsLive } { shared_output_tick(mut live, mut plan, show, project, now_ms) }
+    if live.omt_status.is_some() { live.omt_status = describe_omt(live.omt) }
+    publish_renditions(mut live.renditions, now_ms)
+}

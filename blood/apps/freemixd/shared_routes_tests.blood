@@ -1,0 +1,253 @@
+namespace freemixd_main
+
+// Every consumer here answers from memory: scripted encoders, simulated
+// adapters behind byte vectors, a window list and OMT peers that take notes.
+
+priv struct SharedLog { rows: Vec<str> = [], broken: bool = false }
+
+priv service SharedBook {
+    fn note(row: str)
+    /// What happened since the last call.
+    fn rows() -> Vec<str>
+    fn fail_outputs(on: bool)
+    fn failing() -> bool
+}
+
+priv layer SharedBook.Memory: SharedBook {
+    let state: std.sync.Mutex<SharedLog> = std.sync.Mutex.new(SharedLog {})
+    fn note(row: str) { state.with { mut s => s.rows.push(row.clone()) } }
+    fn rows() -> Vec<str> { state.with { mut s => std.mem.take(mut s.rows) } }
+    fn fail_outputs(on: bool) { state.with { mut s => s.broken = on } }
+    fn failing() -> bool { state.with { s => s.broken } }
+}
+
+/// Patterned frames on a clock of their own: 777 plus the salt.
+priv layer SharedRenderer: PictureRenderer needs { SharedBook } {
+    fn advance_mixes(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState,
+        project: freemix.model.Project, frames: [freemix.render.SourceFrame]) {}
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        SharedBook.note("draw output ${width}")
+        if SharedBook.failing() { fail freemix.live_video.VideoError.ProviderRequired(3) }
+        owned_omt_picture(width, height, 10)
+    }
+    fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        SharedBook.note(if bus == .Program { "draw program ${width}" } else { "draw other ${width}" })
+        owned_omt_picture(width, height, 20)
+    }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
+        fail freemix.live_video.MultiviewRenderError.EmptySlot(0)
+    }
+    fn gpu_composites() -> u64 { 0 }
+}
+
+priv layer SharedPeers: OmtPeers needs { SharedBook } {
+    fn start(_launch: OmtLaunch) fails { OmtStartError } {}
+    fn pump_once(_now_ms: u64) {}
+    fn picture(_input: u64) -> Option<freemix.types.RawVideo> { .None }
+    fn sound(_input: u64) -> Option<freemix.types.RawAudio> { .None }
+    fn tally(_input: u64, _preview: bool, _program: bool) {}
+    fn revoke(_input: u64) {}
+    fn wanted(_output: u64) -> (bool, bool) { (true, true) }
+    fn show(output: u64, picture: freemix.types.RawVideo) -> bool {
+        SharedBook.note("omt ${output} ${picture.pts_ns} ${picture.data[4]}")
+        true
+    }
+    fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
+        SharedBook.note("sound ${output} ${pts_ns} ${samples.len()}")
+        true
+    }
+    fn input_health(_input: u64) -> OmtInputHealth { OmtInputHealth {} }
+    fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth {} }
+    fn close() {}
+}
+
+/// One window on project output 1. It is only a list; nothing is opened.
+priv layer SharedWindow: freemix.presenter.Presenter needs { SharedBook } {
+    fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { freemix.presenter.PresenterError } {}
+    fn enable() fails { freemix.presenter.PresenterError } {}
+    fn replace_slots(slots: freemix.presenter.DisplaySlots) fails { freemix.presenter.PresenterError } {}
+    fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { freemix.presenter.PresenterError } {}
+    fn revoke(output: u64) fails { freemix.presenter.PresenterError } {}
+    fn poll(now_ms: u64) -> freemix.presenter.PollReport { freemix.presenter.PollReport {} }
+    fn routes() -> Vec<freemix.presenter.Route> {
+        [freemix.presenter.Route { output: 0, source: .Output { id: 1 }, width: 32, height: 32 }].to_vec()
+    }
+    fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { freemix.presenter.PresenterError } {
+        SharedBook.note("window ${frame.pts_ns} ${frame.data[4]}")
+    }
+    fn blank(output: u64, source: freemix.io.DisplayOutputSource) { SharedBook.note("window blank") }
+    fn retry() {}
+    fn status() -> freemix.presenter.PresenterStatus { freemix.presenter.PresenterStatus {} }
+    fn inventory() -> Vec<freemix.io.DisplayInfo> fails { freemix.presenter.PresenterError } { [] }
+    fn shutdown() {}
+}
+
+priv fn shared_ports() -> Vec<freemix.io.BridgeCaps> {
+    let rate = freemix.types.FPS_30
+    let ports = rig_ports(rate)
+    for port in mut ports {
+        for size in [16u64, 64, 128] { port.modes.push(freemix.io.BridgeMode { width: size, height: size, rate }) }
+    }
+    move ports
+}
+
+priv fn shared_omt(route: PictureRoute) -> OmtDesk {
+    OmtDesk { sends: [OmtSend { output: 1, route, mode: .Opaque }, OmtSend { output: 0, route, mode: .Alpha }] }
+}
+
+test "shared routes: one drawing serves connectors, OMT, a window and a ladder, and its loss reaches each" {
+    provide { SharedBook.Memory, std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(shared_ports()),
+        DisplayProbe.Off, KeyFillPictures.Cpu, RtmSpace } {
+        provide { SharedRenderer, SharedPeers, SharedWindow, RendCalls(RendTrouble {}) } {
+            std.sys.Fs.make_dir_all("/live")?
+            let p = rend_project()?
+            let graphic = p.inputs[0].id.value
+            p.inputs[0].kind = .Device { stable_key: "cam0", capture: freemix.model.CaptureConfig {} }
+            let show = rend_show(p, true)?
+            let id = p.outputs[0].id
+            assert id.value == 1
+            let live = new_media()
+            live.native = true
+            live.presenting = true
+            live.renditions = rend_desk(p)?
+            live.frames.push(freemix.render.SourceFrame { input: graphic, frame: iso_picture(128, 200) })
+            live.omt = shared_omt(.Output(id))
+            live.omt_status = describe_omt(live.omt)
+            live.device_ports = port_desk(port_args([
+                ("--device-output", "1=sim/SN-SECRET/out1,128x128@30:rgba:audio=2,output:1"),
+                ("--device-output", "2=sim/SN-SECRET/out2,128x128@30:bgra,output:1"),
+                ("--device-output", "3=sim/SN-SECRET/out3,64x64@30:rgba,output:1"),
+                ("--device-output", "4=sim/SN-SECRET/out4,128x128@30:rgba:alpha=straight,graphic:${graphic}"),
+            ])?, show, p)?
+            pump_device_ports(mut live.device_ports, 0)
+            for n in 1..=5 {
+                show.current_frame = n
+                // The fourth frame has no picture for the project output.
+                SharedBook.fail_outputs(n == 4)
+                advance_media(mut live, show, p, [])
+                assert live.meters.error.is_none()
+                encode_shared_outputs(mut live, show, p, n * 33)
+                let rows = SharedBook.rows()
+                let draws = rows.filter { r => r.starts_with("draw") }
+                // Only the smaller connector has a drawing beside the shared one.
+                assert draws == ["draw output 64", "draw output 128"].to_vec()
+                let at = ((n - 1) * 1_600 * 1_000_000_000 / 48_000).to_i64()
+                let seen = rows.filter { r => r.starts_with("omt") || r.starts_with("window") }
+                let byte = owned_omt_picture(2, 1, 10).data[4]
+                if n == 4 { assert seen == ["window blank"].to_vec() } else {
+                    // OMT has its own time. The window still gets the frame's.
+                    assert seen == ["omt 1 ${at} ${byte}", "omt 0 ${at} ${byte}", "window 787 ${byte}"].to_vec()
+                }
+                assert rows.contains("sound 1 ${at} 3200") && rows.contains("sound 0 ${at} 3200")
+                let .Some(report) = live.omt_status else { assert false; return }
+                for row in report.outputs { assert row.fault == (if n == 4 { Option.Some("waiting_for_source") } else { .None }) }
+                pump_device_ports(mut live.device_ports, n * 33)
+                for lane in 1..5 { BridgeRig.tick(lane) }
+                pump_device_ports(mut live.device_ports, n * 33)
+            }
+            let whole = owned_omt_picture(128, 128, 10).data
+            for i in 0..16_384u64 { whole[i * 4 + 3] = 255 }
+            for lane in 1..5 { assert BridgeRig.fault(lane).is_none() && BridgeRig.shown(lane).len() == 5 }
+            let one = BridgeRig.shown(1)
+            assert one[0].picture == whole && one[4].picture == whole && one[0].frame == 1 && one[0].sound.len() == 3200
+            assert one[3].picture[0..4].to_vec() == [0u8, 0, 0, 255].to_vec() && one[3].sound.len() == 3200
+            let two = BridgeRig.shown(2)[0].picture.clone()
+            freemix.video.swap_rb_inplace(mut two)
+            assert two == whole && BridgeRig.shown(3)[0].picture.len() == 64 * 64 * 4
+            assert BridgeRig.shown(4)[3].picture[3] == 255 && BridgeRig.shown(4)[3].picture[0] >= 199
+            let reports = describe_device_ports(live.device_ports)
+            for i in 0..3 { assert reports[i].gaps == 1 && reports[i].refused == 0 && reports[i].source_fault is .None }
+            assert reports[3].gaps == 0
+            // Shared connectors hold no rasters; the others keep theirs.
+            assert live.device_ports.outputs.map { o => o.rasters.is_some() } == [false, false, true, true].to_vec()
+            assert live.output_caches.len() == 1 && live.renditions.runs[0].gaps == 1
+            assert describe_renditions(live.renditions)[0].ticks == 5
+            assert close_device_ports(mut live.device_ports) && BridgeRig.live() == 0
+        }
+    }
+}
+
+test "shared routes: a repeated tick, a new canvas and unapproved OMT draw nothing they should not" {
+    provide { SharedBook.Memory, std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(shared_ports()),
+        DisplayProbe.Off, freemix.presenter.Presenter.Off, KeyFillPictures.Cpu, RtmSpace, KfCalls(KfTrouble {}) } {
+        provide { SharedRenderer, SharedPeers } {
+            let p = iso_project()?
+            let show = freemix.engine.from_project(p)?
+            let live = new_media()
+            live.device_ports = port_desk(port_args([
+                ("--device-output", "1=sim/SN-SECRET/out1,16x16@30:rgba,program"),
+                ("--device-output", "2=sim/SN-SECRET/out2,16x16@30:nv12,program"),
+            ])?, show, p)?
+            // A connector that is not running yet asks for no picture.
+            show.current_frame = 1
+            encode_shared_outputs(mut live, show, p, 0)
+            assert SharedBook.rows().is_empty()
+            show.current_frame = 2
+            encode_shared_outputs(mut live, show, p, 33)
+            assert SharedBook.rows() == ["draw program 16"].to_vec()
+            encode_shared_outputs(mut live, show, p, 34)
+            assert SharedBook.rows().is_empty()
+
+            // Sends without an approval stay silent, even beside a drawing.
+            live.omt = shared_omt(.Bus(.Program))
+            show.current_frame = 3
+            encode_shared_outputs(mut live, show, p, 66)
+            assert SharedBook.rows() == ["draw program 16"].to_vec() && live.omt.samples == 0 && live.omt_status is .None
+
+            // The connectors keep their granted size when the canvas changes.
+            live.omt_status = describe_omt(live.omt)
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 64 }
+            show.current_frame = 4
+            encode_shared_outputs(mut live, show, p, 99)
+            let rows = SharedBook.rows()
+            assert rows.len() == 4 && rows[0] == "draw program 16" && rows[1] == "draw program 64"
+            assert rows[2].starts_with("omt 1 0 ") && rows[3].starts_with("omt 0 0 ")
+            assert live.device_ports.outputs[0].rasters.is_some() && live.omt.samples == 1_600
+            for row in describe_device_ports(live.device_ports) { assert row.refused == 0 && row.gaps == 0 }
+
+            // `output_tick` alone reaches neither, and drops rasters nobody uses.
+            live.output_caches.push(OutputCache { id: freemix.types.OutputId { value: 1 }, rasters: freemix.live_video.Cache.new() })
+            show.current_frame = 5
+            output_tick(mut live, show, p, 132)
+            assert SharedBook.rows().is_empty() && live.output_caches.is_empty() && live.omt.samples == 1_600
+            assert close_device_ports(mut live.device_ports)
+        }
+    }
+}
+
+test "shared routes: virtual cameras and OMT share Program and Preview keeps its own" {
+    provide { SharedBook.Memory, std.sys.MemFs, VdPipes, std.sys.Clock.Test, KfCalls(KfTrouble {}), RtmSpace,
+        freemix.presenter.Presenter.Off, DisplayProbe.Off, KeyFillPictures.Cpu } {
+        provide { SharedRenderer, SharedPeers } {
+            let p = vd_project()?
+            VdRoom.install(vd_ports(16, true))
+            let show = freemix.engine.from_project(p)?
+            let live = new_media()
+            live.native = true
+            live.virtual_cameras = vd_desk(p, ["1=program", "2=program", "3=preview"])?
+            vd_open(mut live.virtual_cameras, 0)
+            live.omt = shared_omt(.Bus(.Program))
+            live.omt_status = describe_omt(live.omt)
+            for frame in 1..=3 {
+                show.current_frame = frame
+                advance_media(mut live, show, p, [])
+                let at = 100 + frame * 33
+                encode_shared_outputs(mut live, show, p, at)
+                let rows = SharedBook.rows()
+                assert rows.filter { r => r.starts_with("draw") } == ["draw program 16", "draw other 16"].to_vec()
+                assert rows.filter { r => r.starts_with("omt") }.len() == 2
+                vd_pumps(mut live.virtual_cameras, at, 4)
+                VdRoom.tick()
+                vd_pumps(mut live.virtual_cameras, at + 4, 8)
+            }
+            for lane in 1..4 { assert VdRoom.shown(lane) == 3 }
+            assert VdRoom.last(1) == VdRoom.last(2) && stop_virtual(mut live.virtual_cameras)
+        }
+    }
+}

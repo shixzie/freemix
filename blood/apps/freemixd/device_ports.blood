@@ -395,17 +395,85 @@ priv fn port_offer(mut b: DeviceBridge, id: u64, tick: u64, picture: PortPicture
     offer_device_output(mut b, id, tick, picture.fill, .Some(picture.fill), master, now_ms)
 }
 
+/// False for a tick that was already sent, or without outputs.
+priv fn begin_port_tick(mut desk: DevicePorts, show: freemix.engine.ShowState) -> bool {
+    let tick = show.current_frame
+    if desk.outputs.is_empty() || (desk.tick is .Some(old) && tick <= old) { return false }
+    desk.tick = .Some(tick)
+    true
+}
+
+/// The show's own route whose picture this connector can take as it is: the
+/// canvas size, opaque, and running now. A graphic, a key or another size
+/// needs a drawing of its own.
+priv fn port_route(desk: DevicePorts, i: u64, p: freemix.model.Project) -> Option<PictureRoute> {
+    let port = desk.outputs[i]
+    let .Some(k) = lane_index(desk.bridge, true, port.id) else { return .None }
+    let c = desk.bridge.lanes[k].config
+    let d = p.settings.video.dims
+    if port.gone || desk.bridge.lanes[k].stage != .Running || c.alpha != .Opaque ||
+        c.mode.width != d.width || c.mode.height != d.height { return .None }
+    match port.source {
+        .Program => .Some(.Bus(.Program)),
+        .Output(n) => .Some(.Output(freemix.types.OutputId { value: n })),
+        .Graphic(_) => .None,
+    }
+}
+
+/// Offers a picture drawn for `route` to every connector that can share it.
+/// If it could not be drawn they get black, as with a drawing of their own.
+priv fn offer_shared_ports(mut desk: DevicePorts, route: PictureRoute,
+    drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>, mixer: Option<freemix.live_audio.LiveAudio>,
+    show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64) {
+    let tick = show.current_frame
+    let black: Option<PortPicture> = .None
+    let sound: Option<Vec<f32>> = .None
+    for i in 0..desk.outputs.len() {
+        if port_route(desk, i, p) != .Some(route) { continue }
+        let id = desk.outputs[i].id
+        let .Some(c) = device_output_config(desk.bridge, id) else { continue }
+        let master = sound.take() ?? port_sound(mixer, desk.outputs[i].source)
+        // From here on the show's own rasters serve this connector.
+        desk.outputs[i].rasters = .None
+        let offer: DeviceOffer = match drawn {
+            .Ok(frame) => {
+                desk.outputs[i].fault = .None
+                offer_device_output(mut desk.bridge, id, tick, frame, .None, master, now_ms)
+            },
+            .Err(error) => {
+                desk.outputs[i].fault = .Some(kf_picture_fault(error))
+                let dark = black.take() ?? port_black(c, p, tick)
+                let answer = offer_device_output(mut desk.bridge, id, tick, dark.fill, .None, master, now_ms)
+                black = .Some(move dark)
+                answer
+            },
+        }
+        match offer {
+            .Refused => desk.outputs[i].refused += 1,
+            .Queued => if drawn.is_err() { desk.outputs[i].gaps += 1 },
+            _ => (),
+        }
+        sound = .Some(move master)
+    }
+}
+
 /// Draws and sends one tick to every running output, each at its own size.
 /// Outputs with the same source and form share one drawing. Call it after the
 /// mixer has rendered this tick; a repeated tick sends nothing.
 priv fn render_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
     p: freemix.model.Project, frames: [freemix.render.SourceFrame], mixer: Option<freemix.live_audio.LiveAudio>, now_ms: u64)
     needs { PictureRenderer, KeyFillPictures } {
+    if !begin_port_tick(mut desk, show) { return }
+    let sent: Vec<bool> = Vec.filled(desk.outputs.len(), false)
+    draw_device_ports(mut desk, mut video, show, p, frames, mixer, mut sent, now_ms)
+}
+
+/// The drawings for outputs not yet marked in `sent`.
+priv fn draw_device_ports(mut desk: DevicePorts, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
+    p: freemix.model.Project, frames: [freemix.render.SourceFrame], mixer: Option<freemix.live_audio.LiveAudio>,
+    mut sent: Vec<bool>, now_ms: u64) needs { PictureRenderer, KeyFillPictures } {
     let tick = show.current_frame
     let count = desk.outputs.len()
-    if count == 0 || (desk.tick is .Some(old) && tick <= old) { return }
-    desk.tick = .Some(tick)
-    let sent: Vec<bool> = Vec.filled(count, false)
     for i in 0..count {
         if sent[i] { continue }
         let .Some(k) = lane_index(desk.bridge, true, desk.outputs[i].id) else { continue }
